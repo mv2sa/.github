@@ -9,6 +9,7 @@ Any public repository under `@mv2sa` that does not define its own copy automatic
 - Issue forms and chooser config (`.github/ISSUE_TEMPLATE/`)
 - Pull request template (`.github/PULL_REQUEST_TEMPLATE.md`)
 - Contribution guide (`CONTRIBUTING.md`)
+- Code of conduct (`CODE_OF_CONDUCT.md`)
 - Security policy and private vulnerability form (`SECURITY.md`, `.github/VULNERABILITY_REPORT.yml`)
 
 A repository can override any individual file (or the entire `.github/ISSUE_TEMPLATE/` folder) by adding its own version.
@@ -22,8 +23,6 @@ Metadata-only pull request intake (runs safely under `pull_request_target` witho
 - Applies `size:XS` through `size:XXL` labels (excluding tests, lockfiles, snapshots, and optional extra paths)
 - Labels external non-docs/non-test PRs that lack a linked issue with `needs-issue` and posts a single advisory comment (never auto-closes)
 - Flags screenshots, recordings, or logs committed outside allowed paths with `evidence-in-branch`
-
-Example caller (`.github/workflows/pr-intake.yml`), pinned to a commit SHA of this repository:
 
 ```yaml
 name: PR intake
@@ -50,4 +49,43 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+```
+
+### `issue-triage.yml`
+
+Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs with read-only tools (`read`, `grep`, `glob`) and no shell or GitHub token. Requires an `OPENCODE_API_KEY` repository secret on the calling repository.
+
+```yaml
+name: Issue triage
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: issue-triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    if: >-
+      !github.event.issue.pull_request &&
+      (github.event.comment.body == '/triage' || startsWith(github.event.comment.body, '/triage '))
+    uses: mv2sa/.github/.github/workflows/issue-triage.yml@<commit-sha>
+    with:
+      issue-number: ${{ github.event.issue.number }}
+      commenter: ${{ github.event.comment.user.login }}
+      author-association: ${{ github.event.comment.author_association }}
+      comment-body: ${{ github.event.comment.body }}
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
 ```
