@@ -1,0 +1,72 @@
+name: Bug report
+description: Something is broken, crashes, or behaves differently than documented.
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is for bugs. For new ideas or behavior changes, open a feature request instead.
+        Do **not** report security vulnerabilities here—use the repository's **Security → Advisories → Report a vulnerability** page.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and didn't find this bug.
+          required: true
+        - label: This report covers one bug (unrelated problems get their own issue).
+          required: true
+        - label: I removed secrets, tokens, private paths, and personal data.
+          required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal step-by-step instructions. If it only happens sometimes, say how often.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      placeholder: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      placeholder: What happened instead.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment and version(s)
+      description: Project version/commit, OS, runtime or host versions (e.g. Node/Bun, OpenChamber, OpenCode, browser).
+      placeholder: "e.g. v0.2.1, macOS 15, OpenChamber 2.9.0, OpenCode 2.4.4"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output (optional)
+      description: Paste relevant errors. Remove tokens, keys, private paths, and anything personal.
+      render: shell
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recordings (optional)
+      description: Anything visual that helps show the problem.

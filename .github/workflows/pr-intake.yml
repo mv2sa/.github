@@ -1,0 +1,277 @@
+name: Reusable PR intake
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: Pull request number
+        required: true
+        type: number
+      require-issue:
+        description: Advise external non-docs/non-test PRs that have no linked issue
+        required: false
+        type: boolean
+        default: true
+      allowed-media-prefixes:
+        description: Comma-separated path prefixes where committed images/videos are allowed
+        required: false
+        type: string
+        default: "docs/demos/"
+      extra-size-excludes:
+        description: Comma-separated extra filenames or prefixes excluded from PR size calculation
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  intake:
+    name: PR intake
+    runs-on: ubuntu-latest
+    steps:
+      - name: Label and advise on pull request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+          REQUIRE_ISSUE: ${{ inputs.require-issue }}
+          ALLOWED_MEDIA_PREFIXES: ${{ inputs.allowed-media-prefixes }}
+          EXTRA_SIZE_EXCLUDES: ${{ inputs.extra-size-excludes }}
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const requireIssue = process.env.REQUIRE_ISSUE !== "false";
+            const allowedMediaPrefixes = (process.env.ALLOWED_MEDIA_PREFIXES || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const extraSizeExcludes = (process.env.EXTRA_SIZE_EXCLUDES || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+            const SIZE_LABELS = [
+              { name: "size:XS", color: "0e8a16", description: "Under 10 changed lines (tests and lockfiles excluded)." },
+              { name: "size:S", color: "5ebd3e", description: "10-29 changed lines (tests and lockfiles excluded)." },
+              { name: "size:M", color: "fbca04", description: "30-99 changed lines (tests and lockfiles excluded)." },
+              { name: "size:L", color: "fe7d37", description: "100-499 changed lines (tests and lockfiles excluded)." },
+              { name: "size:XL", color: "d93f0b", description: "500-999 changed lines (tests and lockfiles excluded)." },
+              { name: "size:XXL", color: "b60205", description: "1,000+ changed lines (tests and lockfiles excluded)." },
+            ];
+            const NEEDS_ISSUE_LABEL = {
+              name: "needs-issue",
+              color: "c5def5",
+              description: "Advisory: link a bug report or agreed feature request in the PR description.",
+            };
+            const EVIDENCE_LABEL = {
+              name: "evidence-in-branch",
+              color: "e99695",
+              description: "Screenshots, recordings, or logs committed to the branch; attach them in the PR description instead.",
+            };
+            const ISSUE_MARKER = "<!-- pr-intake:needs-issue -->";
+            const EVIDENCE_MARKER = "<!-- pr-intake:evidence-in-branch -->";
+
+            const ensureLabel = async (label) => {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: label.name });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, ...label });
+                } catch (createError) {
+                  if (createError.status !== 422) throw createError;
+                }
+              }
+            };
+
+            const addLabel = async (current, label) => {
+              if (current.has(label.name)) return;
+              await ensureLabel(label);
+              await github.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: [label.name] });
+              current.add(label.name);
+            };
+
+            const removeLabel = async (current, name) => {
+              if (!current.has(name)) return;
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: prNumber, name });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+              current.delete(name);
+            };
+
+            const stripHtmlComments = (text) =>
+              (text || "").replace(/<!--[\s\S]*?-->/g, " ");
+
+            const isTestFile = (p) =>
+              /(^|\/)(__tests__|test|tests)\//.test(p) ||
+              /\.(test|spec)\.[^/]+$/.test(p) ||
+              /\.snap$/.test(p);
+
+            const isLockfile = (p) =>
+              /(^|\/)(bun\.lock|bun\.lockb|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/.test(p);
+
+            const isDocsFile = (p) => {
+              if (/^\.(github|agents|opencode)\//.test(p)) return false;
+              if (/(^|\/)(AGENTS|CLAUDE)\.md$/i.test(p)) return false;
+              return /^docs\//.test(p) || /\.mdx?$/i.test(p);
+            };
+
+            const isSizeExcluded = (p) =>
+              isTestFile(p) ||
+              isLockfile(p) ||
+              extraSizeExcludes.some((ex) => p === ex || p.startsWith(ex));
+
+            const isMediaOrLog = (p) =>
+              /\.(png|jpe?g|gif|webp|mp4|mov|webm|log|har)$/i.test(p);
+
+            const isAllowedMedia = (p) =>
+              allowedMediaPrefixes.some((prefix) => p.startsWith(prefix));
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== "open") {
+              core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
+              return;
+            }
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            const currentLabels = new Set(pr.labels.map((l) => l.name));
+
+            // 1. Size label (applied to every PR, excluding tests/lockfiles/custom generated outputs)
+            let totalChanges = 0;
+            let countedChanges = 0;
+            for (const f of files) {
+              const delta = (f.additions || 0) + (f.deletions || 0);
+              totalChanges += delta;
+              if (!isSizeExcluded(f.filename)) countedChanges += delta;
+            }
+            const effectiveLines = countedChanges === 0 ? totalChanges : countedChanges;
+            const targetSize =
+              effectiveLines < 10 ? "size:XS"
+              : effectiveLines < 30 ? "size:S"
+              : effectiveLines < 100 ? "size:M"
+              : effectiveLines < 500 ? "size:L"
+              : effectiveLines < 1000 ? "size:XL"
+              : "size:XXL";
+
+            for (const sl of SIZE_LABELS) {
+              if (sl.name !== targetSize) await removeLabel(currentLabels, sl.name);
+            }
+            await addLabel(currentLabels, SIZE_LABELS.find((sl) => sl.name === targetSize));
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            const findMarkerComment = (marker) =>
+              comments.find((c) => typeof c.body === "string" && c.body.includes(marker));
+
+            const syncAdvisory = async ({ active, label, marker, body }) => {
+              const existing = findMarkerComment(marker);
+              if (active) {
+                // If a maintainer already removed the label while the advisory comment exists, respect the waiver.
+                if (existing && !currentLabels.has(label.name)) return;
+                await addLabel(currentLabels, label);
+                if (!existing) {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: `${marker}\n${body}` });
+                }
+              } else {
+                await removeLabel(currentLabels, label.name);
+                if (existing) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: `${marker.replace("<!-- ", "<!-- retired:")}\nResolved — thank you!`,
+                  });
+                }
+              }
+            };
+
+            // 2. Evidence-in-branch check (catches stray screenshots/recordings/logs added to PR branches)
+            const offendingMedia = files
+              .filter((f) => f.status !== "removed" && isMediaOrLog(f.filename) && !isAllowedMedia(f.filename))
+              .map((f) => f.filename);
+
+            await syncAdvisory({
+              active: !pr.draft && offendingMedia.length > 0,
+              label: EVIDENCE_LABEL,
+              marker: EVIDENCE_MARKER,
+              body: [
+                "It looks like this branch includes image, video, or log files outside the repo's allowed asset paths:",
+                "",
+                ...offendingMedia.slice(0, 10).map((f) => `- \`${f}\``),
+                "",
+                "Please attach review screenshots or recordings directly in the PR description instead of committing them to the branch. (If these files belong in the repository, a maintainer can remove the `evidence-in-branch` label to waive this check.)",
+              ].join("\n"),
+            });
+
+            // 3. Advisory linked-issue check (external, non-draft, non-bot, non-docs/test PRs only; never auto-closes)
+            let isTeamOrBot = pr.user?.type === "Bot" || ["OWNER", "MEMBER", "COLLABORATOR"].includes(pr.author_association);
+            if (!isTeamOrBot && pr.user?.login) {
+              try {
+                const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo,
+                  username: pr.user.login,
+                });
+                if (["admin", "maintain", "write", "triage"].includes(perm.role_name || perm.permission)) {
+                  isTeamOrBot = true;
+                }
+              } catch (_) {}
+            }
+
+            const allPaths = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
+            const docsOrTestsOnly = allPaths.length > 0 && allPaths.every((p) => isDocsFile(p) || isTestFile(p));
+
+            let hasLinkedIssue = false;
+            if (requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly) {
+              const { repository } = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 10) { totalCount }
+                    }
+                  }
+                }`,
+                { owner, repo, number: prNumber },
+              );
+              if ((repository?.pullRequest?.closingIssuesReferences?.totalCount || 0) > 0) {
+                hasLinkedIssue = true;
+              } else {
+                const visibleBody = stripHtmlComments(pr.body);
+                const refPattern = new RegExp(
+                  `\\b(?:fixes|fixed|fix|closes|closed|close|resolves|resolved|resolve|part\\s+of|refs?|addresses)\\s+(?:${owner}/${repo}#|#|https://github\\.com/${owner}/${repo}/issues/)(\\d+)`,
+                  "i",
+                );
+                hasLinkedIssue = refPattern.test(visibleBody);
+              }
+            }
+
+            await syncAdvisory({
+              active: requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly && !hasLinkedIssue,
+              label: NEEDS_ISSUE_LABEL,
+              marker: ISSUE_MARKER,
+              body: [
+                "Thanks for the pull request! Please link a related issue in the PR description (for example `Fixes #12` for a bug fix or `Part of #12` for partial work).",
+                "",
+                "- **Bug fix:** Link an existing bug report or open a short one.",
+                "- **New feature or behavior change:** Please make sure there's a feature request first so we agree on scope.",
+                "",
+                "This PR stays open—the `needs-issue` label clears automatically once an issue is linked (or a maintainer can remove it to waive).",
+              ].join("\n"),
+            });
