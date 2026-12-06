@@ -90,6 +90,9 @@ jobs:
     if: needs.gate.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: issue-triage-${{ inputs.issue-number }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write

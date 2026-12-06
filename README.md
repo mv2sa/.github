@@ -55,7 +55,7 @@ jobs:
 
 ### `issue-triage.yml`
 
-Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs with read-only tools (`read`, `grep`, `glob`) and no shell or GitHub token. Requires an `OPENCODE_API_KEY` repository secret on the calling repository.
+Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs with read-only tools (`read`, `grep`, `glob`) and no shell or GitHub token. Per-issue concurrency is enforced inside the reusable `triage` job *after* the authorization gate passes, so unrelated or unauthorized comments cannot evict queued maintainer triage runs. Requires an `OPENCODE_API_KEY` repository secret on the calling repository.
 
 ```yaml
 name: Issue triage
@@ -68,15 +68,6 @@ permissions:
   contents: read
   issues: write
   pull-requests: read
-
-concurrency:
-  group: >-
-    issue-triage-${{
-      (!github.event.issue.pull_request &&
-        (github.event.comment.body == '/triage' || startsWith(github.event.comment.body, '/triage ')))
-      && github.event.issue.number || github.run_id
-    }}
-  cancel-in-progress: false
 
 jobs:
   triage:
@@ -96,3 +87,13 @@ jobs:
       issues: write
       pull-requests: read
 ```
+
+## Repository baseline checklist
+
+When onboarding a new public repository under `@mv2sa`:
+
+1. **Repo settings:** disable unused wiki (`has_wiki: false`), squash-only merges (`allow_squash_merge: true`, merge commit & rebase off), `delete_branch_on_merge: true`, `allow_update_branch: true`, set repository `topics`, and publish tagged GitHub Releases for shipped versions.
+2. **Security & supply chain:** enable `sha_pinning_required: true` in Actions permissions, Private Vulnerability Reporting, Dependabot vulnerability alerts + automated security updates, secret scanning + push protection, and `.github/dependabot.yml`.
+3. **Default-branch ruleset:** enforce `deletion`, `non_fast_forward`, `pull_request` (`required_approving_review_count: 0` for solo maintenance), required CI status check(s), and `copilot_code_review` (paired with a short `.github/copilot-instructions.md`).
+4. **PR intake policy:** add `.github/workflows/pr-intake.yml` (pinned to a commit SHA of this repo) and create a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target`.
+5. **CI hygiene:** scope `on: push:` to the default branch (`branches: [main]` or `[dev]`) so PR pushes do not run duplicate CI jobs, and pin every GitHub Action to a 40-char commit SHA.
