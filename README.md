@@ -24,6 +24,8 @@ Metadata-only pull request intake (runs safely under `pull_request_target` witho
 - Labels external non-docs/non-test PRs that lack a linked issue with `needs-issue` and posts a single advisory comment (never auto-closes)
 - Flags screenshots, recordings, or logs committed outside allowed paths with `evidence-in-branch`
 
+> **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target` so other workflows remain protected.
+
 ```yaml
 name: PR intake
 
@@ -68,7 +70,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: issue-triage-${{ github.event.issue.number }}
+  group: >-
+    issue-triage-${{
+      (!github.event.issue.pull_request &&
+        (github.event.comment.body == '/triage' || startsWith(github.event.comment.body, '/triage ')))
+      && github.event.issue.number || github.run_id
+    }}
   cancel-in-progress: false
 
 jobs:
