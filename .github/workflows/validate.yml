@@ -1,0 +1,61 @@
+name: Validate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Validate YAML, Action SHA pinning, embedded JS, and bash scripts
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile, yaml
+
+          root = pathlib.Path('.')
+          sha_re = re.compile(r'@[0-9a-f]{40}$')
+
+          for p in sorted(root.rglob('*.yml')):
+              data = yaml.safe_load(p.read_text())
+              assert data is not None, f'Empty YAML: {p}'
+              print('YAML OK:', p)
+
+          for p in sorted((root / '.github/workflows').glob('*.yml')):
+              wf = yaml.safe_load(p.read_text())
+              for jname, job in (wf.get('jobs') or {}).items():
+                  if 'uses' in job:
+                      assert sha_re.search(job['uses']), f'Unpinned reusable workflow in {p} ({jname}): {job["uses"]}'
+                  for i, step in enumerate(job.get('steps') or []):
+                      if 'uses' in step:
+                          assert sha_re.search(step['uses']), f'Unpinned action in {p} ({jname}[{i}]): {step["uses"]}'
+                      if 'run' in step and step.get('shell', 'bash') == 'bash':
+                          with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as f:
+                              f.write(step['run'])
+                              tmp = f.name
+                          subprocess.run(['bash', '-n', tmp], check=True)
+                          print(f'BASH OK: {p} {jname}[{i}]')
+                      if 'with' in step and isinstance(step['with'], dict) and 'script' in step['with']:
+                          with tempfile.NamedTemporaryFile('w', suffix='.mjs', delete=False) as f:
+                              f.write('async function _check(github, context, core) {\n' + step['with']['script'] + '\n}\n')
+                              tmp = f.name
+                          subprocess.run(['node', '--check', tmp], check=True)
+                          print(f'JS OK: {p} {jname}[{i}]')
+          PY
