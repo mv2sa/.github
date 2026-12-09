@@ -55,7 +55,13 @@ jobs:
 
 ### `issue-triage.yml`
 
-Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs with read-only tools (`read`, `grep`, `glob`) and no shell or GitHub token. Per-issue concurrency is enforced inside the reusable `triage` job *after* the authorization gate passes, so unrelated or unauthorized comments cannot evict queued maintainer triage runs. Requires an `OPENCODE_API_KEY` repository secret on the calling repository.
+Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs inside the checkout with workspace-only read tools (`read`, `grep`, `glob`; `external_directory` and absolute paths denied), no shell, no network tools, and no GitHub token, and a fail-closed check refuses to post if any configured API key appears in the generated comment. Per-issue concurrency is enforced inside the reusable `triage` job *after* the authorization gate passes, so unrelated or unauthorized comments cannot evict queued maintainer triage runs.
+
+Supports single or ordered fallback multi-provider execution via `models` (or single `model`) using any combination of configured repository secrets:
+
+- **OpenCode Go / Zen (`opencode-go/*`, `opencode/*`):** `OPENCODE_API_KEY`
+- **Azure OpenAI / Microsoft Foundry (`azure/*`):** `AZURE_API_KEY` + `AZURE_RESOURCE_NAME`
+- **OpenAI API (`openai/*`):** `OPENAI_API_KEY`
 
 ```yaml
 name: Issue triage
@@ -80,8 +86,11 @@ jobs:
       commenter: ${{ github.event.comment.user.login }}
       author-association: ${{ github.event.comment.author_association }}
       comment-body: ${{ github.event.comment.body }}
+      models: "azure/<deployment>,opencode-go/deepseek-v4.1-flash"
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+      AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
     permissions:
       contents: read
       issues: write
