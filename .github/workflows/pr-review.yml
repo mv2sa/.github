@@ -67,8 +67,8 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
+  issues: read
+  pull-requests: write
   actions: write
 
 jobs:
@@ -163,8 +163,8 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      issues: write
-      pull-requests: read
+      issues: read
+      pull-requests: write
       actions: write
     steps:
       - name: Pin exact PR base and head SHAs

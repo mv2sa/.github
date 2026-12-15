@@ -36,7 +36,7 @@ Metadata-only pull request intake and merge gate (runs safely under `pull_reques
 - Flags external PRs modifying `.github/workflows/` with `human:tradeoff-review` and a warning comment
 - Publishes a fail-closed, SHA-bound **`mv2sa/review-gate`** Commit Status on `pr.head.sha`
 
-> **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target` so other workflows remain protected.
+> **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing both `pull_request_target` and `workflow_dispatch` (so `pr-review.yml` can dispatch `pr-intake.yml` while other workflows remain protected).
 
 ```yaml
 name: PR intake
@@ -137,8 +137,8 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
+  issues: read
+  pull-requests: write
   actions: write
 
 jobs:
@@ -160,8 +160,8 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     permissions:
       contents: read
-      issues: write
-      pull-requests: read
+      issues: read
+      pull-requests: write
       actions: write
 ```
 
@@ -173,5 +173,5 @@ When onboarding a new public repository under `@mv2sa`:
 2. **Canonical labels:** run `node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply`.
 3. **Security & supply chain:** enable `sha_pinning_required: true` in Actions permissions, set fork PR approval policy to `all_external_contributors`, enable Private Vulnerability Reporting, Dependabot vulnerability alerts + automated security updates, secret scanning + push protection, and `.github/dependabot.yml`.
 4. **Default-branch ruleset:** enforce `deletion`, `non_fast_forward`, `pull_request` (`required_approving_review_count: 0` for solo maintenance), required CI status check(s) plus **`mv2sa/review-gate`**, and `copilot_code_review` (paired with a short `.github/copilot-instructions.md`).
-5. **Governance workflows:** add SHA-pinned `.github/workflows/pr-intake.yml`, `issue-triage.yml`, and `pr-review.yml`, and create a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target`.
+5. **Governance workflows:** add SHA-pinned `.github/workflows/pr-intake.yml`, `issue-triage.yml`, and `pr-review.yml`, and create a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target` and `workflow_dispatch`.
 6. **CI hygiene:** scope `on: push:` to the default branch (`branches: [main]` or `[master]`) so PR pushes do not run duplicate CI jobs, and pin every GitHub Action to a 40-char commit SHA.
