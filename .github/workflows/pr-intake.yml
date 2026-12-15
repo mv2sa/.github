@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: true
+      invalidate-approval:
+        description: When dispatched before a re-review, revoke existing review:approved and reset to review:needed
+        required: false
+        type: boolean
+        default: false
       allowed-media-prefixes:
         description: Comma-separated path prefixes where committed images/videos are allowed
         required: false
@@ -51,6 +56,7 @@ jobs:
           REQUIRE_ISSUE: ${{ inputs.require-issue }}
           BLOCK_ON_MISSING_ISSUE: ${{ inputs.block-on-missing-issue }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
+          INVALIDATE_APPROVAL: ${{ inputs.invalidate-approval }}
           ALLOWED_MEDIA_PREFIXES: ${{ inputs.allowed-media-prefixes }}
           EXTRA_SIZE_EXCLUDES: ${{ inputs.extra-size-excludes }}
         with:
@@ -61,6 +67,7 @@ jobs:
             const requireIssue = process.env.REQUIRE_ISSUE !== "false";
             const blockOnMissingIssue = process.env.BLOCK_ON_MISSING_ISSUE !== "false";
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
+            const invalidateApproval = process.env.INVALIDATE_APPROVAL === "true";
             const allowedMediaPrefixes = (process.env.ALLOWED_MEDIA_PREFIXES || "")
               .split(",")
               .map((s) => s.trim())
@@ -283,21 +290,30 @@ jobs:
               return latest;
             };
 
-            const listLabelEvents = async () =>
-              github.paginate(github.rest.issues.listEvents, {
+            const listTimelineEvents = async () =>
+              github.paginate(github.rest.issues.listEventsForTimeline, {
                 owner,
                 repo,
                 issue_number: prNumber,
                 per_page: 100,
               });
 
-            const latestLabelEvent = (events, eventType, labelName) => {
+            const latestTimelineLabel = (timeline, eventType, labelName) => {
               let latest = null;
-              for (const ev of events) {
+              for (let idx = 0; idx < timeline.length; idx += 1) {
+                const ev = timeline[idx];
                 if (ev.event !== eventType || ev.label?.name !== labelName) continue;
-                if (!latest || ev.id > latest.id) latest = ev;
+                latest = { ...ev, _idx: idx };
               }
               return latest;
+            };
+
+            const commentTimelineIndex = (timeline, commentId) => {
+              for (let idx = 0; idx < timeline.length; idx += 1) {
+                const ev = timeline[idx];
+                if (ev.event === "commented" && ev.id === commentId) return idx;
+              }
+              return -1;
             };
 
             // Check whether an external PR touches .github/workflows/ (fail-closed if truncated).
@@ -339,6 +355,7 @@ jobs:
             };
 
             const publishStatus = async (sha, state, baseRef, body, { includeTradeoffTag = false } = {}) => {
+              if (!enableReviewGate) return;
               const prefix = `#${prNumber}@${baseRef} | `;
               const suffix = includeTradeoffTag ? TRADEOFF_TAG : "";
               const maxBody = Math.max(0, 140 - prefix.length - suffix.length);
@@ -357,7 +374,7 @@ jobs:
 
             // Shared linked-issue reconciliation so EVERY gate-publication path (opened, edited,
             // labeled, unlabeled, workflow_dispatch) enforces needs:issue and persisted waivers.
-            const reconcileNeedsIssue = async (targetPr, labelsSet, eventsList, prefetchedFiles = null) => {
+            const reconcileNeedsIssue = async (targetPr, labelsSet, timeline, prefetchedFiles = null) => {
               let hadLegacy = false;
               if (labelsSet.has("needs-issue")) {
                 hadLegacy = true;
@@ -407,9 +424,31 @@ jobs:
                     const visibleBody = stripHtmlComments(targetPr.body);
                     const refPattern = new RegExp(
                       `\\b(?:fixes|fixed|fix|closes|closed|close|resolves|resolved|resolve|part\\s+of|refs?|addresses)\\s+(?:${owner}/${repo}#|#|https://github\\.com/${owner}/${repo}/issues/)(\\d+)`,
-                      "i",
+                      "gi",
                     );
-                    hasLinkedIssue = refPattern.test(visibleBody);
+                    const candidateNums = new Set();
+                    for (const match of visibleBody.matchAll(refPattern)) {
+                      const num = Number(match[1]);
+                      if (Number.isInteger(num) && num > 0 && num !== prNumber) {
+                        candidateNums.add(num);
+                      }
+                      if (candidateNums.size >= 10) break;
+                    }
+                    for (const num of candidateNums) {
+                      try {
+                        const { data: referenced } = await github.rest.issues.get({
+                          owner,
+                          repo,
+                          issue_number: num,
+                        });
+                        if (referenced && !referenced.pull_request) {
+                          hasLinkedIssue = true;
+                          break;
+                        }
+                      } catch (error) {
+                        if (error.status !== 404 && error.status !== 410) throw error;
+                      }
+                    }
                   }
                 }
                 active = !docsOrTestsOnly && !hasLinkedIssue;
@@ -417,13 +456,13 @@ jobs:
 
               const existing = await findBotMarkerComment(ISSUE_MARKERS);
               if (active) {
-                const lastRemoved = latestLabelEvent(eventsList, "unlabeled", "needs:issue");
-                const lastManualAdded = latestLabelEvent(eventsList, "labeled", "needs:issue");
+                const lastRemoved = latestTimelineLabel(timeline, "unlabeled", "needs:issue");
+                const lastManualAdded = latestTimelineLabel(timeline, "labeled", "needs:issue");
                 const readdedManuallyAfter = Boolean(
                   lastManualAdded &&
                     lastManualAdded.actor?.login !== "github-actions[bot]" &&
                     lastRemoved &&
-                    lastManualAdded.id > lastRemoved.id,
+                    lastManualAdded._idx > lastRemoved._idx,
                 );
                 const maintainerWaived = Boolean(
                   !labelsSet.has("needs:issue") &&
@@ -479,9 +518,8 @@ jobs:
                 prefetchedFiles = null,
               } = {},
             ) => {
-              if (!enableReviewGate) return;
-
               // Re-read live PR state inside the single serialized pr-intake concurrency group.
+              // Runs label reconciliation even when enableReviewGate=false (only status publishing is skipped).
               const { data: freshPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
               if (freshPr.state !== "open") return;
               const headSha = freshPr.head.sha;
@@ -502,37 +540,46 @@ jobs:
 
               if (freshPr.draft) return;
 
-              // Check immutable provenance (label events, bot review verdict, prior non-pending status).
+              // Pre-re-review invalidation requested by pr-review.yml before running the model.
+              if (isDispatch && invalidateApproval) {
+                await removeLabel(liveLabels, "review:approved");
+                await removeLabel(liveLabels, "review:needs-changes");
+                await addLabel(liveLabels, "review:needed");
+                await publishStatus(headSha, "failure", baseRef, "Blocked by: review:needed (re-review in progress)");
+                return;
+              }
+
+              // Check immutable ordered timeline provenance, prior non-pending status, and latest /review verdict.
               cachedComments = null;
-              const [events, latestStatus, latestBotReview] = await Promise.all([
-                listLabelEvents(),
+              const [timeline, latestStatus, latestBotReview] = await Promise.all([
+                listTimelineEvents(),
                 latestNonPendingStatus(headSha, prNumber, baseRef),
                 latestReviewBotMeta(headSha, baseRef),
               ]);
 
               // 1. Apply pending /review bot verdict strictly inside this serialized writer
-              //    (always applying blockers BEFORE approval so no intermediate mergeable state exists).
+              //    (always applying blockers BEFORE approval, using strict timeline index order).
               let botAppliedApprovalInRun = false;
               if (latestBotReview) {
-                const botAt = latestBotReview.createdAt;
+                const botIdx = commentTimelineIndex(timeline, latestBotReview.id);
                 const lastManualReviewEvent = REVIEW_STATE_NAMES
                   .flatMap((n) => [
-                    latestLabelEvent(events, "labeled", n),
-                    latestLabelEvent(events, "unlabeled", n),
+                    latestTimelineLabel(timeline, "labeled", n),
+                    latestTimelineLabel(timeline, "unlabeled", n),
                   ])
                   .filter((ev) => ev && ev.actor?.login !== "github-actions[bot]")
-                  .sort((a, b) => b.id - a.id)[0];
-                const lastOwnerTradeoffApproved = latestLabelEvent(events, "labeled", TRADEOFF_APPROVED_NAME);
+                  .sort((a, b) => b._idx - a._idx)[0];
+                const lastOwnerTradeoffApproved = latestTimelineLabel(timeline, "labeled", TRADEOFF_APPROVED_NAME);
                 const ownerApprovedAfterBot = Boolean(
                   lastOwnerTradeoffApproved &&
-                    lastOwnerTradeoffApproved.created_at > botAt &&
+                    (botIdx >= 0 ? lastOwnerTradeoffApproved._idx > botIdx : lastOwnerTradeoffApproved.created_at > latestBotReview.createdAt) &&
                     (await isOwnerAdmin(lastOwnerTradeoffApproved.actor?.login)),
                 );
-                const lastManualEvidenceRemoved = latestLabelEvent(events, "unlabeled", "needs:evidence");
+                const lastManualEvidenceRemoved = latestTimelineLabel(timeline, "unlabeled", "needs:evidence");
                 const evidenceRemovedAfterBot = Boolean(
                   lastManualEvidenceRemoved &&
                     lastManualEvidenceRemoved.actor?.login !== "github-actions[bot]" &&
-                    lastManualEvidenceRemoved.created_at > botAt,
+                    (botIdx >= 0 ? lastManualEvidenceRemoved._idx > botIdx : lastManualEvidenceRemoved.created_at > latestBotReview.createdAt),
                 );
 
                 // Blocker FIRST: if /review flagged trade-off and owner has not signed off after that comment.
@@ -543,8 +590,12 @@ jobs:
                 if (latestBotReview.meta.needsEvidence === true && !evidenceRemovedAfterBot) {
                   await addLabel(liveLabels, "needs:evidence");
                 }
-                // Apply verdict label ONLY when no newer manual review decision exists (including on dispatch).
-                if (!lastManualReviewEvent || lastManualReviewEvent.created_at < botAt) {
+                // Apply verdict label ONLY when no newer manual review decision exists in timeline order.
+                const manualAfterBot = Boolean(
+                  lastManualReviewEvent &&
+                    (botIdx >= 0 ? lastManualReviewEvent._idx > botIdx : lastManualReviewEvent.created_at >= latestBotReview.createdAt),
+                );
+                if (!manualAfterBot) {
                   const target = latestBotReview.meta.verdict === "approved" ? "review:approved" : "review:needs-changes";
                   for (const name of REVIEW_STATE_NAMES) {
                     if (name !== target) await removeLabel(liveLabels, name);
@@ -556,7 +607,7 @@ jobs:
 
               // 2. Verify persisted actor authorization on owner/maintainer-controlled labels on EVERY refresh
               //    (immune to cancelled or replaced labeled/unlabeled runs).
-              const lastTradeoffApproved = latestLabelEvent(events, "labeled", TRADEOFF_APPROVED_NAME);
+              const lastTradeoffApproved = latestTimelineLabel(timeline, "labeled", TRADEOFF_APPROVED_NAME);
               const tradeoffApprovedByOwner = Boolean(
                 lastTradeoffApproved && (await isOwnerAdmin(lastTradeoffApproved.actor?.login)),
               );
@@ -567,7 +618,7 @@ jobs:
                 await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
               }
 
-              const lastTradeoffRemoved = latestLabelEvent(events, "unlabeled", TRADEOFF_REVIEW_NAME);
+              const lastTradeoffRemoved = latestTimelineLabel(timeline, "unlabeled", TRADEOFF_REVIEW_NAME);
               if (
                 !liveLabels.has(TRADEOFF_REVIEW_NAME) &&
                 lastTradeoffRemoved &&
@@ -582,7 +633,7 @@ jobs:
                 }
               }
 
-              const lastIssueRemoved = latestLabelEvent(events, "unlabeled", "needs:issue");
+              const lastIssueRemoved = latestTimelineLabel(timeline, "unlabeled", "needs:issue");
               if (
                 !liveLabels.has("needs:issue") &&
                 lastIssueRemoved &&
@@ -596,7 +647,7 @@ jobs:
                 await addLabel(liveLabels, "needs:issue");
               }
 
-              const lastApprovedLabeled = latestLabelEvent(events, "labeled", "review:approved");
+              const lastApprovedLabeled = latestTimelineLabel(timeline, "labeled", "review:approved");
               const reviewApprovedByAuthorized =
                 botAppliedApprovalInRun ||
                 Boolean(
@@ -628,11 +679,13 @@ jobs:
                 ? latestStatus.description.slice(`#${prNumber}@${baseRef} | `.length)
                 : "";
               const statusWitnessApproved = /^(Approved\b|Code approved\b)/.test(statusBody);
+              const statusWitnessNeedsChanges = statusBody.includes("review:needs-changes");
               const statusWitnessTradeoffApproved =
                 liveLabels.has(TRADEOFF_APPROVED_NAME) &&
                 tradeoffApprovedByOwner &&
                 statusBody.includes(TRADEOFF_TAG);
               const reviewBotApproved = latestBotReview?.meta?.verdict === "approved";
+              const reviewBotNeedsChanges = latestBotReview?.meta?.verdict === "needs-changes";
               const headAlreadyApproved = statusWitnessApproved || reviewBotApproved;
 
               if (liveLabels.has("review:approved") && !explicitStillValid && !headAlreadyApproved) {
@@ -642,13 +695,16 @@ jobs:
                 await removeLabel(liveLabels, "review:approved");
                 await addLabel(liveLabels, "review:needed");
               }
-              if (
-                liveLabels.has("review:needs-changes") &&
-                action !== "labeled" &&
-                !isDispatch &&
-                !latestStatus &&
-                !latestBotReview
-              ) {
+
+              const explicitNeedsChangesOnHead = Boolean(
+                action === "labeled" &&
+                  changedLabel === "review:needs-changes" &&
+                  eventHeadSha === headSha &&
+                  eventBaseRef === baseRef,
+              );
+              const headNeedsChangesProven =
+                explicitNeedsChangesOnHead || reviewBotNeedsChanges || statusWitnessNeedsChanges;
+              if (liveLabels.has("review:needs-changes") && !headNeedsChangesProven) {
                 core.notice(
                   `PR #${prNumber}: review:needs-changes is from an earlier HEAD/base before (${baseRef}, ${headSha}); resetting to review:needed.`,
                 );
@@ -679,7 +735,7 @@ jobs:
 
               // 4b. Reconcile linked-issue requirement and persisted maintainer waivers on every gate path.
               const usableFiles = freshPr.head.sha === initialPr.head.sha ? prefetchedFiles : null;
-              await reconcileNeedsIssue(freshPr, liveLabels, events, usableFiles);
+              await reconcileNeedsIssue(freshPr, liveLabels, timeline, usableFiles);
 
               // 5. Evaluate blockers on final live label state.
               const activeReviewStates = REVIEW_STATE_NAMES.filter((name) => liveLabels.has(name));
@@ -781,11 +837,12 @@ jobs:
               return;
             }
 
-            // Fast path for label mutations: reconcile against the latest authorized label events
-            // (by monotonic server event ID) so an older queued event can never overwrite a newer
-            // review:* or human:tradeoff-* decision.
+            // Fast path for label mutations: reconcile against the latest authorized timeline events
+            // so an older queued event can never overwrite a newer review:* or human:tradeoff-*
+            // decision, and simultaneous dropdown clicks (review:approved + human:tradeoff-approved)
+            // preserve both decisions regardless of delivery order.
             if (action === "labeled" || action === "unlabeled") {
-              const events = await listLabelEvents();
+              const timeline = await listTimelineEvents();
               let explicitApprovalOnHead = false;
               let explicitTradeoffApprovalOnHead = false;
 
@@ -795,11 +852,10 @@ jobs:
                     `PR #${prNumber}: labeled event for '${changedLabel}' is superseded (label no longer present); ignoring.`,
                   );
                 } else if (changedLabel === TRADEOFF_APPROVED_NAME || changedLabel === TRADEOFF_REVIEW_NAME) {
-                  // Pick the newest authorized trade-off label currently present by event ID.
                   const candidates = [];
                   for (const name of [TRADEOFF_REVIEW_NAME, TRADEOFF_APPROVED_NAME]) {
                     if (!currentLabels.has(name)) continue;
-                    const ev = latestLabelEvent(events, "labeled", name);
+                    const ev = latestTimelineLabel(timeline, "labeled", name);
                     if (!ev) continue;
                     if (name === TRADEOFF_APPROVED_NAME && !(await isOwnerAdmin(ev.actor?.login))) {
                       core.warning(
@@ -808,10 +864,10 @@ jobs:
                       await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
                       continue;
                     }
-                    candidates.push({ name, id: ev.id });
+                    candidates.push({ name, idx: ev._idx, ev });
                   }
-                  const winner = candidates.sort((a, b) => b.id - a.id)[0]?.name || null;
-                  if (winner === TRADEOFF_APPROVED_NAME) {
+                  const winning = candidates.sort((a, b) => b.idx - a.idx)[0] || null;
+                  if (winning?.name === TRADEOFF_APPROVED_NAME) {
                     if (
                       changedLabel === TRADEOFF_APPROVED_NAME &&
                       eventHeadSha &&
@@ -821,6 +877,17 @@ jobs:
                     ) {
                       explicitTradeoffApprovalOnHead = true;
                       await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
+                      // Preserve co-applied review:approved when the owner applied both in one batch.
+                      if (currentLabels.has("review:approved")) {
+                        const approvedEv = latestTimelineLabel(timeline, "labeled", "review:approved");
+                        if (
+                          approvedEv &&
+                          approvedEv.actor?.login === winning.ev.actor?.login &&
+                          Math.abs(Date.parse(approvedEv.created_at) - Date.parse(winning.ev.created_at)) <= 15000
+                        ) {
+                          explicitApprovalOnHead = true;
+                        }
+                      }
                     } else if (changedLabel === TRADEOFF_APPROVED_NAME) {
                       core.notice(
                         `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
@@ -828,15 +895,14 @@ jobs:
                       await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
                       await addLabel(currentLabels, TRADEOFF_REVIEW_NAME);
                     }
-                  } else if (winner === TRADEOFF_REVIEW_NAME) {
+                  } else if (winning?.name === TRADEOFF_REVIEW_NAME) {
                     await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
                   }
                 } else if (REVIEW_STATE_NAMES.includes(changedLabel)) {
-                  // Pick the newest authorized review:* label currently present by event ID.
                   const candidates = [];
                   for (const name of REVIEW_STATE_NAMES) {
                     if (!currentLabels.has(name)) continue;
-                    const ev = latestLabelEvent(events, "labeled", name);
+                    const ev = latestTimelineLabel(timeline, "labeled", name);
                     if (!ev) continue;
                     if (
                       name === "review:approved" &&
@@ -850,10 +916,10 @@ jobs:
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
                       continue;
                     }
-                    candidates.push({ name, id: ev.id });
+                    candidates.push({ name, idx: ev._idx, ev });
                   }
-                  const winner = candidates.sort((a, b) => b.id - a.id)[0]?.name || null;
-                  if (winner === "review:approved") {
+                  const winning = candidates.sort((a, b) => b.idx - a.idx)[0] || null;
+                  if (winning?.name === "review:approved") {
                     if (
                       changedLabel === "review:approved" &&
                       eventHeadSha &&
@@ -872,9 +938,9 @@ jobs:
                       await removeLabel(currentLabels, "review:approved");
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
                     }
-                  } else if (winner) {
+                  } else if (winning?.name) {
                     for (const name of REVIEW_STATE_NAMES) {
-                      if (name !== winner) await removeLabel(currentLabels, name);
+                      if (name !== winning.name) await removeLabel(currentLabels, name);
                     }
                   }
                 }
@@ -1021,9 +1087,5 @@ jobs:
               }
             }
 
-            // 5. Publish fail-closed, (PR, base, head)-bound mv2sa/review-gate commit status
-            if (enableReviewGate) {
-              await publishReviewGate(pr, { prefetchedFiles: files });
-            } else {
-              await reconcileNeedsIssue(pr, currentLabels, await listLabelEvents(), files);
-            }
+            // 5. Reconcile labels and publish fail-closed, (PR, base, head)-bound mv2sa/review-gate status
+            await publishReviewGate(pr, { prefetchedFiles: files });

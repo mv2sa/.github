@@ -172,11 +172,15 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PR_NUMBER: ${{ inputs.pr-number }}
+          INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
+          ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
         with:
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER);
+            const intakeWorkflow = process.env.INTAKE_WORKFLOW || "pr-intake.yml";
+            const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             if (pr.state !== "open") {
@@ -196,12 +200,30 @@ jobs:
               return;
             }
 
+            const defaultBranch = context.payload.repository?.default_branch || pr.base.ref;
+
+            // If this PR already holds review:approved, revoke it through the serialized intake
+            // writer BEFORE running a re-review so a later failure or cancellation cannot leave
+            // an earlier successful gate intact.
+            if (enableReviewGate && pr.labels.some((l) => l.name === "review:approved")) {
+              await github.rest.actions.createWorkflowDispatch({
+                owner,
+                repo,
+                workflow_id: intakeWorkflow,
+                ref: defaultBranch,
+                inputs: {
+                  "pr-number": String(prNumber),
+                  "invalidate-approval": "true",
+                },
+              });
+            }
+
             core.setOutput("skip", "false");
             core.setOutput("head_sha", pr.head.sha);
             core.setOutput("base_sha", pr.base.sha);
             core.setOutput("base_ref", pr.base.ref);
             core.setOutput("head_ref", pr.head.ref);
-            core.setOutput("default_branch", context.payload.repository?.default_branch || pr.base.ref);
+            core.setOutput("default_branch", defaultBranch);
 
       - name: Checkout PR target base revision (no persisted credentials)
         if: steps.pr.outputs.skip != 'true'
