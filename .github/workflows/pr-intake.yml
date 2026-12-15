@@ -781,10 +781,11 @@ jobs:
               return;
             }
 
-            // Fast path for label mutations: ignore superseded events, verify actor authorization,
-            // enforce 1-click mutual exclusivity, and refresh mv2sa/review-gate.
+            // Fast path for label mutations: reconcile against the latest authorized label events
+            // (by monotonic server event ID) so an older queued event can never overwrite a newer
+            // review:* or human:tradeoff-* decision.
             if (action === "labeled" || action === "unlabeled") {
-              const senderLogin = context.payload.sender?.login || context.actor || "";
+              const events = await listLabelEvents();
               let explicitApprovalOnHead = false;
               let explicitTradeoffApprovalOnHead = false;
 
@@ -793,57 +794,87 @@ jobs:
                   core.info(
                     `PR #${prNumber}: labeled event for '${changedLabel}' is superseded (label no longer present); ignoring.`,
                   );
-                } else if (changedLabel === TRADEOFF_APPROVED_NAME) {
-                  if (!(await isOwnerAdmin(senderLogin))) {
-                    core.warning(
-                      `PR #${prNumber}: rejecting ${TRADEOFF_APPROVED_NAME} from non-owner/admin '${senderLogin}'.`,
-                    );
-                    await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
-                  } else if (
-                    eventHeadSha &&
-                    eventHeadSha === pr.head.sha &&
-                    eventBaseRef &&
-                    eventBaseRef === pr.base.ref
-                  ) {
-                    explicitTradeoffApprovalOnHead = true;
-                    await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
-                  } else {
-                    core.notice(
-                      `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
-                    );
-                    await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
-                    await addLabel(currentLabels, TRADEOFF_REVIEW_NAME);
-                  }
-                } else if (changedLabel === TRADEOFF_REVIEW_NAME) {
-                  await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
-                } else if (REVIEW_STATE_NAMES.includes(changedLabel)) {
-                  if (changedLabel === "review:approved") {
-                    if (!(await isMaintainerUser(senderLogin))) {
+                } else if (changedLabel === TRADEOFF_APPROVED_NAME || changedLabel === TRADEOFF_REVIEW_NAME) {
+                  // Pick the newest authorized trade-off label currently present by event ID.
+                  const candidates = [];
+                  for (const name of [TRADEOFF_REVIEW_NAME, TRADEOFF_APPROVED_NAME]) {
+                    if (!currentLabels.has(name)) continue;
+                    const ev = latestLabelEvent(events, "labeled", name);
+                    if (!ev) continue;
+                    if (name === TRADEOFF_APPROVED_NAME && !(await isOwnerAdmin(ev.actor?.login))) {
                       core.warning(
-                        `PR #${prNumber}: rejecting review:approved from non-maintainer '${senderLogin}'.`,
+                        `PR #${prNumber}: rejecting ${TRADEOFF_APPROVED_NAME} from non-owner/admin '${ev.actor?.login || "unknown"}'.`,
+                      );
+                      await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
+                      continue;
+                    }
+                    candidates.push({ name, id: ev.id });
+                  }
+                  const winner = candidates.sort((a, b) => b.id - a.id)[0]?.name || null;
+                  if (winner === TRADEOFF_APPROVED_NAME) {
+                    if (
+                      changedLabel === TRADEOFF_APPROVED_NAME &&
+                      eventHeadSha &&
+                      eventHeadSha === pr.head.sha &&
+                      eventBaseRef &&
+                      eventBaseRef === pr.base.ref
+                    ) {
+                      explicitTradeoffApprovalOnHead = true;
+                      await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
+                    } else if (changedLabel === TRADEOFF_APPROVED_NAME) {
+                      core.notice(
+                        `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
+                      );
+                      await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
+                      await addLabel(currentLabels, TRADEOFF_REVIEW_NAME);
+                    }
+                  } else if (winner === TRADEOFF_REVIEW_NAME) {
+                    await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
+                  }
+                } else if (REVIEW_STATE_NAMES.includes(changedLabel)) {
+                  // Pick the newest authorized review:* label currently present by event ID.
+                  const candidates = [];
+                  for (const name of REVIEW_STATE_NAMES) {
+                    if (!currentLabels.has(name)) continue;
+                    const ev = latestLabelEvent(events, "labeled", name);
+                    if (!ev) continue;
+                    if (
+                      name === "review:approved" &&
+                      ev.actor?.login !== "github-actions[bot]" &&
+                      !(await isMaintainerUser(ev.actor?.login))
+                    ) {
+                      core.warning(
+                        `PR #${prNumber}: rejecting review:approved from non-maintainer '${ev.actor?.login || "unknown"}'.`,
                       );
                       await removeLabel(currentLabels, "review:approved");
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
-                    } else if (
+                      continue;
+                    }
+                    candidates.push({ name, id: ev.id });
+                  }
+                  const winner = candidates.sort((a, b) => b.id - a.id)[0]?.name || null;
+                  if (winner === "review:approved") {
+                    if (
+                      changedLabel === "review:approved" &&
                       eventHeadSha &&
                       eventHeadSha === pr.head.sha &&
                       eventBaseRef &&
                       eventBaseRef === pr.base.ref
                     ) {
                       for (const name of REVIEW_STATE_NAMES) {
-                        if (name !== changedLabel) await removeLabel(currentLabels, name);
+                        if (name !== "review:approved") await removeLabel(currentLabels, name);
                       }
                       explicitApprovalOnHead = true;
-                    } else {
+                    } else if (changedLabel === "review:approved") {
                       core.notice(
                         `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after review:approved; refusing to approve new target.`,
                       );
                       await removeLabel(currentLabels, "review:approved");
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
                     }
-                  } else {
+                  } else if (winner) {
                     for (const name of REVIEW_STATE_NAMES) {
-                      if (name !== changedLabel) await removeLabel(currentLabels, name);
+                      if (name !== winner) await removeLabel(currentLabels, name);
                     }
                   }
                 }
