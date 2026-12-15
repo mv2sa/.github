@@ -474,10 +474,17 @@ jobs:
               await addLabel(currentLabels, need);
             }
 
-            // 3. Re-triage cleanup: if the new verdict needs no reporter input, clear stale needs:* blockers
-            if (requestedNeeds.size === 0 && (isOwnerDecisionVerdict || /^question\s*[-–—]\s*answered\b/.test(verdictSegment))) {
+            // 3. Re-triage reconciliation: for any recognized verdict, remove resolved needs:* blockers
+            const isRecognizedVerdict =
+              requestedNeeds.size > 0 ||
+              isOwnerDecisionVerdict ||
+              /^question\s*[-–—]\s*answered\b/.test(verdictSegment);
+
+            if (isRecognizedVerdict) {
               for (const need of NEEDS_BLOCKERS) {
-                await removeLabel(currentLabels, need);
+                if (!requestedNeeds.has(need)) {
+                  await removeLabel(currentLabels, need);
+                }
               }
             }
 

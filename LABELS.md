@@ -53,14 +53,14 @@ Do **not** apply `human:review-needed` to answered questions, issues waiting on 
 
 ---
 
-## `mv2sa/review-gate` merge check (fail-closed, SHA-bound)
+## `mv2sa/review-gate` merge check (fail-closed, SHA-bound, single-writer)
 
-Both `pr-intake.yml` and `pr-review.yml` publish an **`mv2sa/review-gate`** Commit Status on `pr.head.sha` (require `mv2sa/review-gate` in the default-branch ruleset, paired with `fork-pr-contributor-approval: all_external_contributors`):
+`pr-intake.yml` is the sole serialized writer of the **`mv2sa/review-gate`** Commit Status on `pr.head.sha` (`pr-review.yml` dispatches `pr-intake.yml` via `workflow_dispatch` after posting its review comment and labels). Require `mv2sa/review-gate` in the default-branch ruleset, paired with `fork-pr-contributor-approval: all_external_contributors`:
 
 - **Draft PR:** `pending` (GitHub natively prevents merging drafts).
-- **Ready PR:** `success` **only** when `review:approved` is valid for the exact current `pr.head.sha` (either just applied on `labeled` / `/review` or witnessed by `github-actions[bot]` on that SHA), there are no conflicting state labels (`>1` of `review:*`, or both `human:tradeoff-review` and `human:tradeoff-approved`), and none of `review:needed`, `review:needs-changes`, `human:tradeoff-review`, or `needs:issue` (when `block-on-missing-issue` is `true`) are present.
+- **Ready PR:** `success` **only** when `review:approved` is valid for the exact current `pr.head.sha` (applied by an authorized maintainer on `pr.head.sha`, witnessed by `github-actions[bot]` status on that SHA, or backed by a `github-actions[bot]` `pr-review-meta` `approved` comment for that SHA), there are no conflicting state labels (`>1` of `review:*`, or both `human:tradeoff-review` and `human:tradeoff-approved`), and none of `review:needed`, `review:needs-changes`, `human:tradeoff-review`, or `needs:issue` (when `block-on-missing-issue` is `true`) are present.
 
-Deleting `review:needed` without setting `review:approved` still fails the check, and pushing a new commit after `review:approved` invalidates approval on the new SHA even if a `synchronize` event is cancelled or skipped. External PRs modifying `.github/workflows/` are automatically flagged with `human:tradeoff-review` and a warning comment.
+Deleting `review:needed` without setting `review:approved` still fails the check, and pushing a new commit after `review:approved` invalidates approval on the new SHA even if a `synchronize` event is cancelled or skipped. External PRs modifying `.github/workflows/` require SHA-bound owner sign-off (`human:tradeoff-approved`) and are automatically flagged with `human:tradeoff-review` and a warning comment. Only repository admins/owners may apply `human:tradeoff-approved` or remove `human:tradeoff-review`.
 
 ---
 

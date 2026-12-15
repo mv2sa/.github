@@ -44,6 +44,12 @@ name: PR intake
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number to refresh
+        required: true
+        type: number
 
 permissions:
   contents: read
@@ -52,14 +58,14 @@ permissions:
   statuses: write
 
 concurrency:
-  group: pr-intake-${{ github.event.pull_request.number }}
+  group: pr-intake-${{ github.event.pull_request.number || inputs.pr-number }}
   cancel-in-progress: false
 
 jobs:
   intake:
     uses: mv2sa/.github/.github/workflows/pr-intake.yml@<commit-sha>
     with:
-      pr-number: ${{ github.event.pull_request.number }}
+      pr-number: ${{ github.event.pull_request.number || inputs.pr-number }}
     permissions:
       contents: read
       pull-requests: write
@@ -114,7 +120,7 @@ jobs:
 
 ### `pr-review.yml`
 
-Owner-triggered, read-only AI pull request review. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`) on a pull request. Pins the exact `headRefOid`, refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and updates the **`mv2sa/review-gate`** Commit Status directly.
+Owner-triggered, read-only AI pull request review. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
 
 ```yaml
 name: PR review
@@ -127,7 +133,7 @@ permissions:
   contents: read
   issues: write
   pull-requests: write
-  statuses: write
+  actions: write
 
 jobs:
   review:
@@ -150,7 +156,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-      statuses: write
+      actions: write
 ```
 
 ## Repository baseline checklist
