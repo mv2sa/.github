@@ -288,7 +288,7 @@ jobs:
                 if (s.state === "pending") continue;
                 if (typeof s.description !== "string" || !s.description.startsWith(prefix)) continue;
                 if (!latest || s.id > latest.id) latest = s;
-                if (s.description.includes("(re-review in progress)")) {
+                if (s.description.slice(prefix.length).startsWith("Re-review in progress")) {
                   if (!latestInvalidatedAt || s.created_at > latestInvalidatedAt) {
                     latestInvalidatedAt = s.created_at;
                   }
@@ -551,11 +551,12 @@ jobs:
               if (freshPr.draft) return;
 
               // Pre-re-review invalidation requested by pr-review.yml before running the model.
+              // Publish invalidation status FIRST so a failed label call cannot lose revocation.
               if (isDispatch && invalidateApproval) {
+                await publishStatus(headSha, "failure", baseRef, "Re-review in progress; review:needed");
                 await removeLabel(liveLabels, "review:approved");
                 await removeLabel(liveLabels, "review:needs-changes");
                 await addLabel(liveLabels, "review:needed");
-                await publishStatus(headSha, "failure", baseRef, "Blocked by: review:needed (re-review in progress)");
                 return;
               }
 
@@ -817,7 +818,11 @@ jobs:
                   const peerBody = peerStatus
                     ? peerStatus.description.slice(`#${peer.number}@${peer.base.ref} | `.length)
                     : "";
-                  const peerProven = /^(Approved\b|Code approved\b)/.test(peerBody);
+                  const peerProven = Boolean(
+                    peerStatus &&
+                      (peerStatus.state === "success" ||
+                        /^Code approved; blocked by: shared HEAD\b/.test(peerBody)),
+                  );
                   if (!peerLabelsClean || !peerProven) {
                     unapprovedPeers.push(peer);
                   }
