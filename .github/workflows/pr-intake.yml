@@ -72,6 +72,7 @@ jobs:
 
             const action = context.payload.action || "";
             const changedLabel = context.payload.label?.name || "";
+            const eventHeadSha = context.payload.pull_request?.head?.sha || "";
             const GATE_CONTEXT = "mv2sa/review-gate";
             const APPROVED_DESC_RE = /^(Approved\b|Code approved\b)/;
             const RUN_URL = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
@@ -291,7 +292,15 @@ jobs:
                   for (const name of REVIEW_STATE_NAMES) {
                     if (name !== changedLabel) await removeLabel(currentLabels, name);
                   }
-                  if (changedLabel === "review:approved") explicitApprovalOnHead = true;
+                  if (changedLabel === "review:approved") {
+                    if (eventHeadSha && eventHeadSha === pr.head.sha) {
+                      explicitApprovalOnHead = true;
+                    } else {
+                      core.notice(
+                        `PR #${prNumber}: HEAD moved from ${eventHeadSha || "unknown"} to ${pr.head.sha} after review:approved was applied; refusing to approve new HEAD.`,
+                      );
+                    }
+                  }
                 } else if (changedLabel === TRADEOFF_APPROVED_NAME) {
                   await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
                 } else if (changedLabel === TRADEOFF_REVIEW_NAME) {
