@@ -270,8 +270,9 @@ jobs:
               return latest;
             };
 
-            // Read latest non-pending github-actions[bot] status for exact (prNumber, baseRef, headSha).
-            const latestNonPendingStatus = async (headSha, num, baseRef) => {
+            // Read latest non-pending github-actions[bot] status and latest re-review invalidation
+            // timestamp for exact (prNumber, baseRef, headSha).
+            const readGateStatuses = async (headSha, num, baseRef) => {
               const prefix = `#${num}@${baseRef} | `;
               const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
                 owner,
@@ -280,15 +281,24 @@ jobs:
                 per_page: 100,
               });
               let latest = null;
+              let latestInvalidatedAt = null;
               for (const s of statuses) {
                 if (s.context !== GATE_CONTEXT) continue;
                 if (s.creator?.login !== "github-actions[bot]") continue;
                 if (s.state === "pending") continue;
                 if (typeof s.description !== "string" || !s.description.startsWith(prefix)) continue;
                 if (!latest || s.id > latest.id) latest = s;
+                if (s.description.includes("(re-review in progress)")) {
+                  if (!latestInvalidatedAt || s.created_at > latestInvalidatedAt) {
+                    latestInvalidatedAt = s.created_at;
+                  }
+                }
               }
-              return latest;
+              return { latest, latestInvalidatedAt };
             };
+
+            const latestNonPendingStatus = async (headSha, num, baseRef) =>
+              (await readGateStatuses(headSha, num, baseRef)).latest;
 
             const listTimelineEvents = async () =>
               github.paginate(github.rest.issues.listEventsForTimeline, {
@@ -551,11 +561,20 @@ jobs:
 
               // Check immutable ordered timeline provenance, prior non-pending status, and latest /review verdict.
               cachedComments = null;
-              const [timeline, latestStatus, latestBotReview] = await Promise.all([
+              const [timeline, statusHistory, rawLatestBotReview] = await Promise.all([
                 listTimelineEvents(),
-                latestNonPendingStatus(headSha, prNumber, baseRef),
+                readGateStatuses(headSha, prNumber, baseRef),
                 latestReviewBotMeta(headSha, baseRef),
               ]);
+              const latestStatus = statusHistory.latest;
+              const invalidatedAt = statusHistory.latestInvalidatedAt;
+
+              // Ignore any older bot verdict on this same SHA that predates a re-review invalidation.
+              const latestBotReview =
+                rawLatestBotReview &&
+                (!invalidatedAt || rawLatestBotReview.createdAt > invalidatedAt)
+                  ? rawLatestBotReview
+                  : null;
 
               // 1. Apply pending /review bot verdict strictly inside this serialized writer
               //    (always applying blockers BEFORE approval, using strict timeline index order).
@@ -688,12 +707,18 @@ jobs:
               const reviewBotNeedsChanges = latestBotReview?.meta?.verdict === "needs-changes";
               const headAlreadyApproved = statusWitnessApproved || reviewBotApproved;
 
+              let reviewApprovalUnverified = false;
               if (liveLabels.has("review:approved") && !explicitStillValid && !headAlreadyApproved) {
-                core.notice(
-                  `PR #${prNumber}: review:approved is stale for (${baseRef}, ${headSha}); resetting to review:needed.`,
-                );
-                await removeLabel(liveLabels, "review:approved");
-                await addLabel(liveLabels, "review:needed");
+                if (action === "labeled" && changedLabel === TRADEOFF_APPROVED_NAME) {
+                  // Co-applied label event may still be queued: stay fail-closed without deleting review:approved yet.
+                  reviewApprovalUnverified = true;
+                } else {
+                  core.notice(
+                    `PR #${prNumber}: review:approved is stale for (${baseRef}, ${headSha}); resetting to review:needed.`,
+                  );
+                  await removeLabel(liveLabels, "review:approved");
+                  await addLabel(liveLabels, "review:needed");
+                }
               }
 
               const explicitNeedsChangesOnHead = Boolean(
@@ -713,6 +738,7 @@ jobs:
               }
 
               // 4. Bind external .github/workflows/ sign-off to exact (base, head) and fail closed on truncated file lists.
+              let workflowSignoffUnverified = false;
               const authorIsMaintainer =
                 freshPr.user?.type !== "Bot" &&
                 (await isMaintainerUser(freshPr.user?.login, freshPr.author_association));
@@ -723,13 +749,18 @@ jobs:
                   !explicitTradeoffStillValid &&
                   !statusWitnessTradeoffApproved
                 ) {
-                  if (liveLabels.has(TRADEOFF_APPROVED_NAME)) {
-                    core.notice(
-                      `PR #${prNumber}: external ${truncated ? "truncated diff" : "workflow-file change"} at (${baseRef}, ${headSha}) requires renewed owner sign-off.`,
-                    );
-                    await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
+                  if (action === "labeled" && changedLabel === "review:approved" && liveLabels.has(TRADEOFF_APPROVED_NAME)) {
+                    // Co-applied human:tradeoff-approved event may still be queued: stay fail-closed without deleting it yet.
+                    workflowSignoffUnverified = true;
+                  } else {
+                    if (liveLabels.has(TRADEOFF_APPROVED_NAME)) {
+                      core.notice(
+                        `PR #${prNumber}: external ${truncated ? "truncated diff" : "workflow-file change"} at (${baseRef}, ${headSha}) requires renewed owner sign-off.`,
+                      );
+                      await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
+                    }
+                    await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
                   }
-                  await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
                 }
               }
 
@@ -747,6 +778,8 @@ jobs:
               if (liveLabels.has(TRADEOFF_REVIEW_NAME) && liveLabels.has(TRADEOFF_APPROVED_NAME)) {
                 blockers.push(`conflicting trade-off labels (${TRADEOFF_REVIEW_NAME}, ${TRADEOFF_APPROVED_NAME})`);
               }
+              if (reviewApprovalUnverified) blockers.push("unverified review:approved");
+              if (workflowSignoffUnverified) blockers.push("unverified human:tradeoff-approved");
               if (liveLabels.has("review:needed")) blockers.push("review:needed");
               if (liveLabels.has("review:needs-changes")) blockers.push("review:needs-changes");
               if (
@@ -795,9 +828,13 @@ jobs:
               }
 
               const codeApproved =
-                activeReviewStates.length === 1 && liveLabels.has("review:approved");
+                activeReviewStates.length === 1 &&
+                liveLabels.has("review:approved") &&
+                !reviewApprovalUnverified;
               const includeTradeoffTag =
-                liveLabels.has(TRADEOFF_APPROVED_NAME) && tradeoffApprovedByOwner;
+                liveLabels.has(TRADEOFF_APPROVED_NAME) &&
+                tradeoffApprovedByOwner &&
+                !workflowSignoffUnverified;
 
               if (blockers.length === 0) {
                 await publishStatus(headSha, "success", baseRef, "Approved — Review gate passed", {
@@ -877,17 +914,6 @@ jobs:
                     ) {
                       explicitTradeoffApprovalOnHead = true;
                       await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
-                      // Preserve co-applied review:approved when the owner applied both in one batch.
-                      if (currentLabels.has("review:approved")) {
-                        const approvedEv = latestTimelineLabel(timeline, "labeled", "review:approved");
-                        if (
-                          approvedEv &&
-                          approvedEv.actor?.login === winning.ev.actor?.login &&
-                          Math.abs(Date.parse(approvedEv.created_at) - Date.parse(winning.ev.created_at)) <= 15000
-                        ) {
-                          explicitApprovalOnHead = true;
-                        }
-                      }
                     } else if (changedLabel === TRADEOFF_APPROVED_NAME) {
                       core.notice(
                         `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,

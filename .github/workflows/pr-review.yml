@@ -203,8 +203,8 @@ jobs:
             const defaultBranch = context.payload.repository?.default_branch || pr.base.ref;
 
             // If this PR already holds review:approved, revoke it through the serialized intake
-            // writer BEFORE running a re-review so a later failure or cancellation cannot leave
-            // an earlier successful gate intact.
+            // writer and confirm revocation BEFORE running a re-review so a later failure or
+            // cancellation cannot leave an earlier successful gate intact.
             if (enableReviewGate && pr.labels.some((l) => l.name === "review:approved")) {
               await github.rest.actions.createWorkflowDispatch({
                 owner,
@@ -216,6 +216,32 @@ jobs:
                   "invalidate-approval": "true",
                 },
               });
+              let revoked = false;
+              for (let attempt = 0; attempt < 20; attempt += 1) {
+                await new Promise((r) => setTimeout(r, 3000));
+                const { data: latestPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+                if (latestPr.head.sha !== pr.head.sha || !latestPr.labels.some((l) => l.name === "review:approved")) {
+                  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                    owner,
+                    repo,
+                    ref: pr.head.sha,
+                    per_page: 100,
+                  });
+                  let latestGate = null;
+                  for (const s of statuses) {
+                    if (s.context === "mv2sa/review-gate" && s.creator?.login === "github-actions[bot]") {
+                      if (!latestGate || s.id > latestGate.id) latestGate = s;
+                    }
+                  }
+                  if (!latestGate || latestGate.state !== "success") {
+                    revoked = true;
+                    break;
+                  }
+                }
+              }
+              if (!revoked) {
+                throw new Error(`Timed out waiting for ${intakeWorkflow} to revoke prior review:approved before re-review.`);
+              }
             }
 
             core.setOutput("skip", "false");
