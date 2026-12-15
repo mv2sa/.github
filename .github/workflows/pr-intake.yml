@@ -355,9 +355,122 @@ jobs:
               core.info(`PR #${prNumber} (${sha}): ${GATE_CONTEXT} = ${state} (${description})`);
             };
 
+            // Shared linked-issue reconciliation so EVERY gate-publication path (opened, edited,
+            // labeled, unlabeled, workflow_dispatch) enforces needs:issue and persisted waivers.
+            const reconcileNeedsIssue = async (targetPr, labelsSet, eventsList, prefetchedFiles = null) => {
+              let hadLegacy = false;
+              if (labelsSet.has("needs-issue")) {
+                hadLegacy = true;
+                await removeLabel(labelsSet, "needs-issue");
+              }
+
+              const role =
+                targetPr.user?.type === "Bot"
+                  ? "bot"
+                  : await getUserRole(targetPr.user?.login, targetPr.author_association);
+              const teamOrBot =
+                role === "bot" || ["admin", "maintain", "write", "triage"].includes(role);
+
+              let active = false;
+              if (requireIssue && !targetPr.draft && !teamOrBot) {
+                const prFiles =
+                  prefetchedFiles ||
+                  (await github.paginate(github.rest.pulls.listFiles, {
+                    owner,
+                    repo,
+                    pull_number: prNumber,
+                    per_page: 100,
+                  }));
+                const paths = prFiles.flatMap((f) =>
+                  f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
+                );
+                const docsOrTestsOnly =
+                  paths.length > 0 &&
+                  (targetPr.changed_files || 0) <= prFiles.length &&
+                  paths.every((p) => isDocsFile(p) || isTestFile(p));
+
+                let hasLinkedIssue = false;
+                if (!docsOrTestsOnly) {
+                  const { repository } = await github.graphql(
+                    `query($owner: String!, $repo: String!, $number: Int!) {
+                      repository(owner: $owner, name: $repo) {
+                        pullRequest(number: $number) {
+                          closingIssuesReferences(first: 10) { totalCount }
+                        }
+                      }
+                    }`,
+                    { owner, repo, number: prNumber },
+                  );
+                  if ((repository?.pullRequest?.closingIssuesReferences?.totalCount || 0) > 0) {
+                    hasLinkedIssue = true;
+                  } else {
+                    const visibleBody = stripHtmlComments(targetPr.body);
+                    const refPattern = new RegExp(
+                      `\\b(?:fixes|fixed|fix|closes|closed|close|resolves|resolved|resolve|part\\s+of|refs?|addresses)\\s+(?:${owner}/${repo}#|#|https://github\\.com/${owner}/${repo}/issues/)(\\d+)`,
+                      "i",
+                    );
+                    hasLinkedIssue = refPattern.test(visibleBody);
+                  }
+                }
+                active = !docsOrTestsOnly && !hasLinkedIssue;
+              }
+
+              const existing = await findBotMarkerComment(ISSUE_MARKERS);
+              if (active) {
+                const lastRemoved = latestLabelEvent(eventsList, "unlabeled", "needs:issue");
+                const maintainerWaived = Boolean(
+                  existing &&
+                    !labelsSet.has("needs:issue") &&
+                    !hadLegacy &&
+                    lastRemoved &&
+                    lastRemoved.actor?.login !== "github-actions[bot]" &&
+                    (await isMaintainerUser(lastRemoved.actor?.login)),
+                );
+                if (maintainerWaived) return;
+
+                await addLabel(labelsSet, "needs:issue");
+                if (!existing) {
+                  const issueGateNote = blockOnMissingIssue
+                    ? "This PR stays open, but merge is blocked until an issue is linked (the `needs:issue` label clears automatically) or a maintainer removes the label to waive."
+                    : "This PR stays open—the `needs:issue` label clears automatically once an issue is linked (or a maintainer can remove it to waive).";
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNumber,
+                    body: [
+                      ISSUE_MARKERS[0],
+                      "Thanks for the pull request! Please link a related issue in the PR description (for example `Fixes #12` for a bug fix or `Part of #12` for partial work).",
+                      "",
+                      "- **Bug fix:** Link an existing bug report or open a short one.",
+                      "- **New feature or behavior change:** Please make sure there's a feature request first so we agree on scope.",
+                      "",
+                      issueGateNote,
+                    ].join("\n"),
+                  });
+                  cachedComments = null;
+                }
+              } else {
+                await removeLabel(labelsSet, "needs:issue");
+                if (existing) {
+                  const retiredMarker = ISSUE_MARKERS[0].replace("<!-- ", "<!-- retired:");
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: `${retiredMarker}\nResolved — thank you!`,
+                  });
+                  cachedComments = null;
+                }
+              }
+            };
+
             const publishReviewGate = async (
               initialPr,
-              { explicitApprovalOnHead = false, explicitTradeoffApprovalOnHead = false } = {},
+              {
+                explicitApprovalOnHead = false,
+                explicitTradeoffApprovalOnHead = false,
+                prefetchedFiles = null,
+              } = {},
             ) => {
               if (!enableReviewGate) return;
 
@@ -507,7 +620,9 @@ jobs:
                 : "";
               const statusWitnessApproved = /^(Approved\b|Code approved\b)/.test(statusBody);
               const statusWitnessTradeoffApproved =
-                tradeoffApprovedByOwner && statusBody.includes(TRADEOFF_TAG);
+                liveLabels.has(TRADEOFF_APPROVED_NAME) &&
+                tradeoffApprovedByOwner &&
+                statusBody.includes(TRADEOFF_TAG);
               const reviewBotApproved = latestBotReview?.meta?.verdict === "approved";
               const headAlreadyApproved = statusWitnessApproved || reviewBotApproved;
 
@@ -552,6 +667,10 @@ jobs:
                   await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
                 }
               }
+
+              // 4b. Reconcile linked-issue requirement and persisted maintainer waivers on every gate path.
+              const usableFiles = freshPr.head.sha === initialPr.head.sha ? prefetchedFiles : null;
+              await reconcileNeedsIssue(freshPr, liveLabels, events, usableFiles);
 
               // 5. Evaluate blockers on final live label state.
               const activeReviewStates = REVIEW_STATE_NAMES.filter((name) => liveLabels.has(name));
@@ -808,57 +927,8 @@ jobs:
               ].join("\n"),
             });
 
-            // 3. Linked-issue check (external, non-draft, non-bot, non-docs/test PRs only; never auto-closes)
+            // 3. External workflow-file warning comment (linked-issue & SHA-bound re-flagging enforced in publishReviewGate)
             const allPaths = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
-            const docsOrTestsOnly =
-              allPaths.length > 0 &&
-              (pr.changed_files || 0) <= files.length &&
-              allPaths.every((p) => isDocsFile(p) || isTestFile(p));
-
-            let hasLinkedIssue = false;
-            if (requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly) {
-              const { repository } = await github.graphql(
-                `query($owner: String!, $repo: String!, $number: Int!) {
-                  repository(owner: $owner, name: $repo) {
-                    pullRequest(number: $number) {
-                      closingIssuesReferences(first: 10) { totalCount }
-                    }
-                  }
-                }`,
-                { owner, repo, number: prNumber },
-              );
-              if ((repository?.pullRequest?.closingIssuesReferences?.totalCount || 0) > 0) {
-                hasLinkedIssue = true;
-              } else {
-                const visibleBody = stripHtmlComments(pr.body);
-                const refPattern = new RegExp(
-                  `\\b(?:fixes|fixed|fix|closes|closed|close|resolves|resolved|resolve|part\\s+of|refs?|addresses)\\s+(?:${owner}/${repo}#|#|https://github\\.com/${owner}/${repo}/issues/)(\\d+)`,
-                  "i",
-                );
-                hasLinkedIssue = refPattern.test(visibleBody);
-              }
-            }
-
-            const issueGateNote = blockOnMissingIssue
-              ? "This PR stays open, but merge is blocked until an issue is linked (the `needs:issue` label clears automatically) or a maintainer removes the label to waive."
-              : "This PR stays open—the `needs:issue` label clears automatically once an issue is linked (or a maintainer can remove it to waive).";
-
-            await syncAdvisory({
-              active: requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly && !hasLinkedIssue,
-              label: CANONICAL_LABELS["needs:issue"],
-              legacyNames: ["needs-issue"],
-              markers: ISSUE_MARKERS,
-              body: [
-                "Thanks for the pull request! Please link a related issue in the PR description (for example `Fixes #12` for a bug fix or `Part of #12` for partial work).",
-                "",
-                "- **Bug fix:** Link an existing bug report or open a short one.",
-                "- **New feature or behavior change:** Please make sure there's a feature request first so we agree on scope.",
-                "",
-                issueGateNote,
-              ].join("\n"),
-            });
-
-            // 4. External workflow-file warning comment (SHA-bound re-flagging enforced in publishReviewGate)
             const touchedWorkflows = [...new Set(allPaths.filter((p) => /^\.github\/workflows\//.test(p)))];
             if (!isMaintainer && touchedWorkflows.length > 0) {
               if (!(await findBotMarkerComment([WORKFLOW_MARKER]))) {
@@ -879,28 +949,19 @@ jobs:
               }
             }
 
-            // 5. Review-state label lifecycle (ignore superseded synchronize events for older HEADs)
-            if (action === "synchronize") {
-              if (!eventHeadSha || eventHeadSha === pr.head.sha) {
+            // 4. Draft review-state lifecycle (non-draft stale approvals/requests are reset by
+            //    (PR, base, head) SHA-bound provenance in publishReviewGate so delayed synchronize
+            //    runs can never revoke a valid approval already granted for the current HEAD).
+            if (action === "converted_to_draft") {
+              await removeLabel(currentLabels, "review:needed");
+            } else if (action === "synchronize" && pr.draft) {
+              const hasWitness =
+                Boolean(await latestNonPendingStatus(pr.head.sha, prNumber, pr.base.ref)) ||
+                Boolean(await latestReviewBotMeta(pr.head.sha, pr.base.ref));
+              if (!hasWitness) {
                 await removeLabel(currentLabels, "review:approved");
                 await removeLabel(currentLabels, "review:needs-changes");
-                if (!pr.draft) {
-                  await addLabel(currentLabels, "review:needed");
-                }
-              } else {
-                core.info(
-                  `PR #${prNumber}: synchronize event for ${eventHeadSha} is superseded by ${pr.head.sha}; skipping direct label reset.`,
-                );
               }
-            } else if (action === "edited" && context.payload.changes?.base) {
-              // Retargeting a PR changes its diff against the base branch; invalidate prior review state.
-              await removeLabel(currentLabels, "review:approved");
-              await removeLabel(currentLabels, "review:needs-changes");
-              if (!pr.draft) {
-                await addLabel(currentLabels, "review:needed");
-              }
-            } else if (action === "converted_to_draft") {
-              await removeLabel(currentLabels, "review:needed");
             } else if (!pr.draft) {
               const hasAnyReviewState = REVIEW_STATE_NAMES.some((name) => currentLabels.has(name));
               if (!hasAnyReviewState) {
@@ -908,5 +969,9 @@ jobs:
               }
             }
 
-            // 6. Publish fail-closed, (PR, base, head)-bound mv2sa/review-gate commit status
-            await publishReviewGate(pr);
+            // 5. Publish fail-closed, (PR, base, head)-bound mv2sa/review-gate commit status
+            if (enableReviewGate) {
+              await publishReviewGate(pr, { prefetchedFiles: files });
+            } else {
+              await reconcileNeedsIssue(pr, currentLabels, await listLabelEvents(), files);
+            }
