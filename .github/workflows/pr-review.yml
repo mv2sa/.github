@@ -67,7 +67,7 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: write
   actions: write
 
@@ -163,7 +163,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      issues: write
+      issues: read
       pull-requests: write
       actions: write
     steps:

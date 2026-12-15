@@ -137,7 +137,7 @@ on:
 
 permissions:
   contents: read
-  issues: write
+  issues: read
   pull-requests: write
   actions: write
 
@@ -160,7 +160,7 @@ jobs:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     permissions:
       contents: read
-      issues: write
+      issues: read
       pull-requests: write
       actions: write
 ```
