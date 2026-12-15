@@ -49,7 +49,7 @@ on:
       pr-number:
         description: Pull request number to refresh
         required: true
-        type: number
+        type: string
       invalidate-approval:
         description: Revoke existing review:approved before a re-review
         required: false
@@ -70,8 +70,8 @@ jobs:
   intake:
     uses: mv2sa/.github/.github/workflows/pr-intake.yml@<commit-sha>
     with:
-      pr-number: ${{ github.event.pull_request.number || inputs.pr-number }}
-      invalidate-approval: ${{ inputs.invalidate-approval == true }}
+      pr-number: ${{ fromJSON(format('{0}', github.event.pull_request.number || inputs.pr-number)) }}
+      invalidate-approval: ${{ inputs.invalidate-approval == true || inputs.invalidate-approval == 'true' }}
     permissions:
       contents: read
       pull-requests: write
