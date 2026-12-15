@@ -189,11 +189,19 @@ jobs:
             const publishReviewGate = async (pr, current, { explicitApprovalOnHead = false } = {}) => {
               if (!enableReviewGate) return;
 
-              if (pr.draft) {
+              // Re-read live PR state immediately before computing blockers so concurrent owner
+              // label changes (e.g. human:tradeoff-review) or HEAD pushes are never overwritten.
+              const { data: freshPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              if (freshPr.state !== "open") return;
+              const headSha = freshPr.head.sha;
+              const liveLabels = new Set(freshPr.labels.map((l) => l.name));
+              const explicitStillValid = explicitApprovalOnHead && headSha === pr.head.sha;
+
+              if (freshPr.draft) {
                 await github.rest.repos.createCommitStatus({
                   owner,
                   repo,
-                  sha: pr.head.sha,
+                  sha: headSha,
                   context: GATE_CONTEXT,
                   state: "pending",
                   target_url: RUN_URL,
@@ -202,77 +210,77 @@ jobs:
                 return;
               }
 
-              // Fail-closed SHA binding: verify review:approved was actually granted for THIS exact pr.head.sha.
+              // Fail-closed SHA binding: verify review:approved was actually granted for THIS exact headSha.
               // Prevents bypasses when a synchronize run is cancelled, delayed, or skipped.
-              const latestStatus = await latestGateStatusForSha(pr.head.sha);
+              const latestStatus = await latestGateStatusForSha(headSha);
               const headAlreadyApproved = Boolean(latestStatus && APPROVED_DESC_RE.test(latestStatus.description || ""));
 
-              if (current.has("review:approved") && !explicitApprovalOnHead && !headAlreadyApproved) {
-                core.notice(`PR #${prNumber}: review:approved is stale for HEAD ${pr.head.sha}; resetting to review:needed.`);
-                await removeLabel(current, "review:approved");
-                await addLabel(current, REVIEW_NEEDED_LABEL);
+              if (liveLabels.has("review:approved") && !explicitStillValid && !headAlreadyApproved) {
+                core.notice(`PR #${prNumber}: review:approved is stale for HEAD ${headSha}; resetting to review:needed.`);
+                await removeLabel(liveLabels, "review:approved");
+                await addLabel(liveLabels, REVIEW_NEEDED_LABEL);
               }
-              if (current.has("review:needs-changes") && action !== "labeled" && !latestStatus) {
-                core.notice(`PR #${prNumber}: review:needs-changes is from an earlier HEAD before ${pr.head.sha}; resetting to review:needed.`);
-                await removeLabel(current, "review:needs-changes");
-                await addLabel(current, REVIEW_NEEDED_LABEL);
+              if (liveLabels.has("review:needs-changes") && action !== "labeled" && !latestStatus) {
+                core.notice(`PR #${prNumber}: review:needs-changes is from an earlier HEAD before ${headSha}; resetting to review:needed.`);
+                await removeLabel(liveLabels, "review:needs-changes");
+                await addLabel(liveLabels, REVIEW_NEEDED_LABEL);
               }
 
-              const activeReviewStates = REVIEW_STATE_NAMES.filter((name) => current.has(name));
+              const activeReviewStates = REVIEW_STATE_NAMES.filter((name) => liveLabels.has(name));
               const blockers = [];
 
               if (activeReviewStates.length > 1) {
                 blockers.push(`conflicting review labels (${activeReviewStates.join(", ")})`);
               }
-              if (current.has(TRADEOFF_REVIEW_NAME) && current.has(TRADEOFF_APPROVED_NAME)) {
+              if (liveLabels.has(TRADEOFF_REVIEW_NAME) && liveLabels.has(TRADEOFF_APPROVED_NAME)) {
                 blockers.push(`conflicting trade-off labels (${TRADEOFF_REVIEW_NAME}, ${TRADEOFF_APPROVED_NAME})`);
               }
-              if (current.has("review:needed")) {
+              if (liveLabels.has("review:needed")) {
                 blockers.push("review:needed");
               }
-              if (current.has("review:needs-changes")) {
+              if (liveLabels.has("review:needs-changes")) {
                 blockers.push("review:needs-changes");
               }
-              if (!current.has("review:approved") && !current.has("review:needed") && !current.has("review:needs-changes")) {
+              if (!liveLabels.has("review:approved") && !liveLabels.has("review:needed") && !liveLabels.has("review:needs-changes")) {
                 blockers.push("missing review:approved");
               }
-              if (current.has(TRADEOFF_REVIEW_NAME)) {
+              if (liveLabels.has(TRADEOFF_REVIEW_NAME)) {
                 blockers.push(TRADEOFF_REVIEW_NAME);
               }
-              if (blockOnMissingIssue && current.has(NEEDS_ISSUE_LABEL.name)) {
+              if (blockOnMissingIssue && liveLabels.has(NEEDS_ISSUE_LABEL.name)) {
                 blockers.push(NEEDS_ISSUE_LABEL.name);
               }
 
               const codeApproved =
-                activeReviewStates.length === 1 && current.has("review:approved");
+                activeReviewStates.length === 1 && liveLabels.has("review:approved");
 
               if (blockers.length === 0) {
-                const suffix = current.has(TRADEOFF_APPROVED_NAME)
+                const suffix = liveLabels.has(TRADEOFF_APPROVED_NAME)
                   ? " (trade-off approved)"
                   : "";
                 await github.rest.repos.createCommitStatus({
                   owner,
                   repo,
-                  sha: pr.head.sha,
+                  sha: headSha,
                   context: GATE_CONTEXT,
                   state: "success",
                   target_url: RUN_URL,
                   description: `Approved — Review gate passed${suffix}`.slice(0, 140),
                 });
-                core.info(`PR #${prNumber} (${pr.head.sha}): ${GATE_CONTEXT} = success`);
+                core.info(`PR #${prNumber} (${headSha}): ${GATE_CONTEXT} = success`);
               } else {
                 const prefix = codeApproved ? "Code approved; blocked by" : "Blocked by";
                 const description = `${prefix}: ${blockers.join(", ")}`.slice(0, 140);
                 await github.rest.repos.createCommitStatus({
                   owner,
                   repo,
-                  sha: pr.head.sha,
+                  sha: headSha,
                   context: GATE_CONTEXT,
                   state: "failure",
                   target_url: RUN_URL,
                   description,
                 });
-                core.info(`PR #${prNumber} (${pr.head.sha}): ${GATE_CONTEXT} = failure (${description})`);
+                core.info(`PR #${prNumber} (${headSha}): ${GATE_CONTEXT} = failure (${description})`);
               }
             };
 
@@ -347,16 +355,25 @@ jobs:
               per_page: 100,
             });
             const findMarkerComment = (markers) =>
-              comments.find((c) => typeof c.body === "string" && markers.some((m) => c.body.includes(m)));
+              comments.find(
+                (c) =>
+                  c.user?.login === "github-actions[bot]" &&
+                  typeof c.body === "string" &&
+                  markers.some((m) => c.body.includes(m)),
+              );
 
             const syncAdvisory = async ({ active, label, legacyNames = [], markers, body }) => {
+              let hadLegacy = false;
               for (const legacy of legacyNames) {
-                await removeLabel(currentLabels, legacy);
+                if (currentLabels.has(legacy)) {
+                  hadLegacy = true;
+                  await removeLabel(currentLabels, legacy);
+                }
               }
               const existing = findMarkerComment(markers);
               if (active) {
-                // Respect maintainer waiver: marker comment exists, but label was removed.
-                if (existing && !currentLabels.has(label.name)) return;
+                // Respect maintainer waiver: bot marker comment exists, and neither current nor legacy label is present.
+                if (existing && !currentLabels.has(label.name) && !hadLegacy) return;
                 await addLabel(currentLabels, label);
                 if (!existing) {
                   await github.rest.issues.createComment({
