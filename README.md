@@ -132,7 +132,7 @@ on:
 permissions:
   contents: read
   issues: write
-  pull-requests: write
+  pull-requests: read
   actions: write
 
 jobs:
@@ -155,7 +155,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: write
+      pull-requests: read
       actions: write
 ```
 

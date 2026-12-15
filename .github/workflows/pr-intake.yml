@@ -74,10 +74,8 @@ jobs:
             const action = isDispatch ? "workflow_dispatch" : (context.payload.action || "");
             const changedLabel = context.payload.label?.name || "";
             const eventHeadSha = context.payload.pull_request?.head?.sha || "";
-            const senderLogin = context.payload.sender?.login || context.actor || "";
             const GATE_CONTEXT = "mv2sa/review-gate";
-            const APPROVED_DESC_RE = /^(Approved\b|Code approved\b)/;
-            const TRADEOFF_APPROVED_DESC_RE = /\(trade-off approved\)/;
+            const TRADEOFF_TAG = " (trade-off approved)";
             const RUN_URL = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
 
             const SIZE_LABELS = [
@@ -88,29 +86,51 @@ jobs:
               { name: "size:XL", color: "d93f0b", description: "500-999 changed lines (tests and lockfiles excluded)." },
               { name: "size:XXL", color: "b60205", description: "1,000+ changed lines (tests and lockfiles excluded)." },
             ];
-            const REVIEW_NEEDED_LABEL = {
-              name: "review:needed",
-              color: "fbca04",
-              description: "Waiting for PR code review. Blocks merge until reviewed.",
-            };
-            const TRADEOFF_REVIEW_LABEL = {
-              name: "human:tradeoff-review",
-              color: "5319e7",
-              description: "Risky choice or trade-off flagged for plain-English owner sign-off. Blocks merge.",
+            const CANONICAL_LABELS = {
+              "review:needed": {
+                name: "review:needed",
+                color: "fbca04",
+                description: "Waiting for PR code review. Blocks merge until reviewed.",
+              },
+              "review:needs-changes": {
+                name: "review:needs-changes",
+                color: "d93f0b",
+                description: "PR review found blocking issues to address before merging.",
+              },
+              "review:approved": {
+                name: "review:approved",
+                color: "0e8a16",
+                description: "PR code review passed with no unresolved blocking findings.",
+              },
+              "human:tradeoff-review": {
+                name: "human:tradeoff-review",
+                color: "5319e7",
+                description: "Risky choice or trade-off flagged for plain-English owner sign-off. Blocks merge.",
+              },
+              "human:tradeoff-approved": {
+                name: "human:tradeoff-approved",
+                color: "1d76db",
+                description: "Owner confirmed the flagged trade-off or overall approach is acceptable.",
+              },
+              "needs:issue": {
+                name: "needs:issue",
+                color: "c5def5",
+                description: "External PR missing a linked issue. Blocks merge until linked or waived by maintainer.",
+              },
+              "needs:remove-media": {
+                name: "needs:remove-media",
+                color: "e99695",
+                description: "Stray media or log files committed to the branch; attach them in the PR description instead.",
+              },
+              "needs:evidence": {
+                name: "needs:evidence",
+                color: "f9d0c4",
+                description: "Missing concrete proof (synthetic screenshot/GIF, sanitized logs, or device/bench output).",
+              },
             };
             const REVIEW_STATE_NAMES = ["review:needed", "review:needs-changes", "review:approved"];
-            const TRADEOFF_REVIEW_NAME = TRADEOFF_REVIEW_LABEL.name;
+            const TRADEOFF_REVIEW_NAME = "human:tradeoff-review";
             const TRADEOFF_APPROVED_NAME = "human:tradeoff-approved";
-            const NEEDS_ISSUE_LABEL = {
-              name: "needs:issue",
-              color: "c5def5",
-              description: "External PR missing a linked issue. Blocks merge until linked or waived by maintainer.",
-            };
-            const REMOVE_MEDIA_LABEL = {
-              name: "needs:remove-media",
-              color: "e99695",
-              description: "Stray media or log files committed to the branch; attach them in the PR description instead.",
-            };
             const ISSUE_MARKERS = ["<!-- pr-intake:needs-issue -->"];
             const MEDIA_MARKERS = ["<!-- pr-intake:needs-remove-media -->", "<!-- pr-intake:evidence-in-branch -->"];
             const WORKFLOW_MARKER = "<!-- pr-intake:workflow-change -->";
@@ -118,6 +138,7 @@ jobs:
             const roleCache = new Map();
             const getUserRole = async (username, authorAssociation = "") => {
               if (!username) return "none";
+              if (username === "github-actions[bot]") return "bot";
               if (authorAssociation === "OWNER" || username.toLowerCase() === owner.toLowerCase()) return "admin";
               if (roleCache.has(username)) return roleCache.get(username);
               let role = "none";
@@ -150,9 +171,10 @@ jobs:
               }
             };
 
-            const addLabel = async (current, label) => {
+            const addLabel = async (current, labelOrName) => {
+              const label = typeof labelOrName === "string" ? CANONICAL_LABELS[labelOrName] || { name: labelOrName } : labelOrName;
               if (current.has(label.name)) return;
-              await ensureLabel(label);
+              if (label.color) await ensureLabel(label);
               await github.rest.issues.addLabels({ owner, repo, issue_number: prNumber, labels: [label.name] });
               current.add(label.name);
             };
@@ -218,7 +240,8 @@ jobs:
               );
             };
 
-            const latestReviewBotMetaForSha = async (sha) => {
+            // Read latest github-actions[bot] pr-review-meta matching exact (headSha, baseRef).
+            const latestReviewBotMeta = async (headSha, baseRef) => {
               const comments = await listComments();
               let latest = null;
               for (const c of comments) {
@@ -228,43 +251,75 @@ jobs:
                 if (!m) continue;
                 try {
                   const parsed = JSON.parse(m[1]);
-                  if (parsed.head === sha && (!latest || c.id > latest.id)) {
-                    latest = { id: c.id, meta: parsed };
+                  if (
+                    parsed.head === headSha &&
+                    parsed.base === baseRef &&
+                    (!latest || c.id > latest.id)
+                  ) {
+                    latest = { id: c.id, createdAt: c.created_at, meta: parsed };
                   }
                 } catch (_) {}
               }
-              return latest?.meta || null;
+              return latest;
             };
 
-            const latestGateStatusForSha = async (sha) => {
+            // Read latest non-pending github-actions[bot] status for exact (prNumber, baseRef, headSha).
+            const latestNonPendingStatus = async (headSha, num, baseRef) => {
+              const prefix = `#${num}@${baseRef} | `;
               const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
                 owner,
                 repo,
-                ref: sha,
+                ref: headSha,
                 per_page: 100,
               });
               let latest = null;
               for (const s of statuses) {
                 if (s.context !== GATE_CONTEXT) continue;
                 if (s.creator?.login !== "github-actions[bot]") continue;
+                if (s.state === "pending") continue;
+                if (typeof s.description !== "string" || !s.description.startsWith(prefix)) continue;
                 if (!latest || s.id > latest.id) latest = s;
               }
               return latest;
             };
 
-            const comparePathsForSha = async (baseSha, headSha) => {
-              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+            const listLabelEvents = async () =>
+              github.paginate(github.rest.issues.listEvents, {
                 owner,
                 repo,
-                basehead: `${baseSha}...${headSha}`,
+                issue_number: prNumber,
+                per_page: 100,
               });
-              const paths = new Set(
-                (cmp.files || []).flatMap((f) =>
-                  f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
-                ),
-              );
-              // compareCommits caps files at 300; fall back to paginated PR files when truncated.
-              if ((cmp.files || []).length >= 300) {
+
+            const latestLabelEvent = (events, eventType, labelName) => {
+              let latest = null;
+              for (const ev of events) {
+                if (ev.event !== eventType || ev.label?.name !== labelName) continue;
+                if (!latest || ev.id > latest.id) latest = ev;
+              }
+              return latest;
+            };
+
+            // Check whether an external PR touches .github/workflows/ (fail-closed if truncated).
+            const checkWorkflowPaths = async (freshPr) => {
+              const paths = new Set();
+              let needFallback = false;
+              let truncated = false;
+              try {
+                const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                  owner,
+                  repo,
+                  basehead: `${freshPr.base.sha}...${freshPr.head.sha}`,
+                });
+                for (const f of cmp.files || []) {
+                  paths.add(f.filename);
+                  if (f.previous_filename) paths.add(f.previous_filename);
+                }
+                if ((cmp.files || []).length >= 300) needFallback = true;
+              } catch (_) {
+                needFallback = true;
+              }
+              if (needFallback) {
                 const prFiles = await github.paginate(github.rest.pulls.listFiles, {
                   owner,
                   repo,
@@ -275,12 +330,33 @@ jobs:
                   paths.add(f.filename);
                   if (f.previous_filename) paths.add(f.previous_filename);
                 }
+                if ((freshPr.changed_files || 0) > prFiles.length || prFiles.length >= 3000) {
+                  truncated = true;
+                }
               }
-              return [...paths];
+              const touchedWorkflows = [...paths].filter((p) => /^\.github\/workflows\//.test(p));
+              return { touchedWorkflows, truncated };
+            };
+
+            const publishStatus = async (sha, state, baseRef, body, { includeTradeoffTag = false } = {}) => {
+              const prefix = `#${prNumber}@${baseRef} | `;
+              const suffix = includeTradeoffTag ? TRADEOFF_TAG : "";
+              const maxBody = Math.max(0, 140 - prefix.length - suffix.length);
+              const description = `${prefix}${body.slice(0, maxBody)}${suffix}`;
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha,
+                context: GATE_CONTEXT,
+                state,
+                target_url: RUN_URL,
+                description,
+              });
+              core.info(`PR #${prNumber} (${sha}): ${GATE_CONTEXT} = ${state} (${description})`);
             };
 
             const publishReviewGate = async (
-              pr,
+              initialPr,
               { explicitApprovalOnHead = false, explicitTradeoffApprovalOnHead = false } = {},
             ) => {
               if (!enableReviewGate) return;
@@ -289,40 +365,148 @@ jobs:
               const { data: freshPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
               if (freshPr.state !== "open") return;
               const headSha = freshPr.head.sha;
+              const baseRef = freshPr.base.ref;
               const liveLabels = new Set(freshPr.labels.map((l) => l.name));
-              const explicitStillValid = explicitApprovalOnHead && headSha === pr.head.sha;
-              const explicitTradeoffStillValid = explicitTradeoffApprovalOnHead && headSha === pr.head.sha;
 
-              if (freshPr.draft) {
-                await github.rest.repos.createCommitStatus({
-                  owner,
-                  repo,
-                  sha: headSha,
-                  context: GATE_CONTEXT,
-                  state: "pending",
-                  target_url: RUN_URL,
-                  description: "Draft PR — review gate applies when ready for review",
-                });
-                return;
+              // Fail-closed: immediately invalidate any prior success with pending before fallible API calls.
+              await publishStatus(
+                headSha,
+                "pending",
+                baseRef,
+                freshPr.draft
+                  ? "Draft PR — review gate applies when ready for review"
+                  : "Evaluating PR review gate...",
+              );
+
+              if (freshPr.draft) return;
+
+              // Check immutable provenance (label events, bot review verdict, prior non-pending status).
+              cachedComments = null;
+              const [events, latestStatus, latestBotReview] = await Promise.all([
+                listLabelEvents(),
+                latestNonPendingStatus(headSha, prNumber, baseRef),
+                latestReviewBotMeta(headSha, baseRef),
+              ]);
+
+              // 1. Apply pending /review bot verdict strictly inside this serialized writer
+              //    (always applying blockers BEFORE approval so no intermediate mergeable state exists).
+              if (latestBotReview) {
+                const botAt = latestBotReview.createdAt;
+                const lastManualReviewEvent = REVIEW_STATE_NAMES
+                  .flatMap((n) => [
+                    latestLabelEvent(events, "labeled", n),
+                    latestLabelEvent(events, "unlabeled", n),
+                  ])
+                  .filter((ev) => ev && ev.actor?.login !== "github-actions[bot]")
+                  .sort((a, b) => b.id - a.id)[0];
+                const lastOwnerTradeoffApproved = latestLabelEvent(events, "labeled", TRADEOFF_APPROVED_NAME);
+                const ownerApprovedAfterBot = Boolean(
+                  lastOwnerTradeoffApproved &&
+                    lastOwnerTradeoffApproved.created_at > botAt &&
+                    (await isOwnerAdmin(lastOwnerTradeoffApproved.actor?.login)),
+                );
+
+                // Blocker FIRST: if /review flagged trade-off and owner has not signed off after that comment.
+                if (latestBotReview.meta.tradeoff === true && !ownerApprovedAfterBot) {
+                  await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
+                  await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
+                }
+                if (latestBotReview.meta.needsEvidence === true && isDispatch) {
+                  await addLabel(liveLabels, "needs:evidence");
+                }
+                // Apply verdict label when dispatched by /review or when no newer manual review override exists.
+                if (isDispatch || !lastManualReviewEvent || lastManualReviewEvent.created_at < botAt) {
+                  const target = latestBotReview.meta.verdict === "approved" ? "review:approved" : "review:needs-changes";
+                  for (const name of REVIEW_STATE_NAMES) {
+                    if (name !== target) await removeLabel(liveLabels, name);
+                  }
+                  await addLabel(liveLabels, target);
+                }
               }
 
-              // Fail-closed SHA binding: verify review:approved was granted for THIS exact headSha
-              // (via authorized labeled event on headSha, prior bot gate status, or /review bot verdict).
-              const latestStatus = await latestGateStatusForSha(headSha);
-              const latestBotReview = await latestReviewBotMetaForSha(headSha);
-              const statusWitnessApproved = Boolean(
-                latestStatus && APPROVED_DESC_RE.test(latestStatus.description || ""),
+              // 2. Verify persisted actor authorization on owner/maintainer-controlled labels on EVERY refresh
+              //    (immune to cancelled or replaced labeled/unlabeled runs).
+              const lastTradeoffApproved = latestLabelEvent(events, "labeled", TRADEOFF_APPROVED_NAME);
+              const tradeoffApprovedByOwner = Boolean(
+                lastTradeoffApproved && (await isOwnerAdmin(lastTradeoffApproved.actor?.login)),
               );
-              const statusWitnessTradeoffApproved = Boolean(
-                latestStatus && TRADEOFF_APPROVED_DESC_RE.test(latestStatus.description || ""),
+              if (liveLabels.has(TRADEOFF_APPROVED_NAME) && !tradeoffApprovedByOwner) {
+                core.warning(
+                  `PR #${prNumber}: removing unauthorized ${TRADEOFF_APPROVED_NAME} (actor=${lastTradeoffApproved?.actor?.login || "unknown"}).`,
+                );
+                await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
+              }
+
+              const lastTradeoffRemoved = latestLabelEvent(events, "unlabeled", TRADEOFF_REVIEW_NAME);
+              if (
+                !liveLabels.has(TRADEOFF_REVIEW_NAME) &&
+                lastTradeoffRemoved &&
+                lastTradeoffRemoved.actor?.login !== "github-actions[bot]" &&
+                !(await isOwnerAdmin(lastTradeoffRemoved.actor?.login))
+              ) {
+                if (!(liveLabels.has(TRADEOFF_APPROVED_NAME) && tradeoffApprovedByOwner)) {
+                  core.warning(
+                    `PR #${prNumber}: restoring ${TRADEOFF_REVIEW_NAME} removed by non-owner '${lastTradeoffRemoved.actor?.login}'.`,
+                  );
+                  await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
+                }
+              }
+
+              const lastIssueRemoved = latestLabelEvent(events, "unlabeled", "needs:issue");
+              if (
+                !liveLabels.has("needs:issue") &&
+                lastIssueRemoved &&
+                lastIssueRemoved.actor?.login !== "github-actions[bot]" &&
+                !(await isMaintainerUser(lastIssueRemoved.actor?.login)) &&
+                (await findBotMarkerComment(ISSUE_MARKERS))
+              ) {
+                core.warning(
+                  `PR #${prNumber}: restoring needs:issue removed by non-maintainer '${lastIssueRemoved.actor?.login}'.`,
+                );
+                await addLabel(liveLabels, "needs:issue");
+              }
+
+              const lastApprovedLabeled = latestLabelEvent(events, "labeled", "review:approved");
+              const reviewApprovedByAuthorized = Boolean(
+                lastApprovedLabeled &&
+                  (lastApprovedLabeled.actor?.login === "github-actions[bot]" ||
+                    (await isMaintainerUser(lastApprovedLabeled.actor?.login))),
               );
-              const reviewBotApproved = latestBotReview?.verdict === "approved";
+              if (liveLabels.has("review:approved") && !reviewApprovedByAuthorized) {
+                core.warning(
+                  `PR #${prNumber}: removing unauthorized review:approved (actor=${lastApprovedLabeled?.actor?.login || "unknown"}).`,
+                );
+                await removeLabel(liveLabels, "review:approved");
+                await addLabel(liveLabels, "review:needed");
+              }
+
+              // 3. Fail-closed (PR, base, head) SHA binding for review:approved and review:needs-changes.
+              const explicitStillValid =
+                explicitApprovalOnHead &&
+                headSha === initialPr.head.sha &&
+                baseRef === initialPr.base.ref &&
+                reviewApprovedByAuthorized;
+              const explicitTradeoffStillValid =
+                explicitTradeoffApprovalOnHead &&
+                headSha === initialPr.head.sha &&
+                baseRef === initialPr.base.ref &&
+                tradeoffApprovedByOwner;
+
+              const statusBody = latestStatus
+                ? latestStatus.description.slice(`#${prNumber}@${baseRef} | `.length)
+                : "";
+              const statusWitnessApproved = /^(Approved\b|Code approved\b)/.test(statusBody);
+              const statusWitnessTradeoffApproved =
+                tradeoffApprovedByOwner && statusBody.includes(TRADEOFF_TAG);
+              const reviewBotApproved = latestBotReview?.meta?.verdict === "approved";
               const headAlreadyApproved = statusWitnessApproved || reviewBotApproved;
 
               if (liveLabels.has("review:approved") && !explicitStillValid && !headAlreadyApproved) {
-                core.notice(`PR #${prNumber}: review:approved is stale for HEAD ${headSha}; resetting to review:needed.`);
+                core.notice(
+                  `PR #${prNumber}: review:approved is stale for (${baseRef}, ${headSha}); resetting to review:needed.`,
+                );
                 await removeLabel(liveLabels, "review:approved");
-                await addLabel(liveLabels, REVIEW_NEEDED_LABEL);
+                await addLabel(liveLabels, "review:needed");
               }
               if (
                 liveLabels.has("review:needs-changes") &&
@@ -331,33 +515,35 @@ jobs:
                 !latestStatus &&
                 !latestBotReview
               ) {
-                core.notice(`PR #${prNumber}: review:needs-changes is from an earlier HEAD before ${headSha}; resetting to review:needed.`);
+                core.notice(
+                  `PR #${prNumber}: review:needs-changes is from an earlier HEAD/base before (${baseRef}, ${headSha}); resetting to review:needed.`,
+                );
                 await removeLabel(liveLabels, "review:needs-changes");
-                await addLabel(liveLabels, REVIEW_NEEDED_LABEL);
+                await addLabel(liveLabels, "review:needed");
               }
 
-              // Bind external .github/workflows/ sign-off to the exact approved HEAD SHA.
+              // 4. Bind external .github/workflows/ sign-off to exact (base, head) and fail closed on truncated file lists.
               const authorIsMaintainer =
                 freshPr.user?.type !== "Bot" &&
                 (await isMaintainerUser(freshPr.user?.login, freshPr.author_association));
               if (!authorIsMaintainer) {
-                const immutablePaths = await comparePathsForSha(freshPr.base.sha, headSha);
-                const touchedWorkflows = immutablePaths.filter((p) => /^\.github\/workflows\//.test(p));
+                const { touchedWorkflows, truncated } = await checkWorkflowPaths(freshPr);
                 if (
-                  touchedWorkflows.length > 0 &&
+                  (touchedWorkflows.length > 0 || truncated) &&
                   !explicitTradeoffStillValid &&
                   !statusWitnessTradeoffApproved
                 ) {
                   if (liveLabels.has(TRADEOFF_APPROVED_NAME)) {
                     core.notice(
-                      `PR #${prNumber}: external workflow-file change at ${headSha} invalidates prior ${TRADEOFF_APPROVED_NAME}; requiring renewed owner sign-off.`,
+                      `PR #${prNumber}: external ${truncated ? "truncated diff" : "workflow-file change"} at (${baseRef}, ${headSha}) requires renewed owner sign-off.`,
                     );
                     await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
                   }
-                  await addLabel(liveLabels, TRADEOFF_REVIEW_LABEL);
+                  await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
                 }
               }
 
+              // 5. Evaluate blockers on final live label state.
               const activeReviewStates = REVIEW_STATE_NAMES.filter((name) => liveLabels.has(name));
               const blockers = [];
 
@@ -377,42 +563,47 @@ jobs:
                 blockers.push("missing review:approved");
               }
               if (liveLabels.has(TRADEOFF_REVIEW_NAME)) blockers.push(TRADEOFF_REVIEW_NAME);
-              if (blockOnMissingIssue && liveLabels.has(NEEDS_ISSUE_LABEL.name)) {
-                blockers.push(NEEDS_ISSUE_LABEL.name);
+              if (blockOnMissingIssue && liveLabels.has("needs:issue")) blockers.push("needs:issue");
+
+              // 6. Guard shared-SHA commit statuses across open PRs so approving one PR cannot
+              //    mark another unapproved open PR sharing the exact same head SHA as green.
+              if (blockers.length === 0) {
+                const openPrs = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo,
+                  state: "open",
+                  per_page: 100,
+                });
+                const unapprovedPeers = openPrs.filter((peer) => {
+                  if (peer.number === prNumber || peer.head?.sha !== headSha || peer.draft) return false;
+                  const peerLabels = new Set((peer.labels || []).map((l) => l.name));
+                  const peerApproved =
+                    peerLabels.has("review:approved") &&
+                    !peerLabels.has("review:needed") &&
+                    !peerLabels.has("review:needs-changes") &&
+                    !peerLabels.has(TRADEOFF_REVIEW_NAME) &&
+                    !(blockOnMissingIssue && peerLabels.has("needs:issue"));
+                  return !peerApproved;
+                });
+                if (unapprovedPeers.length > 0) {
+                  blockers.push(`shared HEAD blocked by PR ${unapprovedPeers.map((p) => `#${p.number}`).join(", ")}`);
+                }
               }
 
               const codeApproved =
                 activeReviewStates.length === 1 && liveLabels.has("review:approved");
-              const tradeoffTag = liveLabels.has(TRADEOFF_APPROVED_NAME)
-                ? " (trade-off approved)"
-                : "";
+              const includeTradeoffTag =
+                liveLabels.has(TRADEOFF_APPROVED_NAME) && tradeoffApprovedByOwner;
 
               if (blockers.length === 0) {
-                const maxBase = 140 - tradeoffTag.length;
-                await github.rest.repos.createCommitStatus({
-                  owner,
-                  repo,
-                  sha: headSha,
-                  context: GATE_CONTEXT,
-                  state: "success",
-                  target_url: RUN_URL,
-                  description: `${"Approved — Review gate passed".slice(0, maxBase)}${tradeoffTag}`,
+                await publishStatus(headSha, "success", baseRef, "Approved — Review gate passed", {
+                  includeTradeoffTag,
                 });
-                core.info(`PR #${prNumber} (${headSha}): ${GATE_CONTEXT} = success`);
               } else {
                 const prefix = codeApproved ? "Code approved; blocked by" : "Blocked by";
-                const maxBase = 140 - tradeoffTag.length;
-                const description = `${`${prefix}: ${blockers.join(", ")}`.slice(0, maxBase)}${tradeoffTag}`;
-                await github.rest.repos.createCommitStatus({
-                  owner,
-                  repo,
-                  sha: headSha,
-                  context: GATE_CONTEXT,
-                  state: "failure",
-                  target_url: RUN_URL,
-                  description,
+                await publishStatus(headSha, "failure", baseRef, `${prefix}: ${blockers.join(", ")}`, {
+                  includeTradeoffTag,
                 });
-                core.info(`PR #${prNumber} (${headSha}): ${GATE_CONTEXT} = failure (${description})`);
               }
             };
 
@@ -424,15 +615,16 @@ jobs:
 
             const currentLabels = new Set(pr.labels.map((l) => l.name));
 
-            // Single-writer gate refresh dispatched by pr-review.yml.
+            // Single-writer gate & verdict reconciliation dispatched by pr-review.yml.
             if (isDispatch) {
               await publishReviewGate(pr);
               return;
             }
 
-            // Fast path for label mutations: verify actor authorization, ignore superseded events,
+            // Fast path for label mutations: ignore superseded events, verify actor authorization,
             // enforce 1-click mutual exclusivity, and refresh mv2sa/review-gate.
             if (action === "labeled" || action === "unlabeled") {
+              const senderLogin = context.payload.sender?.login || context.actor || "";
               let explicitApprovalOnHead = false;
               let explicitTradeoffApprovalOnHead = false;
 
@@ -455,7 +647,7 @@ jobs:
                       `PR #${prNumber}: HEAD moved from ${eventHeadSha || "unknown"} to ${pr.head.sha} after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
                     );
                     await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
-                    await addLabel(currentLabels, TRADEOFF_REVIEW_LABEL);
+                    await addLabel(currentLabels, TRADEOFF_REVIEW_NAME);
                   }
                 } else if (changedLabel === TRADEOFF_REVIEW_NAME) {
                   await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
@@ -466,7 +658,7 @@ jobs:
                         `PR #${prNumber}: rejecting review:approved from non-maintainer '${senderLogin}'.`,
                       );
                       await removeLabel(currentLabels, "review:approved");
-                      if (!pr.draft) await addLabel(currentLabels, REVIEW_NEEDED_LABEL);
+                      if (!pr.draft) await addLabel(currentLabels, "review:needed");
                     } else if (eventHeadSha && eventHeadSha === pr.head.sha) {
                       for (const name of REVIEW_STATE_NAMES) {
                         if (name !== changedLabel) await removeLabel(currentLabels, name);
@@ -477,33 +669,13 @@ jobs:
                         `PR #${prNumber}: HEAD moved from ${eventHeadSha || "unknown"} to ${pr.head.sha} after review:approved; refusing to approve new HEAD.`,
                       );
                       await removeLabel(currentLabels, "review:approved");
-                      if (!pr.draft) await addLabel(currentLabels, REVIEW_NEEDED_LABEL);
+                      if (!pr.draft) await addLabel(currentLabels, "review:needed");
                     }
                   } else {
                     for (const name of REVIEW_STATE_NAMES) {
                       if (name !== changedLabel) await removeLabel(currentLabels, name);
                     }
                   }
-                }
-              } else if (action === "unlabeled") {
-                if (
-                  changedLabel === TRADEOFF_REVIEW_NAME &&
-                  !currentLabels.has(TRADEOFF_APPROVED_NAME) &&
-                  !(await isOwnerAdmin(senderLogin))
-                ) {
-                  core.warning(
-                    `PR #${prNumber}: restoring ${TRADEOFF_REVIEW_NAME} removed by non-owner/admin '${senderLogin}'.`,
-                  );
-                  await addLabel(currentLabels, TRADEOFF_REVIEW_LABEL);
-                } else if (
-                  changedLabel === NEEDS_ISSUE_LABEL.name &&
-                  (await findBotMarkerComment(ISSUE_MARKERS)) &&
-                  !(await isMaintainerUser(senderLogin))
-                ) {
-                  core.warning(
-                    `PR #${prNumber}: restoring ${NEEDS_ISSUE_LABEL.name} removed by non-maintainer '${senderLogin}'.`,
-                  );
-                  await addLabel(currentLabels, NEEDS_ISSUE_LABEL);
                 }
               }
 
@@ -594,7 +766,7 @@ jobs:
 
             await syncAdvisory({
               active: !pr.draft && offendingMedia.length > 0,
-              label: REMOVE_MEDIA_LABEL,
+              label: CANONICAL_LABELS["needs:remove-media"],
               legacyNames: ["evidence-in-branch"],
               markers: MEDIA_MARKERS,
               body: [
@@ -602,13 +774,16 @@ jobs:
                 "",
                 ...offendingMedia.slice(0, 10).map((f) => `- \`${f}\``),
                 "",
-                `Please attach review screenshots or recordings directly in the PR description instead of committing them to the branch. (If these files belong in the repository, a maintainer can remove the \`${REMOVE_MEDIA_LABEL.name}\` label to waive this check.)`,
+                "Please attach review screenshots or recordings directly in the PR description instead of committing them to the branch. (If these files belong in the repository, a maintainer can remove the `needs:remove-media` label to waive this check.)",
               ].join("\n"),
             });
 
             // 3. Linked-issue check (external, non-draft, non-bot, non-docs/test PRs only; never auto-closes)
             const allPaths = files.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]));
-            const docsOrTestsOnly = allPaths.length > 0 && allPaths.every((p) => isDocsFile(p) || isTestFile(p));
+            const docsOrTestsOnly =
+              allPaths.length > 0 &&
+              (pr.changed_files || 0) <= files.length &&
+              allPaths.every((p) => isDocsFile(p) || isTestFile(p));
 
             let hasLinkedIssue = false;
             if (requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly) {
@@ -635,12 +810,12 @@ jobs:
             }
 
             const issueGateNote = blockOnMissingIssue
-              ? `This PR stays open, but merge is blocked until an issue is linked (the \`${NEEDS_ISSUE_LABEL.name}\` label clears automatically) or a maintainer removes the label to waive.`
-              : `This PR stays open—the \`${NEEDS_ISSUE_LABEL.name}\` label clears automatically once an issue is linked (or a maintainer can remove it to waive).`;
+              ? "This PR stays open, but merge is blocked until an issue is linked (the `needs:issue` label clears automatically) or a maintainer removes the label to waive."
+              : "This PR stays open—the `needs:issue` label clears automatically once an issue is linked (or a maintainer can remove it to waive).";
 
             await syncAdvisory({
               active: requireIssue && !pr.draft && !isTeamOrBot && !docsOrTestsOnly && !hasLinkedIssue,
-              label: NEEDS_ISSUE_LABEL,
+              label: CANONICAL_LABELS["needs:issue"],
               legacyNames: ["needs-issue"],
               markers: ISSUE_MARKERS,
               body: [
@@ -674,21 +849,34 @@ jobs:
               }
             }
 
-            // 5. Review-state label lifecycle
+            // 5. Review-state label lifecycle (ignore superseded synchronize events for older HEADs)
             if (action === "synchronize") {
+              if (!eventHeadSha || eventHeadSha === pr.head.sha) {
+                await removeLabel(currentLabels, "review:approved");
+                await removeLabel(currentLabels, "review:needs-changes");
+                if (!pr.draft) {
+                  await addLabel(currentLabels, "review:needed");
+                }
+              } else {
+                core.info(
+                  `PR #${prNumber}: synchronize event for ${eventHeadSha} is superseded by ${pr.head.sha}; skipping direct label reset.`,
+                );
+              }
+            } else if (action === "edited" && context.payload.changes?.base) {
+              // Retargeting a PR changes its diff against the base branch; invalidate prior review state.
               await removeLabel(currentLabels, "review:approved");
               await removeLabel(currentLabels, "review:needs-changes");
               if (!pr.draft) {
-                await addLabel(currentLabels, REVIEW_NEEDED_LABEL);
+                await addLabel(currentLabels, "review:needed");
               }
             } else if (action === "converted_to_draft") {
               await removeLabel(currentLabels, "review:needed");
             } else if (!pr.draft) {
               const hasAnyReviewState = REVIEW_STATE_NAMES.some((name) => currentLabels.has(name));
               if (!hasAnyReviewState) {
-                await addLabel(currentLabels, REVIEW_NEEDED_LABEL);
+                await addLabel(currentLabels, "review:needed");
               }
             }
 
-            // 6. Publish fail-closed, SHA-bound mv2sa/review-gate commit status
+            // 6. Publish fail-closed, (PR, base, head)-bound mv2sa/review-gate commit status
             await publishReviewGate(pr);
