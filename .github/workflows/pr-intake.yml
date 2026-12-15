@@ -74,6 +74,7 @@ jobs:
             const action = isDispatch ? "workflow_dispatch" : (context.payload.action || "");
             const changedLabel = context.payload.label?.name || "";
             const eventHeadSha = context.payload.pull_request?.head?.sha || "";
+            const eventBaseRef = context.payload.pull_request?.base?.ref || "";
             const GATE_CONTEXT = "mv2sa/review-gate";
             const TRADEOFF_TAG = " (trade-off approved)";
             const RUN_URL = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
@@ -232,12 +233,11 @@ jobs:
 
             const findBotMarkerComment = async (markers) => {
               const comments = await listComments();
-              return comments.find(
-                (c) =>
-                  c.user?.login === "github-actions[bot]" &&
-                  typeof c.body === "string" &&
-                  markers.some((m) => c.body.includes(m)),
-              );
+              return comments.find((c) => {
+                if (c.user?.login !== "github-actions[bot]" || typeof c.body !== "string") return false;
+                const firstLine = (c.body.replace(/\r\n/g, "\n").split("\n")[0] || "").trim();
+                return markers.includes(firstLine);
+              });
             };
 
             // Read latest github-actions[bot] pr-review-meta matching exact (headSha, baseRef).
@@ -390,6 +390,7 @@ jobs:
 
               // 1. Apply pending /review bot verdict strictly inside this serialized writer
               //    (always applying blockers BEFORE approval so no intermediate mergeable state exists).
+              let botAppliedApprovalInRun = false;
               if (latestBotReview) {
                 const botAt = latestBotReview.createdAt;
                 const lastManualReviewEvent = REVIEW_STATE_NAMES
@@ -405,22 +406,29 @@ jobs:
                     lastOwnerTradeoffApproved.created_at > botAt &&
                     (await isOwnerAdmin(lastOwnerTradeoffApproved.actor?.login)),
                 );
+                const lastManualEvidenceRemoved = latestLabelEvent(events, "unlabeled", "needs:evidence");
+                const evidenceRemovedAfterBot = Boolean(
+                  lastManualEvidenceRemoved &&
+                    lastManualEvidenceRemoved.actor?.login !== "github-actions[bot]" &&
+                    lastManualEvidenceRemoved.created_at > botAt,
+                );
 
                 // Blocker FIRST: if /review flagged trade-off and owner has not signed off after that comment.
                 if (latestBotReview.meta.tradeoff === true && !ownerApprovedAfterBot) {
                   await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
                   await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
                 }
-                if (latestBotReview.meta.needsEvidence === true && isDispatch) {
+                if (latestBotReview.meta.needsEvidence === true && !evidenceRemovedAfterBot) {
                   await addLabel(liveLabels, "needs:evidence");
                 }
-                // Apply verdict label when dispatched by /review or when no newer manual review override exists.
-                if (isDispatch || !lastManualReviewEvent || lastManualReviewEvent.created_at < botAt) {
+                // Apply verdict label ONLY when no newer manual review decision exists (including on dispatch).
+                if (!lastManualReviewEvent || lastManualReviewEvent.created_at < botAt) {
                   const target = latestBotReview.meta.verdict === "approved" ? "review:approved" : "review:needs-changes";
                   for (const name of REVIEW_STATE_NAMES) {
                     if (name !== target) await removeLabel(liveLabels, name);
                   }
                   await addLabel(liveLabels, target);
+                  if (target === "review:approved") botAppliedApprovalInRun = true;
                 }
               }
 
@@ -467,11 +475,13 @@ jobs:
               }
 
               const lastApprovedLabeled = latestLabelEvent(events, "labeled", "review:approved");
-              const reviewApprovedByAuthorized = Boolean(
-                lastApprovedLabeled &&
-                  (lastApprovedLabeled.actor?.login === "github-actions[bot]" ||
-                    (await isMaintainerUser(lastApprovedLabeled.actor?.login))),
-              );
+              const reviewApprovedByAuthorized =
+                botAppliedApprovalInRun ||
+                Boolean(
+                  lastApprovedLabeled &&
+                    (lastApprovedLabeled.actor?.login === "github-actions[bot]" ||
+                      (await isMaintainerUser(lastApprovedLabeled.actor?.login))),
+                );
               if (liveLabels.has("review:approved") && !reviewApprovedByAuthorized) {
                 core.warning(
                   `PR #${prNumber}: removing unauthorized review:approved (actor=${lastApprovedLabeled?.actor?.login || "unknown"}).`,
@@ -574,17 +584,27 @@ jobs:
                   state: "open",
                   per_page: 100,
                 });
-                const unapprovedPeers = openPrs.filter((peer) => {
-                  if (peer.number === prNumber || peer.head?.sha !== headSha || peer.draft) return false;
+                const unapprovedPeers = [];
+                for (const peer of openPrs) {
+                  if (peer.number === prNumber || peer.head?.sha !== headSha || peer.draft) continue;
                   const peerLabels = new Set((peer.labels || []).map((l) => l.name));
-                  const peerApproved =
+                  const peerLabelsClean =
                     peerLabels.has("review:approved") &&
                     !peerLabels.has("review:needed") &&
                     !peerLabels.has("review:needs-changes") &&
                     !peerLabels.has(TRADEOFF_REVIEW_NAME) &&
                     !(blockOnMissingIssue && peerLabels.has("needs:issue"));
-                  return !peerApproved;
-                });
+                  const peerStatus = peerLabelsClean
+                    ? await latestNonPendingStatus(headSha, peer.number, peer.base.ref)
+                    : null;
+                  const peerBody = peerStatus
+                    ? peerStatus.description.slice(`#${peer.number}@${peer.base.ref} | `.length)
+                    : "";
+                  const peerProven = /^(Approved\b|Code approved\b)/.test(peerBody);
+                  if (!peerLabelsClean || !peerProven) {
+                    unapprovedPeers.push(peer);
+                  }
+                }
                 if (unapprovedPeers.length > 0) {
                   blockers.push(`shared HEAD blocked by PR ${unapprovedPeers.map((p) => `#${p.number}`).join(", ")}`);
                 }
@@ -639,12 +659,17 @@ jobs:
                       `PR #${prNumber}: rejecting ${TRADEOFF_APPROVED_NAME} from non-owner/admin '${senderLogin}'.`,
                     );
                     await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
-                  } else if (eventHeadSha && eventHeadSha === pr.head.sha) {
+                  } else if (
+                    eventHeadSha &&
+                    eventHeadSha === pr.head.sha &&
+                    eventBaseRef &&
+                    eventBaseRef === pr.base.ref
+                  ) {
                     explicitTradeoffApprovalOnHead = true;
                     await removeLabel(currentLabels, TRADEOFF_REVIEW_NAME);
                   } else {
                     core.notice(
-                      `PR #${prNumber}: HEAD moved from ${eventHeadSha || "unknown"} to ${pr.head.sha} after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
+                      `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after ${TRADEOFF_APPROVED_NAME}; requiring renewed sign-off.`,
                     );
                     await removeLabel(currentLabels, TRADEOFF_APPROVED_NAME);
                     await addLabel(currentLabels, TRADEOFF_REVIEW_NAME);
@@ -659,14 +684,19 @@ jobs:
                       );
                       await removeLabel(currentLabels, "review:approved");
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
-                    } else if (eventHeadSha && eventHeadSha === pr.head.sha) {
+                    } else if (
+                      eventHeadSha &&
+                      eventHeadSha === pr.head.sha &&
+                      eventBaseRef &&
+                      eventBaseRef === pr.base.ref
+                    ) {
                       for (const name of REVIEW_STATE_NAMES) {
                         if (name !== changedLabel) await removeLabel(currentLabels, name);
                       }
                       explicitApprovalOnHead = true;
                     } else {
                       core.notice(
-                        `PR #${prNumber}: HEAD moved from ${eventHeadSha || "unknown"} to ${pr.head.sha} after review:approved; refusing to approve new HEAD.`,
+                        `PR #${prNumber}: target moved from (${eventBaseRef || "unknown"}, ${eventHeadSha || "unknown"}) to (${pr.base.ref}, ${pr.head.sha}) after review:approved; refusing to approve new target.`,
                       );
                       await removeLabel(currentLabels, "review:approved");
                       if (!pr.draft) await addLabel(currentLabels, "review:needed");
