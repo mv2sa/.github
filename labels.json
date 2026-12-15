@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "labels": [
+    {
+      "name": "triaged",
+      "color": "bfdadc",
+      "scope": "issue",
+      "description": "Initial or AI triage completed (duplicates checked, cause or scope traced)."
+    },
+    {
+      "name": "needs:repro",
+      "color": "fbca04",
+      "scope": "issue",
+      "description": "Bug cannot be reproduced yet; needs minimal steps and expected vs. actual behavior."
+    },
+    {
+      "name": "needs:evidence",
+      "color": "f9d0c4",
+      "scope": "both",
+      "description": "Missing concrete proof (synthetic screenshot/GIF, sanitized logs, or device/bench output)."
+    },
+    {
+      "name": "needs:clarification",
+      "color": "fef2c0",
+      "scope": "issue",
+      "description": "Problem, underlying need, or desired behavior is ambiguous and needs clarification."
+    },
+    {
+      "name": "human:review-needed",
+      "color": "d93f0b",
+      "scope": "issue",
+      "description": "Triaged with zero needs:* blockers and ready for owner acceptance or closure decision."
+    },
+    {
+      "name": "human:reviewed",
+      "color": "0e8a16",
+      "scope": "issue",
+      "description": "Checked and accepted by the repository owner; green-lit for implementation."
+    },
+    {
+      "name": "review:needed",
+      "color": "fbca04",
+      "scope": "pr",
+      "description": "Waiting for PR code review. Blocks merge until reviewed."
+    },
+    {
+      "name": "review:needs-changes",
+      "color": "d93f0b",
+      "scope": "pr",
+      "description": "PR review found blocking issues to address before merging."
+    },
+    {
+      "name": "review:approved",
+      "color": "0e8a16",
+      "scope": "pr",
+      "description": "PR code review passed with no unresolved blocking findings."
+    },
+    {
+      "name": "human:tradeoff-review",
+      "color": "5319e7",
+      "scope": "pr",
+      "description": "Risky choice or trade-off flagged for plain-English owner sign-off. Blocks merge."
+    },
+    {
+      "name": "human:tradeoff-approved",
+      "color": "1d76db",
+      "scope": "pr",
+      "description": "Owner confirmed the flagged trade-off or overall approach is acceptable."
+    },
+    {
+      "name": "needs:issue",
+      "color": "c5def5",
+      "scope": "pr",
+      "aliases": ["needs-issue"],
+      "description": "External PR missing a linked issue. Blocks merge until linked or waived by maintainer."
+    },
+    {
+      "name": "needs:remove-media",
+      "color": "e99695",
+      "scope": "pr",
+      "aliases": ["evidence-in-branch"],
+      "description": "Stray media or log files committed to the branch; attach them in the PR description instead."
+    },
+    {
+      "name": "size:XS",
+      "color": "0e8a16",
+      "scope": "pr",
+      "description": "Under 10 changed lines (tests and lockfiles excluded)."
+    },
+    {
+      "name": "size:S",
+      "color": "5ebd3e",
+      "scope": "pr",
+      "description": "10-29 changed lines (tests and lockfiles excluded)."
+    },
+    {
+      "name": "size:M",
+      "color": "fbca04",
+      "scope": "pr",
+      "description": "30-99 changed lines (tests and lockfiles excluded)."
+    },
+    {
+      "name": "size:L",
+      "color": "fe7d37",
+      "scope": "pr",
+      "description": "100-499 changed lines (tests and lockfiles excluded)."
+    },
+    {
+      "name": "size:XL",
+      "color": "d93f0b",
+      "scope": "pr",
+      "description": "500-999 changed lines (tests and lockfiles excluded)."
+    },
+    {
+      "name": "size:XXL",
+      "color": "b60205",
+      "scope": "pr",
+      "description": "1,000+ changed lines (tests and lockfiles excluded)."
+    }
+  ]
+}
