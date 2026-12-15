@@ -1,0 +1,90 @@
+# Shared Label System & Review Governance
+
+Canonical issue-intake, PR-review, and merge-gate labels shared across public `@mv2sa` repositories.
+Machine-readable definitions live in [`labels.json`](labels.json) and can be applied non-destructively with:
+
+```sh
+node scripts/sync-labels.mjs --repo mv2sa/<repo>          # dry-run
+node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply  # apply
+```
+
+Existing type/resolution labels (`bug`, `enhancement`, `documentation`, `accessibility`, `question`, `duplicate`, `invalid`, `wontfix`, `good first issue`, `help wanted`) and repository-local labels are preserved untouched.
+
+---
+
+## Issue intake & acceptance labels
+
+| Label | Color | Meaning | Who sets / clears |
+| --- | --- | --- | --- |
+| `triaged` | `#bfdadc` | Initial or AI triage finished (duplicates checked, cause or scope traced). | `/triage` workflow or maintainer |
+| `needs:repro` | `#fbca04` | Bug cannot be reproduced yet; needs minimal steps and expected vs. actual behavior. | `/triage` workflow or maintainer |
+| `needs:evidence` | `#f9d0c4` | Missing concrete proof (synthetic screenshot/GIF, sanitized logs, or device/bench output). Also usable on PRs. | `/triage`, `/review`, or maintainer |
+| `needs:clarification` | `#fef2c0` | Problem, underlying need, or desired behavior is ambiguous and needs clarification before scoping. | `/triage` workflow or maintainer |
+| `human:review-needed` | `#d93f0b` | Triaged with zero `needs:*` blockers and a concrete owner decision ready right now. | `/triage` workflow or agent; cleared by owner |
+| `human:reviewed` | `#0e8a16` | Checked and accepted by the repository owner; green-lit for implementation. | **Owner only** (hard-blocked from bots) |
+
+### Deterministic trigger rule for `human:review-needed`
+
+Apply `human:review-needed` **only when all three conditions hold**:
+
+1. The issue has `triaged`.
+2. None of `needs:repro`, `needs:evidence`, or `needs:clarification` are present.
+3. A concrete owner decision is ready right now:
+   - `fix-ready` (bug traced / reproducible — accept or deprioritize),
+   - `feature — your call` (need vs. solution separated — scope yes/no), or
+   - `duplicate of #N` / `likely fixed by <sha>` (quick nod to close).
+
+Do **not** apply `human:review-needed` to answered questions, issues waiting on reporter input (`needs:*`), issues already marked `human:reviewed`, or closed issues. Re-running `/triage` after a reporter replies automatically clears resolved `needs:*` labels if the issue is now ready.
+
+---
+
+## Pull request review, trade-off & hygiene labels
+
+| Label | Color | `Review gate` | Behavior |
+| --- | --- | --- | --- |
+| `review:needed` | `#fbca04` | **Blocks** | Added automatically when a PR opens ready for review (skipped on Drafts), on `ready_for_review`, and on new commits (`synchronize`). Auto-cleared on `converted_to_draft` or when another `review:*` label is added. |
+| `review:needs-changes` | `#d93f0b` | **Blocks** | Reviewer found blocking issues to fix before merging. Auto-resets to `review:needed` on new commits (`synchronize`). |
+| `review:approved` | `#0e8a16` | **Required** | Code review passed with no unresolved blocking findings. Auto-removes other `review:*` labels; auto-resets to `review:needed` on new commits (`synchronize`). |
+| `human:tradeoff-review` | `#5319e7` | **Blocks** | Reviewer flagged a risky choice, alternative approach, or trust-boundary edit needing plain-English owner sign-off. **Never cleared by `synchronize`.** |
+| `human:tradeoff-approved` | `#1d76db` | Pass (audit) | **Owner only.** Adding it auto-removes `human:tradeoff-review` and leaves a permanent audit record on the merged PR. |
+| `needs:issue` | `#c5def5` | **Blocks** | External non-draft, non-bot, non-docs/non-test PR without a linked issue. Never applied to owner or collaborators. Auto-clears on link; removing the label waives it permanently for that PR. |
+| `needs:remove-media` | `#e99695` | Advisory | Stray images, recordings, or logs committed outside allowed asset folders; attach them in the PR description instead. |
+| `size:XS` .. `size:XXL` | green → red | Info | Changed lines excluding tests, snapshots, and lockfiles. |
+
+---
+
+## `mv2sa/review-gate` merge check (fail-closed, SHA-bound)
+
+Both `pr-intake.yml` and `pr-review.yml` publish an **`mv2sa/review-gate`** Commit Status on `pr.head.sha` (require `mv2sa/review-gate` in the default-branch ruleset, paired with `fork-pr-contributor-approval: all_external_contributors`):
+
+- **Draft PR:** `pending` (GitHub natively prevents merging drafts).
+- **Ready PR:** `success` **only** when `review:approved` is valid for the exact current `pr.head.sha` (either just applied on `labeled` / `/review` or witnessed by `github-actions[bot]` on that SHA), there are no conflicting state labels (`>1` of `review:*`, or both `human:tradeoff-review` and `human:tradeoff-approved`), and none of `review:needed`, `review:needs-changes`, `human:tradeoff-review`, or `needs:issue` (when `block-on-missing-issue` is `true`) are present.
+
+Deleting `review:needed` without setting `review:approved` still fails the check, and pushing a new commit after `review:approved` invalidates approval on the new SHA even if a `synchronize` event is cancelled or skipped. External PRs modifying `.github/workflows/` are automatically flagged with `human:tradeoff-review` and a warning comment.
+
+---
+
+## Plain-English trade-off check (`human:tradeoff-review`)
+
+Code review (`review:approved` / `review:needs-changes`) is **orthogonal** to trade-off sign-off (`human:tradeoff-review`). Clean code that makes a risky assumption or picks between two plausible approaches with downstream consequences should be marked `review:approved` **and** `human:tradeoff-review` with this concise summary so the owner does not have to read the diff to decide:
+
+```markdown
+<!-- pr-review:tradeoff -->
+### Trade-off check for owner (`human:tradeoff-review`)
+
+**Approach taken:** <1–2 plain-English sentences on the overall direction — no diff walkthrough.>
+
+**Why it needs your nod:** <The risk, assumption, or alternative approach not taken and its implications down the line.>
+
+**Decision needed:** <One direct yes/no or A/B question.>
+
+_To accept this approach, apply `human:tradeoff-approved` (which clears `human:tradeoff-review` automatically). To switch direction, reply with your preference and apply `review:needs-changes`._
+```
+
+---
+
+## Agent & automation authority boundaries
+
+- **Trust-boundary self-approval prohibition:** Automated `/review` runs must never set `review:approved` on PRs modifying workflows, `AGENTS.md`, `CONTRIBUTING.md`, or CI/review guard files; those PRs automatically escalate to `human:tradeoff-review`.
+- **Owner-only labels:** Automated workflows and local coding agents must **never** add `human:reviewed` or `human:tradeoff-approved`, and must **never** remove `human:review-needed` or `human:tradeoff-review`, without explicit owner confirmation.
+- **No blind self-approval:** Local coding agents must not flip `review:needed` → `review:approved` on PRs they authored without an independent review pass or explicit owner approval.

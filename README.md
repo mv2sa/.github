@@ -1,6 +1,6 @@
 # Account-wide GitHub defaults (`mv2sa/.github`)
 
-This repository holds default community health files and reusable workflows shared across public repositories under `@mv2sa`.
+This repository holds default community health files, the canonical [label system](LABELS.md), and reusable workflows shared across public repositories under `@mv2sa`.
 
 ## Inherited defaults
 
@@ -14,15 +14,27 @@ Any public repository under `@mv2sa` that does not define its own copy automatic
 
 A repository can override any individual file (or the entire `.github/ISSUE_TEMPLATE/` folder) by adding its own version.
 
+## Canonical labels
+
+See [`LABELS.md`](LABELS.md) and [`labels.json`](labels.json) for the shared issue-intake, PR-review, trade-off, and merge-gate taxonomy. Sync canonical labels to any repository without deleting repo-local labels:
+
+```sh
+node scripts/sync-labels.mjs --repo mv2sa/<repo>          # dry-run
+node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply  # apply
+```
+
 ## Reusable workflows
 
 ### `pr-intake.yml`
 
-Metadata-only pull request intake (runs safely under `pull_request_target` without checking out PR code or using secrets):
+Metadata-only pull request intake and merge gate (runs safely under `pull_request_target` without checking out PR code or using secrets):
 
 - Applies `size:XS` through `size:XXL` labels (excluding tests, lockfiles, snapshots, and optional extra paths)
-- Labels external non-docs/non-test PRs that lack a linked issue with `needs-issue` and posts a single advisory comment (never auto-closes)
-- Flags screenshots, recordings, or logs committed outside allowed paths with `evidence-in-branch`
+- Manages draft-aware `review:needed` lifecycle, resets `review:approved` / `review:needs-changes` to `review:needed` on new commits (`synchronize`), and enforces 1-click mutual exclusivity for `review:*` and `human:tradeoff-*`
+- Labels external non-draft, non-bot, non-docs/non-test PRs without a linked issue with `needs:issue` (blocking by default; auto-clears on link or maintainer label removal)
+- Flags screenshots, recordings, or logs committed outside allowed paths with `needs:remove-media`
+- Flags external PRs modifying `.github/workflows/` with `human:tradeoff-review` and a warning comment
+- Publishes a fail-closed, SHA-bound **`mv2sa/review-gate`** Commit Status on `pr.head.sha`
 
 > **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target` so other workflows remain protected.
 
@@ -31,16 +43,17 @@ name: PR intake
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
 
 permissions:
   contents: read
   pull-requests: write
   issues: write
+  statuses: write
 
 concurrency:
   group: pr-intake-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   intake:
@@ -51,11 +64,12 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      statuses: write
 ```
 
 ### `issue-triage.yml`
 
-Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs inside the checkout with workspace-only read tools (`read`, `grep`, `glob`; `external_directory` and absolute paths denied), no shell, no network tools, and no GitHub token, and a fail-closed check refuses to post if any configured API key appears in the generated comment. Per-issue concurrency is enforced inside the reusable `triage` job *after* the authorization gate passes, so unrelated or unauthorized comments cannot evict queued maintainer triage runs.
+Owner-triggered, read-only AI issue triage modeled on OpenChamber's sandboxed intake pattern. Only commenters with `admin` or `write` permission can trigger it by commenting `/triage` (or `/triage <focus>`) on an issue; the model runs inside the checkout with workspace-only read tools (`read`, `grep`, `glob`; `external_directory` and absolute paths denied), no shell, no network tools, and no GitHub token, and a fail-closed check refuses to post if any configured API key appears in the generated comment. Deterministically applies `triaged`, specific `needs:repro` / `needs:evidence` / `needs:clarification` labels (clearing stale ones on re-triage), and `human:review-needed` only when triaged with zero `needs:*` blockers and a concrete owner decision ready; never applies `human:reviewed`.
 
 Supports single or ordered fallback multi-provider execution via `models` (or single `model`) using any combination of configured repository secrets:
 
@@ -86,15 +100,57 @@ jobs:
       commenter: ${{ github.event.comment.user.login }}
       author-association: ${{ github.event.comment.author_association }}
       comment-body: ${{ github.event.comment.body }}
-      models: "azure/<deployment>,opencode-go/deepseek-v4.1-flash"
+      models: ${{ vars.ISSUE_TRIAGE_MODELS }}
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
       AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     permissions:
       contents: read
       issues: write
       pull-requests: read
+```
+
+### `pr-review.yml`
+
+Owner-triggered, read-only AI pull request review. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`) on a pull request. Pins the exact `headRefOid`, refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and updates the **`mv2sa/review-gate`** Commit Status directly.
+
+```yaml
+name: PR review
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  review:
+    if: >-
+      github.event.issue.pull_request &&
+      (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review '))
+    uses: mv2sa/.github/.github/workflows/pr-review.yml@<commit-sha>
+    with:
+      pr-number: ${{ github.event.issue.number }}
+      commenter: ${{ github.event.comment.user.login }}
+      author-association: ${{ github.event.comment.author_association }}
+      comment-body: ${{ github.event.comment.body }}
+      models: ${{ vars.PR_REVIEW_MODELS || vars.ISSUE_TRIAGE_MODELS }}
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+      AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
 ```
 
 ## Repository baseline checklist
@@ -102,7 +158,8 @@ jobs:
 When onboarding a new public repository under `@mv2sa`:
 
 1. **Repo settings:** disable unused wiki (`has_wiki: false`), squash-only merges (`allow_squash_merge: true`, merge commit & rebase off), `delete_branch_on_merge: true`, `allow_update_branch: true`, set repository `topics`, and publish tagged GitHub Releases for shipped versions.
-2. **Security & supply chain:** enable `sha_pinning_required: true` in Actions permissions, Private Vulnerability Reporting, Dependabot vulnerability alerts + automated security updates, secret scanning + push protection, and `.github/dependabot.yml`.
-3. **Default-branch ruleset:** enforce `deletion`, `non_fast_forward`, `pull_request` (`required_approving_review_count: 0` for solo maintenance), required CI status check(s), and `copilot_code_review` (paired with a short `.github/copilot-instructions.md`).
-4. **PR intake policy:** add `.github/workflows/pr-intake.yml` (pinned to a commit SHA of this repo) and create a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target`.
-5. **CI hygiene:** scope `on: push:` to the default branch (`branches: [main]` or `[dev]`) so PR pushes do not run duplicate CI jobs, and pin every GitHub Action to a 40-char commit SHA.
+2. **Canonical labels:** run `node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply`.
+3. **Security & supply chain:** enable `sha_pinning_required: true` in Actions permissions, set fork PR approval policy to `all_external_contributors`, enable Private Vulnerability Reporting, Dependabot vulnerability alerts + automated security updates, secret scanning + push protection, and `.github/dependabot.yml`.
+4. **Default-branch ruleset:** enforce `deletion`, `non_fast_forward`, `pull_request` (`required_approving_review_count: 0` for solo maintenance), required CI status check(s) plus **`mv2sa/review-gate`**, and `copilot_code_review` (paired with a short `.github/copilot-instructions.md`).
+5. **Governance workflows:** add SHA-pinned `.github/workflows/pr-intake.yml`, `issue-triage.yml`, and `pr-review.yml`, and create a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing `pull_request_target`.
+6. **CI hygiene:** scope `on: push:` to the default branch (`branches: [main]` or `[master]`) so PR pushes do not run duplicate CI jobs, and pin every GitHub Action to a 40-char commit SHA.

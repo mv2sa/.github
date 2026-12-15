@@ -25,13 +25,37 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Validate YAML, Action SHA pinning, embedded JS, and bash scripts
+      - name: Validate YAML, label catalog, Action SHA pinning, embedded JS, and bash scripts
         run: |
           python3 - <<'PY'
-          import pathlib, re, subprocess, tempfile, yaml
+          import json, pathlib, re, subprocess, tempfile, yaml
 
           root = pathlib.Path('.')
           sha_re = re.compile(r'@[0-9a-f]{40}$')
+          color_re = re.compile(r'^[0-9a-f]{6}$')
+
+          catalog_path = root / 'labels.json'
+          catalog = json.loads(catalog_path.read_text())
+          assert catalog.get('version') == 1, 'labels.json must declare version 1'
+          labels = catalog.get('labels')
+          assert isinstance(labels, list) and len(labels) > 0, 'labels.json must contain a non-empty labels list'
+          seen = set()
+          for entry in labels:
+              name = entry.get('name')
+              color = entry.get('color')
+              desc = entry.get('description')
+              scope = entry.get('scope')
+              assert isinstance(name, str) and 1 <= len(name) <= 50, f'Invalid label name: {name!r}'
+              assert name.lower() not in seen, f'Duplicate label name: {name!r}'
+              seen.add(name.lower())
+              assert isinstance(color, str) and color_re.match(color), f'Invalid hex color for {name}: {color!r}'
+              assert isinstance(desc, str) and 1 <= len(desc) <= 100, f'Invalid description length for {name}'
+              assert scope in ('issue', 'pr', 'both'), f'Invalid scope for {name}: {scope!r}'
+          print(f'LABELS OK: {len(labels)} canonical labels')
+
+          for js_file in sorted((root / 'scripts').glob('*.mjs')):
+              subprocess.run(['node', '--check', str(js_file)], check=True)
+              print('MJS OK:', js_file)
 
           for p in sorted(root.rglob('*.yml')):
               data = yaml.safe_load(p.read_text())
