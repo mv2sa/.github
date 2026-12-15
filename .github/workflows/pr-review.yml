@@ -40,7 +40,7 @@ on:
         description: JS regex matching policy or trust-boundary paths that automated review must never self-approve
         required: false
         type: string
-        default: "^(AGENTS\\.md|CONTRIBUTING\\.md|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/label-workflow\\.md$)"
+        default: "(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$|^(CONTRIBUTING\\.md$|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.github/copilot-instructions\\.md$|\\.github/instructions/|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/label-workflow\\.md$)"
       intake-workflow:
         description: Workflow filename dispatched to apply review labels and refresh mv2sa/review-gate through the single serialized writer
         required: false

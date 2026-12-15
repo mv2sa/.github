@@ -488,7 +488,7 @@ jobs:
               }
             }
 
-            // 4. Deterministic 3-condition human:review-needed rule
+            // 4. Deterministic 3-condition human:review-needed rule (never auto-remove once set)
             const hasNeedsBlocker = NEEDS_BLOCKERS.some((need) => currentLabels.has(need));
             if (
               issue.state === "open" &&
@@ -498,6 +498,4 @@ jobs:
               isOwnerDecisionVerdict
             ) {
               await addLabel(currentLabels, "human:review-needed");
-            } else if (hasNeedsBlocker) {
-              await removeLabel(currentLabels, "human:review-needed");
             }

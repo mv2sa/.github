@@ -418,10 +418,17 @@ jobs:
               const existing = await findBotMarkerComment(ISSUE_MARKERS);
               if (active) {
                 const lastRemoved = latestLabelEvent(eventsList, "unlabeled", "needs:issue");
+                const lastManualAdded = latestLabelEvent(eventsList, "labeled", "needs:issue");
+                const readdedManuallyAfter = Boolean(
+                  lastManualAdded &&
+                    lastManualAdded.actor?.login !== "github-actions[bot]" &&
+                    lastRemoved &&
+                    lastManualAdded.id > lastRemoved.id,
+                );
                 const maintainerWaived = Boolean(
-                  existing &&
-                    !labelsSet.has("needs:issue") &&
+                  !labelsSet.has("needs:issue") &&
                     !hadLegacy &&
+                    !readdedManuallyAfter &&
                     lastRemoved &&
                     lastRemoved.actor?.login !== "github-actions[bot]" &&
                     (await isMaintainerUser(lastRemoved.actor?.login)),
@@ -481,15 +488,17 @@ jobs:
               const baseRef = freshPr.base.ref;
               const liveLabels = new Set(freshPr.labels.map((l) => l.name));
 
-              // Fail-closed: immediately invalidate any prior success with pending before fallible API calls.
-              await publishStatus(
-                headSha,
-                "pending",
-                baseRef,
-                freshPr.draft
-                  ? "Draft PR — review gate applies when ready for review"
-                  : "Evaluating PR review gate...",
-              );
+              // Fail-closed: ensure pending is posted on freshPr.head.sha if HEAD/base shifted since entry.
+              if (headSha !== initialPr.head.sha || baseRef !== initialPr.base.ref || freshPr.draft) {
+                await publishStatus(
+                  headSha,
+                  "pending",
+                  baseRef,
+                  freshPr.draft
+                    ? "Draft PR — review gate applies when ready for review"
+                    : "Evaluating PR review gate...",
+                );
+              }
 
               if (freshPr.draft) return;
 
@@ -750,6 +759,18 @@ jobs:
             if (pr.state !== "open") {
               core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
               return;
+            }
+
+            // Fail-closed: invalidate any prior success immediately before fallible intake or label calls.
+            if (enableReviewGate) {
+              await publishStatus(
+                pr.head.sha,
+                "pending",
+                pr.base.ref,
+                pr.draft
+                  ? "Draft PR — review gate applies when ready for review"
+                  : "Evaluating PR review gate...",
+              );
             }
 
             const currentLabels = new Set(pr.labels.map((l) => l.name));
