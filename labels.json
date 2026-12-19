@@ -82,6 +82,12 @@
       "description": "Stray media or log files committed to the branch; attach them in the PR description instead."
     },
     {
+      "name": "needs:split",
+      "color": "fe7d37",
+      "scope": "pr",
+      "description": "PR exceeds the soft size limit; split if possible or explain why an exception is needed."
+    },
+    {
       "name": "size:XS",
       "color": "0e8a16",
       "scope": "pr",

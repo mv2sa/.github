@@ -37,6 +37,16 @@ on:
         required: false
         type: string
         default: ""
+      soft-size-limit:
+        description: Advisory soft limit on changed lines (additions + deletions); set to 0 to disable
+        required: false
+        type: number
+        default: 4000
+      size-limit-include-tests:
+        description: Include test files when evaluating soft-size-limit (lockfiles and extra-size-excludes stay excluded)
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -59,6 +69,8 @@ jobs:
           INVALIDATE_APPROVAL: ${{ inputs.invalidate-approval }}
           ALLOWED_MEDIA_PREFIXES: ${{ inputs.allowed-media-prefixes }}
           EXTRA_SIZE_EXCLUDES: ${{ inputs.extra-size-excludes }}
+          SOFT_SIZE_LIMIT: ${{ inputs.soft-size-limit }}
+          SIZE_LIMIT_INCLUDE_TESTS: ${{ inputs.size-limit-include-tests }}
         with:
           script: |
             const owner = context.repo.owner;
@@ -76,6 +88,12 @@ jobs:
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean);
+            const rawSoftLimit = process.env.SOFT_SIZE_LIMIT;
+            const parsedSoftLimit =
+              rawSoftLimit === undefined || rawSoftLimit === "" ? 4000 : Number(rawSoftLimit);
+            const softSizeLimit =
+              Number.isFinite(parsedSoftLimit) && parsedSoftLimit > 0 ? Math.floor(parsedSoftLimit) : 0;
+            const sizeLimitIncludeTests = process.env.SIZE_LIMIT_INCLUDE_TESTS !== "false";
 
             const isDispatch = context.eventName === "workflow_dispatch";
             const action = isDispatch ? "workflow_dispatch" : (context.payload.action || "");
@@ -130,6 +148,11 @@ jobs:
                 color: "e99695",
                 description: "Stray media or log files committed to the branch; attach them in the PR description instead.",
               },
+              "needs:split": {
+                name: "needs:split",
+                color: "fe7d37",
+                description: "PR exceeds the soft size limit; split if possible or explain why an exception is needed.",
+              },
               "needs:evidence": {
                 name: "needs:evidence",
                 color: "f9d0c4",
@@ -141,6 +164,7 @@ jobs:
             const TRADEOFF_APPROVED_NAME = "human:tradeoff-approved";
             const ISSUE_MARKERS = ["<!-- pr-intake:needs-issue -->"];
             const MEDIA_MARKERS = ["<!-- pr-intake:needs-remove-media -->", "<!-- pr-intake:evidence-in-branch -->"];
+            const SPLIT_MARKERS = ["<!-- pr-intake:needs-split -->"];
             const WORKFLOW_MARKER = "<!-- pr-intake:workflow-change -->";
 
             const roleCache = new Map();
@@ -214,10 +238,32 @@ jobs:
               return /^docs\//.test(p) || /\.mdx?$/i.test(p);
             };
 
+            const matchesExtraSizeExclude = (p) =>
+              extraSizeExcludes.some((ex) => p === ex || p.startsWith(ex));
+
             const isSizeExcluded = (p) =>
               isTestFile(p) ||
               isLockfile(p) ||
-              extraSizeExcludes.some((ex) => p === ex || p.startsWith(ex));
+              matchesExtraSizeExclude(p);
+
+            const isSoftLimitExcluded = (p) =>
+              isLockfile(p) ||
+              matchesExtraSizeExclude(p) ||
+              (!sizeLimitIncludeTests && isTestFile(p));
+
+            const isLikelyBinary = (p) =>
+              /\.(png|jpe?g|gif|webp|ico|woff2?|ttf|eot|pdf|zip|gz|tar|mp4|mov|webm|sqlite3?|db)$/i.test(p);
+
+            const formatInlineCode = (text) => {
+              const raw = String(text || "").replace(/[\r\n]+/g, " ");
+              const safe = raw.length > 240 ? `${raw.slice(0, 239)}…` : raw;
+              const runs = safe.match(/`+/g) || [];
+              const fence = "`".repeat(runs.reduce((max, r) => Math.max(max, r.length), 0) + 1);
+              const pad = safe.startsWith("`") || safe.endsWith("`") ? " " : "";
+              return `${fence}${pad}${safe}${pad}${fence}`;
+            };
+
+            const formatCount = (n) => Number(n || 0).toLocaleString("en-US");
 
             const isMediaOrLog = (p) =>
               /\.(png|jpe?g|gif|webp|mp4|mov|webm|log|har)$/i.test(p);
@@ -992,13 +1038,38 @@ jobs:
             });
 
             // 1. Size label (applied to every PR, excluding tests/lockfiles/custom generated outputs)
+            //    and soft-limit line count (additions + deletions, including tests by default).
             let totalChanges = 0;
             let countedChanges = 0;
+            let softLimitAdditions = 0;
+            let softLimitDeletions = 0;
+            let softLimitExcludedChanges = 0;
+            let hasUncountedIncludedFile = false;
+            const softLimitFiles = [];
             for (const f of files) {
-              const delta = (f.additions || 0) + (f.deletions || 0);
+              const additions = f.additions || 0;
+              const deletions = f.deletions || 0;
+              const delta = additions + deletions;
               totalChanges += delta;
               if (!isSizeExcluded(f.filename)) countedChanges += delta;
+              if (isSoftLimitExcluded(f.filename)) {
+                softLimitExcludedChanges += delta;
+              } else {
+                softLimitAdditions += additions;
+                softLimitDeletions += deletions;
+                if (delta > 0) {
+                  softLimitFiles.push({ filename: f.filename, additions, deletions, delta });
+                } else if (f.patch == null && f.status !== "renamed" && !isLikelyBinary(f.filename)) {
+                  hasUncountedIncludedFile = true;
+                }
+              }
             }
+            const prTotalChanges = (pr.additions || 0) + (pr.deletions || 0);
+            const truncatedChanges = Math.max(0, prTotalChanges - totalChanges);
+            const fileListTruncated = (pr.changed_files || 0) > files.length || files.length >= 3000;
+            const countedTruncatedChanges =
+              truncatedChanges > 0 && (hasUncountedIncludedFile || fileListTruncated) ? truncatedChanges : 0;
+            const softLimitLines = softLimitAdditions + softLimitDeletions + countedTruncatedChanges;
             const effectiveLines = countedChanges === 0 ? totalChanges : countedChanges;
             const targetSize =
               effectiveLines < 10 ? "size:XS"
@@ -1013,7 +1084,14 @@ jobs:
             }
             await addLabel(currentLabels, SIZE_LABELS.find((sl) => sl.name === targetSize));
 
-            const syncAdvisory = async ({ active, label, legacyNames = [], markers, body }) => {
+            const syncAdvisory = async ({
+              active,
+              label,
+              legacyNames = [],
+              markers,
+              body,
+              updateExisting = false,
+            }) => {
               let hadLegacy = false;
               for (const legacy of legacyNames) {
                 if (currentLabels.has(legacy)) {
@@ -1026,12 +1104,21 @@ jobs:
                 // Respect maintainer waiver: bot marker comment exists, and neither current nor legacy label is present.
                 if (existing && !currentLabels.has(label.name) && !hadLegacy) return;
                 await addLabel(currentLabels, label);
+                const fullBody = `${markers[0]}\n${body}`;
                 if (!existing) {
                   await github.rest.issues.createComment({
                     owner,
                     repo,
                     issue_number: prNumber,
-                    body: `${markers[0]}\n${body}`,
+                    body: fullBody,
+                  });
+                  cachedComments = null;
+                } else if (updateExisting && existing.body.replace(/\r\n/g, "\n") !== fullBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: fullBody,
                   });
                   cachedComments = null;
                 }
@@ -1049,6 +1136,46 @@ jobs:
                 }
               }
             };
+
+            // 1b. Advisory soft PR-size limit (never blocks mv2sa/review-gate)
+            if (softSizeLimit > 0) {
+              const topFiles = [...softLimitFiles]
+                .sort((a, b) => b.delta - a.delta || a.filename.localeCompare(b.filename))
+                .slice(0, 8);
+              const excludedScope = sizeLimitIncludeTests
+                ? "tests included; lockfiles and generated outputs excluded"
+                : "tests, lockfiles, and generated outputs excluded";
+              const countSummary =
+                countedTruncatedChanges > 0
+                  ? `**${formatCount(softLimitLines)}** counted changed lines (including **${formatCount(countedTruncatedChanges)}** lines from GitHub-truncated file stats; ${excludedScope})`
+                  : `**${formatCount(softLimitLines)}** counted changed lines (**+${formatCount(softLimitAdditions)} / -${formatCount(softLimitDeletions)}**; ${excludedScope})`;
+              const bodyLines = [
+                `### Advisory: pull request exceeds the ${formatCount(softSizeLimit)}-line soft limit (\`needs:split\`)`,
+                "",
+                `This PR has ${countSummary}${softLimitExcludedChanges > 0 ? `, plus ${formatCount(softLimitExcludedChanges)} excluded lines` : ""}.`,
+              ];
+              if (topFiles.length > 0) {
+                bodyLines.push(
+                  "",
+                  "Largest counted files:",
+                  ...topFiles.map(
+                    (f) => `- ${formatInlineCode(f.filename)} (+${formatCount(f.additions)} / -${formatCount(f.deletions)})`,
+                  ),
+                );
+              }
+              bodyLines.push(
+                "",
+                "Please split this change into smaller, independently reviewable PRs if possible. For rare situations where a safe split cannot be achieved, note the rationale in the PR description — this check is advisory and does not block merge, and a maintainer can remove `needs:split` to acknowledge the exception.",
+              );
+
+              await syncAdvisory({
+                active: !pr.draft && softLimitLines > softSizeLimit,
+                label: CANONICAL_LABELS["needs:split"],
+                markers: SPLIT_MARKERS,
+                body: bodyLines.join("\n"),
+                updateExisting: true,
+              });
+            }
 
             const authorRole =
               pr.user?.type === "Bot"
