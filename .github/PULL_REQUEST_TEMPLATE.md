@@ -27,6 +27,10 @@ Keep one focused change per PR. Write in plain words—skip generated file lists
      Delete or write "N/A" when there is no visual change. -->
 
 <!-- Optional sections — uncomment if relevant:
+## Size exception (only if over 4,000 lines)
+
+Why this change cannot be split safely into smaller PRs, and how reviewers should navigate the diff.
+
 ## Breaking changes / compatibility
 
 ## Out of scope / known limitations

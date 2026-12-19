@@ -30,6 +30,7 @@ node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply  # apply
 Metadata-only pull request intake and merge gate (runs safely under `pull_request_target` without checking out PR code or using secrets):
 
 - Applies `size:XS` through `size:XXL` labels (excluding tests, lockfiles, snapshots, and optional extra paths)
+- Flags non-draft PRs exceeding the 4,000-line soft limit (`additions + deletions`, tests included by default, lockfiles and `extra-size-excludes` excluded) with an advisory `needs:split` label and breakdown comment (configurable via `soft-size-limit` and `size-limit-include-tests`; never blocks merge)
 - Manages draft-aware `review:needed` lifecycle, resets `review:approved` / `review:needs-changes` to `review:needed` on new commits (`synchronize`), and enforces 1-click mutual exclusivity for `review:*` and `human:tradeoff-*`
 - Labels external non-draft, non-bot, non-docs/non-test PRs without a linked issue with `needs:issue` (blocking by default; auto-clears on link or maintainer label removal)
 - Flags screenshots, recordings, or logs committed outside allowed paths with `needs:remove-media`
