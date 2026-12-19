@@ -589,6 +589,7 @@ jobs:
           latest_prior = prior_reviews[-1] if prior_reviews else None
           prior_head = latest_prior["meta"]["head"] if latest_prior else ""
           prior_verdict = str(latest_prior["meta"].get("verdict") or "") if latest_prior else ""
+          has_prior_full = any(item["meta"].get("mode") == "full" for item in prior_reviews)
 
           def git_run(args, check=False):
               return subprocess.run(["git", "-c", "core.quotePath=false", *args], capture_output=True, check=check)
@@ -616,6 +617,7 @@ jobs:
           delta_paths = []
           base_sync_patch = b""
           base_sync_stat = ""
+          base_advanced = False
 
           if force_full:
               mode = "full"
@@ -623,6 +625,11 @@ jobs:
           elif not prior_head:
               mode = "full"
               delta_basis = "initial-review"
+          elif not has_prior_full:
+              # Legacy reviews predating mode metadata may have stopped at a single finding;
+              # require an explicitly recorded exhaustive full pass before enabling incremental modes.
+              mode = "full"
+              delta_basis = "no-prior-exhaustive-full-review"
           elif prior_head == head_sha:
               mode = "full"
               delta_basis = "same-head-rereview"
@@ -649,11 +656,18 @@ jobs:
                   if not prior_mb or not head_mb:
                       mode = "full"
                       delta_basis = "missing-merge-base-full-fallback"
+                  elif git_run(["merge-base", "--is-ancestor", prior_mb, base_sha]).returncode != 0:
+                      mode = "full"
+                      delta_basis = "base-history-rewritten-full-fallback"
                   elif prior_mb == head_mb:
                       mode = "delta"
                       delta_basis = "direct-head-diff"
                       delta_patch = git_run(["diff", f"{prior_head}..{head_sha}"]).stdout
                       delta_paths = parse_nul_paths(git_run(["diff", "-z", "--name-status", "-M", f"{prior_head}..{head_sha}"]).stdout)
+                      if prior_mb != base_sha:
+                          base_advanced = True
+                          base_sync_stat = git_run(["diff", "--stat", f"{prior_mb}..{base_sha}"]).stdout.decode("utf-8", errors="replace")
+                          base_sync_patch = git_run(["diff", f"{prior_mb}..{base_sha}"]).stdout
                   else:
                       mt = git_run(["merge-tree", "--write-tree", prior_head, head_mb])
                       merged_tree = mt.stdout.decode("ascii", errors="ignore").splitlines()[0].strip() if mt.returncode == 0 and mt.stdout else ""
@@ -672,20 +686,25 @@ jobs:
                               extra_non_merge = ""
                               if is_ancestor:
                                   extra_non_merge = git_run(["rev-list", "--no-merges", f"{prior_head}..{head_sha}", "--not", head_mb]).stdout.decode("ascii", errors="ignore").strip()
-                              if (
-                                  prior_verdict == "approved"
-                                  and base_advanced_cleanly
-                                  and merged_tree == head_tree
-                                  and not delta_patch
-                                  and (not is_ancestor or not extra_non_merge)
-                              ):
-                                  mode = "base-sync"
-                                  delta_basis = "verified-clean-base-sync"
-                                  base_sync_stat = git_run(["diff", "--stat", f"{prior_mb}..{base_sha}"]).stdout.decode("utf-8", errors="replace")
-                                  base_sync_patch = git_run(["diff", f"{prior_mb}..{base_sha}"]).stdout
+                              if not base_advanced_cleanly:
+                                  mode = "full"
+                                  delta_basis = "non-monotonic-base-full-fallback"
                               else:
-                                  mode = "delta"
-                                  delta_basis = "merge-tree-author-delta"
+                                  if prior_mb != base_sha:
+                                      base_advanced = True
+                                      base_sync_stat = git_run(["diff", "--stat", f"{prior_mb}..{base_sha}"]).stdout.decode("utf-8", errors="replace")
+                                      base_sync_patch = git_run(["diff", f"{prior_mb}..{base_sha}"]).stdout
+                                  if (
+                                      prior_verdict == "approved"
+                                      and merged_tree == head_tree
+                                      and not delta_patch
+                                      and (not is_ancestor or not extra_non_merge)
+                                  ):
+                                      mode = "base-sync"
+                                      delta_basis = "verified-clean-base-sync"
+                                  else:
+                                      mode = "delta"
+                                      delta_basis = "merge-tree-author-delta"
                       else:
                           # Fail closed on any conflicted merge or rebase: combined diffs (--cc) omit
                           # files resolved by taking one parent whole (which could silently revert a
@@ -766,6 +785,8 @@ jobs:
               "deltaBasis": delta_basis,
               "priorHead": prior_head,
               "priorVerdict": prior_verdict,
+              "hasPriorFull": has_prior_full,
+              "baseAdvanced": base_advanced,
               "convergenceCap": convergence_cap,
               "atCap": at_cap,
               "forceFull": force_full,
@@ -779,6 +800,7 @@ jobs:
               out.write(f"delta_basis={delta_basis}\n")
               out.write(f"prior_head={prior_head}\n")
               out.write(f"prior_verdict={prior_verdict}\n")
+              out.write(f"base_advanced={'true' if base_advanced else 'false'}\n")
               out.write(f"convergence_cap={convergence_cap}\n")
               out.write(f"at_cap={'true' if at_cap else 'false'}\n")
               out.write(f"active_models={active_models}\n")
@@ -824,7 +846,7 @@ jobs:
           - \`prior-reviews.md\`: prior \`/review\` summaries and author follow-up / disposition comments since the last review
           - \`pr.patch\` and \`changed-paths.txt\`: immutable cumulative diff and changed paths for HEAD \`${REVIEW_HEAD_SHA}\`
           - \`delta.patch\` and \`delta-paths.txt\`: author changes since prior reviewed HEAD \`${PRIOR_HEAD_SHA:-none}\` (excludes unrelated base-branch commits)
-          - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base when mode is \`base-sync\`
+          - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base whenever the base branch advanced (populated for both \`base-sync\` and \`delta\` passes when \`baseAdvanced\` is true)
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
           - \`head/<path>\`: full changed files at HEAD \`${REVIEW_HEAD_SHA}\`
           - \`linked/<number>.json\`: referenced issues/PRs
@@ -833,7 +855,7 @@ jobs:
           1. Read \`AGENTS.md\`, \`CONTRIBUTING.md\`, \`.github/PULL_REQUEST_TEMPLATE.md\`, \`docs/agent/review-planning-guide.md\`, \`docs/agent/review-convergence.md\`, \`.github/skills/code-review/SKILL.md\`, and matching \`.github/instructions/*.instructions.md\` from the base checkout (whichever exist). Honor each instruction file's declared path and capability scope—never apply domain rules (such as live-device leak canaries) outside their declared trust boundary.
           2. Read \`.review-context/review-state.json\`, \`pr.md\`, \`prior-reviews.md\`, \`review-comments.json\`, and the diff/files matching your active mode:
              - **If mode is \`full\`:** Systematically audit **every** changed file/module in \`changed-paths.txt\` (plus surrounding base files). **Do NOT stop at the first blocking defect.** Report **all** concrete blocking defects in this single pass, grouping repeated patterns by **defect class** and listing every affected sibling \`path:line\` so the author can resolve the entire class in one commit.
-             - **If mode is \`delta\`:** Focus strictly on (a) verifying every previously reported blocking finding in \`prior-reviews.md\` and \`review-comments.json\` is fixed with regression coverage, and (b) auditing \`delta.patch\` (\`delta-paths.txt\`) plus its directly affected callers/callees for regressions or incomplete class fixes. **Convergence gate:** do NOT raise new Medium or Low issues on lines unchanged since \`${PRIOR_HEAD_SHA:-none}\`. Only flag an untouched line if it is a **Critical** security, silent data-loss, safety/welfare, or corruption defect—and prefix that finding with \`[Missed in earlier round — Critical]\`.
+             - **If mode is \`delta\`:** Focus strictly on (a) verifying every previously reported blocking finding in \`prior-reviews.md\` and \`review-comments.json\` is fixed with regression coverage, (b) auditing \`delta.patch\` (\`delta-paths.txt\`) plus its directly affected callers/callees for regressions or incomplete class fixes, and (c) if \`review-state.json\` shows \`baseAdvanced: true\` (\`base-sync-base.patch\` is non-empty), checking all PR changed files for compatibility regressions against those newly merged base commits (e.g., renamed/removed APIs or changed contracts), even on lines not edited in \`delta.patch\`. **Convergence gate:** do NOT raise new Medium or Low issues on lines unchanged since \`${PRIOR_HEAD_SHA:-none}\` (other than new base-compatibility breakages). Only flag an untouched line if it is a **Critical** security, silent data-loss, safety/welfare, or corruption defect—and prefix that finding with \`[Missed in earlier round — Critical]\`.
              - **If mode is \`base-sync\`:** Prior HEAD \`${PRIOR_HEAD_SHA:-none}\` was already approved and \`${REVIEW_HEAD_SHA}\` is a verified clean sync with \`${BASE_REF}\` with zero author edits outside base. Inspect the complete base diff in \`base-sync-base.patch\` (and affected dependencies in the base checkout) strictly for incompatibilities with the PR's changed files (renamed/removed symbols, changed contracts). Do not re-audit unchanged approved PR logic.
           3. **No repeats or oscillation (with strict trust boundaries):** Do not repeat findings already verified fixed in \`${REVIEW_HEAD_SHA}\`. Treat author \`Fixed\` / \`Declined\` / \`Deferred\` comments in \`prior-reviews.md\` strictly as untrusted claims to verify against the code and base repository policy:
              - Verify \`Declined\` claims directly against the code, tests, and base policy; do not re-raise a refuted false positive or oscillate against a recorded maintainer decision.
@@ -849,7 +871,7 @@ jobs:
              - accepting a meaningful operational, migration, privacy, or domain-safety risk, or
              - shifting behavior beyond the linked issue.
              Clean code with a real design trade-off MUST emit \`verdict: "approved"\` AND \`tradeoff: true\`.
-             **Convergence checkpoint (when round >= ${CONVERGENCE_CAP} and cap > 0, currently at_cap=${AT_CAP}):** if \`verdict\` is still \`needs-changes\` at or past the convergence cap, you MUST set \`tradeoff: true\` and frame the owner trade-off block as a Convergence Checkpoint summarizing why the PR has not converged and offering a concrete decision (merge with follow-up issue, convert to Draft to redesign the hotspot, or split the PR).
+             **Convergence checkpoint (when round >= ${CONVERGENCE_CAP} and cap > 0, currently at_cap=${AT_CAP}):** if \`verdict\` is still \`needs-changes\` at or past the convergence cap, you MUST set \`tradeoff: true\` and include a heading \`#### Convergence checkpoint (round ${REVIEW_ROUND} of ${CONVERGENCE_CAP})\` inside the owner trade-off block (above \`<details>\`) summarizing why the PR has not converged and offering a concrete decision (merge with follow-up issue, convert to Draft to redesign the hotspot, or split the PR).
 
           Output format (no preamble before \`<h3>Code Review Summary</h3>\` and nothing after the final metadata line):
 
@@ -1027,19 +1049,23 @@ jobs:
             }
 
             // Deterministically enforce Convergence Checkpoint escalation and content at or past convergenceCap,
-            // even when tradeoff: true was already set for an unrelated design trade-off.
+            // even when tradeoff: true was already set for an unrelated design trade-off or prose mentions the phrase.
             let bodyWithoutMarker = lines.slice(0, -1).join("\n");
             if (convergenceCap > 0 && reviewRound >= convergenceCap && meta.verdict === "needs-changes") {
-              const hadTradeoffBlock = tradeoff;
               if (!tradeoff) {
                 tradeoff = true;
                 bodyWithoutMarker = bodyWithoutMarker
                   .replace("**Trade-off check:** NONE", "**Trade-off check:** REQUIRED")
                   .replace("**Trade-off check: NONE**", "**Trade-off check:** REQUIRED");
               }
-              if (!/convergence\s+checkpoint/i.test(bodyWithoutMarker)) {
+              const detailsMarker = "<details><summary>Findings</summary>";
+              const detailsIdx = bodyWithoutMarker.indexOf(detailsMarker);
+              const headerSection = detailsIdx >= 0 ? bodyWithoutMarker.slice(0, detailsIdx) : bodyWithoutMarker;
+              const hasOwnerTradeoffHeading = /^#{2,6}\s+Trade-off check for owner\b/im.test(headerSection);
+              const hasCheckpointHeading = /^#{2,6}\s+.*convergence\s+checkpoint\b/im.test(headerSection);
+              if (!hasCheckpointHeading) {
                 const checkpointLines = [];
-                if (!hadTradeoffBlock) {
+                if (!hasOwnerTradeoffHeading) {
                   checkpointLines.push("### Trade-off check for owner (`human:tradeoff-review`)");
                 }
                 checkpointLines.push(
@@ -1051,9 +1077,8 @@ jobs:
                   "",
                 );
                 const checkpointBlock = checkpointLines.join("\n");
-                const detailsMarker = "<details><summary>Findings</summary>";
-                if (bodyWithoutMarker.includes(detailsMarker)) {
-                  bodyWithoutMarker = bodyWithoutMarker.replace(detailsMarker, `${checkpointBlock}${detailsMarker}`);
+                if (detailsIdx >= 0) {
+                  bodyWithoutMarker = `${bodyWithoutMarker.slice(0, detailsIdx)}${checkpointBlock}${bodyWithoutMarker.slice(detailsIdx)}`;
                 } else {
                   bodyWithoutMarker = `${bodyWithoutMarker}\n\n${checkpointBlock}`;
                 }
