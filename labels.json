@@ -88,6 +88,12 @@
       "description": "PR exceeds the soft size limit; split if possible or explain why an exception is needed."
     },
     {
+      "name": "needs:benchmark",
+      "color": "f9c58d",
+      "scope": "both",
+      "description": "Needs before/after benchmark or post-merge measurement to verify the expected improvement."
+    },
+    {
       "name": "size:XS",
       "color": "0e8a16",
       "scope": "pr",

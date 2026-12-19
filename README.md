@@ -132,7 +132,7 @@ Owner-triggered, read-only AI pull request review with bounded convergence. Only
 Convergence controls built into `pr-review.yml`:
 
 - **Round 1 (`full`):** Exhaustive whole-PR audit using `models` (never stopping at the first defect; groups sibling instances by defect class).
-- **Round 2+ (`delta`):** Uses optional `delta-models` (falling back to `models`), computes the author delta since the prior reviewed HEAD without unrelated base-branch noise, verifies prior findings and fix regressions, and suppresses new Medium/Low findings on untouched Round-1 lines (only Critical security/data-loss/safety regressions may be raised as `[Missed in earlier round — Critical]`).
+- **Round 2+ (`delta`):** Uses optional `delta-models` (falling back to `models`), computes the author delta since the prior reviewed HEAD without unrelated base-branch noise, verifies prior findings and fix regressions, and suppresses new Medium/Low findings on untouched Round-1 lines (only Critical or High security/data-loss/safety regressions may be raised as `[Missed in earlier round — High/Critical]`).
 - **Clean base sync (`base-sync`):** When the previous reviewed HEAD was `approved` and the new HEAD is a cryptographically verified clean sync with the base branch (`git merge-tree --write-tree`), checks only base-change compatibility instead of re-auditing already-approved PR code.
 - **Convergence checkpoint (`convergence-cap`, default `4`):** If a PR still returns `needs-changes` at or past `convergence-cap`, `pr-review.yml` deterministically escalates `human:tradeoff-review` with a plain-English owner decision checkpoint.
 
