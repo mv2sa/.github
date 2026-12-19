@@ -1094,6 +1094,45 @@ jobs:
 
             const retireMarker = (marker) => marker.replace("<!-- ", "<!-- retired:");
 
+            let cachedAdvisoryTimeline = null;
+            const getAdvisoryTimeline = async () => {
+              if (!cachedAdvisoryTimeline) {
+                cachedAdvisoryTimeline = await listTimelineEvents();
+              }
+              return cachedAdvisoryTimeline;
+            };
+
+            const latestTimelineLabels = (timeline, eventType, names) => {
+              const nameSet = new Set(names);
+              let latest = null;
+              for (let idx = 0; idx < timeline.length; idx += 1) {
+                const ev = timeline[idx];
+                if (ev.event !== eventType || !nameSet.has(ev.label?.name)) continue;
+                latest = { ...ev, _idx: idx };
+              }
+              return latest;
+            };
+
+            const isAdvisoryWaived = async (labelName, legacyNames, hadLegacy) => {
+              if (currentLabels.has(labelName) || hadLegacy) return false;
+              const timeline = await getAdvisoryTimeline();
+              const trackedNames = [labelName, ...legacyNames];
+              const lastRemoved = latestTimelineLabels(timeline, "unlabeled", trackedNames);
+              if (!lastRemoved || lastRemoved.actor?.login === "github-actions[bot]") return false;
+              if (!(await isMaintainerUser(lastRemoved.actor?.login))) return false;
+              for (let idx = lastRemoved._idx + 1; idx < timeline.length; idx += 1) {
+                const ev = timeline[idx];
+                if (
+                  ev.event === "labeled" &&
+                  trackedNames.includes(ev.label?.name) &&
+                  ev.actor?.login !== "github-actions[bot]"
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            };
+
             const syncAdvisory = async ({
               active,
               label,
@@ -1102,6 +1141,7 @@ jobs:
               body,
               updateExisting = false,
               reuseRetired = true,
+              preserveWaivedOnDraft = true,
             }) => {
               let hadLegacy = false;
               for (const legacy of legacyNames) {
@@ -1112,8 +1152,8 @@ jobs:
               }
               const existing = await findBotMarkerComment(markers);
               if (active) {
-                // Respect maintainer waiver: active bot marker comment exists, and neither current nor legacy label is present.
-                if (existing && !currentLabels.has(label.name) && !hadLegacy) return;
+                // Respect maintainer waiver persisted in the PR timeline (survives draft and trim transitions).
+                if (await isAdvisoryWaived(label.name, legacyNames, hadLegacy)) return;
                 await addLabel(currentLabels, label);
                 const fullBody = `${markers[0]}\n${body}`;
                 if (existing) {
@@ -1151,6 +1191,13 @@ jobs:
               } else {
                 await removeLabel(currentLabels, label.name);
                 if (existing) {
+                  if (
+                    preserveWaivedOnDraft &&
+                    pr.draft &&
+                    (await isAdvisoryWaived(label.name, legacyNames, hadLegacy))
+                  ) {
+                    return;
+                  }
                   await github.rest.issues.updateComment({
                     owner,
                     repo,
@@ -1214,6 +1261,7 @@ jobs:
                 label: CANONICAL_LABELS["needs:split"],
                 markers: SPLIT_MARKERS,
                 body: "",
+                preserveWaivedOnDraft: false,
               });
             }
 
