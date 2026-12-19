@@ -161,7 +161,7 @@ jobs:
       author-association: ${{ github.event.comment.author_association }}
       comment-body: ${{ github.event.comment.body }}
       models: ${{ vars.PR_REVIEW_MODELS || vars.ISSUE_TRIAGE_MODELS }}
-      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS || vars.ISSUE_TRIAGE_MODELS }}
+      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS }}
       convergence-cap: 4
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
