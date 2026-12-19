@@ -50,6 +50,7 @@ Do **not** apply `human:review-needed` to answered questions, issues waiting on 
 | `needs:issue` | `#c5def5` | **Blocks** | External non-draft, non-bot, non-docs/non-test PR without a linked issue. Never applied to owner or collaborators. Auto-clears on link; removing the label waives it permanently for that PR. |
 | `needs:remove-media` | `#e99695` | Advisory | Stray images, recordings, or logs committed outside allowed asset folders; attach them in the PR description instead. |
 | `needs:split` | `#fe7d37` | Advisory | Non-draft PR exceeds the soft size limit (default 4,000 changed lines: additions + deletions, tests included, lockfiles and configured generated outputs excluded). Auto-clears when trimmed; maintainer removes label to acknowledge an unsplittable exception. |
+| `needs:benchmark` | `#f9c58d` | Advisory | PR or issue needs before/after benchmark results or post-merge measurement to verify the expected improvement. Never blocks `mv2sa/review-gate`. |
 | `size:XS` .. `size:XXL` | green → red | Info | Changed lines excluding tests, snapshots, and lockfiles. |
 
 ---
