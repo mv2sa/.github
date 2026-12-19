@@ -86,6 +86,7 @@ _To accept this approach, apply `human:tradeoff-approved` (which clears `human:t
 
 ## Agent & automation authority boundaries
 
-- **Trust-boundary self-approval prohibition:** Automated `/review` runs must never set `review:approved` on PRs modifying workflows, `AGENTS.md`, `CONTRIBUTING.md`, or CI/review guard files; those PRs automatically escalate to `human:tradeoff-review`.
+- **Trust-boundary self-approval prohibition:** Automated `/review` runs must never set `review:approved` on PRs modifying workflows, `AGENTS.md`, `CONTRIBUTING.md`, review convergence rules, or CI/review guard files; those PRs automatically escalate to `human:tradeoff-review`.
+- **Bounded review convergence (`pr-review.yml`):** Round 1 runs an exhaustive `full` pass (`models`); Round 2+ automatically narrows to `delta` (author changes since the prior reviewed HEAD, optionally on `delta-models`) or `base-sync` (verified clean merge/rebase of an already-approved PR onto the base branch). Maintainers can force a full re-audit with `/review full`. If a PR still returns `needs-changes` at or past `convergence-cap` (default `4`), `/review` deterministically raises `human:tradeoff-review` with a plain-English Convergence Checkpoint so the owner decides whether to fix, defer, redesign in Draft, or split.
 - **Owner-only labels:** Automated workflows and local coding agents must **never** add `human:reviewed` or `human:tradeoff-approved`, and must **never** remove `human:review-needed` or `human:tradeoff-review`, without explicit owner confirmation.
 - **No blind self-approval:** Local coding agents must not flip `review:needed` → `review:approved` on PRs they authored without an independent review pass or explicit owner approval.
