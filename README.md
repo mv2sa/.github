@@ -127,7 +127,14 @@ jobs:
 
 ### `pr-review.yml`
 
-Owner-triggered, read-only AI pull request review. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
+Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
+
+Convergence controls built into `pr-review.yml`:
+
+- **Round 1 (`full`):** Exhaustive whole-PR audit using `models` (never stopping at the first defect; groups sibling instances by defect class).
+- **Round 2+ (`delta`):** Uses optional `delta-models` (falling back to `models`), computes the author delta since the prior reviewed HEAD without unrelated base-branch noise, verifies prior findings and fix regressions, and suppresses new Medium/Low findings on untouched Round-1 lines (only Critical security/data-loss/safety regressions may be raised as `[Missed in earlier round — Critical]`).
+- **Clean base sync (`base-sync`):** When the previous reviewed HEAD was `approved` and the new HEAD is a cryptographically verified clean sync with the base branch (`git merge-tree --write-tree`), checks only base-change compatibility instead of re-auditing already-approved PR code.
+- **Convergence checkpoint (`convergence-cap`, default `4`):** If a PR still returns `needs-changes` at or past `convergence-cap`, `pr-review.yml` deterministically escalates `human:tradeoff-review` with a plain-English owner decision checkpoint.
 
 ```yaml
 name: PR review
@@ -154,6 +161,8 @@ jobs:
       author-association: ${{ github.event.comment.author_association }}
       comment-body: ${{ github.event.comment.body }}
       models: ${{ vars.PR_REVIEW_MODELS || vars.ISSUE_TRIAGE_MODELS }}
+      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS }}
+      convergence-cap: 4
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
