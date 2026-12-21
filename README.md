@@ -129,6 +129,10 @@ jobs:
 
 Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
 
+When a model command fails, look for `category=… http=… exit=…` in the **Run read-only PR review agent** step. `quota` indicates a reported budget or usage limit; `rate-limit` indicates reported throttling. A bare `http-429` leaves the cause open. Check credentials or permissions for `auth`, the provider and deployment for `model-route` or `model-not-found`, and request size for `context-limit`. `runner-timeout` is the outer command timeout. `unknown` means the workflow had insufficient structured evidence. A failed review never grants approval.
+
+The workflow reads at most the last MiB of each attempt's JSONL for a terminal error. It suppresses raw CLI stderr, does not log error messages or response bodies, and removes the temporary event file on exit. Run `python3 -B -m unittest discover -s tests` with PyYAML and jq to exercise the actual shell step with synthetic responses and no provider access.
+
 Convergence controls built into `pr-review.yml`:
 
 - **Round 1 (`full`):** Exhaustive whole-PR audit using `models` (never stopping at the first defect; groups sibling instances by defect class).

@@ -83,3 +83,6 @@ jobs:
                           subprocess.run(['node', '--check', tmp], check=True)
                           print(f'JS OK: {p} {jname}[{i}]')
           PY
+
+      - name: Exercise the PR review step with a synthetic CLI
+        run: python3 -B -m unittest discover -s tests

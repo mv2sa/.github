@@ -1004,11 +1004,83 @@ jobs:
 
           heading='<h3>Code Review Summary</h3>'
           succeeded="false"
+          umask 077
+          output="${RUNNER_TEMP}/review.jsonl"
+          trap 'rm -f -- "$output"' EXIT
+
+          # The caller's checkout does not contain the reusable workflow's scripts.
+          # Keep this extractor inline and emit only constant categories and integers.
+          failure_details() {
+            python3 -I - "$1" "$output" <<'PY'
+          import json, os, sys
+
+          def obj(value):
+              return value if isinstance(value, dict) else {}
+
+          def decode(raw):
+              try:
+                  return obj(json.loads(raw))
+              except (ValueError, TypeError, RecursionError):
+                  return {}
+
+          def terminal_error(path):
+              # Ignore partial lines at the start of the bounded tail. Never
+              # interpret model text, tool results or retry notices as errors.
+              with open(path, 'rb') as stream:
+                  limit = 1024 * 1024
+                  size = stream.seek(0, os.SEEK_END)
+                  stream.seek(max(0, size - limit))
+                  lines = stream.read(limit).split(b'\n')
+              if size > limit:
+                  lines = lines[1:]
+              for line in reversed(lines):
+                  event = decode(line)
+                  if event.get('type') == 'error':
+                      return obj(event.get('error'))
+              return {}
+
+          def category(error, status):
+              kind = error.get('type')
+              if kind in ('provider.quota', 'provider.free-limit', 'provider.budget-limit',
+                          'provider.model-budget-limit', 'provider.go-limit', 'provider.chatgpt-limit',
+                          'provider.chatgpt-workspace-limit') or status == 402:
+                  return 'quota'
+              # HTTP 429 alone cannot distinguish a spending cap from throttling.
+              body = decode(obj(error.get('response')).get('body'))
+              code = obj(body.get('error')).get('code')
+              if code in ('insufficient_quota', 'billing_hard_limit_reached'):
+                  return 'quota'
+              if code in ('DeploymentNotFound', 'model_not_found'):
+                  return 'model-not-found'
+              if code in ('context_length_exceeded', 'model_context_window_exceeded'):
+                  return 'context-limit'
+              kinds = {
+                  'provider.rate-limit': 'rate-limit', 'provider.auth': 'auth',
+                  'provider.no-route': 'model-route', 'provider.transport': 'transport',
+                  'provider.internal': 'provider-internal', 'provider.timeout': 'provider-timeout',
+                  'provider.invalid-request': 'invalid-request', 'provider.invalid-output': 'invalid-output',
+                  'provider.unsupported-operation': 'unsupported-operation', 'provider.content-filter': 'content-filter',
+              }
+              if isinstance(kind, str) and kind in kinds:
+                  return kinds[kind]
+              if status in (401, 403):
+                  return 'auth'
+              return 'http-429' if status == 429 else 'unknown'
+
+          exit_code = int(sys.argv[1])
+          reason = {124: 'runner-timeout', 126: 'launch', 127: 'launch', 137: 'killed'}.get(exit_code)
+          error = {} if reason else terminal_error(sys.argv[2])
+          status = error.get('status')
+          if type(status) is not int or not 400 <= status <= 599:
+              status = None
+          print(f"category={reason or category(error, status)} http={status or 'none'} exit={exit_code}")
+          PY
+          }
+
           IFS=',' read -ra model_list <<< "$ACTIVE_MODELS"
           for candidate in "${model_list[@]}"; do
             [ -n "$candidate" ] || continue
             echo "Trying PR review model (${REVIEW_MODE}, round ${REVIEW_ROUND}): ${candidate}"
-            output="${RUNNER_TEMP}/review.jsonl"
             rm -f "$output"
             provider="${candidate%%/*}"
             unset_args=()
@@ -1025,7 +1097,7 @@ jobs:
             esac
             if timeout --signal=TERM --kill-after=30s 12m \
               env "${unset_args[@]}" opencode run --standalone --format json --agent mv2sa-pr-review -m "$candidate" "$prompt" \
-              > "$output"; then
+              > "$output" 2>/dev/null; then
               message="$(jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
                 | ($texts | last | .part.messageID) as $mid
                 | [$texts[] | select(.part.messageID == $mid) | .part.text] | join("\n\n")' "$output")"
@@ -1037,7 +1109,9 @@ jobs:
               fi
               echo "::warning::Model '${candidate}' did not emit the required review summary and metadata marker; trying next fallback if available."
             else
-              echo "::warning::Model '${candidate}' failed or timed out; trying next fallback if available."
+              rc=$?
+              details="$(failure_details "$rc" 2>/dev/null)" || details="category=unknown http=none exit=$rc"
+              echo "::warning::Model '${candidate}' failed: ${details}; trying next fallback if available."
             fi
           done
 
