@@ -95,10 +95,6 @@ jobs:
             const enableProvenanceGate = process.env.ENABLE_PROVENANCE_GATE === "true";
             const shaRe = /^[0-9a-f]{40}$/;
 
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-            const isOpen = pr.state === "open";
-            core.setOutput("pr_open", isOpen ? "true" : "false");
-
             const shas = [];
             const addSha = (candidate) => {
               if (typeof candidate === "string" && shaRe.test(candidate) && !shas.includes(candidate)) {
@@ -106,9 +102,22 @@ jobs:
               }
             };
 
+            const action = context.eventName === "workflow_dispatch" ? "workflow_dispatch" : (context.payload.action || "");
+            let pr = null;
+            let lookupError = null;
+            try {
+              const res = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              pr = res.data;
+            } catch (err) {
+              lookupError = err;
+              core.warning(`PR #${prNumber} live lookup failed: ${err?.message || "unknown error"}`);
+            }
+
+            const isOpen = Boolean(pr && pr.state === "open");
+            core.setOutput("pr_open", isOpen ? "true" : "false");
+
             if (enableProvenanceGate) {
-              const action = context.eventName === "workflow_dispatch" ? "workflow_dispatch" : (context.payload.action || "");
-              if (isOpen || action === "closed") {
+              if (pr && (isOpen || action === "closed")) {
                 addSha(pr.head?.sha);
               }
               if (action === "synchronize") {
@@ -119,6 +128,10 @@ jobs:
 
             core.setOutput("provenance_shas", JSON.stringify(shas));
             core.setOutput("has_provenance_shas", shas.length > 0 ? "true" : "false");
+
+            if (lookupError && shas.length === 0) {
+              throw lookupError;
+            }
 
   intake:
     name: PR intake
@@ -2237,13 +2250,6 @@ jobs:
               runUrl,
               core,
             }) => {
-              if (!["strict", "advisory"].includes(provenanceEnforcement)) {
-                throw new Error(`Unsupported provenance-enforcement: ${JSON.stringify(provenanceEnforcement)}`);
-              }
-              if (!["maintainers", "all"].includes(provenanceScope)) {
-                throw new Error(`Unsupported provenance-scope: ${JSON.stringify(provenanceScope)}`);
-              }
-
               const publish = async (num, baseRef, state, { digest = null, summary = "" }) => {
                 const description = formatProvenanceStatusDescription({ prNumber: num, baseRef, digest, summary });
                 await github.rest.repos.createCommitStatus({
@@ -2258,6 +2264,19 @@ jobs:
                 core.info(`PR #${num} (${targetSha}): ${PROVENANCE_CONTEXT} = ${state} (${description})`);
                 return { state, description };
               };
+
+              if (!["strict", "advisory"].includes(provenanceEnforcement)) {
+                await publish(prNumber, "", "failure", {
+                  summary: "Invalid provenance-enforcement configuration",
+                });
+                throw new Error(`Unsupported provenance-enforcement: ${JSON.stringify(provenanceEnforcement)}`);
+              }
+              if (!["maintainers", "all"].includes(provenanceScope)) {
+                await publish(prNumber, "", "failure", {
+                  summary: "Invalid provenance-scope configuration",
+                });
+                throw new Error(`Unsupported provenance-scope: ${JSON.stringify(provenanceScope)}`);
+              }
 
               const mergeBaseCache = new Map();
               const resolveMergeBase = async (baseSha) => {

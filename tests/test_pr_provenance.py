@@ -825,6 +825,81 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(len(out["published"]), 1)
         self.assertEqual(out["published"][0]["state"], "pending")
 
+    def test_invalid_config_publishes_failure_before_throwing_and_prepare_preserves_event_shas(self):
+        # 1. Invalid provenance-scope / provenance-enforcement must publish failure before throwing.
+        for bad_scope, bad_enf in [("maintianers", "strict"), ("maintainers", "bogus")]:
+            with self.subTest(bad_scope=bad_scope, bad_enf=bad_enf):
+                harness = (
+                    'const crypto = require("node:crypto");\n'
+                    + VALIDATOR_JS
+                    + """
+                    (async () => {
+                      const [sha, scope, enf] = process.argv.slice(1);
+                      const published = [];
+                      const github = {
+                        rest: { repos: { createCommitStatus: async (p) => published.push(p) } },
+                      };
+                      let threw = false;
+                      try {
+                        await evaluateProvenanceForSha({
+                          github, owner: "mv2sa", repo: "example", prNumber: 9,
+                          targetSha: sha, provenanceScope: scope, provenanceEnforcement: enf,
+                          runUrl: "https://example.invalid/run/9",
+                          core: { info: () => {}, warning: () => {} },
+                        });
+                      } catch (_) { threw = true; }
+                      process.stdout.write(JSON.stringify({ threw, published }));
+                    })();
+                    """
+                )
+                res = subprocess.run(["node", "-e", harness, HEAD_SHA, bad_scope, bad_enf], text=True, capture_output=True, check=True)
+                out = json.loads(res.stdout)
+                self.assertTrue(out["threw"])
+                self.assertEqual(len(out["published"]), 1)
+                self.assertEqual(out["published"][0]["state"], "failure")
+
+        # 2. prepare job preserves webhook head/before SHAs on live pulls.get failure while setting pr_open=false.
+        prepare_script = PREPARE_JOB["steps"][0]["with"]["script"]
+        prep_harness = (
+            "const run = async (github, context, core) => {\n"
+            + prepare_script
+            + "\n};\n"
+            + """
+            (async () => {
+              const outputs = {};
+              const warnings = [];
+              process.env.PR_NUMBER = "11";
+              process.env.ENABLE_PROVENANCE_GATE = "true";
+              const github = { rest: { pulls: { get: async () => { throw new Error("503"); } } } };
+              const context = {
+                repo: { owner: "mv2sa", repo: "example" },
+                eventName: "pull_request_target",
+                payload: {
+                  action: "synchronize",
+                  before: process.argv[1],
+                  pull_request: { head: { sha: process.argv[2] } },
+                },
+              };
+              const core = {
+                setOutput: (k, v) => { outputs[k] = v; },
+                warning: (m) => warnings.push(m),
+              };
+              await run(github, context, core);
+              process.stdout.write(JSON.stringify({ outputs, warnings }));
+            })();
+            """
+        )
+        prep_res = subprocess.run(
+            ["node", "-e", prep_harness, PRIOR_SHA, HEAD_SHA],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        prep_out = json.loads(prep_res.stdout)
+        self.assertEqual(prep_out["outputs"]["pr_open"], "false")
+        self.assertEqual(prep_out["outputs"]["has_provenance_shas"], "true")
+        self.assertEqual(json.loads(prep_out["outputs"]["provenance_shas"]), [PRIOR_SHA, HEAD_SHA])
+
 
 if __name__ == "__main__":
     unittest.main()
