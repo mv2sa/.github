@@ -900,9 +900,52 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(prep_out["outputs"]["lookup_failed"], "true")
         self.assertEqual(prep_out["outputs"]["has_provenance_shas"], "true")
         self.assertEqual(json.loads(prep_out["outputs"]["provenance_shas"]), [PRIOR_SHA, HEAD_SHA])
-        # Intake MUST still run on lookup-failed so mv2sa/review-gate cannot silently keep stale success.
+        # Intake MUST still run on lookup-failed (even when prepare exits non-zero) so mv2sa/review-gate cannot keep stale success.
+        self.assertIn("!cancelled()", INTAKE_JOB["if"])
         self.assertIn("needs.prepare.outputs.lookup-failed == 'true'", INTAKE_JOB["if"])
         self.assertIn("PR lookup failed", INTAKE_JOB["steps"][0]["with"]["script"])
+
+        # 3. Closing/merging the sole PR on a SHA must NOT enqueue provenance (preserves final witness);
+        #    closing a PR that shares a SHA with an open peer MUST enqueue that SHA to unblock the peer.
+        for open_peers, expected_shas in [([], []), ([{"number": 99, "head": {"sha": HEAD_SHA}}], [HEAD_SHA])]:
+            with self.subTest(open_peers=len(open_peers)):
+                close_harness = (
+                    "const run = async (github, context, core) => {\n"
+                    + prepare_script
+                    + "\n};\n"
+                    + """
+                    (async () => {
+                      const [sha, peersJson] = process.argv.slice(1);
+                      const outputs = {};
+                      process.env.PR_NUMBER = "11";
+                      process.env.ENABLE_PROVENANCE_GATE = "true";
+                      const github = {
+                        paginate: async () => JSON.parse(peersJson),
+                        rest: {
+                          pulls: {
+                            get: async () => ({ data: { state: "closed", head: { sha } } }),
+                            list: () => {},
+                          },
+                        },
+                      };
+                      const context = {
+                        repo: { owner: "mv2sa", repo: "example" },
+                        eventName: "pull_request_target",
+                        payload: { action: "closed", pull_request: { head: { sha } } },
+                      };
+                      await run(github, context, { setOutput: (k, v) => { outputs[k] = v; }, warning: () => {} });
+                      process.stdout.write(JSON.stringify(outputs));
+                    })();
+                    """
+                )
+                cres = subprocess.run(
+                    ["node", "-e", close_harness, HEAD_SHA, json.dumps(open_peers)],
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                cout = json.loads(cres.stdout)
+                self.assertEqual(json.loads(cout["provenance_shas"]), expected_shas)
 
 
 if __name__ == "__main__":
