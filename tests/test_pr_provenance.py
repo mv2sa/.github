@@ -897,8 +897,12 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         )
         prep_out = json.loads(prep_res.stdout)
         self.assertEqual(prep_out["outputs"]["pr_open"], "false")
+        self.assertEqual(prep_out["outputs"]["lookup_failed"], "true")
         self.assertEqual(prep_out["outputs"]["has_provenance_shas"], "true")
         self.assertEqual(json.loads(prep_out["outputs"]["provenance_shas"]), [PRIOR_SHA, HEAD_SHA])
+        # Intake MUST still run on lookup-failed so mv2sa/review-gate cannot silently keep stale success.
+        self.assertIn("needs.prepare.outputs.lookup-failed == 'true'", INTAKE_JOB["if"])
+        self.assertIn("PR lookup failed", INTAKE_JOB["steps"][0]["with"]["script"])
 
 
 if __name__ == "__main__":
