@@ -1,0 +1,94 @@
+# Pull Request Model & Review Provenance (`v1`)
+
+Machine-verifiable provenance specification shared across `@mv2sa` repositories so later look-back benchmarks can compare developer/reviewer pairings, review churn, defect escapes, quality, and cost without guessing from defaults or failed-provider warnings.
+
+## Trust Layers (Never Conflate)
+
+| Layer | Marker / Source | Trust Tier | Purpose |
+| --- | --- | --- | --- |
+| **Local PR provenance** | `<!-- pr-provenance:v1 ... -->` in PR body | `author_claimed` | Records local development models (configured, attempted, succeeded, unknown), roles, local internal review (self-review vs. independent), strategy/pass/scope/coverage, revision history, and optional coarse (`1k`) token totals. |
+| **Hosted `/review` provenance** | `<!-- pr-review-provenance:v1 ... -->` + `<!-- pr-review-meta ... -->` posted by `github-actions[bot]` | `platform_verified` | Workflow-observed configured models, ordered attempts (with safe failure categories, HTTP status, exit code), and exact succeeded model for each `/review` round. Never inferred from failed-provider warnings. |
+| **External reviews & GitHub state** | Copilot, CodeRabbit, human reviews, checks, commit history | `platform_verified` | Harvested directly from GitHub APIs at look-back time (no circular PR-body copy required). Unexposed model identities or unverified profiles remain `"unknown"`. |
+| **Tamper-evident witness** | Immutable `mv2sa/pr-provenance` Commit Status on `pr.head.sha` | `bot_witnessed_claim` | Embeds `sha256:<12-hex>` of the canonicalized `pr-provenance:v1` JSON payload on `pr.head.sha`. Post-validation edits to the PR body are detectable offline by digest mismatch. |
+
+## `pr-provenance:v1` Author Record Schema
+
+A pull request description contains:
+1. A visible `## Provenance` summary referencing the current short HEAD SHA (first 7 hex chars).
+2. **Exactly one** un-fenced `<!-- pr-provenance:v1 { ... } -->` HTML comment (blocks inside Markdown code fences are ignored; payload limit 32 KiB).
+
+### Required Top-Level Keys (Strict Allowlist — Unknown Keys Rejected)
+
+- `schema_version`: `1`
+- `trust`: `"author_claimed"`
+- `authorship_mode`: `"ai_assisted"` | `"manual_only"` | `"unknown"`
+- `telemetry_status`: `"auto_collected"` | `"partial"` | `"manual_declared"` | `"missing"`
+- `missing_reason`: `null` when `telemetry_status` is `"auto_collected"` or `"manual_declared"`; otherwise one of `"no_local_db"`, `"external_client"`, `"multi_machine"`, `"pre_tooling_session"`, `"telemetry_unavailable"`.
+- `current`: current HEAD snapshot:
+  - `head_sha`: 40-char lowercase hex SHA (must match `pr.head.sha`).
+  - `base_ref`: target base branch name (must match `pr.base.ref`).
+  - `merge_base_sha`: 40-char lowercase hex SHA (must match GitHub `compare(base, head).merge_base_commit.sha`; stays stable when unrelated commits land on the default branch).
+  - `observed_base_sha`: 40-char lowercase hex SHA or `null`.
+  - `change_kind`: `"initial"` | `"fix_round"` | `"feature_update"` | `"base_sync"` | `"docs_only"` | `"manual_edit"`.
+  - `recorded_at`: ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+  - `development`: array of `{ role, actor_type, configured, attempts, succeeded }` entries:
+    - `role`: `"primary_author"` | `"fix_round"` | `"architect_escalation"` | `"recon_explorer"` | `"visual_artist"` | `"test_author"` | `"docs_author"` | `"human_manual"` | `"other"`.
+    - `actor_type`: `"ai"` | `"human"` | `"hybrid"` | `"unknown"`.
+    - `configured`: `ModelRef | null` (`{ provider, model, effort }` — unknown values must be `"unknown"`).
+    - `attempts`: ordered list of `{ provider, model, effort, outcome, failure_category }`.
+    - `succeeded`: list of `ModelRef` (every non-`"unknown"` entry must match an `attempts` item with `outcome: "succeeded"`; `configured` is never silently copied into `succeeded`).
+  - `internal_review`: `{ mode, strategy, passes }`:
+    - `mode`: `"none"` | `"self_review"` | `"independent_subagent"` | `"independent_fresh_session"` | `"independent_human_local"` | `"mixed"` | `"unknown"`.
+    - `strategy`: `"none"` | `"single_pass_code"` | `"single_pass_security"` | `"dual_code_and_security"` | `"bounded_2pass"` | `"sibling_sweep"` | `"custom"` | `"unknown"`.
+    - `passes`: ordered array of `{ pass, role, independence, scope, head_sha, configured, attempts, succeeded, coverage, blocking_findings }`.
+  - `coarse_tokens`: `null` or `{ granularity: "1k", input, cache_read, cache_write, output, reasoning }` where each non-null count is a non-negative integer multiple of `1000`.
+- `revisions`: array of compact prior-`head_sha` snapshots (`{ head_sha, merge_base_sha, change_kind, recorded_at, dev_succeeded, internal_review_mode, internal_review_succeeded, coarse_tokens }`) preserving earlier development/review pairings across fix rounds.
+
+### Privacy & Fail-Closed Rules
+
+- Public PR provenance blocks **must never** contain secrets/tokens, local absolute filesystem paths (`/home/`, `/Users/`, `C:\`), raw OpenCode session/message IDs (`ses_...`, `msg_...`), raw prompts, transcripts, or exact billing/USD figures. The validator fails closed if any of these patterns appear.
+- Exact local token/cost metrics and provenance for upstream contributions (forks/third-party repos) are recorded strictly in a user-local `0600` JSONL ledger rather than injected into upstream PR templates.
+
+### Canonical SHA-256 Digest
+
+Recursively sort all JSON object keys in ascending ASCII/UTF-16 code-point order, serialize compactly with no insignificant whitespace, hash the UTF-8 bytes with SHA-256, and take the first 12 lowercase hex characters (`sha256:<12-hex>`).
+
+## `pr-review-provenance:v1` Hosted `/review` Marker
+
+Posted directly above `<!-- pr-review-meta ... -->` by `pr-review.yml` under `github-actions[bot]`:
+
+```json
+{
+  "schema_version": 1,
+  "trust": "platform_verified",
+  "head_sha": "<40-hex>",
+  "base_ref": "main",
+  "base_sha": "<40-hex>",
+  "round": 1,
+  "mode": "full",
+  "verdict": "approved",
+  "configured": [{ "provider": "azure", "model": "gpt-6.2-sol", "effort": "unknown" }],
+  "attempts": [
+    {
+      "provider": "azure",
+      "model": "gpt-6.2-sol",
+      "effort": "unknown",
+      "outcome": "succeeded",
+      "failure_category": null,
+      "http_status": null,
+      "exit_code": 0
+    }
+  ],
+  "succeeded": { "provider": "azure", "model": "gpt-6.2-sol", "effort": "unknown" }
+}
+```
+
+Any `pr-review-provenance` or `pr-review-meta` text emitted by the review LLM is disarmed (and any dangling unclosed `<!--` is escaped) before the workflow appends its own authoritative markers. Downstream consumers must trust **only** the exact penultimate line (`<!-- pr-review-provenance:v1 ... -->` immediately preceding the final `<!-- pr-review-meta ... -->` line) of a `github-actions[bot]` review comment. Historical `/review` comments predating `pr-review-provenance:v1` must be recorded as `"unknown"` rather than inferred from failed-provider warnings.
+
+## Enforcement Scope (`mv2sa/pr-provenance`)
+
+- Emitted as an independent Commit Status on `pr.head.sha` by `pr-intake.yml` (decoupled from `mv2sa/review-gate` so PR-body edits never disturb `review:approved` and repos without `/review` can require provenance independently).
+- **Draft PRs:** `pending`.
+- **Bot PRs** (e.g. `dependabot[bot]`): always exempt (`success`).
+- **Default scope (`provenance-scope: "maintainers"`):** strictly validated for repository owner and maintainers; external community contributors are exempt (optional).
+- **Generation:** Maintainers using `mv2sa/agent-toolkit` can generate and update this section automatically with `toolkit provenance collect`.
