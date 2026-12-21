@@ -12,6 +12,7 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/pr-intake.yml"
 WF_DATA = yaml.safe_load(WORKFLOW.read_text())
+PREPARE_JOB = WF_DATA["jobs"]["prepare"]
 INTAKE_JOB = WF_DATA["jobs"]["intake"]
 PROVENANCE_JOB = WF_DATA["jobs"]["provenance"]
 SCRIPT, = (
@@ -251,6 +252,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         payload = make_valid_payload()
         example = (
             "## Docs example\n\n"
+            "Inline code: `<!-- pr-provenance:v1 {\"inline\": true} -->` should be ignored.\n\n"
+            "> <!-- pr-provenance:v1 {\"quoted\": true} -->\n\n"
             "````markdown\n"
             "```html\n"
             '<!-- pr-provenance:v1 {"forged": true} -->\n'
@@ -259,6 +262,15 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         )
         res = run_validator(make_body(payload, extra_prefix=example))
         self.assertTrue(res["ok"], res)
+
+        # Impossible calendar timestamps must be rejected even if they match the regex shape.
+        bad_date = make_valid_payload()
+        bad_date["current"]["recorded_at"] = "2026-02-30T00:00:00Z"
+        bad_date["revisions"][0]["recorded_at"] = "2026-99-99T99:99:99Z"
+        res_date = run_validator(make_body(bad_date))
+        self.assertFalse(res_date["ok"])
+        self.assertTrue(any("current.recorded_at" in e for e in res_date["errors"]), res_date)
+        self.assertTrue(any("revisions[0].recorded_at" in e for e in res_date["errors"]), res_date)
 
         dup = make_body(payload) + "\n<!-- pr-provenance:v1 {} -->\n"
         res_dup = run_validator(dup)
@@ -277,6 +289,25 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 res = run_validator(make_body(payload), expected_base=bad_val)
                 self.assertFalse(res["ok"])
                 self.assertTrue(any(expect in e for e in res["errors"]), res)
+
+        # JSON-escaped secrets, paths, and session IDs must also fail on decoded keys/values!
+        for escaped_val, expect in [
+            (r"\u0073k-synthetic1234567890abcdef", "secret-like"),
+            (r"\/home\/alice\/repo", "local filesystem path"),
+            (r"\u0073es_01ABCDEF123456", "session/message ID"),
+        ]:
+            with self.subTest(escaped_val=escaped_val):
+                raw = json.dumps(make_valid_payload()).replace('"main"', f'"{escaped_val}"', 1)
+                body = f"## Provenance\n- HEAD `{HEAD_SHA[:7]}`\n\n<!-- pr-provenance:v1\n{raw}\n-->\n"
+                res = run_validator(body, expected_base=None)
+                self.assertFalse(res["ok"])
+                self.assertTrue(any(expect in e for e in res["errors"]), res)
+
+        # Unterminated <!-- pr-provenance:v1 must be reported as present=True, ok=False (not absent).
+        trunc = run_validator('## Provenance\n<!-- pr-provenance:v1 {"schema_version": 1')
+        self.assertTrue(trunc["present"])
+        self.assertFalse(trunc["ok"])
+        self.assertTrue(any("unterminated" in e for e in trunc["errors"]), trunc)
 
     def test_rejects_missing_visible_provenance_heading_or_stale_visible_sha(self):
         payload = make_valid_payload()
@@ -311,23 +342,20 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(any("exceeds" in e for e in res["errors"]))
 
-    def test_workflow_serializes_provenance_by_head_sha_and_runs_on_all_surviving_events(self):
+    def test_workflow_serializes_provenance_by_head_sha_and_runs_independently_of_intake(self):
         conc = PROVENANCE_JOB["concurrency"]
-        self.assertEqual(conc["group"], "pr-provenance-sha-${{ needs.intake.outputs.head-sha }}")
+        self.assertEqual(conc["group"], "pr-provenance-sha-${{ matrix.target-sha }}")
         self.assertFalse(conc["cancel-in-progress"])
-        self.assertEqual(PROVENANCE_JOB["needs"], "intake")
-        # Job 1 must emit head_sha/pr_open before any label/dispatch fast-path returns so a
-        # queued edited run replaced by a labeled event still reconciles live provenance.
+        # Provenance depends on read-only `prepare` (NOT `intake`), so intake failures cannot skip provenance
+        # and intake never writes mv2sa/pr-provenance outside the SHA concurrency group.
+        self.assertEqual(PROVENANCE_JOB["needs"], "prepare")
+        self.assertEqual(INTAKE_JOB["needs"], "prepare")
         intake_script = INTAKE_JOB["steps"][0]["with"]["script"]
-        self.assertIn('core.setOutput("head_sha", pr.head.sha);', intake_script)
-        self.assertLess(
-            intake_script.index('core.setOutput("head_sha", pr.head.sha);'),
-            intake_script.index('if (action === "labeled" || action === "unlabeled")'),
-        )
-        self.assertLess(
-            intake_script.index('core.setOutput("head_sha", pr.head.sha);'),
-            intake_script.index("if (isDispatch)"),
-        )
+        self.assertNotIn("mv2sa/pr-provenance", intake_script)
+        prepare_script = PREPARE_JOB["steps"][0]["with"]["script"]
+        self.assertIn('action === "closed"', prepare_script)
+        self.assertIn('action === "synchronize"', prepare_script)
+        self.assertIn("context.payload.before", prepare_script)
 
     def test_status_description_preserves_full_digest_for_128_char_base_ref(self):
         long_base = "release/" + ("a" * 120)
@@ -361,7 +389,9 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertLessEqual(len(desc), 140)
         self.assertIn(f"OK v1 sha256:{digest}", desc)
 
-    def _run_gate_orchestrator(self, *, prs, perm_map, scope="maintainers", enforcement="strict", pr_number=1):
+    def _run_gate_orchestrator(
+        self, *, prs, perm_map, scope="maintainers", enforcement="strict", pr_number=1, prs_sequence=None
+    ):
         harness = (
             'const crypto = require("node:crypto");\n'
             + VALIDATOR_JS
@@ -370,8 +400,17 @@ class PrProvenanceValidatorTests(unittest.TestCase):
               const cfg = JSON.parse(process.argv[1]);
               const published = [];
               const warnings = [];
+              let listCalls = 0;
               const github = {
-                paginate: async () => cfg.prs,
+                paginate: async () => {
+                  const seq = cfg.prsSequence;
+                  if (Array.isArray(seq) && seq.length > 0) {
+                    const idx = Math.min(listCalls, seq.length - 1);
+                    listCalls += 1;
+                    return seq[idx];
+                  }
+                  return cfg.prs;
+                },
                 rest: {
                   pulls: { list: () => {} },
                   repos: {
@@ -420,6 +459,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 json.dumps(
                     {
                         "prs": prs,
+                        "prsSequence": prs_sequence,
                         "permMap": perm_map,
                         "mergeBase": MERGE_BASE_SHA,
                         "targetSha": HEAD_SHA,
@@ -452,8 +492,9 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             ],
             perm_map={"alice": {"throwStatus": 500}},
         )
-        self.assertEqual(out1["published"][0]["state"], "failure")
-        self.assertIn("unable to verify author permission", out1["published"][0]["description"])
+        self.assertEqual(out1["published"][0]["state"], "pending")
+        self.assertEqual(out1["published"][-1]["state"], "failure")
+        self.assertIn("unable to verify author permission", out1["published"][-1]["description"])
 
         # 2. Shared-HEAD peer PR author permission lookup throws HTTP 500 -> MUST block current valid PR!
         out2 = self._run_gate_orchestrator(
@@ -479,8 +520,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             ],
             perm_map={"bob": {"throwStatus": 503}},
         )
-        self.assertEqual(out2["published"][0]["state"], "failure")
-        self.assertIn("shared HEAD blocked by PR #2", out2["published"][0]["description"])
+        self.assertEqual(out2["published"][-1]["state"], "failure")
+        self.assertIn("shared HEAD blocked by PR #2", out2["published"][-1]["description"])
 
         # 3. Custom repository role with underlying permission="write" MUST be enforced on current & peer PRs.
         out_custom = self._run_gate_orchestrator(
@@ -498,7 +539,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"custom_maint": {"role_name": "release-manager", "permission": "write"}},
             pr_number=4,
         )
-        self.assertEqual(out_custom["published"][0]["state"], "failure")
+        self.assertEqual(out_custom["published"][-1]["state"], "failure")
 
         out_custom_peer = self._run_gate_orchestrator(
             prs=[
@@ -524,8 +565,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"custom_peer": {"role_name": "triage-plus-write", "permission": "admin"}},
             pr_number=1,
         )
-        self.assertEqual(out_custom_peer["published"][0]["state"], "failure")
-        self.assertIn("shared HEAD blocked by PR #5", out_custom_peer["published"][0]["description"])
+        self.assertEqual(out_custom_peer["published"][-1]["state"], "failure")
+        self.assertIn("shared HEAD blocked by PR #5", out_custom_peer["published"][-1]["description"])
 
         # 4. Malformed empty permission response MUST fail closed.
         out_empty_perm = self._run_gate_orchestrator(
@@ -543,8 +584,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"weird": {}},
             pr_number=6,
         )
-        self.assertEqual(out_empty_perm["published"][0]["state"], "failure")
-        self.assertIn("unable to verify author permission", out_empty_perm["published"][0]["description"])
+        self.assertEqual(out_empty_perm["published"][-1]["state"], "failure")
+        self.assertIn("unable to verify author permission", out_empty_perm["published"][-1]["description"])
 
         # 5. Confirmed 404 / external non-collaborator -> exempt success (provenance optional).
         out3 = self._run_gate_orchestrator(
@@ -562,8 +603,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"extuser": {"throwStatus": 404}},
             pr_number=3,
         )
-        self.assertEqual(out3["published"][0]["state"], "success")
-        self.assertIn("Exempt", out3["published"][0]["description"])
+        self.assertEqual(out3["published"][-1]["state"], "success")
+        self.assertIn("Exempt", out3["published"][-1]["description"])
 
     def test_shared_head_peer_reconciliation_reflects_live_peer_state(self):
         payload1 = make_valid_payload()
@@ -600,8 +641,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={},
             pr_number=1,
         )
-        self.assertEqual(blocked["published"][0]["state"], "failure")
-        self.assertIn("shared HEAD blocked by PR #2", blocked["published"][0]["description"])
+        self.assertEqual(blocked["published"][-1]["state"], "failure")
+        self.assertIn("shared HEAD blocked by PR #2", blocked["published"][-1]["description"])
 
         # Once Peer #2 has its own valid distinct payload, serialized run publishes BOTH digest witnesses.
         cleared = self._run_gate_orchestrator(
@@ -628,10 +669,11 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={},
             pr_number=1,
         )
-        self.assertEqual(len(cleared["published"]), 2)
-        self.assertTrue(all(p["state"] == "success" for p in cleared["published"]))
-        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", cleared["published"][0]["description"])
-        self.assertIn(f"#1@main | OK v1 sha256:{digest1}", cleared["published"][1]["description"])
+        non_pending = [p for p in cleared["published"] if p["state"] != "pending"]
+        self.assertEqual(len(non_pending), 2)
+        self.assertTrue(all(p["state"] == "success" for p in non_pending))
+        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", non_pending[0]["description"])
+        self.assertIn(f"#1@main | OK v1 sha256:{digest1}", non_pending[1]["description"])
 
         # Exempt external primary sharing SHA with valid enforced peer #2 STILL records peer #2's digest witness!
         ext_primary = self._run_gate_orchestrator(
@@ -658,10 +700,47 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"extuser": {"permission": "none"}},
             pr_number=10,
         )
-        self.assertEqual(len(ext_primary["published"]), 2)
-        self.assertTrue(all(p["state"] == "success" for p in ext_primary["published"]))
-        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", ext_primary["published"][0]["description"])
-        self.assertIn("Exempt", ext_primary["published"][1]["description"])
+        non_pending_ext = [p for p in ext_primary["published"] if p["state"] != "pending"]
+        self.assertEqual(len(non_pending_ext), 2)
+        self.assertTrue(all(p["state"] == "success" for p in non_pending_ext))
+        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", non_pending_ext[0]["description"])
+        self.assertIn("Exempt", non_pending_ext[1]["description"])
+
+        # Mid-evaluation peer body edit (valid -> invalid) MUST be rejected before publishing success!
+        valid_pair = [
+            {
+                "number": 1,
+                "draft": False,
+                "user": {"login": "mv2sa", "type": "User"},
+                "author_association": "OWNER",
+                "head": {"sha": HEAD_SHA},
+                "base": {"ref": "main", "sha": OBS_BASE_SHA},
+                "body": valid_body1,
+            },
+            {
+                "number": 2,
+                "draft": False,
+                "user": {"login": "mv2sa", "type": "User"},
+                "author_association": "OWNER",
+                "head": {"sha": HEAD_SHA},
+                "base": {"ref": "main", "sha": OBS_BASE_SHA},
+                "body": valid_body2,
+            },
+        ]
+        mutated_pair = [
+            valid_pair[0],
+            {**valid_pair[1], "body": "edited to invalid"},
+        ]
+        stale_reject = self._run_gate_orchestrator(
+            prs=[],
+            prs_sequence=[valid_pair, mutated_pair, mutated_pair],
+            perm_map={},
+            pr_number=1,
+        )
+        non_pending_stale = [p for p in stale_reject["published"] if p["state"] != "pending"]
+        self.assertEqual(len(non_pending_stale), 1)
+        self.assertEqual(non_pending_stale[0]["state"], "failure")
+        self.assertIn("shared HEAD blocked by PR #2", non_pending_stale[0]["description"])
 
 
 if __name__ == "__main__":

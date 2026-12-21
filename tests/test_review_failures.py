@@ -216,6 +216,17 @@ exit "$(cat "$n.exit")"
         self.assertEqual(self._last_provenance['attempts'][0]['outcome'], 'failed')
         self.assertEqual(self._last_provenance['succeeded']['provider'], 'openai')
 
+    def test_later_uncredentialed_model_is_not_reported_as_preceding_fallback(self):
+        output = json.dumps({'type': 'text', 'part': {'messageID': 'ok', 'text': REVIEW}})
+        status, _, _ = self.run_step(
+            (0, output),
+            configured_models='azure/example,opencode-go/unconfigured-later',
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(len(self._last_provenance['attempts']), 1)
+        self.assertEqual(self._last_provenance['attempts'][0]['outcome'], 'succeeded')
+        self.assertEqual(self._last_provenance['succeeded']['provider'], 'azure')
+
     def test_comment_formatter_strips_forged_provenance_and_keeps_flat_meta_final_line(self):
         head = 'a' * 40
         base_sha = 'b' * 40

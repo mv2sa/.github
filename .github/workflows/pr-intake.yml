@@ -70,12 +70,61 @@ permissions:
   statuses: write
 
 jobs:
+  prepare:
+    name: Resolve PR SHAs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr-open: ${{ steps.resolve.outputs.pr_open }}
+      provenance-shas: ${{ steps.resolve.outputs.provenance_shas }}
+      has-provenance-shas: ${{ steps.resolve.outputs.has_provenance_shas }}
+    steps:
+      - name: Resolve active and departed PR HEAD SHAs
+        id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+          ENABLE_PROVENANCE_GATE: ${{ inputs.enable-provenance-gate }}
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const enableProvenanceGate = process.env.ENABLE_PROVENANCE_GATE === "true";
+            const shaRe = /^[0-9a-f]{40}$/;
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            const isOpen = pr.state === "open";
+            core.setOutput("pr_open", isOpen ? "true" : "false");
+
+            const shas = [];
+            const addSha = (candidate) => {
+              if (typeof candidate === "string" && shaRe.test(candidate) && !shas.includes(candidate)) {
+                shas.push(candidate);
+              }
+            };
+
+            if (enableProvenanceGate) {
+              const action = context.eventName === "workflow_dispatch" ? "workflow_dispatch" : (context.payload.action || "");
+              if (isOpen || action === "closed") {
+                addSha(pr.head?.sha);
+              }
+              if (action === "synchronize") {
+                addSha(context.payload.before);
+              }
+              addSha(context.payload.pull_request?.head?.sha);
+            }
+
+            core.setOutput("provenance_shas", JSON.stringify(shas));
+            core.setOutput("has_provenance_shas", shas.length > 0 ? "true" : "false");
+
   intake:
     name: PR intake
+    needs: prepare
+    if: ${{ needs.prepare.outputs.pr-open == 'true' }}
     runs-on: ubuntu-latest
-    outputs:
-      head-sha: ${{ steps.sync.outputs.head_sha }}
-      pr-open: ${{ steps.sync.outputs.pr_open }}
     steps:
       - name: Sync PR labels and mv2sa/review-gate status
         id: sync
@@ -85,7 +134,6 @@ jobs:
           REQUIRE_ISSUE: ${{ inputs.require-issue }}
           BLOCK_ON_MISSING_ISSUE: ${{ inputs.block-on-missing-issue }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
-          ENABLE_PROVENANCE_GATE: ${{ inputs.enable-provenance-gate }}
           INVALIDATE_APPROVAL: ${{ inputs.invalidate-approval }}
           ALLOWED_MEDIA_PREFIXES: ${{ inputs.allowed-media-prefixes }}
           EXTRA_SIZE_EXCLUDES: ${{ inputs.extra-size-excludes }}
@@ -99,7 +147,6 @@ jobs:
             const requireIssue = process.env.REQUIRE_ISSUE !== "false";
             const blockOnMissingIssue = process.env.BLOCK_ON_MISSING_ISSUE !== "false";
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
-            const enableProvenanceGate = process.env.ENABLE_PROVENANCE_GATE === "true";
             const invalidateApproval = process.env.INVALIDATE_APPROVAL === "true";
             const allowedMediaPrefixes = (process.env.ALLOWED_MEDIA_PREFIXES || "")
               .split(",")
@@ -122,7 +169,6 @@ jobs:
             const eventHeadSha = context.payload.pull_request?.head?.sha || "";
             const eventBaseRef = context.payload.pull_request?.base?.ref || "";
             const GATE_CONTEXT = "mv2sa/review-gate";
-            const PROVENANCE_CONTEXT = "mv2sa/pr-provenance";
             const TRADEOFF_TAG = " (trade-off approved)";
             const RUN_URL = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
 
@@ -588,24 +634,6 @@ jobs:
               }
             };
 
-            const publishProvenancePending = async (sha, baseRef, draft) => {
-              if (!enableProvenanceGate) return;
-              const baseDisplay = baseRef.length > 40 ? `${baseRef.slice(0, 39)}…` : baseRef;
-              const prefix = `#${prNumber}@${baseDisplay} | `;
-              const msg = draft
-                ? "Draft PR — provenance check applies when ready for review"
-                : "Evaluating PR provenance...";
-              await github.rest.repos.createCommitStatus({
-                owner,
-                repo,
-                sha,
-                context: PROVENANCE_CONTEXT,
-                state: "pending",
-                target_url: RUN_URL,
-                description: `${prefix}${msg}`.slice(0, 140),
-              });
-            };
-
             const publishReviewGate = async (
               initialPr,
               {
@@ -617,15 +645,10 @@ jobs:
               // Re-read live PR state inside the single serialized pr-intake concurrency group.
               // Runs label reconciliation even when enableReviewGate=false (only status publishing is skipped).
               const { data: freshPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-              if (freshPr.state !== "open") {
-                core.setOutput("pr_open", "false");
-                return;
-              }
+              if (freshPr.state !== "open") return;
               const headSha = freshPr.head.sha;
               const baseRef = freshPr.base.ref;
               const liveLabels = new Set(freshPr.labels.map((l) => l.name));
-              core.setOutput("pr_open", "true");
-              core.setOutput("head_sha", headSha);
 
               // Fail-closed: ensure pending is posted on freshPr.head.sha if HEAD/base shifted since entry.
               if (headSha !== initialPr.head.sha || baseRef !== initialPr.base.ref || freshPr.draft) {
@@ -637,7 +660,6 @@ jobs:
                     ? "Draft PR — review gate applies when ready for review"
                     : "Evaluating PR review gate...",
                 );
-                await publishProvenancePending(headSha, baseRef, freshPr.draft);
               }
 
               if (freshPr.draft) return;
@@ -947,12 +969,9 @@ jobs:
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
             if (pr.state !== "open") {
-              core.setOutput("pr_open", "false");
               core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
               return;
             }
-            core.setOutput("pr_open", "true");
-            core.setOutput("head_sha", pr.head.sha);
 
             // Fail-closed: invalidate any prior success immediately before fallible intake or label calls.
             if (enableReviewGate) {
@@ -965,7 +984,6 @@ jobs:
                   : "Evaluating PR review gate...",
               );
             }
-            await publishProvenancePending(pr.head.sha, pr.base.ref, pr.draft);
 
             const currentLabels = new Set(pr.labels.map((l) => l.name));
 
@@ -1388,11 +1406,15 @@ jobs:
 
   provenance:
     name: PR provenance
-    needs: intake
-    if: ${{ inputs.enable-provenance-gate && needs.intake.outputs.pr-open == 'true' && needs.intake.outputs.head-sha != '' }}
+    needs: prepare
+    if: ${{ inputs.enable-provenance-gate && needs.prepare.outputs.has-provenance-shas == 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target-sha: ${{ fromJSON(needs.prepare.outputs.provenance-shas) }}
     concurrency:
-      group: pr-provenance-sha-${{ needs.intake.outputs.head-sha }}
+      group: pr-provenance-sha-${{ matrix.target-sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -1403,7 +1425,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PR_NUMBER: ${{ inputs.pr-number }}
-          TARGET_HEAD_SHA: ${{ needs.intake.outputs.head-sha }}
+          TARGET_HEAD_SHA: ${{ matrix.target-sha }}
           PROVENANCE_ENFORCEMENT: ${{ inputs.provenance-enforcement }}
           PROVENANCE_SCOPE: ${{ inputs.provenance-scope }}
         with:
@@ -1522,6 +1544,13 @@ jobs:
             ]);
             const PROV_COVERAGE = new Set(["LGTM", "COMPLETE", "INCOMPLETE", "unconfirmed", "skipped"]);
 
+            const provIsValidIsoUtc = (s) => {
+              if (typeof s !== "string" || !PROV_ISO_UTC_RE.test(s)) return false;
+              const ms = Date.parse(s);
+              if (Number.isNaN(ms)) return false;
+              return `${new Date(ms).toISOString().slice(0, 19)}Z` === s;
+            };
+
             const provIsPlainObject = (v) =>
               Boolean(v) && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 
@@ -1554,6 +1583,9 @@ jobs:
                     fenceLen = open[1].length;
                     continue;
                   }
+                  if (/^ {0,3}>/.test(line)) {
+                    continue;
+                  }
                   kept.push(line);
                 } else {
                   const close = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
@@ -1566,13 +1598,29 @@ jobs:
               return kept.join("\n");
             };
 
-            // Linear-time HTML comment scanner (zero ReDoS backtracking on adversarial PR bodies).
+            // Linear-time HTML comment scanner skipping inline backtick code spans (zero ReDoS).
             const provExtractBlocksAndVisible = (unfenced) => {
               const blocks = [];
               const visibleParts = [];
+              let unterminated = false;
               let idx = 0;
               while (idx < unfenced.length) {
                 const open = unfenced.indexOf("<!--", idx);
+                const tick = unfenced.indexOf("`", idx);
+                if (tick >= 0 && (open < 0 || tick < open)) {
+                  let endTicks = tick;
+                  while (endTicks < unfenced.length && unfenced[endTicks] === "`") endTicks += 1;
+                  const delim = unfenced.slice(tick, endTicks);
+                  const closeTick = unfenced.indexOf(delim, endTicks);
+                  if (closeTick >= 0) {
+                    visibleParts.push(unfenced.slice(idx, closeTick + delim.length));
+                    idx = closeTick + delim.length;
+                    continue;
+                  }
+                  visibleParts.push(unfenced.slice(idx, endTicks));
+                  idx = endTicks;
+                  continue;
+                }
                 if (open < 0) {
                   visibleParts.push(unfenced.slice(idx));
                   break;
@@ -1580,6 +1628,9 @@ jobs:
                 visibleParts.push(unfenced.slice(idx, open));
                 const close = unfenced.indexOf("-->", open + 4);
                 if (close < 0) {
+                  if (/^\s*pr-provenance:v1(?:\s|$)/.test(unfenced.slice(open + 4))) {
+                    unterminated = true;
+                  }
                   visibleParts.push(unfenced.slice(open));
                   break;
                 }
@@ -1588,7 +1639,35 @@ jobs:
                 if (m) blocks.push(m[1]);
                 idx = close + 3;
               }
-              return { blocks, visibleText: visibleParts.join(" ") };
+              return { blocks, visibleText: visibleParts.join(" "), unterminated };
+            };
+
+            // Scan decoded JSON keys and string values recursively so JSON escapes cannot bypass privacy guards.
+            const provScanDecodedPrivacy = (value) => {
+              const stack = [value];
+              let foundSecret = false;
+              let foundPath = false;
+              let foundSid = false;
+              while (stack.length > 0) {
+                const cur = stack.pop();
+                if (typeof cur === "string") {
+                  if (!foundSecret && PROV_SECRET_RE.test(cur)) foundSecret = true;
+                  if (!foundPath && PROV_PATH_RE.test(cur)) foundPath = true;
+                  if (!foundSid && PROV_SESSION_ID_RE.test(cur)) foundSid = true;
+                } else if (Array.isArray(cur)) {
+                  for (const item of cur) stack.push(item);
+                } else if (cur && typeof cur === "object") {
+                  for (const [k, v] of Object.entries(cur)) {
+                    stack.push(k);
+                    stack.push(v);
+                  }
+                }
+              }
+              const errs = [];
+              if (foundSecret) errs.push("pr-provenance:v1 payload contains secret-like token");
+              if (foundPath) errs.push("pr-provenance:v1 payload contains local filesystem path");
+              if (foundSid) errs.push("pr-provenance:v1 payload contains raw session/message ID");
+              return errs;
             };
 
             const provCheckExactKeys = (obj, requiredKeys, label, errors) => {
@@ -1705,7 +1784,16 @@ jobs:
             ) => {
               const errors = [];
               const unfenced = provStripFencedCodeBlocks(body);
-              const { blocks, visibleText } = provExtractBlocksAndVisible(unfenced);
+              const { blocks, visibleText, unterminated } = provExtractBlocksAndVisible(unfenced);
+              if (unterminated) {
+                return {
+                  ok: false,
+                  present: true,
+                  errors: ["unterminated <!-- pr-provenance:v1 comment (missing closing -->)"],
+                  digest: null,
+                  payload: null,
+                };
+              }
               if (blocks.length === 0) {
                 return { ok: false, present: false, errors: ["missing <!-- pr-provenance:v1 ... --> block"], digest: null, payload: null };
               }
@@ -1732,6 +1820,11 @@ jobs:
                 payload = JSON.parse(rawJson);
               } catch (err) {
                 return { ok: false, present: true, errors: [`invalid JSON in pr-provenance:v1: ${err.message}`], digest: null, payload: null };
+              }
+
+              const decodedPrivacyErrors = provScanDecodedPrivacy(payload);
+              if (decodedPrivacyErrors.length > 0) {
+                return { ok: false, present: true, errors: decodedPrivacyErrors, digest: null, payload: null };
               }
 
               if (
@@ -1792,8 +1885,8 @@ jobs:
                   errors.push("current.observed_base_sha must be null or 40-char lowercase hex SHA");
                 }
                 if (!PROV_CHANGE_KINDS.has(cur.change_kind)) errors.push("current.change_kind invalid");
-                if (typeof cur.recorded_at !== "string" || !PROV_ISO_UTC_RE.test(cur.recorded_at)) {
-                  errors.push("current.recorded_at must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)");
+                if (!provIsValidIsoUtc(cur.recorded_at)) {
+                  errors.push("current.recorded_at must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)");
                 }
 
                 if (expectedHeadSha && cur.head_sha !== expectedHeadSha) {
@@ -1990,8 +2083,8 @@ jobs:
                     errors.push(`${label}.merge_base_sha must be a 40-char lowercase hex SHA`);
                   }
                   if (!PROV_CHANGE_KINDS.has(rev.change_kind)) errors.push(`${label}.change_kind invalid`);
-                  if (typeof rev.recorded_at !== "string" || !PROV_ISO_UTC_RE.test(rev.recorded_at)) {
-                    errors.push(`${label}.recorded_at must be ISO-8601 UTC`);
+                  if (!provIsValidIsoUtc(rev.recorded_at)) {
+                    errors.push(`${label}.recorded_at must be a valid ISO-8601 UTC timestamp`);
                   }
                   if (!Array.isArray(rev.dev_succeeded) || rev.dev_succeeded.length > 10) {
                     errors.push(`${label}.dev_succeeded must be an array of at most 10 items`);
@@ -2182,26 +2275,22 @@ jobs:
                 return mb;
               };
 
-              // Re-read ALL open PRs inside the SHA-serialized writer so overlapping peer PRs cannot race.
-              const openPrs = await github.paginate(github.rest.pulls.list, {
-                owner,
-                repo,
-                state: "open",
-                per_page: 100,
-              });
-              const matchingOpen = openPrs.filter((p) => p.head?.sha === targetSha);
-              if (matchingOpen.length === 0) {
-                core.info(`No open PR currently points at ${targetSha}; skipping provenance publication.`);
-                return null;
-              }
+              const snapshotFingerprint = (prs) =>
+                JSON.stringify(
+                  [...prs]
+                    .sort((a, b) => a.number - b.number)
+                    .map((p) => [p.number, Boolean(p.draft), p.base?.ref || "", p.base?.sha || "", p.body || ""]),
+                );
 
-              const readyPrs = matchingOpen.filter((p) => !p.draft);
-              if (readyPrs.length === 0) {
-                const draftPrimary = matchingOpen.find((p) => p.number === prNumber) || matchingOpen[0];
-                return publish(draftPrimary.number, draftPrimary.base.ref, "pending", {
-                  summary: "Draft PR — provenance check applies when ready for review",
+              const fetchMatchingOpen = async () => {
+                const openPrs = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo,
+                  state: "open",
+                  per_page: 100,
                 });
-              }
+                return openPrs.filter((p) => p.head?.sha === targetSha);
+              };
 
               const roleCache = new Map();
               const evalOne = async (targetPr) => {
@@ -2231,68 +2320,106 @@ jobs:
                 return { pr: targetPr, authorPolicy, result };
               };
 
-              const evaluations = [];
-              for (const candidate of readyPrs) {
-                evaluations.push(await evalOne(candidate));
-              }
+              // Re-read ALL open PRs INSIDE the SHA-serialized lock, post fail-closed pending inside the lock,
+              // and verify snapshots have not mutated before publishing success (bounded 3 passes).
+              let pendingPosted = false;
+              for (let pass = 1; pass <= 3; pass += 1) {
+                const matchingOpen = await fetchMatchingOpen();
+                if (matchingOpen.length === 0) {
+                  core.info(`No open PR currently points at ${targetSha}; skipping provenance publication.`);
+                  return null;
+                }
 
-              const primary = evaluations.find((e) => e.pr.number === prNumber) || evaluations[0];
-              const failedEnforced = evaluations.filter((e) => e.authorPolicy.enforced && !e.result.ok);
-              if (failedEnforced.length > 0) {
-                const badPeers = failedEnforced.filter((e) => e.pr.number !== primary.pr.number);
-                const primaryFailed = primary.authorPolicy.enforced && !primary.result.ok;
-                const reason = primaryFailed
-                  ? primary.result.errors.slice(0, 2).join("; ")
-                  : `shared HEAD blocked by PR ${badPeers.map((e) => `#${e.pr.number}`).join(", ")}`;
-                if (provenanceEnforcement === "advisory") {
-                  core.warning(`PR #${primary.pr.number} provenance advisory failure: ${reason}`);
-                  return publish(primary.pr.number, primary.pr.base.ref, "success", {
-                    summary: `Advisory (would fail): ${reason}`,
+                const readyPrs = matchingOpen.filter((p) => !p.draft);
+                if (readyPrs.length === 0) {
+                  const draftPrimary = matchingOpen.find((p) => p.number === prNumber) || matchingOpen[0];
+                  return publish(draftPrimary.number, draftPrimary.base.ref, "pending", {
+                    summary: "Draft PR — provenance check applies when ready for review",
                   });
                 }
-                return publish(primary.pr.number, primary.pr.base.ref, "failure", {
-                  summary: `Invalid provenance: ${reason}`,
-                });
-              }
 
-              // Every enforced ready PR on targetSha is valid. Record an immutable digest witness for
-              // every valid non-primary enforced peer first (so concurrency replacement never drops a
-              // peer's digest witness), then publish the primary PR's status last.
-              const peerWitnesses = evaluations
-                .filter((e) => e.pr.number !== primary.pr.number && e.authorPolicy.enforced && e.result.ok)
-                .sort((a, b) => a.pr.number - b.pr.number);
-              for (const peerEval of peerWitnesses) {
-                const pp = peerEval.result.payload;
-                await publish(peerEval.pr.number, peerEval.pr.base.ref, "success", {
-                  digest: peerEval.result.digest,
-                  summary: `${pp.authorship_mode}/${pp.telemetry_status} | dev:${pp.current.development.length} rev:${pp.current.internal_review.mode}`,
-                });
-              }
+                const primaryPr = readyPrs.find((p) => p.number === prNumber) || readyPrs[0];
+                if (!pendingPosted) {
+                  await publish(primaryPr.number, primaryPr.base.ref, "pending", {
+                    summary: "Evaluating PR provenance...",
+                  });
+                  pendingPosted = true;
+                }
 
-              if (!primary.authorPolicy.enforced) {
-                if (primary.authorPolicy.reason === "bot") {
-                  return publish(primary.pr.number, primary.pr.base.ref, "success", {
-                    summary: "Exempt: automated bot PR",
+                const beforeFp = snapshotFingerprint(matchingOpen);
+                const evaluations = [];
+                for (const candidate of readyPrs) {
+                  evaluations.push(await evalOne(candidate));
+                }
+
+                const primary = evaluations.find((e) => e.pr.number === prNumber) || evaluations[0];
+                const failedEnforced = evaluations.filter((e) => e.authorPolicy.enforced && !e.result.ok);
+                if (failedEnforced.length > 0) {
+                  const badPeers = failedEnforced.filter((e) => e.pr.number !== primary.pr.number);
+                  const primaryFailed = primary.authorPolicy.enforced && !primary.result.ok;
+                  const reason = primaryFailed
+                    ? primary.result.errors.slice(0, 2).join("; ")
+                    : `shared HEAD blocked by PR ${badPeers.map((e) => `#${e.pr.number}`).join(", ")}`;
+                  if (provenanceEnforcement === "advisory") {
+                    core.warning(`PR #${primary.pr.number} provenance advisory failure: ${reason}`);
+                    return publish(primary.pr.number, primary.pr.base.ref, "success", {
+                      summary: `Advisory (would fail): ${reason}`,
+                    });
+                  }
+                  return publish(primary.pr.number, primary.pr.base.ref, "failure", {
+                    summary: `Invalid provenance: ${reason}`,
                   });
                 }
-                if (primary.result.ok) {
-                  return publish(primary.pr.number, primary.pr.base.ref, "success", {
-                    digest: primary.result.digest,
-                    summary: "optional (external)",
+
+                // Reject stale peer snapshots before publishing success so a concurrent body edit cannot
+                // be overwritten by an older valid snapshot.
+                const afterOpen = await fetchMatchingOpen();
+                if (snapshotFingerprint(afterOpen) !== beforeFp) {
+                  core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
+                  continue;
+                }
+
+                // Every enforced ready PR on targetSha is valid and current. Record an immutable digest
+                // witness for every valid non-primary enforced peer first, then publish primary last.
+                const peerWitnesses = evaluations
+                  .filter((e) => e.pr.number !== primary.pr.number && e.authorPolicy.enforced && e.result.ok)
+                  .sort((a, b) => a.pr.number - b.pr.number);
+                for (const peerEval of peerWitnesses) {
+                  const pp = peerEval.result.payload;
+                  await publish(peerEval.pr.number, peerEval.pr.base.ref, "success", {
+                    digest: peerEval.result.digest,
+                    summary: `${pp.authorship_mode}/${pp.telemetry_status} | dev:${pp.current.development.length} rev:${pp.current.internal_review.mode}`,
                   });
                 }
+
+                if (!primary.authorPolicy.enforced) {
+                  if (primary.authorPolicy.reason === "bot") {
+                    return publish(primary.pr.number, primary.pr.base.ref, "success", {
+                      summary: "Exempt: automated bot PR",
+                    });
+                  }
+                  if (primary.result.ok) {
+                    return publish(primary.pr.number, primary.pr.base.ref, "success", {
+                      digest: primary.result.digest,
+                      summary: "optional (external)",
+                    });
+                  }
+                  return publish(primary.pr.number, primary.pr.base.ref, "success", {
+                    summary: primary.result.present
+                      ? "Exempt (external): optional provenance invalid"
+                      : "Exempt: external contributor (provenance optional)",
+                  });
+                }
+
+                const p = primary.result.payload;
                 return publish(primary.pr.number, primary.pr.base.ref, "success", {
-                  summary: primary.result.present
-                    ? "Exempt (external): optional provenance invalid"
-                    : "Exempt: external contributor (provenance optional)",
+                  digest: primary.result.digest,
+                  summary: `${p.authorship_mode}/${p.telemetry_status} | dev:${p.current.development.length} rev:${p.current.internal_review.mode}`,
                 });
               }
 
-              const p = primary.result.payload;
-              return publish(primary.pr.number, primary.pr.base.ref, "success", {
-                digest: primary.result.digest,
-                summary: `${p.authorship_mode}/${p.telemetry_status} | dev:${p.current.development.length} rev:${p.current.internal_review.mode}`,
-              });
+              core.warning(`PR state on ${targetSha} kept changing across 3 provenance passes; leaving status pending.`);
+              return { state: "pending", description: "Evaluating PR provenance..." };
             };
             // --- END PR-PROVENANCE VALIDATOR ---
 

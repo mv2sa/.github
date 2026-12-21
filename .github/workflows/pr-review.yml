@@ -1045,7 +1045,7 @@ jobs:
           trap 'rm -f -- "$output"' EXIT
 
           # Initialize structured workflow-observed model provenance (never populated from LLM output).
-          python3 -I - "$provenance_file" "${CONFIGURED_MODELS:-$ACTIVE_MODELS}" "$ACTIVE_MODELS" <<'PY'
+          ordered_models="$(python3 -I - "$provenance_file" "${CONFIGURED_MODELS:-$ACTIVE_MODELS}" "$ACTIVE_MODELS" <<'PY'
           import json, sys
 
           def parse_model_ref(raw):
@@ -1078,34 +1078,21 @@ jobs:
           prov_path, configured_csv, active_csv = sys.argv[1], sys.argv[2], sys.argv[3]
           configured_raw = parse_list(configured_csv)
           active_raw = parse_list(active_csv)
-          active_set = set(active_raw)
           for item in active_raw:
               if item not in configured_raw:
                   configured_raw.append(item)
 
-          attempts = []
-          for item in configured_raw:
-              if item not in active_set:
-                  ref = parse_model_ref(item)
-                  attempts.append({
-                      "provider": ref["provider"],
-                      "model": ref["model"],
-                      "effort": ref["effort"],
-                      "outcome": "skipped",
-                      "failure_category": "missing-credentials",
-                      "http_status": None,
-                      "exit_code": None,
-                  })
-
           payload = {
               "configured": [parse_model_ref(item) for item in configured_raw],
-              "attempts": attempts,
+              "attempts": [],
               "succeeded": None,
           }
           with open(prov_path, "w", encoding="utf-8") as fh:
               json.dump(payload, fh, separators=(",", ":"))
               fh.write("\n")
+          print(",".join(configured_raw))
           PY
+          )"
 
           record_attempt() {
             python3 -I - "$provenance_file" "$1" "$2" "$3" "$4" "$5" <<'PY'
@@ -1217,9 +1204,13 @@ jobs:
           PY
           }
 
-          IFS=',' read -ra model_list <<< "$ACTIVE_MODELS"
+          IFS=',' read -ra model_list <<< "$ordered_models"
           for candidate in "${model_list[@]}"; do
             [ -n "$candidate" ] || continue
+            if [[ ",${ACTIVE_MODELS}," != *",${candidate},"* ]]; then
+              record_attempt "$candidate" "skipped" "missing-credentials" "none" ""
+              continue
+            fi
             echo "Trying PR review model (${REVIEW_MODE}, round ${REVIEW_ROUND}): ${candidate}"
             rm -f "$output"
             provider="${candidate%%/*}"
@@ -1414,7 +1405,10 @@ jobs:
               }
               const effort = typeof s.effort === "string" && s.effort ? s.effort : "unknown";
               const modelLabel = `\`${s.provider}/${s.model}\``;
-              const failedOrSkipped = (Array.isArray(prov.attempts) ? prov.attempts : [])
+              const attempts = Array.isArray(prov.attempts) ? prov.attempts : [];
+              const succIdx = attempts.findIndex((a) => a && a.outcome === "succeeded");
+              const preceding = succIdx >= 0 ? attempts.slice(0, succIdx) : attempts;
+              const failedOrSkipped = preceding
                 .filter((a) => a && a.outcome !== "succeeded")
                 .map((a) => `\`${a.provider}/${a.model}\` [\`${a.failure_category || "unknown"}\`]`);
               if (failedOrSkipped.length > 0) {
