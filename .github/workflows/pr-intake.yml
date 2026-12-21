@@ -78,6 +78,7 @@ jobs:
       pull-requests: read
     outputs:
       pr-open: ${{ steps.resolve.outputs.pr_open }}
+      lookup-failed: ${{ steps.resolve.outputs.lookup_failed }}
       provenance-shas: ${{ steps.resolve.outputs.provenance_shas }}
       has-provenance-shas: ${{ steps.resolve.outputs.has_provenance_shas }}
     steps:
@@ -115,15 +116,37 @@ jobs:
 
             const isOpen = Boolean(pr && pr.state === "open");
             core.setOutput("pr_open", isOpen ? "true" : "false");
+            core.setOutput("lookup_failed", lookupError ? "true" : "false");
 
             if (enableProvenanceGate) {
-              if (pr && (isOpen || action === "closed")) {
+              if (pr && isOpen) {
                 addSha(pr.head?.sha);
+              } else if (action === "closed") {
+                const closedSha = pr?.head?.sha || context.payload.pull_request?.head?.sha || "";
+                if (shaRe.test(closedSha)) {
+                  // Only reconcile a closed/merged PR's SHA when another open PR still shares it,
+                  // so closing/merging the sole PR on a SHA never overwrites its final witness with pending.
+                  try {
+                    const openPrs = await github.paginate(github.rest.pulls.list, {
+                      owner,
+                      repo,
+                      state: "open",
+                      per_page: 100,
+                    });
+                    if (openPrs.some((p) => p.number !== prNumber && p.head?.sha === closedSha)) {
+                      addSha(closedSha);
+                    }
+                  } catch (peerErr) {
+                    core.warning(`PR #${prNumber} shared-HEAD peer check failed on close: ${peerErr?.message || "unknown"}`);
+                  }
+                }
               }
               if (action === "synchronize") {
                 addSha(context.payload.before);
               }
-              addSha(context.payload.pull_request?.head?.sha);
+              if (action !== "closed") {
+                addSha(context.payload.pull_request?.head?.sha);
+              }
             }
 
             core.setOutput("provenance_shas", JSON.stringify(shas));
@@ -136,7 +159,7 @@ jobs:
   intake:
     name: PR intake
     needs: prepare
-    if: ${{ needs.prepare.outputs.pr-open == 'true' }}
+    if: ${{ !cancelled() && (needs.prepare.outputs.pr-open == 'true' || needs.prepare.outputs.lookup-failed == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - name: Sync PR labels and mv2sa/review-gate status
@@ -980,7 +1003,21 @@ jobs:
               }
             };
 
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            let pr;
+            try {
+              const res = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              pr = res.data;
+            } catch (err) {
+              if (enableReviewGate && /^[0-9a-f]{40}$/.test(eventHeadSha)) {
+                await publishStatus(
+                  eventHeadSha,
+                  "pending",
+                  eventBaseRef || "unknown",
+                  "PR lookup failed — re-evaluating review gate...",
+                );
+              }
+              throw err;
+            }
             if (pr.state !== "open") {
               core.info(`PR #${prNumber} is ${pr.state}; skipping.`);
               return;
