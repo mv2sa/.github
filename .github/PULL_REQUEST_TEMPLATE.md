@@ -26,6 +26,16 @@ Keep one focused change per PR. Write in plain words—skip generated file lists
      Do not commit review screenshots, recordings, or logs to the branch.
      Delete or write "N/A" when there is no visual change. -->
 
+## Provenance
+
+<!-- Maintainers: record development and local internal-review provenance for this HEAD (external contributors: optional).
+     Generate with `toolkit provenance collect` (or use `manual_only` / `missing` telemetry per `mv2sa/.github/PROVENANCE.md`).
+     Never include secrets, local paths, session IDs, prompts, or raw transcripts. -->
+
+- **Authorship / telemetry:**
+- **Development:**
+- **Internal review:**
+
 <!-- Optional sections — uncomment if relevant:
 ## Size exception (only if over 4,000 lines)
 

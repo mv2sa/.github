@@ -36,6 +36,7 @@ Metadata-only pull request intake and merge gate (runs safely under `pull_reques
 - Flags screenshots, recordings, or logs committed outside allowed paths with `needs:remove-media`
 - Flags external PRs modifying `.github/workflows/` with `human:tradeoff-review` and a warning comment
 - Publishes a fail-closed, SHA-bound **`mv2sa/review-gate`** Commit Status on `pr.head.sha`
+- Optionally validates the PR description's `pr-provenance:v1` block (`enable-provenance-gate: true`) and publishes an independent, SHA-bound **`mv2sa/pr-provenance`** Commit Status carrying a tamper-evident canonical SHA-256 digest witness (`PROVENANCE.md`). Bots and draft PRs are handled safely, and default `provenance-scope: "maintainers"` keeps external contributors exempt.
 
 > **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing both `pull_request_target` and `workflow_dispatch` (so `pr-review.yml` can dispatch `pr-intake.yml` while other workflows remain protected).
 
@@ -44,7 +45,7 @@ name: PR intake
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled, closed]
   workflow_dispatch:
     inputs:
       pr-number:
@@ -131,7 +132,7 @@ Owner-triggered, read-only AI pull request review with bounded convergence. Only
 
 When a model command fails, look for `category=… http=… exit=…` in the **Run read-only PR review agent** step. `quota` indicates a reported budget or usage limit; `rate-limit` indicates reported throttling. A bare `http-429` leaves the cause open. Check credentials or permissions for `auth`, the provider and deployment for `model-route` or `model-not-found`, and request size for `context-limit`. `runner-timeout` is the outer command timeout. `unknown` means the workflow had insufficient structured evidence. A failed review never grants approval.
 
-The workflow reads at most the last MiB of each attempt's JSONL for a terminal error. It suppresses raw CLI stderr, does not log error messages or response bodies, and removes the temporary event file on exit. Run `python3 -B -m unittest discover -s tests` with PyYAML and jq to exercise the actual shell step with synthetic responses and no provider access.
+The workflow reads at most the last MiB of each attempt's JSONL for a terminal error. It suppresses raw CLI stderr, does not log error messages or response bodies, and removes the temporary event file on exit. Every posted review comment also records workflow-verified model provenance (`<!-- pr-review-provenance:v1 ... -->`, a one-line `Reviewer model:` header, and `succeededModel` in `<!-- pr-review-meta ... -->`; see [`PROVENANCE.md`](PROVENANCE.md)), stripping any LLM-emitted provenance tags so model identity is never guessed or forged. Run `python3 -B -m unittest discover -s tests` with PyYAML and jq to exercise the actual shell step and provenance validator with synthetic responses and no provider access.
 
 Convergence controls built into `pr-review.yml`:
 

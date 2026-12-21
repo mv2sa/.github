@@ -90,6 +90,8 @@ jobs:
       contents: read
     outputs:
       allowed: ${{ steps.access.outputs.allowed }}
+      configured-models: ${{ steps.access.outputs.configured_models }}
+      configured-delta-models: ${{ steps.access.outputs.configured_delta_models }}
       resolved-models: ${{ steps.access.outputs.resolved_models }}
       resolved-delta-models: ${{ steps.access.outputs.resolved_delta_models }}
     steps:
@@ -124,6 +126,23 @@ jobs:
             echo "allowed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
+          normalize_model_list() {
+            local raw_list="$1"
+            local out=""
+            local candidates raw m
+            IFS=',' read -ra candidates <<< "$raw_list"
+            for raw in "${candidates[@]}"; do
+              m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              [ -n "$m" ] || continue
+              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*$ ]]; then
+                echo "::error::Invalid model identifier format: ${m}" >&2
+                return 1
+              fi
+              out="${out:+${out},}${m}"
+            done
+            printf '%s' "$out"
+          }
 
           resolve_model_list() {
             local raw_list="$1"
@@ -161,22 +180,31 @@ jobs:
           }
 
           raw_list="${MODELS_INPUT:-$MODEL_INPUT}"
+          configured="$(normalize_model_list "$raw_list")" || exit 1
           resolved="$(resolve_model_list "$raw_list")" || exit 1
           if [ -z "$resolved" ]; then
             echo "::error::No configured provider credentials match requested model(s) '${raw_list}'. Add OPENCODE_API_KEY, AZURE_API_KEY + AZURE_RESOURCE_NAME, or OPENAI_API_KEY in Settings -> Secrets and variables -> Actions."
             exit 1
           fi
 
+          configured_delta="$configured"
           resolved_delta="$resolved"
           if [ -n "$DELTA_MODELS_INPUT" ]; then
+            candidate_configured_delta="$(normalize_model_list "$DELTA_MODELS_INPUT")" || exit 1
             candidate_delta="$(resolve_model_list "$DELTA_MODELS_INPUT")" || exit 1
             if [ -n "$candidate_delta" ]; then
+              configured_delta="$candidate_configured_delta"
               resolved_delta="$candidate_delta"
             else
               echo "::warning::No configured provider credentials match delta-models '${DELTA_MODELS_INPUT}'; falling back to primary models."
+              if [ -n "$candidate_configured_delta" ]; then
+                configured_delta="${candidate_configured_delta},${configured}"
+              fi
             fi
           fi
 
+          echo "configured_models=${configured}" >> "$GITHUB_OUTPUT"
+          echo "configured_delta_models=${configured_delta}" >> "$GITHUB_OUTPUT"
           echo "resolved_models=${resolved}" >> "$GITHUB_OUTPUT"
           echo "resolved_delta_models=${resolved_delta}" >> "$GITHUB_OUTPUT"
           echo "allowed=true" >> "$GITHUB_OUTPUT"
@@ -508,6 +536,8 @@ jobs:
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           COMMENT_BODY: ${{ inputs.comment-body }}
           CONVERGENCE_CAP: ${{ inputs.convergence-cap }}
+          CONFIGURED_MODELS: ${{ needs.gate.outputs.configured-models }}
+          CONFIGURED_DELTA_MODELS: ${{ needs.gate.outputs.configured-delta-models }}
           RESOLVED_MODELS: ${{ needs.gate.outputs.resolved-models }}
           RESOLVED_DELTA_MODELS: ${{ needs.gate.outputs.resolved-delta-models }}
         run: |
@@ -522,6 +552,8 @@ jobs:
           comment_body = os.environ.get("COMMENT_BODY", "/review")
           resolved_models = os.environ["RESOLVED_MODELS"]
           resolved_delta_models = os.environ.get("RESOLVED_DELTA_MODELS") or resolved_models
+          configured_models_full = os.environ.get("CONFIGURED_MODELS") or resolved_models
+          configured_models_delta = os.environ.get("CONFIGURED_DELTA_MODELS") or configured_models_full
           gh_token = os.environ["GH_TOKEN"]
 
           raw_cap = os.environ.get("CONVERGENCE_CAP", "4").strip()
@@ -859,6 +891,7 @@ jobs:
 
           at_cap = convergence_cap > 0 and review_round >= convergence_cap
           active_models = resolved_models if mode == "full" else resolved_delta_models
+          configured_models = configured_models_full if mode == "full" else configured_models_delta
 
           state = {
               "round": review_round,
@@ -885,6 +918,7 @@ jobs:
               out.write(f"convergence_cap={convergence_cap}\n")
               out.write(f"at_cap={'true' if at_cap else 'false'}\n")
               out.write(f"active_models={active_models}\n")
+              out.write(f"configured_models={configured_models}\n")
 
           print(f"Computed PR review state: {json.dumps(state)}")
           PY
@@ -988,6 +1022,7 @@ jobs:
           AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ACTIVE_MODELS: ${{ steps.state.outputs.active_models }}
+          CONFIGURED_MODELS: ${{ steps.state.outputs.configured_models }}
           PR_NUMBER: ${{ inputs.pr-number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
@@ -1006,7 +1041,99 @@ jobs:
           succeeded="false"
           umask 077
           output="${RUNNER_TEMP}/review.jsonl"
+          provenance_file="${RUNNER_TEMP}/review-provenance.json"
           trap 'rm -f -- "$output"' EXIT
+
+          # Initialize structured workflow-observed model provenance (never populated from LLM output).
+          ordered_models="$(python3 -I - "$provenance_file" "${CONFIGURED_MODELS:-$ACTIVE_MODELS}" "$ACTIVE_MODELS" <<'PY'
+          import json, sys
+
+          def parse_model_ref(raw):
+              raw = raw.strip()
+              if "/" in raw:
+                  provider, rest = raw.split("/", 1)
+              else:
+                  provider, rest = "unknown", raw
+              if "#" in rest:
+                  model, effort = rest.split("#", 1)
+              else:
+                  model, effort = rest, "unknown"
+              return {
+                  "provider": provider or "unknown",
+                  "model": model or "unknown",
+                  "effort": effort or "unknown",
+              }
+
+          def parse_list(csv):
+              seen = set()
+              items = []
+              for part in (csv or "").split(","):
+                  s = part.strip()
+                  if not s or s in seen:
+                      continue
+                  seen.add(s)
+                  items.append(s)
+              return items
+
+          prov_path, configured_csv, active_csv = sys.argv[1], sys.argv[2], sys.argv[3]
+          configured_raw = parse_list(configured_csv)
+          active_raw = parse_list(active_csv)
+          for item in active_raw:
+              if item not in configured_raw:
+                  configured_raw.append(item)
+
+          payload = {
+              "configured": [parse_model_ref(item) for item in configured_raw],
+              "attempts": [],
+              "succeeded": None,
+          }
+          with open(prov_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, separators=(",", ":"))
+              fh.write("\n")
+          print(",".join(configured_raw))
+          PY
+          )"
+
+          record_attempt() {
+            python3 -I - "$provenance_file" "$1" "$2" "$3" "$4" "$5" <<'PY'
+          import json, sys
+
+          prov_path, raw_model, outcome, category, http_raw, exit_raw = sys.argv[1:7]
+          with open(prov_path, encoding="utf-8") as fh:
+              payload = json.load(fh)
+
+          if "/" in raw_model:
+              provider, rest = raw_model.split("/", 1)
+          else:
+              provider, rest = "unknown", raw_model
+          if "#" in rest:
+              model, effort = rest.split("#", 1)
+          else:
+              model, effort = rest, "unknown"
+          ref = {
+              "provider": provider or "unknown",
+              "model": model or "unknown",
+              "effort": effort or "unknown",
+          }
+          http_status = int(http_raw) if http_raw.isdigit() and 400 <= int(http_raw) <= 599 else None
+          exit_code = int(exit_raw) if exit_raw.lstrip("-").isdigit() else None
+          failure_category = None if outcome == "succeeded" else (category or "unknown")
+          payload["attempts"].append({
+              "provider": ref["provider"],
+              "model": ref["model"],
+              "effort": ref["effort"],
+              "outcome": outcome,
+              "failure_category": failure_category,
+              "http_status": http_status,
+              "exit_code": exit_code,
+          })
+          if outcome == "succeeded":
+              payload["succeeded"] = ref
+          with open(prov_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, separators=(",", ":"))
+              fh.write("\n")
+          PY
+          }
 
           # The caller's checkout does not contain the reusable workflow's scripts.
           # Keep this extractor inline and emit only constant categories and integers.
@@ -1077,9 +1204,13 @@ jobs:
           PY
           }
 
-          IFS=',' read -ra model_list <<< "$ACTIVE_MODELS"
+          IFS=',' read -ra model_list <<< "$ordered_models"
           for candidate in "${model_list[@]}"; do
             [ -n "$candidate" ] || continue
+            if [[ ",${ACTIVE_MODELS}," != *",${candidate},"* ]]; then
+              record_attempt "$candidate" "skipped" "missing-credentials" "none" ""
+              continue
+            fi
             echo "Trying PR review model (${REVIEW_MODE}, round ${REVIEW_ROUND}): ${candidate}"
             rm -f "$output"
             provider="${candidate%%/*}"
@@ -1103,14 +1234,25 @@ jobs:
                 | [$texts[] | select(.part.messageID == $mid) | .part.text] | join("\n\n")' "$output")"
               if [[ "$message" == *"$heading"* && "$message" == *"<!-- pr-review-meta "* ]]; then
                 printf '%s\n' "${heading}${message#*"$heading"}" > "${RUNNER_TEMP}/review-comment.md"
+                record_attempt "$candidate" "succeeded" "" "none" "0"
                 succeeded="true"
                 echo "PR review succeeded with model: ${candidate}"
                 break
               fi
+              record_attempt "$candidate" "failed" "malformed-output" "none" "0"
               echo "::warning::Model '${candidate}' did not emit the required review summary and metadata marker; trying next fallback if available."
             else
               rc=$?
               details="$(failure_details "$rc" 2>/dev/null)" || details="category=unknown http=none exit=$rc"
+              cat_tok="unknown"
+              http_tok="none"
+              for tok in $details; do
+                case "$tok" in
+                  category=*) cat_tok="${tok#category=}" ;;
+                  http=*) http_tok="${tok#http=}" ;;
+                esac
+              done
+              record_attempt "$candidate" "failed" "$cat_tok" "$http_tok" "$rc"
               echo "::warning::Model '${candidate}' failed: ${details}; trying next fallback if available."
             fi
           done
@@ -1120,15 +1262,16 @@ jobs:
             exit 1
           fi
 
-          # Fail closed if any configured secret value appears in the generated comment
+          # Fail closed if any configured secret value appears in the generated comment or provenance file
           python3 - <<'PY'
           import os, pathlib, sys
-          body = pathlib.Path(os.environ["RUNNER_TEMP"], "review-comment.md").read_text("utf-8")
-          for var in ("OPENCODE_API_KEY", "AZURE_API_KEY", "OPENAI_API_KEY"):
-              val = os.environ.get(var, "")
-              if val and len(val) >= 8 and val in body:
-                  print(f"::error::Refusing to post review: matched configured secret value for {var}.", file=sys.stderr)
-                  sys.exit(1)
+          for fname in ("review-comment.md", "review-provenance.json"):
+              body = pathlib.Path(os.environ["RUNNER_TEMP"], fname).read_text("utf-8")
+              for var in ("OPENCODE_API_KEY", "AZURE_API_KEY", "OPENAI_API_KEY"):
+                  val = os.environ.get(var, "")
+                  if val and len(val) >= 8 and val in body:
+                      print(f"::error::Refusing to post review: matched configured secret value for {var}.", file=sys.stderr)
+                      sys.exit(1)
           PY
 
       - name: Verify verdict, post signed review comment, and dispatch single serialized writer
@@ -1254,17 +1397,131 @@ jobs:
               );
             }
 
-            const canonicalMarker = `<!-- pr-review-meta ${JSON.stringify({
-              head: expectedHead,
-              base: baseRef,
-              baseSha: expectedBaseSha,
+            // --- BEGIN REVIEW PROVENANCE FORMATTER ---
+            const formatReviewedModelLine = (prov) => {
+              const s = prov?.succeeded;
+              if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
+                throw new Error("Workflow review provenance missing succeeded model identity.");
+              }
+              const effort = typeof s.effort === "string" && s.effort ? s.effort : "unknown";
+              const modelLabel = `\`${s.provider}/${s.model}\``;
+              const attempts = Array.isArray(prov.attempts) ? prov.attempts : [];
+              const succIdx = attempts.findIndex((a) => a && a.outcome === "succeeded");
+              const preceding = succIdx >= 0 ? attempts.slice(0, succIdx) : attempts;
+              const failedOrSkipped = preceding
+                .filter((a) => a && a.outcome !== "succeeded")
+                .map((a) => `\`${a.provider}/${a.model}\` [\`${a.failure_category || "unknown"}\`]`);
+              if (failedOrSkipped.length > 0) {
+                return `Reviewer model: ${modelLabel} (effort: \`${effort}\`; fallback after ${failedOrSkipped.join(", ")})`;
+              }
+              return `Reviewer model: ${modelLabel} (effort: \`${effort}\`)`;
+            };
+
+            const attachReviewProvenance = ({
+              bodyWithoutMarker,
+              provenance,
+              expectedHead,
+              expectedBaseSha,
+              baseRef,
+              reviewRound,
+              reviewMode,
+              verdict,
+              tradeoff,
+              needsEvidence,
+            }) => {
+              const s = provenance?.succeeded;
+              if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
+                throw new Error("Workflow review provenance missing succeeded model identity.");
+              }
+              // Disarm any LLM-emitted pr-review-provenance or pr-review-meta markers (prevents nested
+              // reassembly and spoofing) and escape every unclosed `<!--` so an unterminated HTML
+              // comment cannot swallow the workflow's trailing markers.
+              const disarmed = bodyWithoutMarker
+                .replace(/pr-review-(provenance|meta)/gi, "pr-review-$1-untrusted")
+                .trimEnd();
+              let stripped = "";
+              let scanIdx = 0;
+              while (scanIdx < disarmed.length) {
+                const openIdx = disarmed.indexOf("<!--", scanIdx);
+                if (openIdx < 0) {
+                  stripped += disarmed.slice(scanIdx);
+                  break;
+                }
+                const closeIdx = disarmed.indexOf("-->", openIdx + 4);
+                if (closeIdx < 0) {
+                  stripped += `${disarmed.slice(scanIdx, openIdx)}&lt;!--`;
+                  scanIdx = openIdx + 4;
+                } else {
+                  stripped += disarmed.slice(scanIdx, closeIdx + 3);
+                  scanIdx = closeIdx + 3;
+                }
+              }
+
+              const modelLine = formatReviewedModelLine(provenance);
+              const headAnchor = `Reviewed HEAD: \`${expectedHead}\``;
+              const detailsIdx = stripped.indexOf("<details>");
+              const searchEnd = detailsIdx >= 0 ? detailsIdx : stripped.length;
+              const headIdx = stripped.slice(0, searchEnd).indexOf(headAnchor);
+              let decorated = stripped;
+              if (headIdx >= 0) {
+                const lineEnd = stripped.indexOf("\n", headIdx);
+                if (lineEnd >= 0) {
+                  decorated = `${stripped.slice(0, lineEnd)}\n${modelLine}${stripped.slice(lineEnd)}`;
+                } else {
+                  decorated = `${stripped}\n${modelLine}`;
+                }
+              }
+
+              const safeJson = (obj) => JSON.stringify(obj).replace(/-->/g, "--\\u003e");
+              const provenancePayload = {
+                schema_version: 1,
+                trust: "platform_verified",
+                head_sha: expectedHead,
+                base_ref: baseRef,
+                base_sha: expectedBaseSha,
+                round: reviewRound,
+                mode: reviewMode,
+                verdict,
+                configured: Array.isArray(provenance.configured) ? provenance.configured : [],
+                attempts: Array.isArray(provenance.attempts) ? provenance.attempts : [],
+                succeeded: {
+                  provider: s.provider,
+                  model: s.model,
+                  effort: typeof s.effort === "string" && s.effort ? s.effort : "unknown",
+                },
+              };
+              const provenanceMarker = `<!-- pr-review-provenance:v1 ${safeJson(provenancePayload)} -->`;
+              const canonicalMarker = `<!-- pr-review-meta ${safeJson({
+                schemaVersion: 2,
+                head: expectedHead,
+                base: baseRef,
+                baseSha: expectedBaseSha,
+                verdict,
+                tradeoff,
+                needsEvidence,
+                round: reviewRound,
+                mode: reviewMode,
+                succeededModel: `${s.provider}/${s.model}`,
+              })} -->`;
+              return `${decorated}\n${provenanceMarker}\n${canonicalMarker}`;
+            };
+            // --- END REVIEW PROVENANCE FORMATTER ---
+
+            const provenance = JSON.parse(
+              fs.readFileSync(path.join(process.env.RUNNER_TEMP, "review-provenance.json"), "utf8"),
+            );
+            const cleanComment = attachReviewProvenance({
+              bodyWithoutMarker,
+              provenance,
+              expectedHead,
+              expectedBaseSha,
+              baseRef,
+              reviewRound,
+              reviewMode,
               verdict: meta.verdict,
               tradeoff,
               needsEvidence,
-              round: reviewRound,
-              mode: reviewMode,
-            })} -->`;
-            const cleanComment = `${bodyWithoutMarker}\n${canonicalMarker}`;
+            });
 
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: cleanComment });
 
