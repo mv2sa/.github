@@ -1440,7 +1440,7 @@ jobs:
             const PROV_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
             const PROV_EFFORT_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
             const PROV_SECRET_RE =
-              /(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)/;
+              /(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)/;
             const PROV_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:\\)/;
             const PROV_SESSION_ID_RE = /\b(?:ses|msg)_[A-Za-z0-9]{8,}\b/;
             const PROV_MAX_BYTES = 32768;
@@ -2162,7 +2162,7 @@ jobs:
                 return `${mandatory}${sep}${trimmedSummary}`;
               }
               const baseDisplay = rawBase.length > 40 ? `${rawBase.slice(0, 39)}…` : rawBase;
-              const prefix = `#${prNumber}@${baseDisplay} | `;
+              const prefix = baseDisplay ? `#${prNumber}@${baseDisplay} | ` : `#${prNumber} | `;
               const maxBody = Math.max(0, 140 - prefix.length);
               return `${prefix}${String(summary || "").slice(0, maxBody)}`;
             };
@@ -2320,9 +2320,14 @@ jobs:
                 return { pr: targetPr, authorPolicy, result };
               };
 
-              // Re-read ALL open PRs INSIDE the SHA-serialized lock, post fail-closed pending inside the lock,
-              // and verify snapshots have not mutated before publishing success (bounded 3 passes).
-              let pendingPosted = false;
+              // Post fail-closed pending INSIDE the SHA lock BEFORE the first PR-list request so a transient
+              // API failure during list pagination can never leave an earlier success status intact.
+              await publish(prNumber, "", "pending", {
+                summary: "Evaluating PR provenance...",
+              });
+
+              // Re-read ALL open PRs INSIDE the SHA-serialized lock and verify snapshots have not mutated
+              // before publishing success (bounded 3 passes).
               for (let pass = 1; pass <= 3; pass += 1) {
                 const matchingOpen = await fetchMatchingOpen();
                 if (matchingOpen.length === 0) {
@@ -2336,14 +2341,6 @@ jobs:
                   return publish(draftPrimary.number, draftPrimary.base.ref, "pending", {
                     summary: "Draft PR — provenance check applies when ready for review",
                   });
-                }
-
-                const primaryPr = readyPrs.find((p) => p.number === prNumber) || readyPrs[0];
-                if (!pendingPosted) {
-                  await publish(primaryPr.number, primaryPr.base.ref, "pending", {
-                    summary: "Evaluating PR provenance...",
-                  });
-                  pendingPosted = true;
                 }
 
                 const beforeFp = snapshotFingerprint(matchingOpen);

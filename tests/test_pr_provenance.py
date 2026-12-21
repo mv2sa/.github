@@ -280,6 +280,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
     def test_rejects_secrets_local_paths_and_session_ids(self):
         for bad_val, expect in [
             ("sk-synthetic1234567890abcdef", "secret-like"),
+            ("github_pat_11SYNTHETIC000000000000_ABCDEF1234567890", "secret-like"),
             ("/home/alice/repo", "local filesystem path"),
             ("ses_01ABCDEF123456", "session/message ID"),
         ]:
@@ -741,6 +742,48 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(len(non_pending_stale), 1)
         self.assertEqual(non_pending_stale[0]["state"], "failure")
         self.assertIn("shared HEAD blocked by PR #2", non_pending_stale[0]["description"])
+
+    def test_pending_status_published_before_pr_list_request_fails_closed(self):
+        harness = (
+            'const crypto = require("node:crypto");\n'
+            + VALIDATOR_JS
+            + """
+            (async () => {
+              const published = [];
+              const github = {
+                paginate: async () => { throw new Error("transient list 503"); },
+                rest: {
+                  pulls: { list: () => {} },
+                  repos: {
+                    createCommitStatus: async (params) => { published.push(params); },
+                  },
+                },
+              };
+              let threw = false;
+              try {
+                await evaluateProvenanceForSha({
+                  github,
+                  owner: "mv2sa",
+                  repo: "example",
+                  prNumber: 7,
+                  targetSha: process.argv[1],
+                  provenanceScope: "maintainers",
+                  provenanceEnforcement: "strict",
+                  runUrl: "https://example.invalid/run/7",
+                  core: { info: () => {}, warning: () => {} },
+                });
+              } catch (_) {
+                threw = true;
+              }
+              process.stdout.write(JSON.stringify({ threw, published }));
+            })();
+            """
+        )
+        res = subprocess.run(["node", "-e", harness, HEAD_SHA], text=True, capture_output=True, check=True)
+        out = json.loads(res.stdout)
+        self.assertTrue(out["threw"])
+        self.assertEqual(len(out["published"]), 1)
+        self.assertEqual(out["published"][0]["state"], "pending")
 
 
 if __name__ == "__main__":
