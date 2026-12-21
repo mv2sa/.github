@@ -645,7 +645,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(blocked["published"][-1]["state"], "failure")
         self.assertIn("shared HEAD blocked by PR #2", blocked["published"][-1]["description"])
 
-        # Once Peer #2 has its own valid distinct payload, serialized run publishes BOTH digest witnesses.
+        # Once Peer #2 has its own valid distinct payload, serialized run publishes Peer #2 witness as
+        # pending (fail-closed if a later write fails) and reserves success strictly for the final primary write.
         cleared = self._run_gate_orchestrator(
             prs=[
                 {
@@ -670,13 +671,15 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={},
             pr_number=1,
         )
-        non_pending = [p for p in cleared["published"] if p["state"] != "pending"]
-        self.assertEqual(len(non_pending), 2)
-        self.assertTrue(all(p["state"] == "success" for p in non_pending))
-        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", non_pending[0]["description"])
-        self.assertIn(f"#1@main | OK v1 sha256:{digest1}", non_pending[1]["description"])
+        self.assertEqual(len(cleared["published"]), 3)
+        self.assertEqual(cleared["published"][0]["state"], "pending")
+        self.assertEqual(cleared["published"][1]["state"], "pending")
+        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", cleared["published"][1]["description"])
+        self.assertEqual(cleared["published"][2]["state"], "success")
+        self.assertIn(f"#1@main | OK v1 sha256:{digest1}", cleared["published"][2]["description"])
 
-        # Exempt external primary sharing SHA with valid enforced peer #2 STILL records peer #2's digest witness!
+        # Exempt external primary sharing SHA with valid enforced peer #2 records peer #2's pending
+        # digest witness first and publishes final success last!
         ext_primary = self._run_gate_orchestrator(
             prs=[
                 {
@@ -701,11 +704,48 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             perm_map={"extuser": {"permission": "none"}},
             pr_number=10,
         )
-        non_pending_ext = [p for p in ext_primary["published"] if p["state"] != "pending"]
-        self.assertEqual(len(non_pending_ext), 2)
-        self.assertTrue(all(p["state"] == "success" for p in non_pending_ext))
-        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", non_pending_ext[0]["description"])
-        self.assertIn("Exempt", non_pending_ext[1]["description"])
+        self.assertEqual(len(ext_primary["published"]), 3)
+        self.assertEqual(ext_primary["published"][1]["state"], "pending")
+        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", ext_primary["published"][1]["description"])
+        self.assertEqual(ext_primary["published"][2]["state"], "success")
+        self.assertIn("Exempt", ext_primary["published"][2]["description"])
+
+        # Adversarial {"toString": 0} payload on an exempt external peer must NOT throw or abort shared-SHA evaluation.
+        poison_payload = make_valid_payload()
+        poison_payload["current"]["base_ref"] = {"toString": 0}
+        poison_payload["current"]["head_sha"] = {"toString": 0}
+        poison_payload["current"]["merge_base_sha"] = {"toString": 0}
+        poison_payload["current"]["internal_review"]["mode"] = {"toString": 0}
+        poison_body = make_body(poison_payload)
+        poison_res = run_validator(poison_body)
+        self.assertFalse(poison_res["ok"])
+
+        poison_shared = self._run_gate_orchestrator(
+            prs=[
+                {
+                    "number": 11,
+                    "draft": False,
+                    "user": {"login": "extuser", "type": "User"},
+                    "author_association": "NONE",
+                    "head": {"sha": HEAD_SHA},
+                    "base": {"ref": "main", "sha": OBS_BASE_SHA},
+                    "body": poison_body,
+                },
+                {
+                    "number": 2,
+                    "draft": False,
+                    "user": {"login": "mv2sa", "type": "User"},
+                    "author_association": "OWNER",
+                    "head": {"sha": HEAD_SHA},
+                    "base": {"ref": "main", "sha": OBS_BASE_SHA},
+                    "body": valid_body2,
+                },
+            ],
+            perm_map={"extuser": {"permission": "none"}},
+            pr_number=11,
+        )
+        self.assertEqual(poison_shared["published"][-1]["state"], "success")
+        self.assertIn(f"#2@main | OK v1 sha256:{digest2}", poison_shared["published"][1]["description"])
 
         # Mid-evaluation peer body edit (valid -> invalid) MUST be rejected before publishing success!
         valid_pair = [

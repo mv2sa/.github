@@ -1890,15 +1890,17 @@ jobs:
                 }
 
                 if (expectedHeadSha && cur.head_sha !== expectedHeadSha) {
-                  errors.push(`stale head_sha (recorded ${String(cur.head_sha).slice(0, 7)} != PR HEAD ${expectedHeadSha.slice(0, 7)})`);
+                  const recHead = typeof cur.head_sha === "string" ? cur.head_sha.slice(0, 7) : typeof cur.head_sha;
+                  errors.push(`stale head_sha (recorded ${recHead} != PR HEAD ${expectedHeadSha.slice(0, 7)})`);
                 }
                 if (expectedBaseRef && cur.base_ref !== expectedBaseRef) {
-                  errors.push(`base_ref mismatch (recorded ${cur.base_ref} != PR base ${expectedBaseRef})`);
+                  const recBase = typeof cur.base_ref === "string" ? cur.base_ref : typeof cur.base_ref;
+                  errors.push(`base_ref mismatch (recorded ${recBase} != PR base ${expectedBaseRef})`);
                 }
                 if (expectedMergeBaseSha && cur.merge_base_sha !== expectedMergeBaseSha) {
-                  errors.push(
-                    `merge_base_sha mismatch (recorded ${String(cur.merge_base_sha).slice(0, 7)} != ${expectedMergeBaseSha.slice(0, 7)})`,
-                  );
+                  const recMb =
+                    typeof cur.merge_base_sha === "string" ? cur.merge_base_sha.slice(0, 7) : typeof cur.merge_base_sha;
+                  errors.push(`merge_base_sha mismatch (recorded ${recMb} != ${expectedMergeBaseSha.slice(0, 7)})`);
                 }
 
                 if (!Array.isArray(cur.development) || cur.development.length > 20) {
@@ -1968,7 +1970,7 @@ jobs:
                     if (ir.mode === "none") {
                       if (ir.passes.length !== 0) errors.push("current.internal_review.passes must be empty when mode is none");
                       if (ir.strategy !== "none") errors.push("current.internal_review.strategy must be none when mode is none");
-                    } else if (ir.mode !== "unknown" && ir.passes.length === 0) {
+                    } else if (typeof ir.mode === "string" && ir.mode !== "unknown" && ir.passes.length === 0) {
                       errors.push(`current.internal_review.passes must be non-empty when mode is ${ir.mode}`);
                     }
                     const modeExpectedIndep = {
@@ -1977,6 +1979,7 @@ jobs:
                       independent_fresh_session: "independent_fresh_session",
                       independent_human_local: "independent_human",
                     };
+                    const expectedIndep = typeof ir.mode === "string" ? modeExpectedIndep[ir.mode] : undefined;
                     ir.passes.forEach((p, idx) => {
                       const label = `current.internal_review.passes[${idx}]`;
                       if (
@@ -2005,8 +2008,8 @@ jobs:
                       }
                       if (!PROV_REVIEW_ROLES.has(p.role)) errors.push(`${label}.role invalid`);
                       if (!PROV_INDEPENDENCE.has(p.independence)) errors.push(`${label}.independence invalid`);
-                      if (modeExpectedIndep[ir.mode] && p.independence !== modeExpectedIndep[ir.mode]) {
-                        errors.push(`${label}.independence must be ${modeExpectedIndep[ir.mode]} for mode ${ir.mode}`);
+                      if (expectedIndep && p.independence !== expectedIndep) {
+                        errors.push(`${label}.independence must be ${expectedIndep} for mode ${ir.mode}`);
                       }
                       if (!PROV_REVIEW_SCOPES.has(p.scope)) errors.push(`${label}.scope invalid`);
                       if (typeof p.head_sha !== "string" || !PROV_SHA_RE.test(p.head_sha)) {
@@ -2310,13 +2313,20 @@ jobs:
                   };
                 }
                 const mb = await resolveMergeBase(targetPr.base.sha);
-                const result = mb
-                  ? validatePrProvenanceBody(targetPr.body || "", {
+                let result;
+                if (!mb) {
+                  result = { ok: false, present: false, errors: ["unable to resolve merge_base_sha"], digest: null, payload: null };
+                } else {
+                  try {
+                    result = validatePrProvenanceBody(targetPr.body || "", {
                       expectedHeadSha: targetSha,
                       expectedBaseRef: targetPr.base.ref,
                       expectedMergeBaseSha: mb,
-                    })
-                  : { ok: false, present: false, errors: ["unable to resolve merge_base_sha"], digest: null, payload: null };
+                    });
+                  } catch (_) {
+                    result = { ok: false, present: true, errors: ["malformed provenance payload"], digest: null, payload: null };
+                  }
+                }
                 return { pr: targetPr, authorPolicy, result };
               };
 
@@ -2376,14 +2386,15 @@ jobs:
                   continue;
                 }
 
-                // Every enforced ready PR on targetSha is valid and current. Record an immutable digest
-                // witness for every valid non-primary enforced peer first, then publish primary last.
+                // Every enforced ready PR on targetSha is valid and current. Record intermediate digest
+                // witnesses for non-primary enforced peers as `pending` (keeping the gate fail-closed if
+                // any write fails), and reserve `success` strictly for the final primary write.
                 const peerWitnesses = evaluations
                   .filter((e) => e.pr.number !== primary.pr.number && e.authorPolicy.enforced && e.result.ok)
                   .sort((a, b) => a.pr.number - b.pr.number);
                 for (const peerEval of peerWitnesses) {
                   const pp = peerEval.result.payload;
-                  await publish(peerEval.pr.number, peerEval.pr.base.ref, "success", {
+                  await publish(peerEval.pr.number, peerEval.pr.base.ref, "pending", {
                     digest: peerEval.result.digest,
                     summary: `${pp.authorship_mode}/${pp.telemetry_status} | dev:${pp.current.development.length} rev:${pp.current.internal_review.mode}`,
                   });
