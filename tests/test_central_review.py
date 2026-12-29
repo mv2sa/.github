@@ -93,6 +93,7 @@ class CentralReviewTests(unittest.TestCase):
             ),
             ASTRA_PROD_LINES=str(case.get("astraProdLines", 800)),
             ASTRA_PROD_FILES=str(case.get("astraProdFiles", 10)),
+            BENCHMARK_PCT=str(case.get("benchmarkPct", 0)),
             INPUT_REPO=case.get("inputRepo", ""),
             INPUT_PR=str(case.get("inputPr", 0)),
             INPUT_COMMENT_BODY=case.get("inputCommentBody", "/review"),
@@ -419,6 +420,91 @@ class CentralReviewTests(unittest.TestCase):
             ]},
         )["outputs"]
         self.assertEqual(stale_prog["has_targets"], "true")
+
+    def test_discover_samples_blind_benchmark_prs_when_copilot_succeeded(self):
+        # At 20% benchmark rate across 100 PRs where Copilot succeeded, roughly 1-in-5 are sampled
+        # deterministically with trigger='benchmark' and enable_review_gate=False.
+        sampled = []
+        for num in range(1, 101):
+            pr = self.make_pr(number=num)
+            out = self.run_scan(
+                benchmarkPct=20,
+                enableGateDispatch=True,
+                prsByRepo={"agent-toolkit": [pr]},
+                reviewsByPr={f"agent-toolkit#{num}": [{
+                    "id": 100 + num, "commit_id": pr["head"]["sha"], "state": "COMMENTED",
+                    "user": {"login": "copilot-pull-request-reviewer[bot]"},
+                    "body": "<!-- ccr-overview-v2 -->\n### Approval recommended",
+                }]},
+                intakeByRepo={"agent-toolkit": "on:\n  workflow_dispatch:\n"},
+            )["outputs"]
+            if out["has_targets"] == "true":
+                t = json.loads(out["targets"])[0]
+                self.assertEqual(t["trigger"], "benchmark")
+                self.assertEqual(t["head_sha"], pr["head"]["sha"])
+                self.assertFalse(t["enable_review_gate"])
+                sampled.append(num)
+        self.assertGreaterEqual(len(sampled), 10)
+        self.assertLessEqual(len(sampled), 35)
+
+        # At 0% (or invalid fractional 0.5%), succeeded Copilot PRs are never sampled.
+        sample_pr = self.make_pr(number=sampled[0])
+        for pct in (0, 0.5, -5, "bad"):
+            off = self.run_scan(
+                benchmarkPct=pct,
+                prsByRepo={"agent-toolkit": [sample_pr]},
+                reviewsByPr={f"agent-toolkit#{sampled[0]}": [{
+                    "id": 500, "commit_id": sample_pr["head"]["sha"], "state": "COMMENTED",
+                    "user": {"login": "copilot-pull-request-reviewer[bot]"},
+                    "body": "<!-- ccr-overview-v2 -->\n### Approval recommended",
+                }]},
+            )["outputs"]
+            self.assertEqual(off["has_targets"], "false")
+
+        # Repeat scan after Spell Decomposer posts an advisory benchmark review does not re-trigger.
+        covered = self.run_scan(
+            benchmarkPct=100,
+            prsByRepo={"agent-toolkit": [sample_pr]},
+            reviewsByPr={f"agent-toolkit#{sampled[0]}": [{
+                "id": 500, "commit_id": sample_pr["head"]["sha"], "state": "COMMENTED",
+                "user": {"login": "copilot-pull-request-reviewer[bot]"},
+                "body": "<!-- ccr-overview-v2 -->\n### Approval recommended",
+            }]},
+            commentsByPr={f"agent-toolkit#{sampled[0]}": [{
+                "id": 600, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": f'<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 {{"trigger":"benchmark"}} -->\n<!-- pr-review-advisory {{"head":"{sample_pr["head"]["sha"]}","base":"main","baseSha":"{sample_pr["base"]["sha"]}","verdict":"approved","benchmark":true}} -->',
+            }]},
+        )["outputs"]
+        self.assertEqual(covered["has_targets"], "false")
+
+        # pr-intake.yml must ignore benchmark advisory comments (even with needs-changes/tradeoff/evidence),
+        # while still honoring normal non-benchmark advisory reviews.
+        intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
+        source = intake_wf["jobs"]["intake"]["steps"][0]["with"]["script"]
+        parser = source[source.index("const latestReviewBotMeta ="):source.index("// Read latest non-pending")]
+        script = """
+        const assert = require('node:assert/strict');
+        const listComments = async () => [
+          { id: 1, created_at: 't1', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"approved"} -->' },
+          { id: 2, created_at: 't2', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"benchmark"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"needs-changes","tradeoff":true,"needsEvidence":true,"benchmark":true} -->' },
+          { id: 3, created_at: 't3', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"benchmark"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"needs-changes","tradeoff":true} -->' },
+        ];
+        (async () => {
+        """ + parser + """
+          const res = await latestReviewBotMeta('H', 'main');
+          assert.equal(res.id, 1);
+          assert.equal(res.meta.verdict, 'approved');
+          assert.equal(res.meta.advisory, true);
+        })();
+        """
+        subprocess.run(
+            ["node", "-e", script],
+            env={**os.environ, "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]"},
+            check=True,
+        )
 
     def test_pr_intake_and_evidence_trust_optional_central_bot_login(self):
         intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
