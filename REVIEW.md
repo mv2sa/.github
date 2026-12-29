@@ -124,7 +124,13 @@ Custom clean results remain advisory; resolve
 owner holds and apply authorized approval separately.
 
 `python3 scripts/review-evidence.py mv2sa/REPO NUMBER` collects bot review IDs and
-custom review metadata for comparison. Verify the actual reviews, not merely labels,
+custom review metadata for comparison, excluding Copilot quota/error stubs and
+tagging automated Copilot-fallback custom reviews with `trigger: "copilot_fallback"`.
+When native Copilot fails to review a same-repo maintainer PR (for example due to
+exhausted quota), the zero-permission [`examples/copilot-review-watcher.yml`](examples/copilot-review-watcher.yml)
+sentinel wakes the default-branch `pr-review.yml` caller via `workflow_run` to run a
+per-revision deduplicated custom fallback; fork PRs still require an explicit
+maintainer `/review`. Verify the actual reviews, not merely labels,
 checks or bot comments. For custom reports `current: null` means missing base evidence.
 Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
 For 30–50 PRs track accepted, unique, duplicated and false-positive findings,

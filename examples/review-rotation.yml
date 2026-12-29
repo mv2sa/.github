@@ -1,10 +1,15 @@
 # Replace the existing /review caller. Pin both shared workflows to the reviewed commit.
+# Pair with examples/copilot-review-watcher.yml (zero permissions, zero secrets) for
+# automated default-branch fallback when GitHub Copilot fails to review a same-repo PR.
 name: Review rotation
 on:
   pull_request_target:
     types: [opened, ready_for_review]
   issue_comment:
     types: [created]
+  workflow_run:
+    workflows: ["Copilot review watcher"]
+    types: [completed]
 permissions:
   contents: read
   issues: read
@@ -14,13 +19,18 @@ jobs:
   review:
     if: >-
       github.event_name == 'pull_request_target' ||
-      (github.event.issue.pull_request &&
-      (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ')))
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review '))) ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request_review' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
     uses: mv2sa/.github/.github/workflows/pr-review.yml@REPLACE_WITH_REVIEWED_COMMIT_SHA
     with:
       rotate: true
-      pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
-      commenter: ${{ github.actor }}
+      pr-number: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || 0 }}
+      commenter: ${{ github.event.comment.user.login || github.actor }}
       comment-body: ${{ github.event.comment.body || '/review' }}
       # Preserve any stricter repository sensitive-path-regex and convergence-cap.
       # Set enable-review-gate: false only where pr-intake.yml is absent.

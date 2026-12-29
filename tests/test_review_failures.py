@@ -327,3 +327,12 @@ exit "$(cat "$n.exit")"
         self.assertEqual(prov_parsed['succeeded']['model'], 'gpt-6.3-astra')
         self.assertEqual(prov_parsed['succeeded']['effort'], 'medium')
         self.assertEqual(len(prov_parsed['attempts']), 2)
+
+        # Copilot-fallback provenance preserves flat trailing markers and records trigger.
+        fb_args = dict(args, copilotFallback=True)
+        fb_res = subprocess.run(['node', '-e', runner, json.dumps(fb_args)], text=True, capture_output=True, check=True)
+        fb_lines = fb_res.stdout.splitlines()
+        self.assertIn('Trigger: automated fallback (GitHub Copilot was unable to review this revision)', fb_res.stdout)
+        self.assertIsNotNone(re.fullmatch(r'<!-- pr-review-meta (\{[^{}\n]*\}) -->', fb_lines[-1]))
+        fb_prov = json.loads(fb_lines[-2][len('<!-- pr-review-provenance:v1 '):-len(' -->')])
+        self.assertEqual(fb_prov['trigger'], 'copilot_fallback')
