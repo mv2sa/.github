@@ -67,7 +67,35 @@ on:
         required: false
         type: boolean
         default: true
+      target-repo:
+        description: Optional repository name under github.repository_owner for centralized cross-repo reviews (empty means current repo)
+        required: false
+        type: string
+        default: ""
+      central-trigger:
+        description: Central runner trigger mode ("manual" or "copilot_fallback"); empty for normal per-repo callers
+        required: false
+        type: string
+        default: ""
+      central-trigger-comment-id:
+        description: Optional triggering /review comment ID (used to prevent duplicate retries on central failure)
+        required: false
+        type: number
+        default: 0
+      central-app-client-id:
+        description: GitHub App Client ID used with CENTRAL_REVIEW_APP_PRIVATE_KEY to mint single-repo installation tokens
+        required: false
+        type: string
+        default: ""
+      review-bot-login:
+        description: Optional trusted review bot login (e.g. mv2sa-pr-reviewer[bot]) recognized alongside github-actions[bot]
+        required: false
+        type: string
+        default: ""
     secrets:
+      CENTRAL_REVIEW_APP_PRIVATE_KEY:
+        description: Private key for the central GitHub App when target-repo is set
+        required: false
       OPENCODE_API_KEY:
         description: OpenCode Go / Zen API key (for opencode-go/* or opencode/* models)
         required: false
@@ -96,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: review-assignment-${{ inputs.pr-number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
+      group: review-assignment-${{ inputs.target-repo || github.event.repository.name }}-${{ inputs.pr-number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -108,6 +136,7 @@ jobs:
       fallback-event: ${{ steps.copilot_fallback.outputs.event }}
       retry: ${{ steps.route.outputs.retry }}
       pr-number: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
+      review-bot-login: ${{ inputs.review-bot-login || (steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug)) || '' }}
       head: ${{ steps.route.outputs.head || steps.copilot_fallback.outputs.head }}
       base-sha: ${{ steps.route.outputs.baseSha || steps.copilot_fallback.outputs.baseSha }}
       base-ref: ${{ steps.route.outputs.baseRef || steps.copilot_fallback.outputs.baseRef }}
@@ -116,13 +145,33 @@ jobs:
       resolved-models: ${{ steps.access.outputs.resolved_models }}
       resolved-delta-models: ${{ steps.access.outputs.resolved_delta_models }}
     steps:
+      - name: Mint single-repo read-only token for central gate
+        id: app_token
+        if: inputs.target-repo != '' && inputs.central-app-client-id != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.central-app-client-id }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.target-repo }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - name: Fail closed if cross-repo target token was not minted
+        if: inputs.target-repo != '' && steps.app_token.outputs.token == ''
+        run: |
+          echo "::error::Cross-repo target '${TARGET_REPO}' requires central-app-client-id and CENTRAL_REVIEW_APP_PRIVATE_KEY."
+          exit 1
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
       - name: Reserve and dispatch a single secondary reviewer
         id: route
-        if: inputs.rotate && github.event_name != 'workflow_run'
+        if: inputs.rotate && github.event_name != 'workflow_run' && inputs.central-trigger == ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
         env:
           NUMBER: ${{ inputs.pr-number }}
           POLICY: ${{ vars.REVIEW_POLICY }}
+          REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login }}
           AZURE: ${{ secrets.AZURE_API_KEY != '' && secrets.AZURE_RESOURCE_NAME != '' }}
           OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
           OPENROUTER: ${{ secrets.OPENROUTER_API_KEY != '' }}
@@ -288,10 +337,12 @@ jobs:
               }
               return c.user?.login !== 'coderabbitai[bot]' || !isSkipNotice(c.body);
             };
-            const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);
+            const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
+            const trustedReviewBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
+            const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]',...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const isCopilotFallbackReview = c => {
               const text = String(c.body || '').replace(/\r\n/g, '\n');
-              if (c.user?.login !== 'github-actions[bot]' || !text.startsWith('<h3>Code Review Summary</h3>'))
+              if (!trustedReviewBots.has(c.user?.login) || !text.startsWith('<h3>Code Review Summary</h3>'))
                 return false;
               const m = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$/);
               if (!m) return false;
@@ -303,7 +354,7 @@ jobs:
               const observed = new Set(activity.map(c => apps.get(c.user?.login)).filter(Boolean));
               if (activity.some(c => c.user?.type === 'Bot' && !apps.has(c.user.login) && !exempt.has(c.user.login)))
                 throw Error('Unrecognized bot activity; reconcile before dispatch');
-              if (snapshot.some(c => c.user?.login === 'github-actions[bot]' &&
+              if (snapshot.some(c => trustedReviewBots.has(c.user?.login) &&
                   String(c.body || '').startsWith('<h3>Code Review Summary</h3>') && !isCopilotFallbackReview(c))) observed.add('custom');
               if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
                 throw Error('Unscheduled reviewer activity; reconcile before dispatch');
@@ -362,7 +413,7 @@ jobs:
             if (selected === 'sourcery') await label('sourcery-review');
             if (selected === 'codeant') await comment('@codeant-ai: review');
             if (selected === 'custom') {
-              const fallbackCovered = botComments.some(c => {
+              const fallbackCovered = comments.some(c => {
                 if (!isCopilotFallbackReview(c)) return false;
                 const text = String(c.body || '').replace(/\r\n/g, '\n');
                 const m = text.match(/<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
@@ -388,37 +439,57 @@ jobs:
               body:`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.`});
       - name: Verify Copilot review failure fallback
         id: copilot_fallback
-        if: github.event_name == 'workflow_run'
+        if: github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           NUMBER: ${{ inputs.pr-number }}
           ROTATE: ${{ inputs.rotate }}
           POLICY: ${{ vars.REVIEW_POLICY }}
+          TARGET_REPO: ${{ inputs.target-repo }}
+          CENTRAL_TRIGGER: ${{ inputs.central-trigger }}
+          REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login || (steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug)) || '' }}
           AZURE: ${{ secrets.AZURE_API_KEY != '' && secrets.AZURE_RESOURCE_NAME != '' }}
           OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
           OPENROUTER: ${{ secrets.OPENROUTER_API_KEY != '' }}
         with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
             const {createHash} = require('node:crypto');
-            const {payload, eventName, repo} = context;
-            const wfRun = payload.workflow_run;
-            if (eventName !== 'workflow_run' || payload.action !== 'completed' ||
-                wfRun?.conclusion !== 'success' ||
-                !['pull_request_review', 'pull_request'].includes(wfRun?.event)) {
-              core.notice('Ignoring non-matching workflow_run event.');
+            const {payload, eventName} = context;
+            const targetRepoName = String(process.env.TARGET_REPO || '').trim();
+            if (targetRepoName && (!/^[A-Za-z0-9_.-]+$/.test(targetRepoName) || targetRepoName === '.' || targetRepoName === '..')) {
+              core.notice(`Invalid target repository name '${targetRepoName}'; skipping Copilot fallback.`);
               return;
             }
-            if (Number(process.env.GITHUB_RUN_ATTEMPT || 1) !== 1 || Number(wfRun.run_attempt || 1) !== 1) {
-              core.notice('Blocking Copilot fallback replay; comment /review to request a fresh run.');
-              return;
-            }
+            const repo = {owner: context.repo.owner, repo: targetRepoName || context.repo.repo};
             const repoSlug = `${repo.owner}/${repo.repo}`.toLowerCase();
-            if (String(wfRun.head_repository?.full_name || '').toLowerCase() !== repoSlug) {
-              core.notice('workflow_run originated from a fork; skipping automated Copilot fallback (use maintainer /review).');
+            const centralMode = process.env.CENTRAL_TRIGGER === 'copilot_fallback';
+            const wfRun = payload.workflow_run;
+            if (!centralMode) {
+              if (eventName !== 'workflow_run' || payload.action !== 'completed' ||
+                  wfRun?.conclusion !== 'success' ||
+                  !['pull_request_review', 'pull_request'].includes(wfRun?.event)) {
+                core.notice('Ignoring non-matching workflow_run event.');
+                return;
+              }
+              if (Number(process.env.GITHUB_RUN_ATTEMPT || 1) !== 1 || Number(wfRun.run_attempt || 1) !== 1) {
+                core.notice('Blocking Copilot fallback replay; comment /review to request a fresh run.');
+                return;
+              }
+              if (String(wfRun.head_repository?.full_name || '').toLowerCase() !== repoSlug) {
+                core.notice('workflow_run originated from a fork; skipping automated Copilot fallback (use maintainer /review).');
+                return;
+              }
+            } else if (Number(process.env.GITHUB_RUN_ATTEMPT || 1) !== 1) {
+              core.notice('Blocking central Copilot fallback replay; comment /review to request a fresh run.');
               return;
             }
             let number = Number(process.env.NUMBER || 0);
             if (!Number.isInteger(number) || number <= 0) {
+              if (centralMode) {
+                core.notice('Central Copilot fallback requires a valid PR number; skipping.');
+                return;
+              }
               const wfPrs = Array.isArray(wfRun.pull_requests) ? wfRun.pull_requests : [];
               if (wfPrs.length === 1 && Number.isInteger(Number(wfPrs[0]?.number)) && Number(wfPrs[0].number) > 0) {
                 number = Number(wfPrs[0].number);
@@ -453,7 +524,7 @@ jobs:
               core.notice(`PR #${number} is from a fork; skipping automated Copilot fallback (use maintainer /review).`);
               return;
             }
-            if (!wfRun.head_sha || pr.head.sha !== wfRun.head_sha) {
+            if (!centralMode && (!wfRun.head_sha || pr.head.sha !== wfRun.head_sha)) {
               core.notice(`PR #${number} head (${pr.head.sha}) does not match workflow_run head (${wfRun.head_sha || 'missing'}); skipping Copilot fallback.`);
               return;
             }
@@ -497,13 +568,14 @@ jobs:
               return;
             }
             const hasCopilotFailure = copilotOnHead.some(isCopilotFailure);
-            if (wfRun.event === 'pull_request_review') {
+            let triggerEvent = centralMode ? (hasCopilotFailure ? 'pull_request_review' : 'pull_request') : wfRun.event;
+            if (triggerEvent === 'pull_request_review') {
               if (!hasCopilotFailure) {
                 core.notice(`No active Copilot failure on current head ${pr.head.sha}; skipping fallback.`);
                 return;
               }
             } else {
-              // Silent skip detection for pull_request (opened / ready_for_review):
+              // Silent skip detection for pull_request (opened / ready_for_review) or central poller:
               // skip if Copilot is currently assigned or recently started work without failing.
               if (Array.isArray(pr.requested_reviewers) && pr.requested_reviewers.some(isCopilotUser)) {
                 core.notice(`Copilot is currently requested on PR #${number}; skipping silent-skip fallback.`);
@@ -511,14 +583,40 @@ jobs:
               }
               if (!hasCopilotFailure) {
                 const events = await github.paginate(github.rest.issues.listEvents, {...issue, per_page: 100});
-                const wfCreatedMs = Date.parse(wfRun.created_at || '');
+                let referenceMs;
+                if (centralMode) {
+                  let readyAtMs = Date.parse(pr.created_at || '');
+                  for (const e of events) {
+                    if (e.event === 'ready_for_review') {
+                      const t = Date.parse(e.created_at || '');
+                      if (Number.isFinite(t) && (!Number.isFinite(readyAtMs) || t > readyAtMs)) readyAtMs = t;
+                    }
+                  }
+                  let headAvailableMs = readyAtMs;
+                  try {
+                    const {data: commitData} = await github.rest.repos.getCommit({...repo, ref: pr.head.sha});
+                    const commitMs = Date.parse(commitData.commit?.committer?.date || commitData.commit?.author?.date || '');
+                    if (Number.isFinite(commitMs) && (!Number.isFinite(headAvailableMs) || commitMs > headAvailableMs)) {
+                      headAvailableMs = commitMs;
+                    }
+                  } catch {
+                    // Fall back to readyAtMs when commit metadata cannot be read.
+                  }
+                  if (!Number.isFinite(headAvailableMs) || Date.now() - headAvailableMs < 90000) {
+                    core.notice(`PR #${number} head became ready less than 90s ago; waiting for Copilot assignment.`);
+                    return;
+                  }
+                  referenceMs = headAvailableMs;
+                } else {
+                  referenceMs = Date.parse(wfRun.created_at || '');
+                }
                 const copilotActive = events.some(e => {
                   const relevant = (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
                     e.event === 'copilot_work_started';
                   if (!relevant) return false;
-                  if (!Number.isFinite(wfCreatedMs)) return true;
+                  if (!Number.isFinite(referenceMs)) return true;
                   const evMs = Date.parse(e.created_at || '');
-                  return !Number.isFinite(evMs) || evMs >= wfCreatedMs - 60000;
+                  return !Number.isFinite(evMs) || evMs >= referenceMs - 60000;
                 });
                 if (copilotActive) {
                   core.notice(`Copilot review activity detected for PR #${number}; skipping silent-skip fallback.`);
@@ -526,11 +624,13 @@ jobs:
                 }
               }
             }
+            const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
+            const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100});
-            const botComments = comments.filter(c => c.user?.login === 'github-actions[bot]');
+            const botComments = comments.filter(c => trustedBots.has(c.user?.login));
             const hasCustomReviewForRevision = botComments.some(c => {
               const text = String(c.body || '').replace(/\r\n/g, '\n');
-              const m = text.match(/<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
+              const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
               if (!m) return false;
               try {
                 const meta = JSON.parse(m[1]);
@@ -541,14 +641,15 @@ jobs:
               }
             });
             if (hasCustomReviewForRevision) {
-              core.notice(`Custom review already recorded for ${pr.head.sha}; skipping Copilot fallback.`);
+              core.notice(`Custom review or prior central attempt already recorded for ${pr.head.sha}; skipping Copilot fallback.`);
               return;
             }
 
             let routedModels = '';
             if (process.env.ROTATE === 'true') {
               const policy = JSON.parse(process.env.POLICY || '{}');
-              if (policy.enabled !== true || payload.repository?.private !== false) {
+              const repoMeta = centralMode ? (await github.rest.repos.get(repo)).data : payload.repository;
+              if (policy.enabled !== true || repoMeta?.private !== false) {
                 core.notice('Rotation policy disabled or private repository; skipping Copilot fallback.');
                 return;
               }
@@ -556,11 +657,11 @@ jobs:
                 core.notice('PR pre-dates rotation policy start; skipping Copilot fallback.');
                 return;
               }
-              if (pr.base.ref !== payload.repository.default_branch) {
+              if (pr.base.ref !== repoMeta.default_branch) {
                 core.notice('Rotation Copilot fallback targets the default branch only; skipping.');
                 return;
               }
-              const seed = `${payload.repository.id}:${number}:v1`;
+              const seed = `${repoMeta.id}:${number}:v1`;
               const revision = createHash('sha256').update(JSON.stringify([pr.head.sha, pr.base.sha, pr.base.ref])).digest('hex');
               const customDispatchPrefix = `<!-- mv2sa-dispatch:${seed}:custom:${revision} -->`;
               if (botComments.some(c => String(c.body || '').startsWith(customDispatchPrefix))) {
@@ -610,7 +711,7 @@ jobs:
             }
 
             core.setOutput('allowed', 'true');
-            core.setOutput('event', wfRun.event);
+            core.setOutput('event', triggerEvent);
             core.setOutput('prNumber', String(pr.number));
             core.setOutput('head', pr.head.sha);
             core.setOutput('baseRef', pr.base.ref);
@@ -618,9 +719,10 @@ jobs:
             if (routedModels) core.setOutput('models', routedModels);
       - name: Verify commenter has maintainer/write access and at least one configured model credential
         id: access
-        if: ${{ (!inputs.rotate && github.event_name != 'workflow_run') || (inputs.rotate && steps.route.outputs.models != '') || steps.copilot_fallback.outputs.allowed == 'true' }}
+        if: ${{ (!inputs.rotate && github.event_name != 'workflow_run' && inputs.central-trigger != 'copilot_fallback') || (inputs.rotate && steps.route.outputs.models != '') || steps.copilot_fallback.outputs.allowed == 'true' }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          TARGET_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           COMMENTER: ${{ inputs.commenter }}
           AUTHOR_ASSOCIATION: ${{ inputs.author-association }}
           ROTATE: ${{ inputs.rotate }}
@@ -636,6 +738,7 @@ jobs:
           HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
           HAS_OPENROUTER_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
         run: |
+          TARGET_REPOSITORY="${TARGET_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
           authorized="false"
           if [ "$ROTATE" = true ] && [ -n "$ROUTED" ]; then
             authorized=true
@@ -649,8 +752,12 @@ jobs:
             fi
           elif [ "$AUTHOR_ASSOCIATION" = "OWNER" ]; then
             authorized="true"
-          else
-            perm_json="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENTER}/permission" 2>/dev/null || echo '{}')"
+          elif [[ "$COMMENTER" =~ ^[A-Za-z0-9-]+$ ]]; then
+            if ! [[ "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [[ "$TARGET_REPOSITORY" =~ /(\.|\.\.)$ ]]; then
+              echo "::error::Invalid target repository '${TARGET_REPOSITORY}'."
+              exit 1
+            fi
+            perm_json="$(gh api "repos/${TARGET_REPOSITORY}/collaborators/${COMMENTER}/permission" 2>/dev/null || echo '{}')"
             role="$(printf '%s' "$perm_json" | jq -r '.role_name // empty')"
             perm="$(printf '%s' "$perm_json" | jq -r '.permission // "none"')"
             case "${role:-$perm}" in
@@ -754,6 +861,48 @@ jobs:
           echo "resolved_delta_models=${resolved_delta}" >> "$GITHUB_OUTPUT"
           echo "allowed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Record failed central gate attempt to prevent poll retry loops
+        if: failure() && inputs.central-trigger != '' && inputs.target-repo != '' && inputs.central-app-client-id != ''
+        id: gate_fail_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.central-app-client-id }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.target-repo }}
+          permission-issues: write
+          permission-pull-requests: read
+      - name: Post central gate failure attempt marker
+        if: failure() && inputs.central-trigger != '' && steps.gate_fail_token.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+          PR_NUMBER: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
+          TRIGGER: ${{ inputs.central-trigger }}
+          COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+        with:
+          github-token: ${{ steps.gate_fail_token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = String(process.env.TARGET_REPO || "").trim();
+            const prNumber = Number(process.env.PR_NUMBER || 0);
+            if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const payload = {
+              head: pr.head.sha,
+              base: pr.base.ref,
+              baseSha: pr.base.sha,
+              trigger: process.env.TRIGGER,
+              commentId: Number(process.env.COMMENT_ID || 0),
+              outcome: "failed",
+            };
+            const body = [
+              `Central automated PR review gate failed for \`${payload.head.slice(0, 7)}\` ([view Actions run](${runUrl})). Check provider secrets/vars and comment \`/review\` to retry.`,
+              `<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`,
+            ].join("\n");
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+
   review:
     name: Read-only PR review
     needs: gate
@@ -761,7 +910,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     concurrency:
-      group: pr-review-${{ needs.gate.outputs.pr-number || inputs.pr-number }}
+      group: pr-review-${{ inputs.target-repo || github.event.repository.name }}-${{ needs.gate.outputs.pr-number || inputs.pr-number }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -769,10 +918,37 @@ jobs:
       pull-requests: write
       actions: write
     steps:
+      - name: Mint single-repo installation token for target repository
+        id: app_token
+        if: inputs.target-repo != '' && inputs.central-app-client-id != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.central-app-client-id }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.target-repo }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: ${{ inputs.enable-review-gate && 'read' || '' }}
+          permission-actions: ${{ inputs.enable-review-gate && 'write' || '' }}
+
+      - name: Fail closed if cross-repo review token was not minted
+        if: inputs.target-repo != '' && steps.app_token.outputs.token == ''
+        run: |
+          echo "::error::Cross-repo target '${TARGET_REPO}' requires central-app-client-id and CENTRAL_REVIEW_APP_PRIVATE_KEY."
+          exit 1
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+
       - name: Pin exact PR base and head SHAs
         id: pr
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+          REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
+          CENTRAL_TRIGGER: ${{ inputs.central-trigger }}
+          CENTRAL_TRIGGER_COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
@@ -784,9 +960,16 @@ jobs:
           FALLBACK_EVENT: ${{ needs.gate.outputs.fallback-event }}
           RETRY: ${{ needs.gate.outputs.retry }}
         with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
             const owner = context.repo.owner;
-            const repo = context.repo.repo;
+            const targetRepoName = String(process.env.TARGET_REPO || "").trim();
+            if (targetRepoName && (!/^[A-Za-z0-9_.-]+$/.test(targetRepoName) || targetRepoName === "." || targetRepoName === "..")) {
+              throw new Error(`Invalid target repository '${targetRepoName}'.`);
+            }
+            const repo = targetRepoName || context.repo.repo;
+            const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || "").trim();
+            const trustedBots = new Set(["github-actions[bot]", ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const prNumber = Number(process.env.PR_NUMBER);
             const intakeWorkflow = process.env.INTAKE_WORKFLOW || "pr-intake.yml";
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
@@ -860,9 +1043,9 @@ jobs:
                 per_page: 100,
               });
               const alreadyReviewed = comments.some((c) => {
-                if (c.user?.login !== "github-actions[bot]") return false;
+                if (!trustedBots.has(c.user?.login)) return false;
                 const text = String(c.body || "").replace(/\r\n/g, "\n");
-                const m = text.match(/<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
+                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
                 if (!m) return false;
                 try {
                   const meta = JSON.parse(m[1]);
@@ -885,7 +1068,7 @@ jobs:
                 per_page: 100,
               });
               const fallbackCovered = comments.some((c) => {
-                if (c.user?.login !== "github-actions[bot]") return false;
+                if (!trustedBots.has(c.user?.login)) return false;
                 const text = String(c.body || "").replace(/\r\n/g, "\n");
                 if (!text.startsWith("<h3>Code Review Summary</h3>")) return false;
                 const m = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
@@ -907,7 +1090,55 @@ jobs:
               }
             }
 
-            const defaultBranch = context.payload.repository?.default_branch || pr.base.ref;
+            if (process.env.CENTRAL_TRIGGER === "manual" && Number(process.env.CENTRAL_TRIGGER_COMMENT_ID || 0) > 0) {
+              const triggerCommentId = Number(process.env.CENTRAL_TRIGGER_COMMENT_ID);
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNumber,
+                per_page: 100,
+              });
+              const alreadyHandled = comments.some((c) => {
+                if (!trustedBots.has(c.user?.login)) return false;
+                const text = String(c.body || "").replace(/\r\n/g, "\n");
+                const attemptM = text.match(/<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$/);
+                if (attemptM) {
+                  try {
+                    const attempt = JSON.parse(attemptM[1]);
+                    if (Number(attempt.commentId || 0) > 0) return Number(attempt.commentId) >= triggerCommentId;
+                  } catch {
+                    return false;
+                  }
+                  return false;
+                }
+                const provM = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/);
+                if (provM) {
+                  try {
+                    const prov = JSON.parse(provM[1]);
+                    if (Number(prov.handled_comment_id || 0) > 0) return Number(prov.handled_comment_id) >= triggerCommentId;
+                  } catch {
+                    // fall through to id comparison
+                  }
+                }
+                if (/<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/.test(text)) {
+                  return c.id > triggerCommentId;
+                }
+                return false;
+              });
+              if (alreadyHandled) {
+                core.notice(`Manual /review comment #${triggerCommentId} already handled; skipping duplicate central run.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+            }
+
+            const defaultBranch = pr.base.repo?.default_branch || context.payload.repository?.default_branch || pr.base.ref;
+
+            core.setOutput("head_sha", pr.head.sha);
+            core.setOutput("base_sha", pr.base.sha);
+            core.setOutput("base_ref", pr.base.ref);
+            core.setOutput("head_ref", pr.head.ref);
+            core.setOutput("default_branch", defaultBranch);
 
             // If this PR already holds review:approved, revoke it through the serialized intake
             // writer and confirm revocation BEFORE running a re-review so a later failure or
@@ -952,16 +1183,13 @@ jobs:
             }
 
             core.setOutput("skip", "false");
-            core.setOutput("head_sha", pr.head.sha);
-            core.setOutput("base_sha", pr.base.sha);
-            core.setOutput("base_ref", pr.base.ref);
-            core.setOutput("head_ref", pr.head.ref);
-            core.setOutput("default_branch", defaultBranch);
 
       - name: Checkout PR target base revision (no persisted credentials)
         if: steps.pr.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
+          token: ${{ steps.app_token.outputs.token || github.token }}
           ref: ${{ steps.pr.outputs.base_sha }}
           fetch-depth: 0
           persist-credentials: false
@@ -970,7 +1198,7 @@ jobs:
         id: immutable
         if: steps.pr.outputs.skip != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -1042,6 +1270,7 @@ jobs:
         if: steps.pr.outputs.skip != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          TARGET_REPO: ${{ inputs.target-repo }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
@@ -1050,10 +1279,11 @@ jobs:
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
         with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
             const fs = require("node:fs");
             const owner = context.repo.owner;
-            const repo = context.repo.repo;
+            const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER);
             const expectedHead = process.env.REVIEW_HEAD_SHA;
             const baseRef = process.env.BASE_REF;
@@ -1142,16 +1372,17 @@ jobs:
       - name: Collect PR conversation, inline reviews, and linked issues
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
         run: |
           context=".review-context"
-          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+          gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" \
             --json number,title,body,author,baseRefName,headRefName,headRefOid,labels,commits,comments,reviews,url \
             > "$context/pr.json"
 
           # Paginated issue comments ensure PRs with >100 comments never truncate prior review metadata.
-          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+          gh api "repos/${REVIEW_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             | jq -s 'add // []' > "$context/issue-comments.json"
 
           jq -r --slurpfile comments "$context/issue-comments.json" \
@@ -1160,17 +1391,17 @@ jobs:
             (.reviews[] | select((.body // "") != "") | "\n## Review by @\(.author.login), \(.state), \(.submittedAt)\n\n\(.body)")' \
             "$context/pr.json" > "$context/pr.md"
 
-          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/comments" --paginate \
+          gh api "repos/${REVIEW_REPOSITORY}/pulls/${PR_NUMBER}/comments" --paginate \
             | jq -s 'add // []' > "$context/review-comments.json"
 
           jq -r '.body // ""' "$context/pr.json" \
-            | grep -oE "(#|github\.com/${GITHUB_REPOSITORY}/(issues|pull)/)[0-9]+" \
+            | grep -oE "(#|github\.com/${REVIEW_REPOSITORY}/(issues|pull)/)[0-9]+" \
             | grep -oE '[0-9]+$' | grep -vx "$PR_NUMBER" | sort -un | head -n 10 \
             | while read -r number; do
                 [ -n "$number" ] || continue
-                gh issue view "$number" --repo "$GITHUB_REPOSITORY" \
+                gh issue view "$number" --repo "$REVIEW_REPOSITORY" \
                   --json number,title,body,state,labels,comments,closedAt,url > "$context/linked/${number}.json" 2>/dev/null \
-                  || gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                  || gh pr view "$number" --repo "$REVIEW_REPOSITORY" \
                     --json number,title,body,state,labels,comments,closedAt,url > "$context/linked/${number}.json" 2>/dev/null \
                   || rm -f "$context/linked/${number}.json"
               done
@@ -1180,8 +1411,9 @@ jobs:
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         env:
           ROTATE: ${{ inputs.rotate }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
+          REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -1199,7 +1431,7 @@ jobs:
           base_sha = os.environ["BASE_SHA"]
           base_ref = os.environ["BASE_REF"]
           head_sha = os.environ["REVIEW_HEAD_SHA"]
-          repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
+          repo_slug = os.environ.get("REVIEW_REPOSITORY") or os.environ.get("GITHUB_REPOSITORY", "")
           comment_body = os.environ.get("COMMENT_BODY", "/review")
           resolved_models = os.environ["RESOLVED_MODELS"]
           resolved_delta_models = os.environ.get("RESOLVED_DELTA_MODELS") or resolved_models
@@ -1239,9 +1471,12 @@ jobs:
           meta_re = re.compile(r"^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$")
           issue_comments = json.loads((ctx / "issue-comments.json").read_text("utf-8"))
 
+          review_bot_login = os.environ.get("REVIEW_BOT_LOGIN", "").strip()
+          trusted_review_bots = {"github-actions[bot]"} | ({review_bot_login} if review_bot_login else set())
+
           prior_reviews = []
           for c in issue_comments:
-              if (c.get("user") or {}).get("login") != "github-actions[bot]":
+              if (c.get("user") or {}).get("login") not in trusted_review_bots:
                   continue
               body = c.get("body")
               if not isinstance(body, str):
@@ -1536,7 +1771,7 @@ jobs:
               for c in issue_comments:
                   if (
                       c.get("id", 0) > latest_id
-                      and (c.get("user") or {}).get("login") != "github-actions[bot]"
+                      and (c.get("user") or {}).get("login") not in trusted_review_bots
                       and isinstance(c.get("body"), str)
                       and not c["body"].strip().startswith("/review")
                   ):
@@ -1972,11 +2207,14 @@ jobs:
           PY
 
       - name: Verify verdict, post signed review comment, and dispatch single serialized writer
+        id: post
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          TARGET_REPO: ${{ inputs.target-repo }}
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
+          HANDLED_COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -1988,12 +2226,13 @@ jobs:
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
         with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
             const fs = require("node:fs");
             const path = require("node:path");
 
             const owner = context.repo.owner;
-            const repo = context.repo.repo;
+            const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER);
             const expectedHead = process.env.REVIEW_HEAD_SHA;
             const expectedBaseSha = process.env.BASE_SHA;
@@ -2128,6 +2367,7 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback = false,
+              handledCommentId = 0,
             }) => {
               const s = provenance?.succeeded;
               if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
@@ -2186,6 +2426,7 @@ jobs:
                 mode: reviewMode,
                 verdict,
                 ...(copilotFallback ? { trigger: "copilot_fallback" } : {}),
+                ...(Number(handledCommentId) > 0 ? { handled_comment_id: Number(handledCommentId) } : {}),
                 configured: Array.isArray(provenance.configured) ? provenance.configured : [],
                 attempts: Array.isArray(provenance.attempts) ? provenance.attempts : [],
                 succeeded: {
@@ -2226,6 +2467,7 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback: process.env.COPILOT_FALLBACK === "true",
+              handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
             });
 
             // Keep clean rotation results advisory. Intake must never infer owner approval.
@@ -2233,6 +2475,7 @@ jobs:
               ? cleanComment.replace(/<!-- pr-review-meta (?=\{[^\n]*\} -->$)/, '<!-- pr-review-advisory ')
               : cleanComment;
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            if (typeof core.setOutput === "function") core.setOutput("posted", "true");
             if (process.env.ROTATE === 'true') {
               try {
                 await github.rest.issues.addLabels({owner,repo,issue_number:prNumber,
@@ -2264,3 +2507,35 @@ jobs:
               }
               if (lastErr) throw lastErr;
             }
+
+      - name: Record failed central review attempt to prevent poll retry loops
+        if: failure() && inputs.central-trigger != '' && steps.pr.outputs.skip != 'true' && steps.pr.outputs.head_sha != '' && steps.post.outputs.posted != 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+          PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
+          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          TRIGGER: ${{ inputs.central-trigger }}
+          COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+        with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const payload = {
+              head: process.env.REVIEW_HEAD_SHA,
+              base: process.env.BASE_REF,
+              baseSha: process.env.BASE_SHA,
+              trigger: process.env.TRIGGER,
+              commentId: Number(process.env.COMMENT_ID || 0),
+              outcome: "failed",
+            };
+            const body = [
+              `Central automated PR review failed for \`${payload.head.slice(0, 7)}\` ([view Actions run](${runUrl})). Comment \`/review\` to retry.`,
+              `<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`,
+            ].join("\n");
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });

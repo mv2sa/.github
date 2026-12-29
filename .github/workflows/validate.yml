@@ -66,12 +66,19 @@ jobs:
               wf = yaml.safe_load(p.read_text())
               for jname, job in (wf.get('jobs') or {}).items():
                   if 'uses' in job:
-                      local_intake = (
-                          p == root / '.github/workflows/self-intake.yml'
-                          and jname == 'provenance'
-                          and job['uses'] == './.github/workflows/pr-intake.yml'
+                      local_reusable = (
+                          (
+                              p == root / '.github/workflows/self-intake.yml'
+                              and jname == 'provenance'
+                              and job['uses'] == './.github/workflows/pr-intake.yml'
+                          )
+                          or (
+                              p == root / '.github/workflows/central-pr-review.yml'
+                              and jname == 'review'
+                              and job['uses'] == './.github/workflows/pr-review.yml'
+                          )
                       )
-                      assert local_intake or sha_re.search(job['uses']), f'Unpinned reusable workflow in {p} ({jname}): {job["uses"]}'
+                      assert local_reusable or sha_re.search(job['uses']), f'Unpinned reusable workflow in {p} ({jname}): {job["uses"]}'
                   for i, step in enumerate(job.get('steps') or []):
                       if 'uses' in step:
                           assert sha_re.search(step['uses']), f'Unpinned action in {p} ({jname}[{i}]): {step["uses"]}'

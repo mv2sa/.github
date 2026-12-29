@@ -13,7 +13,7 @@ import yaml
 
 
 WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
-GATE_STEPS = {s["id"]: s for s in WF["jobs"]["gate"]["steps"]}
+GATE_STEPS = {s["id"]: s for s in WF["jobs"]["gate"]["steps"] if "id" in s}
 ROUTE, FALLBACK, ACCESS = GATE_STEPS["route"], GATE_STEPS["copilot_fallback"], GATE_STEPS["access"]
 FUTURE = "2099-01-01T00:00:00Z"
 NOTICE = """<!-- coderabbit-ai-generated:v1 -->
@@ -166,7 +166,7 @@ class Rotation(unittest.TestCase):
         self.assertEqual(calls.count("@heydeer review standard"),1)
 
     def test_pin_before_invalidation(self):
-        pin = WF["jobs"]["review"]["steps"][0]["with"]["script"]
+        pin = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "pr")
         check = pin[pin.index("if (process.env.ROTATE"):pin.index("if (pr.state")]
         env = dict(PATH=os.environ["PATH"], ROTATE="true", ROUTED_HEAD="abc", ROUTED_BASE_REF="main",
                    ROUTED_BASE_SHA="def", GITHUB_RUN_ATTEMPT="1")
@@ -188,7 +188,7 @@ class Rotation(unittest.TestCase):
             self.assertIs(row["current"],current)
 
     def test_intake_survives_label_failure(self):
-        post = WF["jobs"]["review"]["steps"][-1]["with"]["script"]
+        post = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("name", "").startswith("Verify verdict"))
         tail = post[post.index("await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });"):]
         script = """
         const called=[], owner='o',repo='r',prNumber=1,body='review',enableReviewGate=true,
@@ -635,7 +635,7 @@ cat response"""
         self.assert_blocked([normal_custom])
 
     def test_review_pin_skips_copilot_fallback_when_approved_or_already_reviewed(self):
-        pin_script = WF["jobs"]["review"]["steps"][0]["with"]["script"]
+        pin_script = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "pr")
         copilot_fail = dict(
             id=10, commit_id="abc", state="COMMENTED",
             user=dict(login="copilot-pull-request-reviewer[bot]"),
