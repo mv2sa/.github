@@ -1,4 +1,5 @@
 """Exercise the deployed workflow scripts without calling any model or GitHub."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,24 +31,24 @@ const data = JSON.parse(process.env.CASE);
 const calls = [], outputs = {};
 const user = {login:"owner"};
 const payload = {repository:{id:42,private:false,default_branch:'main'},
-  sender:user,action:'opened',pull_request:{number:1}};
-const context = {payload,repo:{owner:'owner',repo:'repo'},eventName:'pull_request_target'};
+  sender:user,action:'opened',pull_request:{number:Number(process.env.NUMBER)}};
+const context = {payload,repo:data.repo||{owner:'owner',repo:'repo'},eventName:'pull_request_target'};
 if (data.manual) {
   context.eventName = 'issue_comment';
   Object.assign(payload,{action:'created',issue:{number:1,pull_request:{}},comment:{user,body:data.command||'/review'}});
 }
 const pr = {created_at:'2026-01-01',draft:data.draft,state:'open',head:{sha:'abc'},
   base:{sha:'def',ref:'main'},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
-let count = 0;
+let count = 0, reads = 0, reviewReads = 0;
 const github = {paginate:async fn=>fn(),rest:{
   repos:{getCollaboratorPermissionLevel:async()=>({data:{permission:data.role||'write'}})},
   pulls:{get:async()=>({data:++count >= (data.changeAt||2) && data.stale ?
     {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : pr}),
-    listReviews:()=>data.reviews || (data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
+    listReviews:()=>++reviewReads > 1 && data.nextReviews ? data.nextReviews : data.reviews || (data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
       data.other?[{user:{login:'heydeer[bot]'}}]:[]),
     listFiles:()=>[{filename:data.path||'main.js'}]},
   issues:{
-    listComments:()=>data.comments|| (data.prior?[{user:{login:'github-actions[bot]'},
+    listComments:()=>++reads > 1 && data.nextComments ? data.nextComments : data.comments|| (data.prior?[{user:{login:'github-actions[bot]'},
       body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[]),
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
     addLabels:async arg=>calls.push(...arg.labels),
@@ -96,7 +97,7 @@ class Rotation(unittest.TestCase):
         script = HARNESS + ROUTE["with"]["script"] + """
         })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
         """
-        env = dict(CASE=json.dumps(case), POLICY=json.dumps(settings), NUMBER="1",
+        env = dict(CASE=json.dumps(case), POLICY=json.dumps(settings), NUMBER=str(case.get("number",1)),
                    OPENAI="true", OPENROUTER="true", AZURE="true", PATH=os.environ["PATH"])
         res = subprocess.run(["node", "-e", script], env=env, capture_output=True,
                              text=True, check=True)
@@ -121,7 +122,7 @@ class Rotation(unittest.TestCase):
         self.assertFalse(out)
         comments[-1]["body"] = comments[-1]["body"].replace("Dispatch recorded.","Dispatch pending.")
         self.assertIn("unconfirmed",self.run_route("heydeer",comments=comments,manual=True)[1]["error"])
-        calls, out = self.run_route("heydeer", stale=True,changeAt=4)
+        calls, out = self.run_route("heydeer", stale=True,changeAt=3)
         self.assertIn("changed",out["error"])
         self.assertNotIn("@heydeer review standard",calls)
 
@@ -194,8 +195,22 @@ class Rotation(unittest.TestCase):
         comments = [dict(user=dict(login="coderabbitai[bot]",type="Bot"),body=draft)]
         calls, out = self.run_route("sourcery", comments=comments)
         self.assertEqual(out, {})
-        self.assertEqual(calls[-1], "sourcery-review")
-        self.assertIn("error", self.run_route("sourcery", comments=comments, other=True)[1])
+        self.assert_sourcery_dispatch(calls)
+        self.assert_blocked(comments,other=True)
+
+    def assert_sourcery_dispatch(self,calls):
+        revision = hashlib.sha256(b'["abc","def","main"]').hexdigest()
+        self.assertEqual(calls,[
+            "reviewer:copilot",
+            "<!-- mv2sa-assignment:42:1:v1:sourcery -->\nAssigned Copilot + sourcery (low). Assignment alone does not confirm coverage.",
+            f"<!-- mv2sa-dispatch:42:1:v1:sourcery:{revision} -->\nDispatch recorded. Check sourcery results separately for abc.",
+            "reviewer:sourcery","sourcery-review"
+        ])
+
+    def assert_blocked(self, comments, **kwargs):
+        calls, out = self.run_route("sourcery",comments=comments,**kwargs)
+        self.assertEqual(calls,[])
+        self.assertEqual(list(out),["error"])
 
     def test_disabled_review_and_quality_gate_notices(self):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
@@ -203,16 +218,32 @@ class Rotation(unittest.TestCase):
                       NOTICE.replace("\n<!-- end","\n> Unexpected finding\n<!-- end"),
                       NOTICE.replace("repository.","repository. Unexpected finding"),
                       NOTICE.split("<!-- end")[0], NOTICE.replace("\n<!-- end","\n## Findings\n<!-- end")):
-            self.assertIn("error",self.run_route("sourcery",comments=[dict(rabbit,body=mixed)])[1])
+            self.assert_blocked([dict(rabbit,body=mixed)])
+        dashboard = "https://sonarcloud.io/dashboard?id=owner_repo&pullRequest=1"
+        badge = "https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png"
         sonar = dict(user=dict(login="sonarqubecloud[bot]",type="Bot"),
-                     body="## [![Quality Gate Passed](badge)](dashboard)\nIssues\nMeasures\n"
-                          "[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=test)")
-        for mixed in (sonar["body"]+"\nFindings",sonar["body"].replace("Measures","Measures\nFindings")):
-            self.assertIn("error",self.run_route("sourcery",comments=[dict(sonar,body=mixed)])[1])
+                     body=f"## [![Quality Gate Passed]({badge} 'Quality Gate Passed')]({dashboard}) **Quality Gate passed**\n"
+                          f"Issues\nMeasures\n[See analysis details on SonarQube Cloud]({dashboard})")
+        edited = dict(sonar,body=sonar["body"].replace("passed**","passed** Findings"))
+        for mixed in (sonar["body"]+"\nFindings",sonar["body"].replace("Measures","Measures\nFindings"),edited["body"]):
+            self.assert_blocked([dict(sonar,body=mixed)])
         comments = [rabbit,sonar]
         calls, out = self.run_route("sourcery",comments=comments)
         self.assertEqual(out,{})
-        self.assertEqual(calls[-1],"sourcery-review")
+        self.assert_sourcery_dispatch(calls)
+        changed = dict(rabbit,body=NOTICE.replace("\n<!-- end","\n> - **Plan**: Advanced Findings\n<!-- end"))
+        for delta in (dict(nextComments=[rabbit,edited]),dict(nextComments=[changed,sonar]),dict(nextReviews=[rabbit])):
+            for provider in ("sourcery","coderabbit","azure"):
+                calls,out = self.run_route(provider,comments=comments,**delta)
+                self.assertEqual(list(out),["error"])
+                self.assertIn("Dispatch pending",calls[2])
+                self.assertEqual(calls[3:],{"sourcery":["reviewer:sourcery"],"coderabbit":[],"azure":["reviewer:custom"]}[provider])
+        calls, out = self.run_route("coderabbit", comments=comments)
+        self.assertEqual(out,{})
+        self.assertEqual(calls[3:],["reviewer:coderabbit"])
+        calls,out = self.run_route("coderabbit",prior="coderabbit",manual=True)
+        self.assertEqual(out,{})
+        self.assertEqual(calls[2:],["@coderabbitai review"])
         for bot in comments:
             for extra in (dict(reviews=[bot]),dict(comments=[*comments,dict(bot,body="Review findings")])):
                 args = {"comments":comments,**extra}

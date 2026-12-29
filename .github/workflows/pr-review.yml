@@ -192,7 +192,8 @@ jobs:
               const eligible = k === 'custom' ? providers.length > 0 : !frontier && covered(k);
               pool[k] = eligible ? (policy.weights?.[k] ?? pool[k]) : 0;
             }
-            const comments = await github.paginate(github.rest.issues.listComments,{...issue,per_page:100});
+            const listComments = () => github.paginate(github.rest.issues.listComments,{...issue,per_page:100});
+            const comments = await listComments();
             const prefix = `<!-- mv2sa-assignment:${seed}:`;
             const botComments = comments.filter(c => c.user?.login === 'github-actions[bot]');
             const records = botComments.filter(c => c.body.startsWith(prefix));
@@ -204,7 +205,6 @@ jobs:
             const selected = records.length ? records[0].body.slice(prefix.length).split(' ')[0] : order(pool,'reviewer')[0];
             if (records.length && (!Object.hasOwn(pool,selected) || previous.some(e => e.label.name !== `reviewer:${selected}`)))
               throw Error('Conflicting reviewer history');
-            const reviews = await github.paginate(github.rest.pulls.listReviews,{...pull,per_page:100});
             const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
               ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
             // Exclude only known issue notices. Actual PR reviews always count.
@@ -212,7 +212,7 @@ jobs:
               const text = body.replace(/\r\n/g, '\n').trim();
               const [notice, tail, ...extra] = text.split('<!-- end of auto-generated comment: skip review by coderabbit.ai -->');
               if (tail === undefined || extra.length) return false;
-              if (tail.trim() && !/^<!-- autopilot:start -->\n- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> <strong title="[^"\n]+">Autofix<\/strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\n<!-- autopilot:end -->$/.test(tail.trim()))
+              if (tail.trim() && !/^<!-- autopilot:start -->\n- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> <strong title="Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts">Autofix<\/strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\n<!-- autopilot:end -->$/.test(tail.trim()))
                 return false;
               const lines = notice.trim().split('\n').filter(Boolean);
               if (lines.shift() !== '<!-- coderabbit-ai-generated:v1 -->' ||
@@ -222,44 +222,68 @@ jobs:
               const heading = lines.shift();
               const content = lines.filter(line => line.trim() !== '>');
               const reason = content.shift();
+              const same = expected => expected.length === content.length &&
+                expected.every((line,i) => line instanceof RegExp ? line.test(content[i]) : line === content[i]);
               if (heading === '> ## Draft PR not reviewed') {
                 if (reason !== '> Draft PRs are not automatically reviewed by default.') return false;
+                return !content.length || same([
+                  /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger a manual review$/,
+                  '> To automatically review draft PRs, update your CodeRabbit configuration:',
+                  '> ```yaml','> reviews:','>   auto_review:','>     drafts: true','> ```'
+                ]);
               } else if (heading === '> ## Review skipped') {
                 const disabled = '> Auto reviews are disabled on this repository.';
                 const help = ' Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.';
                 if (reason !== disabled && reason !== disabled + help) return false;
               } else return false;
-              // Fail closed on new quoted prose, even inside a valid skip envelope.
-              return content.every(line =>
-                /^> (?:<\/?(?:details|dl|dd)>|<br>)$/.test(line) ||
-                /^> <summary><strong><picture>(?:<[^>]+>)+ Run configuration<\/strong><\/summary>$/.test(line) ||
-                /^> - \*\*(?:Source mode|Repository|Branch|File|Commit|Layers|Review profile|Plan|Run ID)\*\*: [^<>]+$/.test(line) ||
-                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger (?:a manual )?review$/.test(line) ||
-                line === '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.' ||
-                line === '> Use the checkbox below for a quick retry:' ||
-                line === '> To automatically review draft PRs, update your CodeRabbit configuration:' ||
-                ['> ```yaml','> reviews:','>   auto_review:','>     drafts: true','> ```'].includes(line));
+              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
+              return !content.length || same([
+                '> <details>',
+                `> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
+                '> <dl>', '> <dd>', '> <br>', '> - **Source mode**: Auto',
+                '> - **Repository**: Unavailable', '> - **Branch**: Unavailable',
+                '> - **File**: No configuration file from this repository applied',
+                '> - **Commit**: Unavailable', '> - **Layers**: Organization UI',
+                /^> - \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
+                /^> - \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
+                /^> - \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
+                '> </dd>', '> </dl>', '> </details>',
+                '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.',
+                '> Use the checkbox below for a quick retry:',
+                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/
+              ]);
             };
-            const activity = comments.filter(c => {
+            const countsAsActivity = c => {
               if (c.user?.login === 'sonarqubecloud[bot]') {
                 // Quality metrics are independent of reviewer assignments.
                 const report = c.body.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-                return !(report.shift()?.startsWith('## [![Quality Gate ') &&
-                  /^\[See analysis details on SonarQube Cloud\]\(https:\/\/sonarcloud\.io\/dashboard\?[^)\s]+\)$/.test(report.pop()) &&
+                const assets = 'https://sonarsource.github.io/sonarcloud-github-static-resources/v2';
+                const query = `id=${repo.owner}_${repo.repo}&pullRequest=${number}`;
+                const dashboard = `https://sonarcloud.io/dashboard?${query}`;
+                const heading = report.shift();
+                const known = ['Passed','Failed'].some(state => {
+                  const badge = `${assets}/checks/QualityGateBadge/qg-${state.toLowerCase()}-20px.png`;
+                  return heading === `## [![Quality Gate ${state}](${badge} 'Quality Gate ${state}')](${dashboard}) **Quality Gate ${state.toLowerCase()}**`;
+                });
+                return !(known && report.pop() === `[See analysis details on SonarQube Cloud](${dashboard})` &&
                   report.every(line => ['Issues','Measures','<!-- sqra-placement-anchor -->'].includes(line) ||
-                    /^!\[\]\(https:\/\/sonarsource\.github\.io\/[^)]+\) \[[^\]]+\]\(https:\/\/sonarcloud\.io\/[^)\s]+\)$/.test(line)));
+                    (/^!\[\]\(https:\/\/sonarsource\.github\.io\/sonarcloud-github-static-resources\/v2\/common\/(?:passed|failed|accepted)-16px\.png ''\) \[(?:[\d,]+ (?:New issues|Accepted issues|Security Hotspots)|\d+(?:\.\d+)?% (?:Coverage|Duplication) on New Code)\]\(https:\/\/sonarcloud\.io\/(?:project\/issues|project\/security_hotspots|component_measures)\?[^)\s]+\)$/.test(line) && line.includes(`?${query}&`))));
               }
               return c.user?.login !== 'coderabbitai[bot]' || !isSkipNotice(c.body);
-            });
-            const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
+            };
             const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);
-            if ([...activity,...reviews].some(c => c.user?.type === 'Bot' &&
-                !apps.has(c.user.login) && !exempt.has(c.user.login)))
-              throw Error('Unrecognized bot activity; reconcile before dispatch');
-            if (comments.some(c => c.user?.login === 'github-actions[bot]' &&
-                c.body.startsWith('<h3>Code Review Summary</h3>'))) observed.add('custom');
-            if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
-              throw Error('Unscheduled reviewer activity; reconcile before dispatch');
+            const verifyActivity = async snapshot => {
+              const reviews = await github.paginate(github.rest.pulls.listReviews,{...pull,per_page:100});
+              const activity = [...snapshot.filter(countsAsActivity),...reviews];
+              const observed = new Set(activity.map(c => apps.get(c.user?.login)).filter(Boolean));
+              if (activity.some(c => c.user?.type === 'Bot' && !apps.has(c.user.login) && !exempt.has(c.user.login)))
+                throw Error('Unrecognized bot activity; reconcile before dispatch');
+              if (snapshot.some(c => c.user?.login === 'github-actions[bot]' &&
+                  c.body.startsWith('<h3>Code Review Summary</h3>'))) observed.add('custom');
+              if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
+                throw Error('Unscheduled reviewer activity; reconcile before dispatch');
+            };
+            await verifyActivity(comments);
             const verify = async () => {
               const latest = await getPR();
               if (latest.labels.some(l => l.name.startsWith('reviewer:') &&
@@ -291,10 +315,14 @@ jobs:
             if (!records.length) await comment(`${prefix}${selected} -->\nAssigned Copilot + ${selected} (${risk}). Assignment alone does not confirm coverage.`);
             const assignment = `reviewer:${selected}`;
             const receipt = await comment(`${marker}\nDispatch pending for ${selected} on ${pr.head.sha}.`);
+            if (selected !== 'coderabbit' && !latest.labels.some(l => l.name === assignment))
+              await label(assignment);
+            await verifyActivity(await listComments());
             const present = (await verify()).labels.some(l => l.name === assignment);
-            if (!present) await label(assignment);
-            if (selected !== 'coderabbit') await verify();
-            if (selected === 'coderabbit' && present) await comment('@coderabbitai review');
+            if (selected === 'coderabbit') {
+              if (present) await comment('@coderabbitai review');
+              else await label(assignment);
+            }
             if (selected === 'heydeer') await comment('@heydeer review standard');
             if (selected === 'sourcery') await label('sourcery-review');
             if (selected === 'codeant') await comment('@codeant-ai: review');
