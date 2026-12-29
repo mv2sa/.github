@@ -1393,7 +1393,7 @@ jobs:
             const body = [
               `<p><img src="${bannerUrl}" alt="Spell Decomposer — Dissecting diff" width="760" /></p>`,
               "",
-              `Dissecting HEAD \`${expectedHead.slice(0, 7)}\` against \`${baseRef}\` — this comment will update in place when the review completes.`,
+              `Dissecting HEAD \`${expectedHead.slice(0, 7)}\` against \`${baseRef}\` — this notice will be replaced once the review completes.`,
               `<!-- pr-review-progress ${JSON.stringify(progressPayload).replace(/-->/g, "--\\u003e")} -->`,
             ].join("\n");
             try {
@@ -2198,10 +2198,25 @@ jobs:
           }
 
           IFS=',' read -ra model_list <<< "$ordered_models"
+          active_remaining=0
+          for c in "${model_list[@]}"; do
+            [ -n "$c" ] || continue
+            [[ ",${ACTIVE_MODELS}," == *",${c},"* ]] && active_remaining=$((active_remaining + 1))
+          done
+          total_budget_s=900
+          if [[ "${ROTATE:-}" == true ]]; then total_budget_s=600; fi
+          deadline_epoch=$(( $(date +%s) + total_budget_s ))
           for candidate in "${model_list[@]}"; do
             [ -n "$candidate" ] || continue
             if [[ ",${ACTIVE_MODELS}," != *",${candidate},"* ]]; then
               record_attempt "$candidate" "skipped" "missing-credentials" "none" ""
+              continue
+            fi
+            now_epoch="$(date +%s)"
+            remaining_s=$(( deadline_epoch - now_epoch ))
+            if (( remaining_s < 45 )); then
+              record_attempt "$candidate" "skipped" "runner-timeout" "none" ""
+              active_remaining=$(( active_remaining > 0 ? active_remaining - 1 : 0 ))
               continue
             fi
             echo "Trying PR review model (${REVIEW_MODE}, round ${REVIEW_ROUND}): ${candidate}"
@@ -2231,8 +2246,19 @@ jobs:
                 ;;
               *) exit 1 ;;
             esac
-            attempt_timeout=12m
-            if [[ "${ROTATE:-}" == true ]]; then attempt_timeout=5m; fi
+            max_attempt_s=720
+            if [[ "${ROTATE:-}" == true ]]; then
+              max_attempt_s=300
+            elif (( active_remaining > 1 )); then
+              max_attempt_s=480
+            fi
+            denom=$(( active_remaining > 0 ? active_remaining : 1 ))
+            slot_s=$(( remaining_s / denom ))
+            if (( slot_s < 60 )); then slot_s=60; fi
+            if (( slot_s > max_attempt_s )); then slot_s=$max_attempt_s; fi
+            if (( slot_s > remaining_s )); then slot_s=$remaining_s; fi
+            active_remaining=$(( active_remaining > 0 ? active_remaining - 1 : 0 ))
+            attempt_timeout="${slot_s}s"
             if timeout --signal=TERM --kill-after=15s "$attempt_timeout" \
               env "${unset_args[@]}" opencode run --standalone --format json --agent mv2sa-pr-review -m "$candidate" "$prompt" \
               > "$output" 2>/dev/null; then
@@ -2330,21 +2356,18 @@ jobs:
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
             const progressCommentId = Number(process.env.PROGRESS_COMMENT_ID || 0);
 
-            const upsertSummaryComment = async (bodyText) => {
+            const cleanupProgressComment = async () => {
               if (Number.isInteger(progressCommentId) && progressCommentId > 0) {
                 try {
-                  await github.rest.issues.updateComment({
+                  await github.rest.issues.deleteComment({
                     owner,
                     repo,
                     comment_id: progressCommentId,
-                    body: bodyText,
                   });
-                  return;
                 } catch (err) {
-                  core.warning(`Could not update progress comment ${progressCommentId}; posting new comment (${err?.message || err}).`);
+                  core.warning(`Could not remove temporary progress comment ${progressCommentId}: ${err?.message || err}`);
                 }
               }
-              await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: bodyText });
             };
 
             const raw = fs.readFileSync(path.join(process.env.RUNNER_TEMP, "review-comment.md"), "utf8").trim();
@@ -2473,6 +2496,8 @@ jobs:
               let curPath = null;
               let curHunk = null;
               let curLine = 0;
+              let oldRemaining = 0;
+              let newRemaining = 0;
 
               const decodeGitPath = (rawPath) => {
                 let p = rawPath.trim();
@@ -2488,32 +2513,57 @@ jobs:
               };
 
               for (const line of lines) {
+                if (curHunk && (oldRemaining > 0 || newRemaining > 0)) {
+                  if (line.startsWith("+")) {
+                    curHunk.lines.add(curLine);
+                    curLine += 1;
+                    newRemaining -= 1;
+                    continue;
+                  }
+                  if (line.startsWith(" ")) {
+                    curHunk.lines.add(curLine);
+                    curLine += 1;
+                    oldRemaining -= 1;
+                    newRemaining -= 1;
+                    continue;
+                  }
+                  if (line.startsWith("-")) {
+                    oldRemaining -= 1;
+                    continue;
+                  }
+                  if (line.startsWith("\\")) {
+                    continue;
+                  }
+                }
                 if (line.startsWith("diff --git ")) {
                   curPath = null;
                   curHunk = null;
+                  oldRemaining = 0;
+                  newRemaining = 0;
                   continue;
                 }
                 if (line.startsWith("+++ ")) {
                   curPath = decodeGitPath(line.slice(4));
                   curHunk = null;
+                  oldRemaining = 0;
+                  newRemaining = 0;
                   if (curPath && !hunksByPath.has(curPath)) hunksByPath.set(curPath, []);
                   continue;
                 }
                 if (line.startsWith("@@ ") && curPath) {
-                  const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+                  const m = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
                   if (m) {
-                    curLine = Number(m[1]);
+                    oldRemaining = m[1] === undefined ? 1 : Number(m[1]);
+                    curLine = Number(m[2]);
+                    newRemaining = m[3] === undefined ? 1 : Number(m[3]);
                     curHunk = { lines: new Set() };
                     hunksByPath.get(curPath).push(curHunk);
                   } else {
                     curHunk = null;
+                    oldRemaining = 0;
+                    newRemaining = 0;
                   }
                   continue;
-                }
-                if (!curPath || !curHunk) continue;
-                if (line.startsWith("+") || line.startsWith(" ")) {
-                  curHunk.lines.add(curLine);
-                  curLine += 1;
                 }
               }
               return hunksByPath;
@@ -2622,6 +2672,11 @@ jobs:
                 ? "Spell Decomposer — Seal intact, zero blockers"
                 : "Spell Decomposer — Blockers found";
               const banner = `<p><img src="${SPELL_BANNER_BASE}/${asset}" alt="${alt}" width="760" /></p>`;
+              const heading = "<h3>Code Review Summary</h3>";
+              if (text.startsWith(heading)) {
+                const rest = text.slice(heading.length).replace(/^\n+/, "");
+                return `${heading}\n\n${banner}\n\n${rest}`;
+              }
               return `${banner}\n\n${text}`;
             };
             // --- END REVIEW PRESENTATION & INLINE FORMATTER ---
@@ -2780,8 +2835,11 @@ jobs:
             const body = process.env.ROTATE === 'true' && meta.verdict === 'approved'
               ? cleanComment.replace(/<!-- pr-review-meta (?=\{[^\n]*\} -->$)/, '<!-- pr-review-advisory ')
               : cleanComment;
-            await upsertSummaryComment(body);
+            // Create a fresh comment at completion time so timeline ordering stays accurate for pr-intake.yml,
+            // then remove the temporary dissecting progress comment.
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
             if (typeof core.setOutput === "function") core.setOutput("posted", "true");
+            await cleanupProgressComment();
 
             // Best-effort inline diff annotations for verified P0/P1 blockers on pr.patch hunks.
             if (meta.verdict === "needs-changes" && inlineAnnotations.length > 0) {
@@ -2873,10 +2931,9 @@ jobs:
             const body = lines.join("\n");
             if (Number.isInteger(progressCommentId) && progressCommentId > 0) {
               try {
-                await github.rest.issues.updateComment({ owner, repo, comment_id: progressCommentId, body });
-                return;
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: progressCommentId });
               } catch {
-                // Fall back to posting a new failure comment if the progress comment was removed.
+                // Best-effort cleanup of the temporary progress comment.
               }
             }
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });

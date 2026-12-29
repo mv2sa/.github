@@ -410,7 +410,7 @@ jobs:
                     try {
                       const prog = JSON.parse(progressM[1]);
                       const startedMs = Date.parse(prog.startedAt || c.created_at || '');
-                      const active = Number.isFinite(startedMs) && Date.now() - startedMs < 15 * 60 * 1000;
+                      const active = Number.isFinite(startedMs) && Date.now() - startedMs < 22 * 60 * 1000;
                       if (active) {
                         if (Number(prog.commentId || 0) > maxHandledCommentId) {
                           maxHandledCommentId = Number(prog.commentId);

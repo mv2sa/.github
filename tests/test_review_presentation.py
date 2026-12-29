@@ -60,6 +60,7 @@ class ReviewPresentationTests(unittest.TestCase):
             "prependSpellDecomposerBanner(linkifyFileLineCitations(payload.md, { owner: 'mv2sa', repo: 'demo', headSha: payload.sha, changedPaths: new Set(payload.paths) }), 'needs-changes')",
             {"md": md, "sha": "a" * 40, "paths": ["src/auth/token.ts"]},
         )
+        self.assertTrue(out.startswith("<h3>Code Review Summary</h3>\n\n<p><img "))
         self.assertIn("assets/spell-decomposer/needs-changes.svg", out)
         self.assertIn(
             f"[`src/auth/token.ts:42`](https://github.com/mv2sa/demo/blob/{'a' * 40}/src/auth/token.ts#L42)",
@@ -74,9 +75,10 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertIn("// inside fence: `src/auth/token.ts:42` must NOT be linkified", out)
 
         approved = run_js(
-            "prependSpellDecomposerBanner('<h3>Code Review Summary</h3>', 'approved')",
+            "prependSpellDecomposerBanner('<h3>Code Review Summary</h3>\\n\\nAll clear.', 'approved')",
             {},
         )
+        self.assertTrue(approved.startswith("<h3>Code Review Summary</h3>\n\n<p><img "))
         self.assertIn("assets/spell-decomposer/approved.svg", approved)
 
     def test_inline_extraction_and_diff_hunk_validation(self):
@@ -84,12 +86,13 @@ class ReviewPresentationTests(unittest.TestCase):
             "diff --git a/src/app.ts b/src/app.ts",
             "--- a/src/app.ts",
             "+++ b/src/app.ts",
-            "@@ -10,4 +10,6 @@ function run() {",
+            "@@ -10,4 +10,7 @@ function run() {",
             " const a = 1;",
             "-const b = 2;",
             "+const b = 3;",
             "+const c = 4;",
             "+const d = 5;",
+            "+++ counter;",
             " return a + b;",
             "}",
         ])
@@ -98,8 +101,9 @@ class ReviewPresentationTests(unittest.TestCase):
             {"path": "src/app.ts", "start_line": 12, "line": 13, "severity": "P1", "title": "Null deref", "body": "Guard c/d.", "suggestion": "const c = 4;\nconst d = 5;"},
             {"path": "src/app.ts", "line": 11, "severity": "P1", "title": "Duplicate line", "body": "Should dedup."},
             {"path": "src/app.ts", "line": 99, "severity": "P1", "title": "Out of hunk", "body": "Must drop."},
-            {"path": "src/app.ts", "line": 14, "severity": "P2", "title": "Non-blocking", "body": "Inline skips P2."},
-            {"path": "src/app.ts", "line": 14, "severity": "P1", "title": "Fence escape", "body": "Keep without bad suggestion.", "suggestion": "foo\n```\nbar"},
+            {"path": "src/app.ts", "line": 10, "severity": "P2", "title": "Non-blocking", "body": "Inline skips P2."},
+            {"path": "src/app.ts", "line": 14, "severity": "P1", "title": "C increment line", "body": "Line starting with +++ inside hunk must stay valid.", "suggestion": "foo\n```\nbar"},
+            {"path": "src/app.ts", "line": 15, "severity": "P1", "title": "Post-increment line", "body": "Lines after +++ inside hunk must also remain valid."},
         ]
         summary = f"<h3>Code Review Summary</h3>\nBody.\n<!-- pr-review-inline {json.dumps(annotations)} -->\n<!-- pr-review-inline [broken json -->"
         out = run_js(
@@ -107,7 +111,7 @@ class ReviewPresentationTests(unittest.TestCase):
             {"summary": summary, "patch": patch},
         )
         self.assertNotIn("pr-review-inline", out["body"])
-        self.assertEqual(len(out["valid"]), 3)
+        self.assertEqual(len(out["valid"]), 4)
         self.assertEqual(out["valid"][0]["line"], 11)
         self.assertIn("BLOCKER · P0 Critical", out["valid"][0]["body"])
         self.assertIn("```suggestion\nconst b = safe(3);\n```", out["valid"][0]["body"])
@@ -116,6 +120,7 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertEqual(out["valid"][1]["start_side"], "RIGHT")
         self.assertEqual(out["valid"][2]["line"], 14)
         self.assertNotIn("```suggestion", out["valid"][2]["body"])
+        self.assertEqual(out["valid"][3]["line"], 15)
 
 
 if __name__ == "__main__":

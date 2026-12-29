@@ -387,8 +387,12 @@ class CentralReviewTests(unittest.TestCase):
         self.assertEqual(single["models"], "azure/gpt-6.2-sol#medium")
         self.assertEqual(single["delta_models"], "azure/gpt-6.2-sol#medium")
 
-        # Active in-progress comment (< 15 min old) prevents duplicate concurrent dispatch on next poll;
-        # stale progress comment (> 15 min old) does not block retry.
+        # Active in-progress comment (21 min ago, inside 22-min window) prevents duplicate concurrent dispatch;
+        # stale progress comment (23 min ago, outside 22-min window) does not block retry.
+        from datetime import datetime, timedelta, timezone
+        now_utc = datetime.now(timezone.utc)
+        inside_ts = (now_utc - timedelta(minutes=21)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        outside_ts = (now_utc - timedelta(minutes=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
         prog_pr = self.make_pr(number=48)
         active_prog = self.run_scan(
             prsByRepo={"agent-toolkit": [prog_pr]},
@@ -397,7 +401,7 @@ class CentralReviewTests(unittest.TestCase):
                 {
                     "id": 11,
                     "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
-                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"2099-01-01T00:00:00Z"}} -->',
+                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"{inside_ts}"}} -->',
                 },
             ]},
         )["outputs"]
@@ -410,7 +414,7 @@ class CentralReviewTests(unittest.TestCase):
                 {
                     "id": 11,
                     "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
-                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"2020-01-01T00:00:00Z"}} -->',
+                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"{outside_ts}"}} -->',
                 },
             ]},
         )["outputs"]
