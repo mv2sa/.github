@@ -140,6 +140,7 @@ Any `pr-review-provenance` or `pr-review-meta` text emitted by the review LLM is
 
 - Emitted as an independent Commit Status on `pr.head.sha` by `pr-intake.yml` (decoupled from `mv2sa/review-gate` so PR-body edits never disturb `review:approved` and repos without `/review` can require provenance independently).
 - **Draft PRs:** `pending`.
+- **Departed heads:** On `synchronize` or `closed`, preserve a previous commit's witness if no open PR still uses that SHA. Refresh the originating PR and reconcile remaining peers under the SHA lock. A new PR reusing the SHA must undergo fresh validation; the current head gets `pending` before listing PRs. A failed PR lookup or list request under the lock also invalidates the status and fails the job. If the last PR disappears after invalidation, publish `error` instead of restoring an earlier success.
 - **Bot PRs** (e.g. `dependabot[bot]`): always exempt (`success`).
 - **Default scope (`provenance-scope: "maintainers"`):** strictly validated for repository owner and maintainers; external community contributors are exempt (optional).
 - **Visible drift:** After v1 validation, intake warns about missing canonical bullets or successful models, inconsistent authorship, telemetry, head or review mode, mismatched pass roles, scope or coverage, and coarse-token bullet presence. This heuristic leaves the digest and status unchanged even in strict mode. Existing v1 checks for a visible provenance heading and short HEAD still apply.

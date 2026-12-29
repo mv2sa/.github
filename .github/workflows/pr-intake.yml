@@ -143,6 +143,8 @@ jobs:
                     }
                   } catch (peerErr) {
                     core.warning(`PR #${prNumber} shared-HEAD peer check failed on close: ${peerErr?.message || "unknown"}`);
+                    // Retry under the SHA lock rather than silently dropping a potential peer.
+                    addSha(closedSha);
                   }
                 }
               }
@@ -2440,20 +2442,34 @@ jobs:
                 return { pr: targetPr, authorPolicy, result };
               };
 
-              // Post fail-closed pending INSIDE the SHA lock BEFORE the first PR-list request so a transient
-              // API failure during list pagination can never leave an earlier success status intact.
-              await publish(prNumber, "", "pending", {
+              const invalidate = () => publish(prNumber, "", "pending", {
                 summary: "Evaluating PR provenance...",
+              });
+              // Prepare only schedules candidates. The PR may have moved while waiting
+              // for this SHA lock. Refresh before choosing the current-head fast path.
+              try {
+                const { data: live } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+                const active = live.state === "open" && live.head?.sha === targetSha;
+                if (!active && !(await fetchMatchingOpen()).length) {
+                  core.info(`No open PR points at ${targetSha}; preserving prior provenance.`);
+                  return null;
+                }
+              } catch (err) {
+                await invalidate();
+                throw err;
+              }
+              await invalidate();
+
+              // Never restore a stale success if the last PR leaves after invalidation.
+              const departed = () => publish(prNumber, "", "error", {
+                summary: "No open PR remains on this SHA; revalidate on reuse",
               });
 
               // Re-read ALL open PRs INSIDE the SHA-serialized lock and verify snapshots have not mutated
               // before publishing success (bounded 3 passes).
               for (let pass = 1; pass <= 3; pass += 1) {
                 const matchingOpen = await fetchMatchingOpen();
-                if (matchingOpen.length === 0) {
-                  core.info(`No open PR currently points at ${targetSha}; skipping provenance publication.`);
-                  return null;
-                }
+                if (matchingOpen.length === 0) return departed();
 
                 const readyPrs = matchingOpen.filter((p) => !p.draft);
                 if (readyPrs.length === 0) {
@@ -2491,6 +2507,7 @@ jobs:
                 // Reject stale peer snapshots before publishing success so a concurrent body edit cannot
                 // be overwritten by an older valid snapshot.
                 const afterOpen = await fetchMatchingOpen();
+                if (afterOpen.length === 0) return departed();
                 if (snapshotFingerprint(afterOpen) !== beforeFp) {
                   core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
                   continue;

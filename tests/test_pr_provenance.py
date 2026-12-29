@@ -413,7 +413,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                   return cfg.prs;
                 },
                 rest: {
-                  pulls: { list: () => {} },
+                  pulls: {
+                    get: async () => ({data: {state: "open", head: {sha: cfg.targetSha}}}),
+                    list: () => {},
+                  },
                   repos: {
                     compareCommitsWithBasehead: async () => ({
                       data: { merge_base_commit: { sha: cfg.mergeBase } },
@@ -826,6 +829,124 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(non_pending_stale[0]["state"], "failure")
         self.assertIn("shared HEAD blocked by PR #2", non_pending_stale[0]["description"])
 
+    def test_synchronize_preserves_departed_witness_and_rechecks_reused_sha(self):
+        # Exercise both embedded steps. Any status write on a sole departed SHA
+        # would replace its completed witness as the effective status.
+        old = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
+               "head": {"sha": HEAD_SHA}, "base": {"ref": "main", "sha": OBS_BASE_SHA},
+               "body": make_body(make_valid_payload())}
+        new_sha = "c" * 40
+        payload = make_valid_payload()
+        payload["current"]["head_sha"] = new_sha
+        payload["current"]["internal_review"]["passes"][0]["head_sha"] = new_sha
+        new = {**old, "state": "open", "head": {"sha": new_sha},
+               "body": make_body(payload, short_sha=new_sha[:7])}
+        harness = (
+            "const prepare = async (github, context, core) => {\n"
+            + PREPARE_JOB["steps"][0]["with"]["script"]
+            + "\n};\nconst evaluate = async (github, context, core) => {\n"
+            + SCRIPT
+            + """
+            };
+            (async () => {
+              const {old, current, peers, failList, eventHead, moved, failGet} = JSON.parse(process.argv[1]);
+              let live = current;
+              let prepared = false;
+              const outputs = {}, writes = [], events = [];
+              const core = {setOutput: (k,v) => outputs[k] = v, info: () => {}, warning: () => {}};
+              const context = {repo: {owner:"mv2sa",repo:"example"}, eventName:"pull_request_target",
+                payload: {action:"synchronize", before:old.head.sha, pull_request:{head:{sha:eventHead}}}};
+              const github = {
+                paginate: async () => {
+                  events.push("list");
+                  if (failList && process.env.TARGET_HEAD_SHA === old.head.sha) throw Error("503");
+                  return [live, ...peers];
+                },
+                rest: {
+                  pulls: {
+                    get: async () => {
+                      if (prepared && failGet) throw Error("lookup 503");
+                      return {data:live};
+                    },
+                    list: () => {},
+                  },
+                  repos: {
+                    createCommitStatus: async p => {writes.push(p);events.push(p.state);},
+                    compareCommitsWithBasehead: async () => ({data:{merge_base_commit:{sha:process.argv[2]}}}),
+                  },
+                },
+              };
+              Object.assign(process.env, {PR_NUMBER:"1", ENABLE_PROVENANCE_GATE:"true",
+                PROVENANCE_SCOPE:"maintainers", PROVENANCE_ENFORCEMENT:"strict"});
+              await prepare(github, context, core);
+              prepared = true;
+              if (moved) live = {...current, head:{sha:moved}};
+              const runs = {};
+              for (const sha of JSON.parse(outputs.provenance_shas)) {
+                process.env.TARGET_HEAD_SHA = sha;
+                events.length = 0;
+                let error = null;
+                try { await evaluate(github, context, core); } catch (err) { error = err.message; }
+                runs[sha] = {events:[...events],error,writes:writes.filter(w => w.sha === sha)};
+              }
+              process.stdout.write(JSON.stringify(runs));
+            })();
+            """
+        )
+        for peers, fail_list, event_head, states in [
+            ([], False, new_sha, []),
+            ([], False, PRIOR_SHA, []),  # Delayed event: neither webhook SHA is live.
+            ([{**old, "number": 2}], False, new_sha, ["pending", "success"]),
+            ([{**old, "number": 2, "body": "missing"}], False, new_sha, ["pending", "failure"]),
+            ([{**old, "number": 2, "draft": True}], False, new_sha, ["pending", "pending"]),
+            ([], True, new_sha, ["pending"]),
+        ]:
+            with self.subTest(states=states, event_head=event_head):
+                cfg = {"old": old, "current": new, "peers": peers, "failList": fail_list, "eventHead": event_head}
+                result = subprocess.run(["node", "-e", harness, json.dumps(cfg), MERGE_BASE_SHA],
+                                        text=True, capture_output=True, check=True)
+                runs = json.loads(result.stdout)
+                active = runs[new_sha]
+                self.assertEqual(active["events"][:2], ["pending", "list"])
+                self.assertEqual(active["writes"][-1]["state"], "success", active)
+                self.assertIn("OK v1 sha256:", active["writes"][-1]["description"])
+                if event_head != new_sha:
+                    self.assertEqual(runs[event_head]["writes"], [])
+                departed = runs[HEAD_SHA]
+                self.assertEqual(departed["error"], "503" if fail_list else None)
+                self.assertEqual([w["state"] for w in departed["writes"]], states)
+                if peers:
+                    self.assertIn("#2@main", departed["writes"][-1]["description"])
+
+        # The PR can move again while the matrix jobs wait on their SHA locks.
+        for mode in ("moved", "lookup_error"):
+            with self.subTest(mode=mode):
+                cfg = {"old": old, "current": new, "peers": [], "eventHead": new_sha,
+                       "moved": PRIOR_SHA if mode == "moved" else None, "failGet": mode == "lookup_error"}
+                result = subprocess.run(["node", "-e", harness, json.dumps(cfg), MERGE_BASE_SHA],
+                                        text=True, capture_output=True, check=True)
+                runs = json.loads(result.stdout)
+                for sha in (new_sha, HEAD_SHA):
+                    if mode == "moved":
+                        self.assertIsNone(runs[sha]["error"])
+                        self.assertEqual(runs[sha]["writes"], [])
+                    else:
+                        self.assertEqual(runs[sha]["error"], "lookup 503")
+                        self.assertEqual(runs[sha]["events"], ["pending"])
+
+    def test_last_pr_leaves_after_invalidation_then_sha_is_reused(self):
+        pr = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
+              "base": {"ref": "main", "sha": OBS_BASE_SHA}, "head": {"sha": HEAD_SHA},
+              "body": make_body(make_valid_payload())}
+        moved = self._run_gate_orchestrator(prs=[], prs_sequence=[[pr], [], []], perm_map={})
+        self.assertEqual([w["state"] for w in moved["published"]], ["pending", "error"])
+        edited = {**pr, "body": pr["body"] + "\nEdited"}
+        last = self._run_gate_orchestrator(prs=[], perm_map={},
+                                           prs_sequence=[[pr], [edited], [edited], [pr], [pr], []])
+        self.assertEqual([w["state"] for w in last["published"]], ["pending", "error"])
+        reused = self._run_gate_orchestrator(prs=[{**pr, "number": 2, "body": ""}], perm_map={}, pr_number=2)
+        self.assertEqual([w["state"] for w in reused["published"]], ["pending", "failure"])
+
     def test_pending_status_published_before_pr_list_request_fails_closed(self):
         harness = (
             'const crypto = require("node:crypto");\n'
@@ -836,7 +957,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
               const github = {
                 paginate: async () => { throw new Error("transient list 503"); },
                 rest: {
-                  pulls: { list: () => {} },
+                  pulls: {
+                    get: async () => ({data: {state: "open", head: {sha: process.argv[1]}}}),
+                    list: () => {},
+                  },
                   repos: {
                     createCommitStatus: async (params) => { published.push(params); },
                   },
@@ -950,8 +1074,9 @@ class PrProvenanceValidatorTests(unittest.TestCase):
 
         # 3. Closing/merging the sole PR on a SHA must NOT enqueue provenance (preserves final witness);
         #    closing a PR that shares a SHA with an open peer MUST enqueue that SHA to unblock the peer.
-        for open_peers, expected_shas in [([], []), ([{"number": 99, "head": {"sha": HEAD_SHA}}], [HEAD_SHA])]:
-            with self.subTest(open_peers=len(open_peers)):
+        for open_peers, expected_shas in [([], []), ([{"number": 99, "head": {"sha": HEAD_SHA}}], [HEAD_SHA]),
+                                          (None, [HEAD_SHA])]:
+            with self.subTest(open_peers=open_peers):
                 close_harness = (
                     "const run = async (github, context, core) => {\n"
                     + prepare_script
@@ -963,7 +1088,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                       process.env.PR_NUMBER = "11";
                       process.env.ENABLE_PROVENANCE_GATE = "true";
                       const github = {
-                        paginate: async () => JSON.parse(peersJson),
+                        paginate: async () => {
+                          if (peersJson === "null") throw Error("503");
+                          return JSON.parse(peersJson);
+                        },
                         rest: {
                           pulls: {
                             get: async () => ({ data: { state: "closed", head: { sha } } }),
