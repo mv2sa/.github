@@ -285,15 +285,23 @@ class CentralReviewTests(unittest.TestCase):
             "azure/gpt-6.3-astra#medium,openai/gpt-6.3-astra#medium",
         })
 
-        # Noise (docs, lockfiles, snapshots) and test files do not inflate prod counters into Astra.
+        # Noise (docs, lockfiles including Bun, snapshots) and test files (including Go _test.go)
+        # do not inflate prod counters into Astra, and fractional thresholds < 1 fall back to defaults.
         noisy_pr = self.make_pr(number=42)
         noisy = json.loads(self.run_scan(
+            astraProdLines=0.5,
+            astraProdFiles=0.5,
             prsByRepo={"agent-toolkit": [noisy_pr]},
             filesByPr={"agent-toolkit#42": [
                 {"filename": "package-lock.json", "additions": 3000, "deletions": 500},
+                {"filename": "bun.lock", "additions": 1200, "deletions": 0},
+                {"filename": "bun.lockb", "additions": 1200, "deletions": 0},
                 {"filename": "docs/guide.md", "additions": 1200, "deletions": 0},
                 {"filename": "tests/big.test.ts", "additions": 1500, "deletions": 0},
-                {"filename": "src/widget.ts", "additions": 150, "deletions": 20},
+                {"filename": "pkg/engine_test.go", "additions": 1500, "deletions": 0},
+                {"filename": "src/author.ts", "additions": 50, "deletions": 10},
+                {"filename": "src/tokenizer.ts", "additions": 50, "deletions": 10},
+                {"filename": "src/secretary.py", "additions": 50, "deletions": 10},
             ]},
             commentsByPr={"agent-toolkit#42": [
                 {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
@@ -301,16 +309,25 @@ class CentralReviewTests(unittest.TestCase):
         )["outputs"]["targets"])[0]
         self.assertEqual(noisy["tier"], "routine")
 
-        # Strict risk path, >= 10 prod files, risk:high label, and /review astra override route to high;
+        # Strict risk paths (including compound names and renames into test directories),
+        # >= 10 prod files, risk:high label, and /review astra override route to high;
         # /review sol overrides back to routine while stripping the tier keyword from focus text.
-        strict = json.loads(self.run_scan(
-            prsByRepo={"agent-toolkit": [self.make_pr(number=43)]},
-            filesByPr={"agent-toolkit#43": [{"filename": "src/auth/session.ts", "additions": 20, "deletions": 5}]},
-            commentsByPr={"agent-toolkit#43": [
-                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
-            ]},
-        )["outputs"]["targets"])[0]
-        self.assertEqual(strict["tier"], "high")
+        for idx, file_entry in enumerate([
+            {"filename": "src/auth/session.ts", "additions": 20, "deletions": 5},
+            {"filename": "src/authn.ts", "additions": 10, "deletions": 2},
+            {"filename": "src/authenticate.ts", "additions": 10, "deletions": 2},
+            {"filename": "src/cryptographic.py", "additions": 10, "deletions": 2},
+            {"filename": "src/tokens.ts", "additions": 10, "deletions": 2},
+            {"filename": "tests/test_session.py", "previous_filename": "src/auth/session.py", "additions": 5, "deletions": 5},
+        ], start=430):
+            strict = json.loads(self.run_scan(
+                prsByRepo={"agent-toolkit": [self.make_pr(number=idx)]},
+                filesByPr={f"agent-toolkit#{idx}": [file_entry]},
+                commentsByPr={f"agent-toolkit#{idx}": [
+                    {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                ]},
+            )["outputs"]["targets"])[0]
+            self.assertEqual(strict["tier"], "high", f"Expected high tier for {file_entry}")
 
         many_files = json.loads(self.run_scan(
             prsByRepo={"agent-toolkit": [self.make_pr(number=44)]},

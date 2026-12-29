@@ -86,8 +86,8 @@ jobs:
           EXCLUDE_REPOS: ${{ vars.CENTRAL_REVIEW_EXCLUDE_REPOS }}
           ALLOW_PRIVATE_REPOS: ${{ vars.CENTRAL_REVIEW_ALLOW_PRIVATE }}
           ENABLE_GATE_DISPATCH: ${{ vars.CENTRAL_REVIEW_ENABLE_GATE }}
-          PR_REVIEW_ROUTINE_MODELS: ${{ vars.PR_REVIEW_ROUTINE_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium' }}
-          PR_REVIEW_HIGH_MODELS: ${{ vars.PR_REVIEW_HIGH_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium' }}
+          PR_REVIEW_ROUTINE_MODELS: ${{ vars.PR_REVIEW_ROUTINE_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium' }}
+          PR_REVIEW_HIGH_MODELS: ${{ vars.PR_REVIEW_HIGH_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium' }}
           ASTRA_PROD_LINES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_LINES || '800' }}
           ASTRA_PROD_FILES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_FILES || '10' }}
           INPUT_REPO: ${{ github.event.inputs.repo || github.event.client_payload.repo || '' }}
@@ -113,7 +113,8 @@ jobs:
               .filter(Boolean);
             const parseThreshold = (raw, fallback) => {
               const n = Number(raw);
-              return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+              const floored = Math.floor(n);
+              return Number.isFinite(n) && floored >= 1 ? floored : fallback;
             };
             const routineModels = parseModelList(
               process.env.PR_REVIEW_ROUTINE_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium',
@@ -123,9 +124,9 @@ jobs:
             );
             const ASTRA_PROD_LINES = parseThreshold(process.env.ASTRA_PROD_LINES, 800);
             const ASTRA_PROD_FILES = parseThreshold(process.env.ASTRA_PROD_FILES, 10);
-            const NOISE_FILE_RE = /(^|\/)(docs\/|__snapshots__\/|dist\/|build\/)|\.(md|snap|min\.js)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|uv\.lock|poetry\.lock)$/i;
-            const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|\.(test|spec)\.[a-z0-9]+$/i;
-            const STRICT_RISK_RE = /(^|\/)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
+            const NOISE_FILE_RE = /(^|\/)(docs\/|__snapshots__\/|dist\/|build\/)|\.(md|snap|min\.js)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock)$/i;
+            const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|(_test\.go|\.(test|spec)\.[a-z0-9]+)$/i;
+            const STRICT_RISK_RE = /(^|\/)(?!(author|tokeni[sz]|secretar)[a-z]*)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
 
             const rotateList = (list, offset) => {
               if (list.length <= 1) return list.join(',');
@@ -185,13 +186,18 @@ jobs:
                 return { tier: 'routine', reason: 'files_unavailable' };
               }
               if (files.length >= 3000) return { tier: 'high', reason: 'files>=3000' };
+              const isProdPath = (p) => Boolean(p) && !NOISE_FILE_RE.test(p) && !TEST_FILE_RE.test(p);
               const prodFiles = files.filter((f) => {
-                const p = String(f?.filename || '');
-                return p && !NOISE_FILE_RE.test(p) && !TEST_FILE_RE.test(p);
+                const cur = String(f?.filename || '');
+                const prev = String(f?.previous_filename || '');
+                return isProdPath(cur) || isProdPath(prev);
               });
-              const strictRisk = prodFiles.some((f) =>
-                STRICT_RISK_RE.test(String(f.filename || '')) ||
-                (f.previous_filename && STRICT_RISK_RE.test(String(f.previous_filename))));
+              const strictRisk = prodFiles.some((f) => {
+                const cur = String(f?.filename || '');
+                const prev = String(f?.previous_filename || '');
+                return (isProdPath(cur) && STRICT_RISK_RE.test(cur)) ||
+                  (isProdPath(prev) && STRICT_RISK_RE.test(prev));
+              });
               if (strictRisk) return { tier: 'high', reason: 'strict_risk_path' };
               const prodLines = prodFiles.reduce(
                 (acc, f) => acc + Number(f.additions || 0) + Number(f.deletions || 0),
