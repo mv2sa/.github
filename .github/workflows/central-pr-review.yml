@@ -1,0 +1,414 @@
+# Centralized PR reviewer for @mv2sa repositories (Option 2: zero per-repo workflows or secrets).
+# Polls installed repositories every 5 minutes (plus on-demand workflow_dispatch and drop-in
+# repository_dispatch for optional instant webhooks) and invokes local ./.github/workflows/pr-review.yml
+# with single-repo-scoped GitHub App installation tokens.
+name: Central PR review
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Optional repository name under owner (e.g. agent-toolkit); blank scans all installed repos
+        required: false
+        type: string
+        default: ""
+      pr-number:
+        description: Optional PR number (requires repo); blank scans all open ready PRs
+        required: false
+        type: number
+        default: 0
+      comment-body:
+        description: Review command body for forced manual dispatch (e.g. /review or /review full)
+        required: false
+        type: string
+        default: "/review"
+      force:
+        description: Force review even if already reviewed (requires repo and pr-number)
+        required: false
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [central-pr-review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: central-pr-review-${{ github.event_name }}-${{ github.event.inputs.repo || github.event.client_payload.repo || 'poll' }}
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Discover PRs needing custom review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has-targets: ${{ steps.scan.outputs.has_targets }}
+      targets: ${{ steps.scan.outputs.targets }}
+      review-bot-login: ${{ steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug) || '' }}
+    steps:
+      - name: Check central reviewer configuration
+        id: config
+        env:
+          ENABLED: ${{ vars.CENTRAL_REVIEW_ENABLED != 'false' }}
+          HAS_CLIENT_ID: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$ENABLED" = "true" ] && [ "$HAS_CLIENT_ID" = "true" ] && [ "$HAS_PRIVATE_KEY" = "true" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Central PR review inactive (set CENTRAL_REVIEW_APP_CLIENT_ID variable and CENTRAL_REVIEW_APP_PRIVATE_KEY secret in mv2sa/.github to enable)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint read-only GitHub App token across installed repositories
+        id: app_token
+        if: steps.config.outputs.ready == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+
+      - name: Scan installed repositories for /review requests and Copilot failures or silent skips
+        id: scan
+        if: steps.config.outputs.ready == 'true' && steps.app_token.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REVIEW_BOT_LOGIN: ${{ steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug) || '' }}
+          ALLOW_REPOS: ${{ vars.CENTRAL_REVIEW_REPOS }}
+          EXCLUDE_REPOS: ${{ vars.CENTRAL_REVIEW_EXCLUDE_REPOS }}
+          ALLOW_PRIVATE_REPOS: ${{ vars.CENTRAL_REVIEW_ALLOW_PRIVATE }}
+          ENABLE_GATE_DISPATCH: ${{ vars.CENTRAL_REVIEW_ENABLE_GATE }}
+          INPUT_REPO: ${{ github.event.inputs.repo || github.event.client_payload.repo || '' }}
+          INPUT_PR: ${{ github.event.inputs.pr-number || github.event.client_payload.pr_number || 0 }}
+          INPUT_COMMENT_BODY: ${{ github.event.inputs.comment-body || '/review' }}
+          INPUT_FORCE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force == 'true' }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+        with:
+          github-token: ${{ steps.app_token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const ownerLower = owner.toLowerCase();
+            const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
+            const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
+            const MAX_TARGETS = 5;
+            const SILENT_SKIP_WAIT_MS = 90_000;
+
+            const parseRepoList = (raw) => new Set(
+              String(raw || '')
+                .split(/[,\n]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .map((s) => (s.includes('/') ? s.toLowerCase() : `${ownerLower}/${s.toLowerCase()}`)),
+            );
+            const allowSet = parseRepoList(process.env.ALLOW_REPOS);
+            const excludeSet = parseRepoList(process.env.EXCLUDE_REPOS);
+
+            const normalizeRepoName = (raw) => {
+              const trimmed = String(raw || '').trim();
+              if (!trimmed) return '';
+              const parts = trimmed.split('/');
+              if (parts.length === 2) {
+                if (parts[0].toLowerCase() !== ownerLower) return null;
+                return parts[1];
+              }
+              return parts.length === 1 ? parts[0] : null;
+            };
+
+            const requestedRepo = normalizeRepoName(process.env.INPUT_REPO);
+            if (requestedRepo === null || (requestedRepo && (!/^[A-Za-z0-9_.-]+$/.test(requestedRepo) || requestedRepo === '.' || requestedRepo === '..'))) {
+              core.notice(`Ignoring invalid target repo '${process.env.INPUT_REPO}'.`);
+              core.setOutput('has_targets', 'false');
+              core.setOutput('targets', '[]');
+              return;
+            }
+            const requestedPr = Number(process.env.INPUT_PR || 0);
+            const forceDispatch = process.env.INPUT_FORCE === 'true' && process.env.EVENT_NAME === 'workflow_dispatch';
+
+            const installed = await github.paginate(
+              github.rest.apps.listReposAccessibleToInstallation,
+              { per_page: 100 },
+            );
+            const repos = installed.filter((r) => {
+              if (!r || r.archived || r.fork) return false;
+              if (r.private && process.env.ALLOW_PRIVATE_REPOS !== 'true') return false;
+              if (String(r.owner?.login || '').toLowerCase() !== ownerLower) return false;
+              const slug = String(r.full_name || '').toLowerCase();
+              if (allowSet.size > 0 && !allowSet.has(slug)) return false;
+              if (excludeSet.has(slug)) return false;
+              if (requestedRepo) return r.name.toLowerCase() === requestedRepo.toLowerCase();
+              return true;
+            });
+
+            const permCache = new Map();
+            const isMaintainer = async (repoName, login, userType) => {
+              if (!login || userType === 'Bot' || login.endsWith('[bot]')) return false;
+              const key = `${repoName}:${login}`;
+              if (permCache.has(key)) return permCache.get(key);
+              let ok = false;
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner,
+                  repo: repoName,
+                  username: login,
+                });
+                const role = data.role_name || data.permission;
+                ok = ['admin', 'maintain', 'write'].includes(role) ||
+                  ['admin', 'maintain', 'write'].includes(data.permission);
+              } catch {
+                ok = false;
+              }
+              permCache.set(key, ok);
+              return ok;
+            };
+
+            const gateCache = new Map();
+            const hasActiveReviewGate = async (repoName) => {
+              if (process.env.ENABLE_GATE_DISPATCH !== 'true') return false;
+              if (gateCache.has(repoName)) return gateCache.get(repoName);
+              let enabled = false;
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner,
+                  repo: repoName,
+                  path: '.github/workflows/pr-intake.yml',
+                });
+                if (data && typeof data.content === 'string') {
+                  const text = Buffer.from(data.content, 'base64').toString('utf8').replace(/\r\n/g, '\n');
+                  const onSection = (text.match(/^on:\s*\n((?:[ \t]+.*\n?)*)/m) || ['', ''])[1];
+                  const hasDispatchTrigger = /^[ \t]+workflow_dispatch:/m.test(onSection);
+                  const isReusableOnly = /^[ \t]+workflow_call:/m.test(onSection);
+                  enabled = hasDispatchTrigger && !isReusableOnly &&
+                    !/^[ \t]+enable-review-gate:\s*false\b/m.test(text) &&
+                    !/^[ \t]+provenance-only:\s*true\b/m.test(text);
+                }
+              } catch {
+                enabled = false;
+              }
+              gateCache.set(repoName, enabled);
+              return enabled;
+            };
+
+            const isCopilotUser = (u) => ['copilot-pull-request-reviewer[bot]', 'Copilot'].includes(u?.login);
+            const isCopilotFailure = (r) =>
+              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
+              String(r.state || '').toUpperCase() === 'COMMENTED' &&
+              /^Copilot was unable to review this pull request\b/i.test(String(r.body || '').trim());
+
+            const targets = [];
+
+            for (const r of repos) {
+              if (targets.length >= MAX_TARGETS) break;
+              const repoName = r.name;
+              const repoSlug = `${owner}/${repoName}`.toLowerCase();
+
+              let prs = [];
+              if (requestedRepo && Number.isInteger(requestedPr) && requestedPr > 0) {
+                try {
+                  const { data: pr } = await github.rest.pulls.get({ owner, repo: repoName, pull_number: requestedPr });
+                  if (pr && pr.state === 'open') prs = [pr];
+                } catch {
+                  continue;
+                }
+              } else {
+                prs = await github.paginate(github.rest.pulls.list, {
+                  owner,
+                  repo: repoName,
+                  state: 'open',
+                  sort: 'updated',
+                  direction: 'desc',
+                  per_page: 50,
+                });
+              }
+
+              for (const pr of prs) {
+                if (targets.length >= MAX_TARGETS) break;
+                if (pr.draft || pr.state !== 'open') continue;
+
+                // Explicit forced manual dispatch by repository owner/maintainer via workflow_dispatch
+                if (forceDispatch && requestedRepo && requestedPr === pr.number) {
+                  if (await isMaintainer(repoName, process.env.ACTOR, 'User')) {
+                    const line1 = String(process.env.INPUT_COMMENT_BODY || '/review')
+                      .replace(/\r\n/g, '\n').split('\n')[0].trim().slice(0, 500);
+                    const safeBody = /^\/review(?: |$)/.test(line1) ? line1 : '/review';
+                    targets.push({
+                      repo: repoName,
+                      pr_number: pr.number,
+                      trigger: 'manual',
+                      commenter: process.env.ACTOR,
+                      comment_body: safeBody,
+                      comment_id: 0,
+                      enable_review_gate: await hasActiveReviewGate(repoName),
+                    });
+                  }
+                  continue;
+                }
+
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo: repoName,
+                  issue_number: pr.number,
+                  per_page: 100,
+                });
+
+                let latestBotMarkerId = 0;
+                const botRevisionCovered = (c) => {
+                  const text = String(c.body || '').replace(/\r\n/g, '\n');
+                  const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
+                  if (!m) return null;
+                  try {
+                    return JSON.parse(m[1]);
+                  } catch {
+                    return null;
+                  }
+                };
+                let alreadyCoveredHead = false;
+                for (const c of comments) {
+                  if (!trustedBots.has(c.user?.login)) continue;
+                  const meta = botRevisionCovered(c);
+                  if (!meta) continue;
+                  if (c.id > latestBotMarkerId) latestBotMarkerId = c.id;
+                  if (
+                    meta.head === pr.head.sha &&
+                    meta.base === pr.base.ref &&
+                    (!meta.baseSha || meta.baseSha === pr.base.sha)
+                  ) {
+                    alreadyCoveredHead = true;
+                  }
+                }
+
+                // 1. Check for a newer maintainer `/review` comment (works for both same-repo and fork PRs).
+                let pendingManual = null;
+                for (const c of comments) {
+                  if (c.id <= latestBotMarkerId) continue;
+                  const line1 = String(c.body || '').replace(/\r\n/g, '\n').split('\n')[0].trim().slice(0, 500);
+                  if (!/^\/review(?: |$)/.test(line1)) continue;
+                  if (await isMaintainer(repoName, c.user?.login, c.user?.type)) {
+                    pendingManual = {
+                      commenter: c.user.login,
+                      comment_body: line1,
+                      comment_id: c.id,
+                    };
+                  }
+                }
+                if (pendingManual) {
+                  targets.push({
+                    repo: repoName,
+                    pr_number: pr.number,
+                    trigger: 'manual',
+                    commenter: pendingManual.commenter,
+                    comment_body: pendingManual.comment_body,
+                    comment_id: pendingManual.comment_id,
+                    enable_review_gate: await hasActiveReviewGate(repoName),
+                  });
+                  continue;
+                }
+
+                // 2. Otherwise check automatic Copilot failure / silent-skip fallback (same-repo maintainer PRs only).
+                if (alreadyCoveredHead) continue;
+                if (String(pr.head?.repo?.full_name || '').toLowerCase() !== repoSlug) continue;
+                if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === 'review:approved')) continue;
+                if (!(await isMaintainer(repoName, pr.user?.login, pr.user?.type))) continue;
+
+                const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                  owner,
+                  repo: repoName,
+                  pull_number: pr.number,
+                  per_page: 100,
+                });
+                const copilotOnHead = reviews.filter((rev) =>
+                  rev?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
+                  rev.commit_id === pr.head.sha &&
+                  !['PENDING', 'DISMISSED'].includes(String(rev.state || '').toUpperCase()));
+                if (copilotOnHead.some((rev) => !isCopilotFailure(rev))) continue;
+
+                let needsFallback = copilotOnHead.some(isCopilotFailure);
+                if (!needsFallback) {
+                  if (Array.isArray(pr.requested_reviewers) && pr.requested_reviewers.some(isCopilotUser)) {
+                    continue;
+                  }
+                  const events = await github.paginate(github.rest.issues.listEvents, {
+                    owner,
+                    repo: repoName,
+                    issue_number: pr.number,
+                    per_page: 100,
+                  });
+                  let readyAtMs = Date.parse(pr.created_at || '');
+                  for (const e of events) {
+                    if (e.event === 'ready_for_review') {
+                      const t = Date.parse(e.created_at || '');
+                      if (Number.isFinite(t) && (!Number.isFinite(readyAtMs) || t > readyAtMs)) readyAtMs = t;
+                    }
+                  }
+                  if (!Number.isFinite(readyAtMs) || Date.now() - readyAtMs < SILENT_SKIP_WAIT_MS) continue;
+                  const copilotActive = events.some((e) => {
+                    const relevant = (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
+                      e.event === 'copilot_work_started';
+                    if (!relevant) return false;
+                    const evMs = Date.parse(e.created_at || '');
+                    return !Number.isFinite(evMs) || evMs >= readyAtMs - 60_000;
+                  });
+                  if (!copilotActive) needsFallback = true;
+                }
+
+                if (needsFallback) {
+                  targets.push({
+                    repo: repoName,
+                    pr_number: pr.number,
+                    trigger: 'copilot_fallback',
+                    commenter: pr.user.login,
+                    comment_body: '/review',
+                    comment_id: 0,
+                    enable_review_gate: await hasActiveReviewGate(repoName),
+                  });
+                }
+              }
+            }
+
+            core.notice(`Central discovery found ${targets.length} PR(s) needing review.`);
+            core.setOutput('has_targets', targets.length > 0 ? 'true' : 'false');
+            core.setOutput('targets', JSON.stringify(targets));
+
+  review:
+    name: Review ${{ matrix.target.repo }}#${{ matrix.target.pr_number }}
+    needs: discover
+    if: needs.discover.outputs.has-targets == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        target: ${{ fromJSON(needs.discover.outputs.targets) }}
+    uses: ./.github/workflows/pr-review.yml
+    with:
+      target-repo: ${{ matrix.target.repo }}
+      pr-number: ${{ matrix.target.pr_number }}
+      commenter: ${{ matrix.target.commenter }}
+      comment-body: ${{ matrix.target.comment_body }}
+      central-trigger: ${{ matrix.target.trigger }}
+      central-trigger-comment-id: ${{ matrix.target.comment_id }}
+      central-app-client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
+      review-bot-login: ${{ needs.discover.outputs.review-bot-login }}
+      models: ${{ vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol' }}
+      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra' }}
+      convergence-cap: 4
+      enable-review-gate: ${{ matrix.target.enable_review_gate }}
+      sensitive-path-regex: "(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$|^(CONTRIBUTING\\.md$|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.github/copilot-instructions\\.md$|\\.github/instructions/|\\.github/skills/|\\.github/local-merge-policy\\.json$|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/review-convergence\\.md$|docs/agent/label-workflow\\.md$|scripts/check-local-ci-parity\\.js$|scripts/local-ci/public-pr-workflow-guard\\.js$|tools/check_pr\\.py$|test_governance\\.py$)"
+    secrets:
+      CENTRAL_REVIEW_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+      AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+      actions: write

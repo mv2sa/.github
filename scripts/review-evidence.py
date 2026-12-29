@@ -10,9 +10,10 @@ def pages(path):
     return [item for page in json.loads(result) for item in page]
 
 
-def collect(repo, number):
+def collect(repo, number, review_bot=None):
     url = f"repos/{repo}"
     pr = json.loads(subprocess.check_output(["gh", "api", f"{url}/pulls/{number}"]))
+    trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
     rows = []
     for review in pages(f"{url}/pulls/{number}/reviews?per_page=100"):
         user = review.get("user") or {}
@@ -27,7 +28,7 @@ def collect(repo, number):
         rows.append(dict(actor=user["login"], head=review["commit_id"], id=review["id"],
                          submitted=review["submitted_at"], state=review["state"]))
     for comment in pages(f"{url}/issues/{number}/comments?per_page=100"):
-        if (comment.get("user") or {}).get("login") != "github-actions[bot]":
+        if (comment.get("user") or {}).get("login") not in trusted_bots:
             continue
         body = (comment.get("body") or "").replace("\r\n", "\n")
         match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', body)
@@ -65,7 +66,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo")
     parser.add_argument("number", type=int)
+    parser.add_argument("--review-bot", default=None, help="Optional central GitHub App bot login (e.g. mv2sa-pr-reviewer[bot])")
     args = parser.parse_args()
     if not re.fullmatch(r"mv2sa/[a-zA-Z0-9_.-]+", args.repo) or args.repo.endswith(("/.", "/..")) or args.number < 1:
         parser.error("Expected mv2sa/repository and a positive PR number")
-    print(json.dumps(collect(args.repo, args.number), indent=2))
+    print(json.dumps(collect(args.repo, args.number, review_bot=args.review_bot), indent=2))

@@ -1,0 +1,288 @@
+"""Exercise centralized cross-repo PR discovery and review-bot actor support without network calls."""
+import base64
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+
+CENTRAL_WF = yaml.safe_load(Path(".github/workflows/central-pr-review.yml").read_text())
+SCAN_STEP = next(s for s in CENTRAL_WF["jobs"]["discover"]["steps"] if s.get("id") == "scan")
+PR_REVIEW_WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
+FALLBACK_STEP = next(s for s in PR_REVIEW_WF["jobs"]["gate"]["steps"] if s.get("id") == "copilot_fallback")
+
+
+class CentralReviewTests(unittest.TestCase):
+    def run_scan(self, **case):
+        harness = r"""
+        const data = JSON.parse(process.env.CASE);
+        const outputs = {}, notices = [];
+        const context = { repo: { owner: 'mv2sa', repo: '.github' } };
+        const repos = data.repos ?? [
+          { name: 'agent-toolkit', full_name: 'mv2sa/agent-toolkit', owner: { login: 'mv2sa' }, archived: false, fork: false },
+          { name: 'fork-repo', full_name: 'mv2sa/fork-repo', owner: { login: 'mv2sa' }, archived: false, fork: true },
+          { name: 'other-owner', full_name: 'someone/other-owner', owner: { login: 'someone' }, archived: false, fork: false },
+        ];
+        const prsByRepo = data.prsByRepo ?? {};
+        const commentsByPr = data.commentsByPr ?? {};
+        const reviewsByPr = data.reviewsByPr ?? {};
+        const eventsByPr = data.eventsByPr ?? {};
+        const intakeByRepo = data.intakeByRepo ?? {};
+        const perms = data.perms ?? { mv2sa: 'admin' };
+        const github = {
+          paginate: async (fn, params) => fn(params),
+          rest: {
+            apps: {
+              listReposAccessibleToInstallation: async () => repos,
+            },
+            pulls: {
+              list: async ({ repo }) => prsByRepo[repo] ?? [],
+              get: async ({ repo, pull_number }) => ({ data: (prsByRepo[repo] ?? []).find(p => p.number === pull_number) }),
+              listReviews: async ({ repo, pull_number }) => reviewsByPr[`${repo}#${pull_number}`] ?? [],
+            },
+            issues: {
+              listComments: async ({ repo, issue_number }) => commentsByPr[`${repo}#${issue_number}`] ?? [],
+              listEvents: async ({ repo, issue_number }) => eventsByPr[`${repo}#${issue_number}`] ?? [],
+            },
+            repos: {
+              getCollaboratorPermissionLevel: async ({ username }) => {
+                if (!(username in perms)) throw Error('404');
+                return { data: { permission: perms[username], role_name: perms[username] } };
+              },
+              getContent: async ({ repo }) => {
+                if (!(repo in intakeByRepo)) throw Error('404');
+                return { data: { content: Buffer.from(intakeByRepo[repo], 'utf8').toString('base64') } };
+              },
+            },
+          },
+        };
+        const core = {
+          setOutput: (k, v) => { outputs[k] = v; },
+          notice: (msg) => notices.push(msg),
+        };
+        (async () => {
+        """
+        script = harness + SCAN_STEP["with"]["script"] + """
+        })().catch(e => { outputs.error = e.message; }).finally(() => console.log(JSON.stringify({ outputs, notices })));
+        """
+        env = dict(
+            CASE=json.dumps(case),
+            REVIEW_BOT_LOGIN=case.get("reviewBotLogin", "mv2sa-pr-reviewer[bot]"),
+            ALLOW_REPOS=case.get("allowRepos", ""),
+            EXCLUDE_REPOS=case.get("excludeRepos", ""),
+            ALLOW_PRIVATE_REPOS="true" if case.get("allowPrivate") else "false",
+            ENABLE_GATE_DISPATCH="true" if case.get("enableGateDispatch") else "false",
+            INPUT_REPO=case.get("inputRepo", ""),
+            INPUT_PR=str(case.get("inputPr", 0)),
+            INPUT_COMMENT_BODY=case.get("inputCommentBody", "/review"),
+            INPUT_FORCE="true" if case.get("inputForce") else "false",
+            EVENT_NAME=case.get("eventName", "schedule"),
+            ACTOR=case.get("actor", "mv2sa"),
+            PATH=os.environ["PATH"],
+        )
+        res = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+
+    def make_pr(self, number=57, head="a" * 40, base_sha="b" * 40, base_ref="main",
+                repo_full="mv2sa/agent-toolkit", author="mv2sa", draft=False,
+                created_at="2026-01-01T00:00:00Z", labels=None, requested=None):
+        return {
+            "number": number,
+            "state": "open",
+            "draft": draft,
+            "created_at": created_at,
+            "head": {"sha": head, "repo": {"full_name": repo_full}},
+            "base": {"sha": base_sha, "ref": base_ref},
+            "user": {"login": author, "type": "User"},
+            "labels": [{"name": l} for l in (labels or [])],
+            "requested_reviewers": [{"login": r} for r in (requested or [])],
+        }
+
+    def test_discover_picks_up_manual_review_and_deduplicates_after_bot_response(self):
+        pr = self.make_pr()
+        # Pending maintainer /review comment -> discovered as manual trigger (bounded to line 1).
+        out = self.run_scan(
+            enableGateDispatch=True,
+            prsByRepo={"agent-toolkit": [pr]},
+            commentsByPr={"agent-toolkit#57": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review full focus on auth\nsecond line ignored"},
+            ]},
+            intakeByRepo={"agent-toolkit": "on:\n  workflow_dispatch:\n"},
+        )["outputs"]
+        self.assertEqual(out["has_targets"], "true")
+        targets = json.loads(out["targets"])
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["trigger"], "manual")
+        self.assertEqual(targets[0]["comment_body"], "/review full focus on auth")
+        self.assertEqual(targets[0]["comment_id"], 10)
+        self.assertTrue(targets[0]["enable_review_gate"])
+
+        # Reusable workflow_call-only pr-intake.yml (like mv2sa/.github) must NOT enable review-gate dispatch.
+        reusable = self.run_scan(
+            enableGateDispatch=True,
+            prsByRepo={"agent-toolkit": [pr]},
+            commentsByPr={"agent-toolkit#57": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+            ]},
+            intakeByRepo={"agent-toolkit": "on:\n  workflow_call:\njobs:\n  x:\n    steps:\n      - run: echo workflow_dispatch\n"},
+        )["outputs"]
+        self.assertFalse(json.loads(reusable["targets"])[0]["enable_review_gate"])
+
+        # Private repos and excluded repos cannot be bypassed via inputRepo.
+        private_repo = {
+            "name": "secret-repo", "full_name": "mv2sa/secret-repo",
+            "owner": {"login": "mv2sa"}, "archived": False, "fork": False, "private": True,
+        }
+        self.assertEqual(self.run_scan(
+            repos=[private_repo], inputRepo="secret-repo",
+            prsByRepo={"secret-repo": [self.make_pr(repo_full="mv2sa/secret-repo")]},
+        )["outputs"]["has_targets"], "false")
+        self.assertEqual(self.run_scan(
+            excludeRepos="mv2sa/agent-toolkit", inputRepo="agent-toolkit",
+            prsByRepo={"agent-toolkit": [pr]},
+        )["outputs"]["has_targets"], "false")
+
+        # After central bot posts a review (or failed attempt) with higher comment id -> skipped.
+        for marker in (
+            f'<h3>Code Review Summary</h3>\n<!-- pr-review-meta {{"head":"{pr["head"]["sha"]}","base":"main","baseSha":"{pr["base"]["sha"]}","verdict":"approved"}} -->',
+            f'Central automated PR review failed.\n<!-- pr-review-attempt {{"head":"{pr["head"]["sha"]}","base":"main","baseSha":"{pr["base"]["sha"]}","commentId":10}} -->',
+        ):
+            done = self.run_scan(
+                prsByRepo={"agent-toolkit": [pr]},
+                commentsByPr={"agent-toolkit#57": [
+                    {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                    {"id": 11, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"}, "body": marker},
+                ]},
+            )["outputs"]
+            self.assertEqual(done["has_targets"], "false")
+
+    def test_discover_handles_copilot_failure_and_silent_skip_safely(self):
+        pr = self.make_pr(number=58)
+        # Explicit Copilot quota failure triggers copilot_fallback.
+        quota = self.run_scan(
+            prsByRepo={"agent-toolkit": [pr]},
+            reviewsByPr={"agent-toolkit#58": [{
+                "id": 99, "commit_id": pr["head"]["sha"], "state": "COMMENTED",
+                "user": {"login": "copilot-pull-request-reviewer[bot]"},
+                "body": "Copilot was unable to review this pull request because the user who requested the review has insufficient remaining quota.",
+            }]},
+            intakeByRepo={"agent-toolkit": "enable-review-gate: false\n"},
+        )["outputs"]
+        self.assertEqual(quota["has_targets"], "true")
+        t = json.loads(quota["targets"])[0]
+        self.assertEqual(t["trigger"], "copilot_fallback")
+        self.assertFalse(t["enable_review_gate"])
+
+        # Silent skip (>90s old, no Copilot request/review/event) triggers copilot_fallback.
+        silent = self.run_scan(prsByRepo={"agent-toolkit": [pr]})["outputs"]
+        self.assertEqual(silent["has_targets"], "true")
+        self.assertEqual(json.loads(silent["targets"])[0]["trigger"], "copilot_fallback")
+
+        # Fork PR, approved PR, Copilot active, or substantive Copilot review -> all skipped.
+        for label, overrides in [
+            ("fork_pr", dict(prsByRepo={"agent-toolkit": [self.make_pr(repo_full="external/agent-toolkit")]})),
+            ("approved_pr", dict(prsByRepo={"agent-toolkit": [self.make_pr(labels=["review:approved"])]})),
+            ("copilot_requested", dict(prsByRepo={"agent-toolkit": [self.make_pr(requested=["Copilot"])]})),
+            ("copilot_succeeded", dict(
+                prsByRepo={"agent-toolkit": [pr]},
+                reviewsByPr={"agent-toolkit#58": [{
+                    "id": 100, "commit_id": pr["head"]["sha"], "state": "COMMENTED",
+                    "user": {"login": "copilot-pull-request-reviewer[bot]"},
+                    "body": "<!-- ccr-overview-v2 -->\n### Approval recommended",
+                }]},
+            )),
+            ("external_repo_rejected", dict(inputRepo="other-org/evil")),
+        ]:
+            with self.subTest(case=label):
+                out = self.run_scan(**overrides)["outputs"]
+                self.assertEqual(out["has_targets"], "false")
+
+    def test_pr_intake_and_evidence_trust_optional_central_bot_login(self):
+        intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
+        source = intake_wf["jobs"]["intake"]["steps"][0]["with"]["script"]
+        parser = source[source.index("const latestReviewBotMeta ="):source.index("// Read latest non-pending")]
+        script = """
+        const assert = require('node:assert/strict');
+        const listComments = async () => [
+          { id: 1, created_at: 'now', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-meta {"head":"H","base":"main","verdict":"approved"} -->' },
+          { id: 2, created_at: 'now', user: { login: 'untrusted[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-meta {"head":"H","base":"main","verdict":"needs-changes"} -->' },
+        ];
+        (async () => {
+        """ + parser + """
+          const res = await latestReviewBotMeta('H', 'main');
+          assert.equal(res.id, 1);
+          assert.equal(res.meta.verdict, 'approved');
+        })();
+        """
+        subprocess.run(
+            ["node", "-e", script],
+            env={**os.environ, "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]"},
+            check=True,
+        )
+
+        collect = runpy.run_path("scripts/review-evidence.py")["collect"]
+        pr = dict(head=dict(sha="H"), base=dict(sha="B", ref="main"), labels=[])
+        meta = dict(head="H", base="main", baseSha="B", verdict="approved")
+        comment = dict(
+            id=42,
+            created_at="now",
+            user=dict(login="mv2sa-pr-reviewer[bot]"),
+            body="<h3>Code Review Summary</h3>\n"
+                 '<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\n'
+                 "<!-- pr-review-meta " + json.dumps(meta) + " -->",
+        )
+        with patch("subprocess.check_output", side_effect=[json.dumps(pr), "[]", json.dumps([[comment]])]):
+            rows = collect("mv2sa/example", 1, review_bot="mv2sa-pr-reviewer[bot]")["evidence"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["actor"], "custom")
+        self.assertEqual(rows[0]["trigger"], "copilot_fallback")
+
+    def test_central_copilot_fallback_gate_in_pr_review(self):
+        harness = r"""
+        const outputs = {}, notices = [];
+        const context = { eventName: 'schedule', payload: {}, repo: { owner: 'mv2sa', repo: '.github' } };
+        const pr = {
+          number: 57, state: 'open', draft: false, created_at: '2026-01-01T00:00:00Z',
+          head: { sha: 'abc', repo: { full_name: 'mv2sa/agent-toolkit' } },
+          base: { sha: 'def', ref: 'main' },
+          labels: [], requested_reviewers: [], user: { login: 'mv2sa', type: 'User' },
+        };
+        const github = {
+          paginate: async fn => fn(),
+          rest: {
+            pulls: { get: async () => ({ data: pr }), listReviews: async () => [] },
+            issues: { listComments: async () => [], listEvents: async () => [] },
+            repos: { getCollaboratorPermissionLevel: async () => ({ data: { permission: 'admin', role_name: 'admin' } }) },
+          },
+        };
+        const core = { setOutput: (k, v) => { outputs[k] = v; }, notice: m => notices.push(m) };
+        (async () => {
+        """ + FALLBACK_STEP["with"]["script"] + """
+        })().catch(e => { outputs.error = e.message; }).finally(() => console.log(JSON.stringify({ outputs, notices })));
+        """
+        env = dict(
+            PATH=os.environ["PATH"],
+            NUMBER="57",
+            ROTATE="false",
+            TARGET_REPO="agent-toolkit",
+            CENTRAL_TRIGGER="copilot_fallback",
+            REVIEW_BOT_LOGIN="mv2sa-pr-reviewer[bot]",
+            GITHUB_RUN_ATTEMPT="1",
+        )
+        res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)["outputs"]
+        self.assertEqual(out, {
+            "allowed": "true",
+            "event": "pull_request",
+            "prNumber": "57",
+            "head": "abc",
+            "baseRef": "main",
+            "baseSha": "def",
+        })

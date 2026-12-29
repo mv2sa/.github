@@ -67,6 +67,11 @@ on:
         required: false
         type: string
         default: "maintainers"
+      review-bot-login:
+        description: Optional central GitHub App bot login (e.g. mv2sa-pr-reviewer[bot]) trusted for pr-review-meta comments alongside github-actions[bot]
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -182,6 +187,7 @@ jobs:
           EXTRA_SIZE_EXCLUDES: ${{ inputs.extra-size-excludes }}
           SOFT_SIZE_LIMIT: ${{ inputs.soft-size-limit }}
           SIZE_LIMIT_INCLUDE_TESTS: ${{ inputs.size-limit-include-tests }}
+          REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login }}
         with:
           script: |
             const owner = context.repo.owner;
@@ -404,12 +410,15 @@ jobs:
               });
             };
 
-            // Read latest github-actions[bot] pr-review-meta matching exact (headSha, baseRef).
+            // Read latest trusted review-bot pr-review-meta matching exact (headSha, baseRef).
             const latestReviewBotMeta = async (headSha, baseRef) => {
+              const rawBot = typeof process !== "undefined" ? String(process.env.REVIEW_BOT_LOGIN || "").trim() : "";
+              const trustedBots = new Set(["github-actions[bot]"]);
+              if (/^[a-z0-9][a-z0-9-]*\[bot\]$/i.test(rawBot)) trustedBots.add(rawBot);
               const comments = await listComments();
               let latest = null;
               for (const c of comments) {
-                if (c.user?.login !== "github-actions[bot]" || typeof c.body !== "string") continue;
+                if (!trustedBots.has(c.user?.login) || typeof c.body !== "string") continue;
                 const finalLine = c.body.replace(/\r\n/g, "\n").trim().split("\n").at(-1) || "";
                 const m = /^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/.exec(finalLine);
                 if (!m) continue;
