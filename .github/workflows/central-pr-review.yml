@@ -6,7 +6,8 @@ name: Central PR review
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # Offset by +3 minutes from :00/:05 to avoid GitHub Actions top-of-the-hour / */5 queue drops.
+    - cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *"
   workflow_dispatch:
     inputs:
       repo:
@@ -85,6 +86,8 @@ jobs:
           EXCLUDE_REPOS: ${{ vars.CENTRAL_REVIEW_EXCLUDE_REPOS }}
           ALLOW_PRIVATE_REPOS: ${{ vars.CENTRAL_REVIEW_ALLOW_PRIVATE }}
           ENABLE_GATE_DISPATCH: ${{ vars.CENTRAL_REVIEW_ENABLE_GATE }}
+          PR_REVIEW_MODELS: ${{ vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol' }}
+          PR_REVIEW_DELTA_MODELS: ${{ vars.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra' }}
           INPUT_REPO: ${{ github.event.inputs.repo || github.event.client_payload.repo || '' }}
           INPUT_PR: ${{ github.event.inputs.pr-number || github.event.client_payload.pr_number || 0 }}
           INPUT_COMMENT_BODY: ${{ github.event.inputs.comment-body || '/review' }}
@@ -94,12 +97,36 @@ jobs:
         with:
           github-token: ${{ steps.app_token.outputs.token }}
           script: |
+            const { createHash } = require('node:crypto');
             const owner = context.repo.owner;
             const ownerLower = owner.toLowerCase();
             const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
             const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const MAX_TARGETS = 5;
             const SILENT_SKIP_WAIT_MS = 90_000;
+
+            const parseModelList = (raw) => String(raw || '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            const baseModels = parseModelList(process.env.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol');
+            const baseDeltaModels = parseModelList(process.env.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra');
+            const rotateList = (list, offset) => {
+              if (list.length <= 1) return list.join(',');
+              const shift = ((offset % list.length) + list.length) % list.length;
+              return [...list.slice(shift), ...list.slice(0, shift)].join(',');
+            };
+            const modelsForPr = (slug, prNumber) => {
+              if (baseModels.length <= 1) {
+                return { models: baseModels.join(','), delta_models: baseDeltaModels.join(',') };
+              }
+              const hash = createHash('sha256').update(`${slug}#${prNumber}`).digest();
+              const offset = hash.readUInt32BE(0) % baseModels.length;
+              return {
+                models: rotateList(baseModels, offset),
+                delta_models: rotateList(baseDeltaModels, offset),
+              };
+            };
 
             const parseRepoList = (raw) => new Set(
               String(raw || '')
@@ -246,6 +273,7 @@ jobs:
                       comment_body: safeBody,
                       comment_id: 0,
                       enable_review_gate: await hasActiveReviewGate(repoName),
+                      ...modelsForPr(repoSlug, pr.number),
                     });
                   }
                   continue;
@@ -337,6 +365,7 @@ jobs:
                     comment_body: pendingManual.comment_body,
                     comment_id: pendingManual.comment_id,
                     enable_review_gate: await hasActiveReviewGate(repoName),
+                    ...modelsForPr(repoSlug, pr.number),
                   });
                   continue;
                 }
@@ -411,6 +440,7 @@ jobs:
                     comment_body: '/review',
                     comment_id: 0,
                     enable_review_gate: await hasActiveReviewGate(repoName),
+                    ...modelsForPr(repoSlug, pr.number),
                   });
                 }
               }
@@ -439,8 +469,8 @@ jobs:
       central-trigger-comment-id: ${{ matrix.target.comment_id }}
       central-app-client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
       review-bot-login: ${{ needs.discover.outputs.review-bot-login }}
-      models: ${{ vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol' }}
-      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra' }}
+      models: ${{ matrix.target.models }}
+      delta-models: ${{ matrix.target.delta_models }}
       convergence-cap: 4
       enable-review-gate: ${{ matrix.target.enable_review_gate }}
       sensitive-path-regex: "(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$|^(CONTRIBUTING\\.md$|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.github/copilot-instructions\\.md$|\\.github/instructions/|\\.github/skills/|\\.github/local-merge-policy\\.json$|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/review-convergence\\.md$|docs/agent/label-workflow\\.md$|scripts/check-local-ci-parity\\.js$|scripts/local-ci/public-pr-workflow-guard\\.js$|tools/check_pr\\.py$|test_governance\\.py$)"
