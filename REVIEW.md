@@ -29,6 +29,23 @@ on the expected commit, independence from peer comments, cost and free plan.
   The catalog guard rejects missing, ambiguous or nonzero prices. The alias is
   recorded as requested; do not infer the underlying model from its name.
 
+## Manual pilot in `mv2sa/.github`
+
+`review-pilot.yml` accepts `/review` only from the individual account that owns
+`mv2sa/.github`. It passes no model secrets. For each hosted reviewer:
+
+1. Leave `REVIEW_PILOT_PR` unset. Before opening the PR, configure `REVIEW_POLICY`
+   as below with `enabled: true`, a UTC `start` at the beginning of this test
+   and only the tested service covered.
+2. Once `start` has passed, open a new low-risk PR targeting the default branch.
+   Confirm native Copilot was requested and no secondary reviewer started.
+3. Set `REVIEW_PILOT_PR` to the decimal PR number. Post `/review` once.
+4. Clear the PR variable and disable the policy after the run, including on
+   failure. Verify the actual assessment and revision separately.
+
+If delivery is uncertain, leave the receipt pending and inspect vendor activity.
+Remove this pilot caller before installing the regular rotation caller.
+
 ## Activation
 
 Use [the caller](examples/review-rotation.yml) in place of any existing `/review`
