@@ -43,7 +43,7 @@ on the expected commit, independence from peer comments, cost and free plan.
 4. Clear the PR variable and disable the policy after the run, including on
    failure. Verify the actual assessment and revision separately.
 
-If delivery is uncertain, leave the receipt pending and inspect vendor activity.
+If delivery is uncertain, preserve the receipt and inspect vendor activity.
 Remove this pilot caller before installing the regular rotation caller.
 
 ### Verify a hosted pilot run
@@ -57,6 +57,18 @@ actor and time, and the submitted review's author and commit. A trigger posted
 by the owner cannot establish that the vendor accepts `github-actions[bot]`.
 For Sourcery, check that the temporary label was removed and both assignment
 labels remain. Count the review only after verifying the submitted assessment.
+
+### Verify a command from GitHub Actions
+
+For HeyDeer or CodeAnt, open the command comment and verify its author is
+`github-actions[bot]`. Check the exact comment text: `@heydeer review standard`
+for HeyDeer or `@codeant-ai: review` for CodeAnt.
+
+Compare the command time with the vendor's check start time and comment edit
+time. A skip posted before the command only describes the earlier event.
+`Dispatch recorded` means GitHub accepted the trigger. If the vendor stays
+silent, record the observation window and leave coverage unconfirmed. Check
+the vendor's bot permissions and activity before considering another request.
 
 ## Activation
 
