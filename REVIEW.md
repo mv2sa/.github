@@ -61,8 +61,8 @@ labels remain. Count the review only after verifying the submitted assessment.
 ### Verify a command from GitHub Actions
 
 For HeyDeer or CodeAnt, open the command comment and verify its author is
-`github-actions[bot]`. Check that the text matches the selected service's
-command above. For HeyDeer, verify the requested depth is Standard.
+`github-actions[bot]`. Check the exact comment text: `@heydeer review standard`
+for HeyDeer or `@codeant-ai: review` for CodeAnt.
 
 Compare the command time with the vendor's check start time and comment edit
 time. A skip posted before the command only describes the earlier event.
