@@ -103,6 +103,8 @@ jobs:
     outputs:
       allowed: ${{ steps.access.outputs.allowed }}
       head: ${{ steps.route.outputs.head }}
+      base-sha: ${{ steps.route.outputs.baseSha }}
+      base-ref: ${{ steps.route.outputs.baseRef }}
       configured-models: ${{ steps.access.outputs.configured_models }}
       configured-delta-models: ${{ steps.access.outputs.configured_delta_models }}
       resolved-models: ${{ steps.access.outputs.resolved_models }}
@@ -188,7 +190,8 @@ jobs:
             }
             const comments = await github.paginate(github.rest.issues.listComments,{...issue,per_page:100});
             const prefix = `<!-- mv2sa-assignment:${seed}:`;
-            const records = comments.filter(c => c.user.login === 'github-actions[bot]' && c.body.startsWith(prefix));
+            const botComments = comments.filter(c => c.user?.login === 'github-actions[bot]');
+            const records = botComments.filter(c => c.body.startsWith(prefix));
             const history = await github.paginate(github.rest.issues.listEvents,{...issue,per_page:100});
             const previous = history.filter(e => ['labeled','unlabeled'].includes(e.event) &&
               e.label.name.startsWith('reviewer:') && e.label.name !== 'reviewer:copilot');
@@ -206,38 +209,63 @@ jobs:
               c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->') &&
               c.body.includes('## Draft PR not reviewed')));
             const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
+            const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);
+            if ([...activity,...reviews].some(c => c.user?.type === 'Bot' &&
+                !apps.has(c.user.login) && !exempt.has(c.user.login)))
+              throw Error('Unrecognized bot activity; reconcile before dispatch');
             if (comments.some(c => c.user?.login === 'github-actions[bot]' &&
                 c.body.startsWith('<h3>Code Review Summary</h3>'))) observed.add('custom');
             if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
               throw Error('Unscheduled reviewer activity; reconcile before dispatch');
-            const latest = await getPR();
-            if (latest.labels.some(l => l.name.startsWith('reviewer:') &&
-                !['reviewer:copilot',`reviewer:${selected}`].includes(l.name)))
-              throw Error('Existing reviewer label conflicts with assignment');
-            if (latest.head.sha !== pr.head.sha || latest.base.sha !== pr.base.sha || latest.draft || latest.state !== 'open')
-              throw Error('PR changed during selection');
+            const verify = async () => {
+              const latest = await getPR();
+              if (latest.labels.some(l => l.name.startsWith('reviewer:') &&
+                  !['reviewer:copilot',`reviewer:${selected}`].includes(l.name)))
+                throw Error('Existing reviewer label conflicts with assignment');
+              if (latest.head.sha !== pr.head.sha || latest.base.sha !== pr.base.sha ||
+                  latest.base.ref !== pr.base.ref || latest.draft || latest.state !== 'open')
+                throw Error('PR changed during selection');
+              return latest;
+            };
+            const latest = await verify();
             const label = async name => github.rest.issues.addLabels({...issue,labels:[name]});
             const comment = async body => github.rest.issues.createComment({...issue,body});
-            await label('reviewer:copilot');
             if (!selected || !Number.isFinite(pool[selected]) || pool[selected] <= 0)
               throw Error('Secondary coverage unavailable. Do not substitute another reviewer.');
+            await label('reviewer:copilot');
+            const revision = createHash('sha256').update(JSON.stringify([pr.head.sha,pr.base.sha,pr.base.ref])).digest('hex');
+            const marker = `<!-- mv2sa-dispatch:${seed}:${selected}:${revision} -->`;
+            const attempts = botComments.filter(c => c.body.startsWith(marker));
+            const retry = manual && payload.comment.body.trim() === '/review retry' &&
+              ['admin','maintain'].includes(access.role_name || access.permission);
+            if (retry && (!attempts.length || !records.length))
+              throw Error('Retry requires an existing assignment and dispatch receipt');
+            if (attempts.length && !retry) {
+              if (attempts.at(-1).body.includes('Dispatch recorded.')) return;
+              throw Error('Dispatch unconfirmed. Inspect the previous run before authorizing /review retry.');
+            }
             if (records.length && !manual) {
-              if (!latest.labels.some(l => l.name === `reviewer:${selected}`))
-                throw Error('Incomplete assignment; inspect dispatch before requesting /review');
-              return;
+              throw Error('Assignment exists without dispatch for this revision; request /review after inspection');
             }
             if (!records.length) await comment(`${prefix}${selected} -->\nAssigned Copilot + ${selected} (${risk}). Assignment alone does not confirm coverage.`);
             const assignment = `reviewer:${selected}`;
-            const present = latest.labels.some(l => l.name === assignment);
+            const receipt = await comment(`${marker}\nDispatch pending for ${selected} on ${pr.head.sha}.`);
+            const present = (await verify()).labels.some(l => l.name === assignment);
             if (!present) await label(assignment);
+            if (selected !== 'coderabbit') await verify();
             if (selected === 'coderabbit' && present) await comment('@coderabbitai review');
             if (selected === 'heydeer') await comment('@heydeer review standard');
             if (selected === 'sourcery') await label('sourcery-review');
             if (selected === 'codeant') await comment('@codeant-ai: review');
             if (selected === 'custom') {
               core.setOutput('head',pr.head.sha);
+              core.setOutput('baseRef',pr.base.ref);
+              core.setOutput('baseSha',pr.base.sha);
               core.setOutput('models',providers.map(k => models[k]).join(','));
             }
+            await verify();
+            await github.rest.issues.updateComment({...repo,comment_id:receipt.data.id,
+              body:`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.`});
       - name: Verify commenter has maintainer/write access and at least one configured model credential
         id: access
         if: ${{ !inputs.rotate || steps.route.outputs.models != '' }}
@@ -390,6 +418,9 @@ jobs:
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
           ROUTED_HEAD: ${{ needs.gate.outputs.head }}
+          ROUTED_BASE_SHA: ${{ needs.gate.outputs.base-sha }}
+          ROUTED_BASE_REF: ${{ needs.gate.outputs.base-ref }}
+          ROTATE: ${{ inputs.rotate }}
         with:
           script: |
             const owner = context.repo.owner;
@@ -399,8 +430,13 @@ jobs:
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-            if (process.env.ROUTED_HEAD && pr.head.sha !== process.env.ROUTED_HEAD)
-              throw Error("PR changed after routing");
+            if (process.env.ROTATE === 'true') {
+              if (Number(process.env.GITHUB_RUN_ATTEMPT) !== 1)
+                throw Error('Review job replay blocked; request a freshly authorized review');
+              if (pr.head.sha !== process.env.ROUTED_HEAD || pr.base.sha !== process.env.ROUTED_BASE_SHA ||
+                  pr.base.ref !== process.env.ROUTED_BASE_REF)
+                throw Error("PR changed after routing");
+            }
             if (pr.state !== "open") {
               core.notice(`PR #${prNumber} is ${pr.state}; skipping /review.`);
               core.setOutput("skip", "true");
@@ -690,6 +726,7 @@ jobs:
         id: state
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         env:
+          ROTATE: ${{ inputs.rotate }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -734,7 +771,9 @@ jobs:
 
           force_full = False
           focus = rest
-          if rest == "full":
+          if rest == "retry" and os.environ.get("ROTATE") == "true":
+              focus = ""
+          elif rest == "full":
               force_full = True
               focus = ""
           elif rest.startswith("full ") or rest.startswith("full\t"):
@@ -782,18 +821,24 @@ jobs:
           prior_reviews.sort(key=lambda item: item["id"])
           review_round = len(prior_reviews) + 1
           # Remove peer reviews from all first-round model context.
-          if review_round == 1:
+          if review_round == 1 and os.environ.get("ROTATE") == "true":
               initial = json.loads((ctx / "pr.json").read_text())
+              def discussion(items):
+                  return [c for c in items if c.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")
+                          and not (c.get("author") or {}).get("login", "").endswith(("[bot]", "-bot"))]
               initial.update(comments=[], reviews=[])
               (ctx / "pr.json").write_text(json.dumps(initial))
-              (ctx / "pr.md").write_text(f"# {initial['title']}\n\n{initial.get('body') or ''}\n")
-              for name in ("issue-comments.json", "review-comments.json"):
-                  (ctx / name).write_text("[]")
+              issue_comments = [c for c in issue_comments if (c.get("user") or {}).get("type") == "User"
+                                and (c.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+                                     or (c.get("user") or {}).get("login") == (initial.get("author") or {}).get("login"))]
+              (ctx / "issue-comments.json").write_text(json.dumps(issue_comments))
+              (ctx / "review-comments.json").write_text("[]")
+              (ctx / "pr.md").write_text(f"# {initial['title']}\n\n{initial.get('body') or ''}\n" +
+                  "\n".join(f"## Comment by @{c['user']['login']}\n{c.get('body') or ''}" for c in issue_comments))
               for linked in (ctx / "linked").glob("*.json"):
                   obj = json.loads(linked.read_text())
-                  obj["comments"] = []
+                  obj["comments"] = discussion(obj.get("comments", []))
                   linked.write_text(json.dumps(obj))
-              issue_comments = []
           latest_prior = prior_reviews[-1] if prior_reviews else None
           prior_head = latest_prior["meta"]["head"] if latest_prior else ""
           prior_verdict = str(latest_prior["meta"].get("verdict") or "") if latest_prior else ""
@@ -1729,8 +1774,12 @@ jobs:
               : cleanComment;
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
             if (process.env.ROTATE === 'true') {
-              await github.rest.issues.addLabels({owner,repo,issue_number:prNumber,
-                labels:[`inference:${provenance.succeeded.provider}`]});
+              try {
+                await github.rest.issues.addLabels({owner,repo,issue_number:prNumber,
+                  labels:[`inference:${provenance.succeeded.provider}`]});
+              } catch {
+                core.warning('Inference label missing; see published review provenance.');
+              }
             }
 
             // Delegate ALL label transitions and mv2sa/review-gate status publication to pr-intake.yml

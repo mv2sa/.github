@@ -72,14 +72,20 @@ Persistent labels show identity. Never manually apply trigger labels. Treat all
 other Actions writers as trusted; an out-of-band command can bypass orchestration.
 Existing PRs pre-dating rollout require manual reconciliation. External submissions
 need a maintainer `/review`. Request `/review` after substantial revisions. No
-automatic push reruns. Replays, conflicting history or unavailable assigned capacity
-require inspection. No third reviewer. A failed dispatch may already have incurred
-usage, so inspect before retrying. Custom clean results remain advisory; resolve
+automatic push reruns. A dispatch receipt suppresses repeated requests for the same
+head, base SHA and target branch. A recorded trigger does not prove completion.
+If dispatch failed, inspect the Actions run and vendor activity first. Only a
+maintainer or admin should use `/review retry` to explicitly request another attempt
+after confirming no work remains in flight. Replaying a job is blocked. PR labels
+and comment APIs cannot atomically bind to a commit; the workflow checks revisions
+around dispatch and flags changes for reconciliation. No third reviewer.
+Custom clean results remain advisory; resolve
 owner holds and apply authorized approval separately.
 
 `python3 scripts/review-evidence.py mv2sa/REPO NUMBER` collects bot review IDs and
 custom review metadata for comparison. Verify the actual reviews, not merely labels,
-checks or bot comments. Exclude stale, skipped, throttled or non-independent reviews.
+checks or bot comments. For custom reports `current: null` means missing base evidence.
+Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
 For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns

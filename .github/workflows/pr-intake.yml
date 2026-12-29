@@ -1442,13 +1442,15 @@ jobs:
               await removeLabel(currentLabels, "review:needed");
             } else if (action === "synchronize" && pr.draft) {
               const draftReview = await latestReviewBotMeta(pr.head.sha, pr.base.ref);
-              const hasWitness =
-                Boolean(await latestNonPendingStatus(pr.head.sha, prNumber, pr.base.ref)) ||
-                Boolean(draftReview && !draftReview.meta.advisory);
-              if (!hasWitness) {
+              const history = await readGateStatuses(pr.head.sha, prNumber, pr.base.ref);
+              const status = history.latest?.description.slice(`#${prNumber}@${pr.base.ref} | `.length) || "";
+              const verdict = draftReview && !draftReview.meta.advisory &&
+                (!history.latestInvalidatedAt || draftReview.createdAt > history.latestInvalidatedAt)
+                ? draftReview.meta.verdict : null;
+              if (!/^(Approved\b|Code approved\b)/.test(status) && verdict !== "approved")
                 await removeLabel(currentLabels, "review:approved");
+              if (!status.includes("review:needs-changes") && verdict !== "needs-changes")
                 await removeLabel(currentLabels, "review:needs-changes");
-              }
             } else if (!pr.draft) {
               const hasAnyReviewState = REVIEW_STATE_NAMES.some((name) => currentLabels.has(name));
               if (!hasAnyReviewState) {

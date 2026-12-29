@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import runpy
+from unittest.mock import patch
 
 import yaml
 
@@ -28,17 +30,20 @@ const pr = {created_at:'2026-01-01',draft:data.draft,state:'open',head:{sha:'abc
 let count = 0;
 const github = {paginate:async fn=>fn(),rest:{
   repos:{getCollaboratorPermissionLevel:async()=>({data:{permission:data.role||'write'}})},
-  pulls:{get:async()=>({data:data.stale && count++ ? {...pr,head:{sha:'moved'}} : pr}),
-    listReviews:()=>data.other?[{user:{login:'heydeer[bot]'}}]:[],
+  pulls:{get:async()=>({data:++count >= (data.changeAt||2) && data.stale ?
+    {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : pr}),
+    listReviews:()=>data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
+      data.other?[{user:{login:'heydeer[bot]'}}]:[],
     listFiles:()=>[{filename:data.path||'main.js'}]},
   issues:{
-    listComments:()=>data.skip?[{user:{login:'coderabbitai[bot]'},
+    listComments:()=>data.comments|| (data.skip?[{user:{login:'coderabbitai[bot]'},
       body:'<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n> ## Draft PR not reviewed'}]:
       data.prior?[{user:{login:'github-actions[bot]'},
-      body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[],
+      body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[]),
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
     addLabels:async arg=>calls.push(...arg.labels),
-    createComment:async arg=>calls.push(arg.body)
+    createComment:async arg=>({data:{id:calls.push(arg.body)}}),
+    updateComment:async arg=>{calls[arg.comment_id-1]=arg.body}
   }
 }};
 const core = {setOutput:(k,v)=>outputs[k]=v};
@@ -53,12 +58,13 @@ class Rotation(unittest.TestCase):
         parser = source[source.index("const latestReviewBotMeta ="):source.index("// Read latest non-pending")]
         ready = source[source.index("const reviewBotApproved ="):source.index("const explicitNeedsChangesOnHead =")]
         draft = source.split('else if (action === "synchronize" && pr.draft) {', 1)[1].split("} else if (!pr.draft)",1)[0]
-        # Force push B -> A (manual approval) -> B. No status or explicit approval on B.
+        # Force push B -> A (manual approval) -> B. A failure is not an approval witness.
         script = """
         const assert = require('node:assert/strict');
         const listComments = async()=>[{id:1,user:{login:'github-actions[bot]'},
           body:'<!-- pr-review-advisory {"head":"B","base":"main","verdict":"approved"} -->'}];
-        const pr={head:{sha:'B'},base:{ref:'main'}},prNumber=1,latestNonPendingStatus=async()=>null;
+        const pr={head:{sha:'B'},base:{ref:'main'}},prNumber=1;
+        const readGateStatuses=async()=>({latest:{description:'#1@main | Blocked by: review:needed'}});
         const statusWitnessApproved=false,explicitStillValid=false,action="synchronize",core={notice(){}};
         const headSha='B',baseRef='main',liveLabels=new Set(['review:approved']),currentLabels=new Set(liveLabels);
         const removeLabel=async(s,k)=>s.delete(k),addLabel=async(s,k)=>s.add(k);
@@ -95,7 +101,72 @@ class Rotation(unittest.TestCase):
             self.assertEqual(out, {})
             self.assertEqual(calls[0], "reviewer:copilot")
             self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:"))
-            self.assertEqual(calls[2:], ["reviewer:"+name] + ([trigger] if trigger else []))
+            self.assertIn("Dispatch recorded.",calls[2])
+            self.assertEqual(calls[3:], ["reviewer:"+name] + ([trigger] if trigger else []))
+
+    def test_revision_dispatch_receipt(self):
+        calls, _ = self.run_route("heydeer", comments=[{"user":None}])
+        comments = [dict(user=dict(login="github-actions[bot]"),body=c) for c in calls[1:3]]
+        again, out = self.run_route("heydeer", comments=comments,manual=True,prior="heydeer")
+        self.assertEqual(again,["reviewer:copilot"])
+        self.assertFalse(out)
+        comments[-1]["body"] = comments[-1]["body"].replace("Dispatch recorded.","Dispatch pending.")
+        self.assertIn("unconfirmed",self.run_route("heydeer",comments=comments,manual=True)[1]["error"])
+        calls, out = self.run_route("heydeer", stale=True,changeAt=4)
+        self.assertIn("changed",out["error"])
+        self.assertNotIn("@heydeer review standard",calls)
+
+    def test_pin_before_invalidation(self):
+        pin = WF["jobs"]["review"]["steps"][0]["with"]["script"]
+        check = pin[pin.index("if (process.env.ROTATE"):pin.index("if (pr.state")]
+        env = dict(ROTATE="true", ROUTED_HEAD="abc", ROUTED_BASE_REF="main",
+                   ROUTED_BASE_SHA="def", GITHUB_RUN_ATTEMPT="1")
+        for key in (None,"ROUTED_HEAD","ROUTED_BASE_REF","ROUTED_BASE_SHA","GITHUB_RUN_ATTEMPT"):
+            script = "const pr={head:{sha:'abc'},base:{ref:'main',sha:'def'}};\n"+check
+            res = subprocess.run(["node","-e",script],env={**env,**({key:"2"} if key else {})},capture_output=True)
+            self.assertEqual(res.returncode==0,key is None,res.stderr)
+
+    def test_evidence_base_and_advisory(self):
+        collect = runpy.run_path("scripts/review-evidence.py")["collect"]
+        pr = dict(head=dict(sha="H"),base=dict(sha="B",ref="main"),labels=[])
+        for base, sha, current in [("main","B",True),("main","A",False),("dev","B",False),("main",None,None)]:
+            meta = dict(head="H",base=base,baseSha=sha,verdict="approved")
+            comment = dict(id=1,created_at="now",user=dict(login="github-actions[bot]"),
+                           body="<h3>Code Review Summary</h3>\n<!-- pr-review-advisory "+json.dumps(meta)+" -->")
+            with patch("subprocess.check_output",side_effect=[json.dumps(pr),"[]",json.dumps([[comment]])]):
+                row = collect("mv2sa/example",1)["evidence"][0]
+            self.assertTrue(row["advisory"])
+            self.assertIs(row["current"],current)
+
+    def test_intake_survives_label_failure(self):
+        post = WF["jobs"]["review"]["steps"][-1]["with"]["script"]
+        tail = post[post.index("await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });"):]
+        script = """
+        const called=[], owner='o',repo='r',prNumber=1,body='review',enableReviewGate=true,
+          intakeWorkflow='intake.yml',defaultBranch='main',provenance={succeeded:{provider:'azure'}};
+        const github={rest:{issues:{createComment:async()=>called.push('post'),
+          addLabels:async()=>{throw Error('label');}},actions:{createWorkflowDispatch:async()=>called.push('dispatch')}}};
+        const core={warning:()=>called.push('warning')};
+        (async()=>{
+        """ + tail + """
+        require('node:assert/strict').deepEqual(called,['post','warning','dispatch']);
+        })();
+        """
+        subprocess.run(["node","-e",script],env={"ROTATE":"true"},check=True)
+
+    def test_context_isolation_only_for_rotation(self):
+        state = next(s["run"] for s in WF["jobs"]["review"]["steps"] if s.get("id")=="state")
+        snippet = state[state.index("if review_round == 1"):state.index("latest_prior = prior_reviews")]
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Path(tmp)
+            (ctx / "pr.json").write_text('{"title":"test","reviews":["peer"]}')
+            comments = [dict(user=dict(type="User",login="owner"),author_association="OWNER",body="clarification"),
+                        dict(user=dict(type="Bot",login="bot"),author_association="OWNER",body="peer")]
+            for rotate in ("false","true"):
+                scope = dict(ctx=ctx,os=os,json=json,issue_comments=comments,review_round=1)
+                with patch.dict(os.environ,ROTATE=rotate):
+                    exec(snippet,scope)
+                self.assertEqual(scope["issue_comments"],comments if rotate=="false" else comments[:1])
 
     def test_draft_skip_is_not_an_assessment(self):
         calls, out = self.run_route("sourcery", skip=True)
@@ -114,7 +185,7 @@ class Rotation(unittest.TestCase):
         self.assertNotIn("reviewer:custom", calls)
 
     def test_fail_closed(self):
-        for case in ({"role":"read"}, {"stale":True}, {"history":"custom"}, {"other":True},
+        for case in ({"role":"read"}, {"stale":True}, {"retarget":True}, {"unknown":True}, {"history":"custom"}, {"other":True},
                      {"prior":"custom","history":"codeant"}, {"policy":{"enabled":False}}):
             calls, out = self.run_route("azure", **case)
             self.assertIn("error", out)

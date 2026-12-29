@@ -23,15 +23,19 @@ def collect(repo, number):
     for comment in pages(f"{url}/issues/{number}/comments?per_page=100"):
         if (comment.get("user") or {}).get("login") != "github-actions[bot]":
             continue
-        match = re.search(r'<!-- pr-review-(?:meta|advisory) (\{[^\n]*\}) -->\s*$', comment["body"])
+        match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', comment["body"])
         if not match or not comment["body"].startswith("<h3>Code Review Summary</h3>"):
             continue
-        meta = json.loads(match[1])
+        meta = json.loads(match[2])
         rows.append(dict(actor="custom", head=meta["head"], id=comment["id"],
+                         advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
                          submitted=comment["created_at"], model=meta.get("succeededModel"),
                          state=meta["verdict"]))
     for row in rows:
         row["current"] = row["head"] == pr["head"]["sha"]
+        if row["current"] and row["actor"] == "custom":
+            row["current"] = (row["base"] == pr["base"]["ref"] and row["baseSha"] == pr["base"]["sha"]
+                              if row["base"] and row["baseSha"] else None)
     return dict(repo=repo, number=number, head=pr["head"]["sha"],
                 labels=[l["name"] for l in pr["labels"] if l["name"].startswith("reviewer:")],
                 evidence=rows)
