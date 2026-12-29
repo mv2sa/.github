@@ -73,6 +73,11 @@ Only `review:*` labels record review disposition.
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
 
+After a successful custom review, `inference:azure`, `inference:openai` or
+`inference:openrouter` identifies the provider used. A PR can accumulate several
+of these labels across revisions while keeping `reviewer:custom` as its sole
+secondary assignment. Check the review comment for the model used on a specific commit.
+
 ## `mv2sa/review-gate` merge check (fail-closed, SHA-bound, single-writer)
 
 `pr-intake.yml` is the sole serialized writer of the **`mv2sa/review-gate`** Commit Status on `pr.head.sha` (`pr-review.yml` dispatches `pr-intake.yml` via `workflow_dispatch` after posting its review comment and labels). Require `mv2sa/review-gate` in the default-branch ruleset, paired with `fork-pr-contributor-approval: all_external_contributors`:
