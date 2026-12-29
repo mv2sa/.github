@@ -11,9 +11,54 @@ Machine-verifiable provenance specification shared across `@mv2sa` repositories 
 | **External reviews & GitHub state** | Copilot, CodeRabbit, human reviews, checks, commit history | `platform_verified` | Harvested directly from GitHub APIs at look-back time (no circular PR-body copy required). Unexposed model identities or unverified profiles remain `"unknown"`. |
 | **Tamper-evident witness** | Immutable `mv2sa/pr-provenance` Commit Status on `pr.head.sha` | `bot_witnessed_claim` | Embeds `sha256:<12-hex>` of the canonicalized `pr-provenance:v1` JSON payload on `pr.head.sha`. Post-validation edits to the PR body are detectable offline by digest mismatch. |
 
+## Profile A: owned `@mv2sa` repositories
+
+Generate the entire section from the PR checkout using the actual target branch:
+
+```sh
+toolkit provenance collect --base origin/main --format markdown
+```
+
+Paste the output verbatim, replacing the previous heading, bullets and machine
+comment together. Keep `Authorship / telemetry`, `Development` and `Internal
+review` in that order. Omit `Coarse tokens` when `current.coarse_tokens` is
+`null` (no `N/A`). Keep exactly one unfenced `pr-provenance:v1` block bound
+to `pr.head.sha`. Use `--manual-only` only for human-only work; declare missing
+telemetry with `--missing-telemetry <reason>` when necessary.
+
+Before updating a PR, save its current body. Pass both `--base origin/<target-branch>`
+and `--prior-body <saved-body-file>` to preserve the target and `revisions`.
+For `--change-kind fix_round --self-reviewed`, keep the current review as
+`self_review`. The visible summary should also identify the latest independent
+review from `revisions` when available, with its earlier head. Use a renderer
+supporting this summary. Put round narratives under `## Review follow-up` or
+`## Disposition Ledger` outside the generated section.
+
+## Profile B: upstream and external repositories
+
+Respect the upstream template. Use only the compact visible model list, with
+actual roles and `provider/model#effort` tokens where known. Example:
+
+```markdown
+## Models used
+
+- **Development:** `openai/gpt-6.3-astra#high`
+- **Internal review:** `openai/gpt-6.3-astra#high` (code), `github-copilot/claude-opus-5.5#high` (security)
+```
+
+Once the PR number is known, mirror the full v1 payload to the user-local
+`0600` JSONL ledger. Replace the example PR and target ref as appropriate:
+
+```sh
+toolkit provenance collect --base upstream/main --format upstream --record-local \
+  --pr-ref 'owner/repo#42' --scope upstream_local
+```
+
+Keep the ledger private. Never inject hidden `mv2sa` JSON into upstream PRs.
+
 ## `pr-provenance:v1` Author Record Schema
 
-A pull request description contains:
+A Profile A pull request description contains:
 1. A visible `## Provenance` summary referencing the current short HEAD SHA (first 7 hex chars).
 2. **Exactly one** un-fenced `<!-- pr-provenance:v1 { ... } -->` HTML comment (blocks inside Markdown code fences are ignored; payload limit 32 KiB).
 
@@ -55,6 +100,12 @@ Recursively sort all JSON object keys in ascending ASCII/UTF-16 code-point order
 
 ## `pr-review-provenance:v1` Hosted `/review` Marker
 
+For `model`, `models` and `delta-models`, append a supported variant such as
+`azure/gpt-6.2-sol#xhigh` or `openai/gpt-6.3-astra#medium` (`low`, `medium`,
+`high`, `xhigh`). The requested effort travels with each configured, skipped,
+failed and successful model. This records the CLI request; provider internals
+are unverified. Unsuffixed models retain `unknown`, including on fallback.
+
 Posted directly above `<!-- pr-review-meta ... -->` by `pr-review.yml` under `github-actions[bot]`:
 
 ```json
@@ -67,19 +118,19 @@ Posted directly above `<!-- pr-review-meta ... -->` by `pr-review.yml` under `gi
   "round": 1,
   "mode": "full",
   "verdict": "approved",
-  "configured": [{ "provider": "azure", "model": "gpt-6.2-sol", "effort": "unknown" }],
+  "configured": [{ "provider": "azure", "model": "gpt-6.2-sol", "effort": "xhigh" }],
   "attempts": [
     {
       "provider": "azure",
       "model": "gpt-6.2-sol",
-      "effort": "unknown",
+      "effort": "xhigh",
       "outcome": "succeeded",
       "failure_category": null,
       "http_status": null,
       "exit_code": 0
     }
   ],
-  "succeeded": { "provider": "azure", "model": "gpt-6.2-sol", "effort": "unknown" }
+  "succeeded": { "provider": "azure", "model": "gpt-6.2-sol", "effort": "xhigh" }
 }
 ```
 
@@ -91,4 +142,4 @@ Any `pr-review-provenance` or `pr-review-meta` text emitted by the review LLM is
 - **Draft PRs:** `pending`.
 - **Bot PRs** (e.g. `dependabot[bot]`): always exempt (`success`).
 - **Default scope (`provenance-scope: "maintainers"`):** strictly validated for repository owner and maintainers; external community contributors are exempt (optional).
-- **Generation:** Maintainers using `mv2sa/agent-toolkit` can generate and update this section automatically with `toolkit provenance collect`.
+- **Visible drift:** After v1 validation, intake warns about missing canonical bullets or successful models, inconsistent authorship, telemetry, head or review mode, mismatched pass roles, scope or coverage, and coarse-token bullet presence. This heuristic leaves the digest and status unchanged even in strict mode. Existing v1 checks for a visible provenance heading and short HEAD still apply.

@@ -26,17 +26,17 @@ on:
         type: string
         default: "/review"
       model:
-        description: OpenCode model in provider/model format (used when models is empty)
+        description: OpenCode provider/model with optional reasoning suffix (#low, #medium, #high, #xhigh); used when models is empty
         required: false
         type: string
         default: "opencode-go/deepseek-v4.1-flash"
       models:
-        description: Optional comma-separated ordered fallback list of provider/model entries for full Round-1 passes
+        description: Optional ordered CSV of provider/model[#effort] entries for full Round-1 passes
         required: false
         type: string
         default: ""
       delta-models:
-        description: Optional comma-separated ordered fallback list of provider/model entries for Round 2+ delta and base-sync passes (defaults to models/model when empty)
+        description: Optional ordered CSV of provider/model[#effort] entries for Round 2+ delta and base-sync passes (defaults to models/model when empty)
         required: false
         type: string
         default: ""
@@ -386,6 +386,7 @@ jobs:
             exit 0
           fi
 
+          model_pattern='^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*(#(low|medium|high|xhigh))?$'
           normalize_model_list() {
             local raw_list="$1"
             local out=""
@@ -394,7 +395,7 @@ jobs:
             for raw in "${candidates[@]}"; do
               m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -n "$m" ] || continue
-              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*(#(medium|xhigh))?$ || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
+              if ! [[ "$m" =~ $model_pattern || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
                 echo "::error::Invalid model identifier format: ${m}" >&2
                 return 1
               fi
@@ -411,7 +412,7 @@ jobs:
             for raw in "${candidates[@]}"; do
               m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -n "$m" ] || continue
-              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*(#(medium|xhigh))?$ || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
+              if ! [[ "$m" =~ $model_pattern || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
                 echo "::error::Invalid model identifier format: ${m}" >&2
                 return 1
               fi

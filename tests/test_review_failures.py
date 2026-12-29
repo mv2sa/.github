@@ -31,7 +31,7 @@ def error(kind, status=None, code=None):
 
 
 class ReviewFailures(unittest.TestCase):
-    def run_step(self, *attempts, configured_models=None):
+    def run_step(self, *attempts, configured_models=None, active_models=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / '.review-context').mkdir()
@@ -40,10 +40,10 @@ class ReviewFailures(unittest.TestCase):
             cli.write_text('''#!/bin/bash
 set -eu
 case "$*" in
-  *"-m azure/example "*)
+  *"-m azure/example "*|*"-m azure/example#xhigh "*)
     n=1
     [[ -n "$AZURE_API_KEY" && -n "$AZURE_RESOURCE_NAME" && -z "${OPENAI_API_KEY+x}" ]] || exit 97 ;;
-  *"-m openai/example "*)
+  *"-m openai/example "*|*"-m openai/example#high "*)
     n=2
     [[ -n "$OPENAI_API_KEY" && -z "${AZURE_API_KEY+x}" && -z "${AZURE_RESOURCE_NAME+x}" ]] || exit 97 ;;
   *) exit 98 ;;
@@ -59,7 +59,7 @@ exit "$(cat "$n.exit")"
                 (root / f'{index}.out').write_text(body + '\n')
                 (root / f'{index}.exit').write_text(str(status))
             env = {'PATH': f'{root}:/usr/bin:/bin', 'RUNNER_TEMP': directory,
-                   'ACTIVE_MODELS': ','.join(['azure/example', 'openai/example'][:len(attempts)]),
+                   'ACTIVE_MODELS': active_models or ','.join(['azure/example', 'openai/example'][:len(attempts)]),
                    'PR_NUMBER': '1', 'REVIEW_HEAD_SHA': 'a' * 40, 'BASE_REF': 'main',
                    'REVIEW_ROUND': '2', 'REVIEW_MODE': 'delta', 'OPENAI_API_KEY': MARKER,
                    'AZURE_API_KEY': 'synthetic-azure', 'AZURE_RESOURCE_NAME': 'example',
@@ -156,6 +156,18 @@ exit "$(cat "$n.exit")"
         self.assertEqual(status, 1)
         self.assertIn('Refusing to post review', log)
 
+    def test_effort_follows_each_candidate_through_fallback(self):
+        output = json.dumps({'type': 'text', 'part': {'messageID': 'ok', 'text': REVIEW}})
+        active = 'azure/example#xhigh,openai/example#high'
+        status, _, _ = self.run_step((1, error('provider.quota', 429)), (0, output),
+                                     configured_models='opencode-go/missing#medium,' + active,
+                                     active_models=active)
+        self.assertEqual(status, 0)
+        for field in ('configured', 'attempts'):
+            self.assertEqual([m['effort'] for m in self._last_provenance[field]], ['medium', 'xhigh', 'high'])
+        self.assertEqual(self._last_provenance['succeeded'],
+                         {'provider': 'openai', 'model': 'example', 'effort': 'high'})
+
     def test_provenance_records_configured_skipped_failed_and_succeeded_models(self):
         output = json.dumps({'type': 'text', 'part': {'messageID': 'ok', 'text': REVIEW}})
         status, _, comment = self.run_step(
@@ -246,7 +258,7 @@ exit "$(cat "$n.exit")"
             'provenance': {
                 'configured': [
                     {'provider': 'azure', 'model': 'gpt-6.2-sol', 'effort': 'unknown'},
-                    {'provider': 'openai', 'model': 'gpt-6.3-astra', 'effort': 'unknown'},
+                    {'provider': 'openai', 'model': 'gpt-6.3-astra', 'effort': 'medium'},
                 ],
                 'attempts': [
                     {
@@ -261,14 +273,14 @@ exit "$(cat "$n.exit")"
                     {
                         'provider': 'openai',
                         'model': 'gpt-6.3-astra',
-                        'effort': 'unknown',
+                        'effort': 'medium',
                         'outcome': 'succeeded',
                         'failure_category': None,
                         'http_status': None,
                         'exit_code': 0,
                     },
                 ],
-                'succeeded': {'provider': 'openai', 'model': 'gpt-6.3-astra', 'effort': 'unknown'},
+                'succeeded': {'provider': 'openai', 'model': 'gpt-6.3-astra', 'effort': 'medium'},
             },
             'expectedHead': head,
             'expectedBaseSha': base_sha,
@@ -287,7 +299,7 @@ exit "$(cat "$n.exit")"
         res = subprocess.run(['node', '-e', runner, json.dumps(args)], text=True, capture_output=True, check=True)
         rendered = res.stdout
         self.assertIn(
-            'Reviewer model: `openai/gpt-6.3-astra` (effort: `unknown`; fallback after `azure/gpt-6.2-sol` [`quota`])',
+            'Reviewer model: `openai/gpt-6.3-astra` (effort: `medium`; fallback after `azure/gpt-6.2-sol` [`quota`])',
             rendered,
         )
         lines = rendered.splitlines()
@@ -313,4 +325,5 @@ exit "$(cat "$n.exit")"
         prov_parsed = json.loads(prov_json)
         self.assertEqual(prov_parsed['trust'], 'platform_verified')
         self.assertEqual(prov_parsed['succeeded']['model'], 'gpt-6.3-astra')
+        self.assertEqual(prov_parsed['succeeded']['effort'], 'medium')
         self.assertEqual(len(prov_parsed['attempts']), 2)

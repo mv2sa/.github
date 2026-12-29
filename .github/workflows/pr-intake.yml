@@ -2205,7 +2205,49 @@ jobs:
               if (errors.length > 0) {
                 return { ok: false, present: true, errors, digest: null, payload: null };
               }
-              return { ok: true, present: true, errors: [], digest: provDigest12(payload), payload };
+              return { ok: true, present: true, errors: [], digest: provDigest12(payload), payload, visibleText };
+            };
+
+            // A presentation hint only. Keep it separate from validation and digest computation.
+            const summaryDrift = ({ visibleText, payload }) => {
+              const lines = visibleText.split(/\r?\n/);
+              const start = lines.findIndex(line => /^ {0,3}## Provenance[ \t]*$/.test(line));
+              if (start < 0) return true;
+              const section = lines.slice(start + 1);
+              const end = section.findIndex(line => /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line));
+              const bullets = end < 0 ? section : section.slice(0, end);
+              const bullet = name => bullets.find(line => line.startsWith(`- **${name}:**`)) || "";
+              const auth = bullet("Authorship / telemetry");
+              // Only winners appear outside the renderer's parenthesized attempt notes.
+              let depth = 0;
+              let dev = "";
+              for (const ch of bullet("Development")) {
+                if (ch === "(") depth++;
+                else if (ch === ")") depth = Math.max(0, depth - 1);
+                else if (!depth) dev += ch;
+              }
+              const review = bullet("Internal review");
+              const cur = payload.current;
+              const token = value => "`" + value + "`";
+              const missingModel = (line, ref) => ref && ref.provider !== "unknown" && ref.model !== "unknown" &&
+                !line.includes(token(`${ref.provider}/${ref.model}` + (ref.effort === "unknown" ? "" : `#${ref.effort}`)));
+              // Match the numbered pass, role, winner and coverage together. Prior review
+              // summaries in a fix round must not satisfy a missing current pass.
+              const passes = review.split(" — ")[1]?.split("; ") || [];
+              const missingPass = pass => {
+                const prefix = `P${pass.pass} ${token(pass.role)} `;
+                const line = passes.find(item => item.startsWith(prefix));
+                if (!line) return true;
+                const [, model, scope, coverage] = line.match(/`[^`]*`/g) || [];
+                return !model || missingModel(model, pass.succeeded) ||
+                  scope !== token(pass.scope) || coverage !== token(pass.coverage);
+              };
+              return !auth.includes(token(payload.authorship_mode)) || !auth.includes(token(payload.telemetry_status)) ||
+                !auth.includes(`HEAD ${token(cur.head_sha.slice(0, 7))}`) ||
+                !dev || !review.includes(token(cur.internal_review.mode)) ||
+                Boolean(bullet("Coarse tokens")) !== (cur.coarse_tokens !== null) ||
+                cur.development.some(entry => entry.succeeded.some(ref => missingModel(dev, ref))) ||
+                cur.internal_review.passes.some(missingPass);
             };
 
             // Guarantee full `OK v1 sha256:<12-hex>` witness fits inside GitHub's 140-char Commit Status limit
@@ -2452,6 +2494,12 @@ jobs:
                 if (snapshotFingerprint(afterOpen) !== beforeFp) {
                   core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
                   continue;
+                }
+
+                for (const { pr, authorPolicy, result } of evaluations) {
+                  if (authorPolicy.enforced && result.ok && summaryDrift(result)) {
+                    core.warning(`PR #${pr.number}: visible Provenance may differ from v1. Save the current PR body, then regenerate with toolkit provenance collect --base origin/<target-branch> --prior-body <saved-body-file> --format markdown.`);
+                  }
                 }
 
                 // Every enforced ready PR on targetSha is valid and current. Record intermediate digest
