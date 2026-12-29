@@ -32,8 +32,8 @@ const github = {paginate:async fn=>fn(),rest:{
   repos:{getCollaboratorPermissionLevel:async()=>({data:{permission:data.role||'write'}})},
   pulls:{get:async()=>({data:++count >= (data.changeAt||2) && data.stale ?
     {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : pr}),
-    listReviews:()=>data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
-      data.other?[{user:{login:'heydeer[bot]'}}]:[],
+    listReviews:()=>data.reviews || (data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
+      data.other?[{user:{login:'heydeer[bot]'}}]:[]),
     listFiles:()=>[{filename:data.path||'main.js'}]},
   issues:{
     listComments:()=>data.comments|| (data.skip?[{user:{login:'coderabbitai[bot]'},
@@ -184,6 +184,23 @@ class Rotation(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual(calls[-1], "sourcery-review")
         self.assertIn("error", self.run_route("sourcery", skip=True, other=True)[1])
+
+    def test_disabled_review_and_quality_gate_notices(self):
+        rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"),
+                      body="<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n"
+                           "> ## Review skipped\n> Auto reviews are disabled on this repository.")
+        sonar = dict(user=dict(login="sonarqubecloud[bot]",type="Bot"),
+                     body="## [![Quality Gate Passed](badge)](dashboard)")
+        comments = [rabbit,sonar]
+        calls, out = self.run_route("sourcery",comments=comments)
+        self.assertEqual(out,{})
+        self.assertEqual(calls[-1],"sourcery-review")
+        for bot in comments:
+            for extra in (dict(reviews=[bot]),dict(comments=[*comments,dict(bot,body="Review findings")])):
+                args = {"comments":comments,**extra}
+                calls, out = self.run_route("sourcery",**args)
+                self.assertIn("error",out)
+                self.assertFalse(calls)
 
     def test_assignment_survives_weight_changes(self):
         self.assertEqual(self.run_route("azure", "sourcery", prior="sourcery")[0],

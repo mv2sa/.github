@@ -207,11 +207,14 @@ jobs:
             const reviews = await github.paginate(github.rest.pulls.listReviews,{...pull,per_page:100});
             const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
               ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
-            // A draft skip notice is not an assessment. Keep all actual reviews and
-            // unknown managed activity as conflicts, even alongside a skip notice.
-            const activity = comments.filter(c => !(c.user?.login === 'coderabbitai[bot]' &&
-              c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->') &&
-              c.body.includes('## Draft PR not reviewed')));
+            // Exclude only known issue notices. Actual PR reviews always count.
+            const activity = comments.filter(c => {
+              if (c.user?.login === 'sonarqubecloud[bot]' && c.body.startsWith('## [![Quality Gate ')) return false;
+              if (c.user?.login !== 'coderabbitai[bot]' ||
+                  !c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->')) return true;
+              return !(c.body.includes('## Draft PR not reviewed') ||
+                (c.body.includes('## Review skipped') && c.body.includes('Auto reviews are disabled on this repository.')));
+            });
             const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
             const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);
             if ([...activity,...reviews].some(c => c.user?.type === 'Bot' &&
