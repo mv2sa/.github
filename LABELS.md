@@ -74,6 +74,13 @@ Only `review:*` labels record review disposition.
 exclusion rule in CodeAnt. Creating the label does not enable that rule or
 assign a reviewer. Applying it after a review starts may be too late.
 
+To test the exclusion, start with a draft and apply `no-ants-allowed` before
+marking it ready. Record the label and ready-event timestamps. Check CodeAnt's
+review history for that revision and compare it with an eligible PR without
+the exclusion under the same settings. Silence on both PRs is inconclusive.
+This test covers the draft-to-ready transition only. A PR opened ready can
+reach CodeAnt before a workflow adds the label.
+
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
 
