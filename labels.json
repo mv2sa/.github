@@ -7,6 +7,7 @@
     {"name":"reviewer:heydeer","color":"3156a8","scope":"pr","description":"Assigned to HeyDeer."},
     {"name":"reviewer:sourcery","color":"3156a8","scope":"pr","description":"Assigned to Sourcery."},
     {"name":"reviewer:codeant","color":"3156a8","scope":"pr","description":"Assigned to CodeAnt."},
+    {"name":"no-ants-allowed","color":"7953b2","scope":"pr","description":"Exclude this PR from CodeAnt review when configured in CodeAnt."},
     {"name":"sourcery-review","color":"7953b2","scope":"pr","description":"Request one Sourcery review. Removed by Sourcery after processing."},
     {"name":"inference:azure","color":"007a69","scope":"pr","description":"Custom review completed via Azure."},
     {"name":"inference:openai","color":"007a69","scope":"pr","description":"Custom review completed via OpenAI."},
