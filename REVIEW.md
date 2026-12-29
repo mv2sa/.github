@@ -46,6 +46,18 @@ on the expected commit, independence from peer comments, cost and free plan.
 If delivery is uncertain, leave the receipt pending and inspect vendor activity.
 Remove this pilot caller before installing the regular rotation caller.
 
+### Verify a hosted pilot run
+
+Open the Actions run linked to the owner's command. Other comments can produce
+skipped runs. In the routing job's **Set up job** log, check the `GITHUB_TOKEN`
+permissions. Stop if it has Actions write access or if the custom review job ran.
+
+Compare the PR timeline with the run. Record the assignment labels, the trigger
+actor and time, and the submitted review's author and commit. A trigger posted
+by the owner cannot establish that the vendor accepts `github-actions[bot]`.
+For Sourcery, check that the temporary label was removed and both assignment
+labels remain. Count the review only after verifying the submitted assessment.
+
 ## Activation
 
 Use [the caller](examples/review-rotation.yml) in place of any existing `/review`
