@@ -84,6 +84,7 @@ jobs:
     outputs:
       pr-open: ${{ steps.resolve.outputs.pr_open }}
       lookup-failed: ${{ steps.resolve.outputs.lookup_failed }}
+      active-head-sha: ${{ steps.resolve.outputs.active_head_sha }}
       provenance-shas: ${{ steps.resolve.outputs.provenance_shas }}
       has-provenance-shas: ${{ steps.resolve.outputs.has_provenance_shas }}
     steps:
@@ -122,6 +123,10 @@ jobs:
             const isOpen = Boolean(pr && pr.state === "open");
             core.setOutput("pr_open", isOpen ? "true" : "false");
             core.setOutput("lookup_failed", lookupError ? "true" : "false");
+            // On lookup failure, invalidate the webhook's current head without waiting for pagination.
+            const fallbackHead = lookupError && action !== "closed" ? context.payload.pull_request?.head?.sha : "";
+            const activeHead = isOpen ? pr.head?.sha : fallbackHead;
+            core.setOutput("active_head_sha", shaRe.test(activeHead) ? activeHead : "");
 
             if (enableProvenanceGate) {
               if (pr && isOpen) {
@@ -143,6 +148,8 @@ jobs:
                     }
                   } catch (peerErr) {
                     core.warning(`PR #${prNumber} shared-HEAD peer check failed on close: ${peerErr?.message || "unknown"}`);
+                    // Retry under the SHA lock rather than silently dropping a potential peer.
+                    addSha(closedSha);
                   }
                 }
               }
@@ -1488,6 +1495,7 @@ jobs:
         env:
           PR_NUMBER: ${{ inputs.pr-number }}
           TARGET_HEAD_SHA: ${{ matrix.target-sha }}
+          ACTIVE_HEAD_SHA: ${{ needs.prepare.outputs.active-head-sha }}
           PROVENANCE_ENFORCEMENT: ${{ inputs.provenance-enforcement }}
           PROVENANCE_SCOPE: ${{ inputs.provenance-scope }}
         with:
@@ -2336,6 +2344,7 @@ jobs:
               repo,
               prNumber,
               targetSha,
+              activeHeadSha = targetSha,
               provenanceScope,
               provenanceEnforcement,
               runUrl,
@@ -2440,19 +2449,35 @@ jobs:
                 return { pr: targetPr, authorPolicy, result };
               };
 
-              // Post fail-closed pending INSIDE the SHA lock BEFORE the first PR-list request so a transient
-              // API failure during list pagination can never leave an earlier success status intact.
-              await publish(prNumber, "", "pending", {
+              const invalidate = () => publish(prNumber, "", "pending", {
                 summary: "Evaluating PR provenance...",
               });
+              // A previous or delayed event SHA may be historical. Never overwrite its
+              // completed witness unless it is still in use or we cannot verify that.
+              // Check inside the SHA lock; the current head always invalidates first.
+              if (targetSha !== activeHeadSha) {
+                try {
+                  if (!(await fetchMatchingOpen()).length) {
+                    core.info(`No open PR points at ${targetSha}; preserving prior provenance.`);
+                    return null;
+                  }
+                } catch (err) {
+                  await invalidate();
+                  throw err;
+                }
+              }
+              await invalidate();
 
               // Re-read ALL open PRs INSIDE the SHA-serialized lock and verify snapshots have not mutated
               // before publishing success (bounded 3 passes).
               for (let pass = 1; pass <= 3; pass += 1) {
                 const matchingOpen = await fetchMatchingOpen();
                 if (matchingOpen.length === 0) {
-                  core.info(`No open PR currently points at ${targetSha}; skipping provenance publication.`);
-                  return null;
+                  // The final PR moved after invalidation. Do not restore an old
+                  // success that could authorize a different PR reusing this SHA.
+                  return publish(prNumber, "", "error", {
+                    summary: "No open PR remains on this SHA; revalidate on reuse",
+                  });
                 }
 
                 const readyPrs = matchingOpen.filter((p) => !p.draft);
@@ -2561,6 +2586,7 @@ jobs:
               repo,
               prNumber,
               targetSha,
+              activeHeadSha: process.env.ACTIVE_HEAD_SHA,
               provenanceScope,
               provenanceEnforcement,
               runUrl,
