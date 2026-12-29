@@ -1,0 +1,29 @@
+name: Maintainer PR provenance
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
+
+permissions: {}
+
+jobs:
+  provenance:
+    # Local reusable workflows resolve at the trusted caller commit. Never check out PR code.
+    uses: ./.github/workflows/pr-intake.yml
+    with:
+      pr-number: ${{ github.event.pull_request.number }}
+      provenance-only: true
+      enable-provenance-gate: true
+      provenance-enforcement: advisory
+      provenance-scope: maintainers
+      enable-review-gate: false
+      require-issue: false
+      block-on-missing-issue: false
+    # GitHub checks the reusable workflow's permission ceiling, including the skipped
+    # intake job. Prepare and provenance each narrow their own token permissions.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write

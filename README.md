@@ -38,6 +38,18 @@ Metadata-only pull request intake and merge gate (runs safely under `pull_reques
 - Publishes a fail-closed, SHA-bound **`mv2sa/review-gate`** Commit Status on `pr.head.sha`
 - Optionally validates the PR description's `pr-provenance:v1` block (`enable-provenance-gate: true`) and publishes an independent, SHA-bound **`mv2sa/pr-provenance`** Commit Status carrying a tamper-evident canonical SHA-256 digest witness (`PROVENANCE.md`). Bots and draft PRs are handled safely, and default `provenance-scope: "maintainers"` keeps external contributors exempt.
 
+Set `provenance-only: true` together with `enable-provenance-gate: true` to
+skip the entire label, comment and review-gate job. The default is `false`,
+so existing callers retain their current intake behavior. Turning off
+`enable-review-gate` alone still reconciles labels.
+
+This repository's `self-intake.yml` uses that mode on PRs targeting `main`.
+It calls `./.github/workflows/pr-intake.yml` at the trusted caller commit
+without checking out the PR. Only preparation and advisory maintainer
+provenance run. Invalid records warn and receive a successful advisory status;
+drafts remain pending. If Actions event policy restricts `pull_request_target`,
+the relevant path for this caller is `.github/workflows/self-intake.yml`.
+
 > **Note:** On public repositories, GitHub blocks `pull_request_target` by default unless an Actions event policy explicitly allows it. Add a repository Actions policy scoped strictly to `.github/workflows/pr-intake.yml` allowing both `pull_request_target` and `workflow_dispatch` (so `pr-review.yml` can dispatch `pr-intake.yml` while other workflows remain protected).
 
 ```yaml

@@ -47,6 +47,11 @@ on:
         required: false
         type: boolean
         default: true
+      provenance-only:
+        description: Skip all label, comment and review-gate work. Set enable-provenance-gate to publish provenance.
+        required: false
+        type: boolean
+        default: false
       enable-provenance-gate:
         description: Publish the independent, SHA-bound mv2sa/pr-provenance commit status on pr.head.sha
         required: false
@@ -159,7 +164,7 @@ jobs:
   intake:
     name: PR intake
     needs: prepare
-    if: ${{ !cancelled() && (needs.prepare.outputs.pr-open == 'true' || needs.prepare.outputs.lookup-failed == 'true') }}
+    if: ${{ !inputs.provenance-only && !cancelled() && (needs.prepare.outputs.pr-open == 'true' || needs.prepare.outputs.lookup-failed == 'true') }}
     runs-on: ubuntu-latest
     steps:
       - name: Sync PR labels and mv2sa/review-gate status
