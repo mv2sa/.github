@@ -62,6 +62,12 @@ secondary assignment throughout the PR, including after merge. Use these labels
 to find assignments. Check the actual review on the relevant commit for coverage.
 Only `review:*` labels record review disposition.
 
+To audit a pull request, compare the current assignments with the label events
+in its timeline. Record who applied each label and when. If the assignments
+conflict with the review history, pause dispatch and check the original
+assignment comment and vendor activity before changing any labels. Do not
+assume removing a label cancels an accepted request.
+
 | Secondary assignment | What requests a review |
 | --- | --- |
 | `reviewer:custom` | The shared workflow starts the read-only runner. |
