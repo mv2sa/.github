@@ -1,0 +1,28 @@
+name: Manual review pilot
+
+on:
+  issue_comment:
+    types: [created]
+
+# Match the pinned reusable workflow. Only its gate runs without model secrets.
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+  actions: write
+
+jobs:
+  pilot:
+    if: >-
+      github.repository == 'mv2sa/.github' &&
+      github.event.issue.pull_request &&
+      github.event.comment.user.id == github.event.repository.owner.id &&
+      github.event.comment.body == '/review' &&
+      vars.REVIEW_PILOT_PR == format('{0}', github.event.issue.number)
+    uses: mv2sa/.github/.github/workflows/pr-review.yml@9bef53ccf226941a0c0e4cc214d223129ec83a94
+    with:
+      rotate: true
+      pr-number: ${{ github.event.issue.number }}
+      commenter: ${{ github.event.comment.user.login }}
+      comment-body: ${{ github.event.comment.body }}
+      enable-review-gate: false
