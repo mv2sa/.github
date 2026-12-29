@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 116" width="760" height="116" role="img" aria-label="Spell Decomposer — Dissecting diff">
+  <defs>
+    <linearGradient id="sd-c-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07150c"/>
+      <stop offset="55%" stop-color="#0c2214"/>
+      <stop offset="100%" stop-color="#07150c"/>
+    </linearGradient>
+    <linearGradient id="sd-c-border" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6e9f2f"/>
+      <stop offset="50%" stop-color="#f9bc2c"/>
+      <stop offset="100%" stop-color="#6e9f2f"/>
+    </linearGradient>
+    <radialGradient id="sd-c-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#88c23b" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#f9bc2c" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#07150c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sd-c-beam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6e9f2f" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#f9bc2c" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#6e9f2f" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .c-outer { animation: cSpin 28s linear infinite; transform-origin: 68px 58px; }
+    .c-petals { animation: cSpin 38s linear infinite; transform-origin: 68px 58px; }
+    .c-mid { animation: cSpinRev 18s linear infinite; transform-origin: 68px 58px; }
+    .c-sigil { animation: cBreathe 2.6s ease-in-out infinite; transform-origin: 68px 58px; }
+    .c-dot { animation: cBlink 1.8s ease-in-out infinite; }
+    .c-tw1 { animation: cBlink 2.1s ease-in-out 0s infinite; }
+    .c-tw2 { animation: cBlink 2.5s ease-in-out 0.9s infinite; }
+    .c-scan { animation: cScan 2.4s ease-in-out infinite; }
+    .c-d1 { animation: cBlink 1.4s ease-in-out 0s infinite; }
+    .c-d2 { animation: cBlink 1.4s ease-in-out 0.25s infinite; }
+    .c-d3 { animation: cBlink 1.4s ease-in-out 0.5s infinite; }
+    .c-sp1 { animation: cFloat 3.4s ease-in-out infinite; }
+    .c-sp2 { animation: cFloat 4.1s ease-in-out 0.8s infinite; }
+    .c-sp3 { animation: cFloat 3.7s ease-in-out 1.5s infinite; }
+    .c-sp4 { animation: cFloat 4.5s ease-in-out 0.4s infinite; }
+    .c-glyph { animation: cGlyph 3s ease-in-out infinite; }
+    @keyframes cSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes cSpinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+    @keyframes cBreathe { 0%,100% { transform: scale(0.95); opacity: 0.84; } 50% { transform: scale(1.06); opacity: 1; } }
+    @keyframes cScan { 0%,100% { transform: translateX(-40px); } 50% { transform: translateX(300px); } }
+    @keyframes cBlink { 0%,100% { opacity: 0.25; } 50% { opacity: 1; } }
+    @keyframes cFloat { 0%,100% { transform: translateY(0px); opacity: 0.25; } 50% { transform: translateY(-9px); opacity: 0.95; } }
+    @keyframes cGlyph { 0%,100% { opacity: 0.42; } 50% { opacity: 0.92; } }
+  </style>
+
+  <rect x="1.5" y="1.5" width="757" height="113" rx="14" fill="url(#sd-c-bg)" stroke="url(#sd-c-border)" stroke-width="1.5"/>
+  <circle cx="68" cy="58" r="52" fill="url(#sd-c-glow)"/>
+
+  <!-- B3 Arcane Botanical Vine & Star Halo -->
+  <g class="c-outer">
+    <circle cx="68" cy="58" r="46" fill="none" stroke="#3f6b24" stroke-width="1.0" stroke-dasharray="6 4"/>
+    <circle cx="68" cy="58" r="41" fill="none" stroke="#f9bc2c" stroke-width="0.95" stroke-dasharray="2 7" opacity="0.85"/>
+    <g transform="rotate(0 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path class="c-tw1" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#ffe07d" class="c-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(90 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path class="c-tw2" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#ffe07d" class="c-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(180 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path class="c-tw1" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#ffe07d" class="c-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(270 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#88c23b" stroke-width="0.8"/><path class="c-tw2" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#ffe07d" class="c-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g>
+  </g>
+  <!-- 8-Petal Botanical Mandala -->
+  <g class="c-petals">
+    <g transform="rotate(0.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(45.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(90.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(135.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(180.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(225.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(270.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(315.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+  </g>
+  <!-- Counter-Rotating Sacred Star Polygon -->
+  <g class="c-mid">
+    <polygon points="68.0,32.0 94.0,58.0 68.0,84.0 42.0,58.0" fill="none" stroke="#f9bc2c" stroke-width="1.15" opacity="0.9"/>
+    <polygon points="86.4,39.6 86.4,76.4 49.6,76.4 49.6,39.6" fill="none" stroke="#ebe5cb" stroke-width="1.0" opacity="0.75"/>
+    <circle cx="68" cy="58" r="18.5" fill="#08180e" stroke="#88c23b" stroke-width="1.2"/>
+  </g>
+  <!-- Central Glowing Code Sigil -->
+  <g class="c-sigil">
+    <path d="M59.5 53 L54.5 58 L59.5 63 M76.5 53 L81.5 58 L76.5 63 M70.5 51.5 L65.5 64.5" fill="none" stroke="#f9bc2c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Drifting magical forest spore particles -->
+  <circle class="c-sp1" cx="122" cy="28" r="2.2" fill="#f9bc2c"/>
+  <circle class="c-sp2" cx="132" cy="86" r="1.9" fill="#88c23b"/>
+  <circle class="c-sp3" cx="18" cy="26" r="1.7" fill="#f9bc2c"/>
+  <circle class="c-sp4" cx="696" cy="34" r="2.1" fill="#88c23b"/>
+  <circle class="c-sp1" cx="722" cy="80" r="1.9" fill="#f9bc2c"/>
+
+  <text x="142" y="43" fill="#ebe5cb" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" letter-spacing="0.5">SPELL DECOMPOSER</text>
+  <rect x="374" y="25" width="122" height="23" rx="11.5" fill="#1e3415" stroke="#6e9f2f" stroke-width="1.1"/>
+  <circle cx="388" cy="36.5" r="3.4" fill="#f9bc2c" class="c-dot"/>
+  <text x="398" y="40.5" fill="#f9bc2c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">DISSECTING<tspan class="c-d1">.</tspan><tspan class="c-d2">.</tspan><tspan class="c-d3">.</tspan></text>
+  <text x="142" y="68" fill="#a2bca0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13">Unraveling the evoked diff for blockers — no nits, only real hazards.</text>
+
+  <clipPath id="sd-c-clip"><rect x="142" y="83" width="435" height="6" rx="3"/></clipPath>
+  <rect x="142" y="83" width="435" height="6" rx="3" fill="#122618" stroke="#2c4d24" stroke-width="0.9"/>
+  <g clip-path="url(#sd-c-clip)"><rect class="c-scan" x="142" y="83" width="175" height="6" rx="3" fill="url(#sd-c-beam)"/></g>
+
+  <!-- Right area (initial proposal): subtle arcane code runes -->
+  <g class="c-glyph" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">
+    <text x="615" y="48" fill="#6e9f2f">{ }</text>
+    <text x="658" y="64" fill="#f9bc2c">&gt;_</text>
+    <text x="618" y="84" fill="#88c23b">!=</text>
+    <text x="688" y="84" fill="#ebe5cb" opacity="0.65">[::]</text>
+  </g>
+</svg>

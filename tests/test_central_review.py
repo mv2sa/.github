@@ -251,16 +251,18 @@ class CentralReviewTests(unittest.TestCase):
             )["outputs"]
             target = json.loads(out["targets"])[0]
             self.assertEqual(target["tier"], "routine")
-            seen_routine_round1.add(target["models"])
             r1 = target["models"].split(",")
             r2 = target["delta_models"].split(",")
-            self.assertEqual(len(r1), 2)
-            self.assertEqual(len(r2), 2)
+            seen_routine_round1.add(",".join(r1[:2]))
+            self.assertEqual(len(r1), 4)
+            self.assertEqual(len(r2), 4)
             self.assertNotEqual(r1[0], r2[0], "Round 2+ must start with the alternate provider")
-            self.assertEqual(set(r1), {"openai/gpt-6.2-sol#medium", "azure/gpt-6.2-sol#medium"})
-            self.assertEqual(set(r2), {"openai/gpt-6.2-sol#medium", "azure/gpt-6.2-sol#medium"})
+            self.assertEqual(set(r1[:2]), {"openai/gpt-6.2-sol#medium", "azure/gpt-6.2-sol#medium"})
+            self.assertEqual(set(r1[2:]), {"openai/gpt-6.3-astra#medium", "azure/gpt-6.3-astra#medium"})
+            self.assertEqual(set(r2[:2]), {"openai/gpt-6.2-sol#medium", "azure/gpt-6.2-sol#medium"})
+            self.assertEqual(set(r2[2:]), {"openai/gpt-6.3-astra#medium", "azure/gpt-6.3-astra#medium"})
 
-            # Same PR marked high-complexity uses Astra on the exact same provider order.
+            # Same PR marked high-complexity uses Astra first, with Sol as cross-tier last-resort fallback.
             high_out = self.run_scan(
                 prsByRepo={"agent-toolkit": [pr]},
                 filesByPr={f"agent-toolkit#{num}": [{"filename": "src/engine.ts", "additions": 850, "deletions": 10}]},
@@ -270,10 +272,13 @@ class CentralReviewTests(unittest.TestCase):
             )["outputs"]
             ht = json.loads(high_out["targets"])[0]
             self.assertEqual(ht["tier"], "high")
-            seen_high_round1.add(ht["models"])
-            self.assertEqual(ht["models"].split(",")[0].split("/")[0], r1[0].split("/")[0])
-            self.assertEqual(set(ht["models"].split(",")), {"openai/gpt-6.3-astra#medium", "azure/gpt-6.3-astra#medium"})
-            self.assertNotEqual(ht["models"].split(",")[0], ht["delta_models"].split(",")[0])
+            hr1 = ht["models"].split(",")
+            hr2 = ht["delta_models"].split(",")
+            seen_high_round1.add(",".join(hr1[:2]))
+            self.assertEqual(hr1[0].split("/")[0], r1[0].split("/")[0])
+            self.assertEqual(set(hr1[:2]), {"openai/gpt-6.3-astra#medium", "azure/gpt-6.3-astra#medium"})
+            self.assertEqual(set(hr1[2:]), {"openai/gpt-6.2-sol#medium", "azure/gpt-6.2-sol#medium"})
+            self.assertNotEqual(hr1[0], hr2[0])
 
         # Both provider orderings appear across PR numbers in both tiers.
         self.assertEqual(seen_routine_round1, {
@@ -369,9 +374,10 @@ class CentralReviewTests(unittest.TestCase):
         self.assertEqual(cmd_sol["tier"], "routine")
         self.assertEqual(cmd_sol["comment_body"], "/review quick check")
 
-        # Single-model configuration passes through unchanged.
+        # Single-model configuration (when both tiers use the same single model) deduplicates cleanly.
         single = json.loads(self.run_scan(
             prReviewRoutineModels="azure/gpt-6.2-sol#medium",
+            prReviewHighModels="azure/gpt-6.2-sol#medium",
             prsByRepo={"agent-toolkit": [self.make_pr(number=7)]},
             filesByPr={"agent-toolkit#7": [{"filename": "src/a.ts", "additions": 10, "deletions": 2}]},
             commentsByPr={"agent-toolkit#7": [
@@ -380,6 +386,39 @@ class CentralReviewTests(unittest.TestCase):
         )["outputs"]["targets"])[0]
         self.assertEqual(single["models"], "azure/gpt-6.2-sol#medium")
         self.assertEqual(single["delta_models"], "azure/gpt-6.2-sol#medium")
+
+        # Active in-progress comment (21 min ago, inside 22-min window) prevents duplicate concurrent dispatch;
+        # stale progress comment (23 min ago, outside 22-min window) does not block retry.
+        from datetime import datetime, timedelta, timezone
+        now_utc = datetime.now(timezone.utc)
+        inside_ts = (now_utc - timedelta(minutes=21)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        outside_ts = (now_utc - timedelta(minutes=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prog_pr = self.make_pr(number=48)
+        active_prog = self.run_scan(
+            prsByRepo={"agent-toolkit": [prog_pr]},
+            commentsByPr={"agent-toolkit#48": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                {
+                    "id": 11,
+                    "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"{inside_ts}"}} -->',
+                },
+            ]},
+        )["outputs"]
+        self.assertEqual(active_prog["has_targets"], "false")
+
+        stale_prog = self.run_scan(
+            prsByRepo={"agent-toolkit": [prog_pr]},
+            commentsByPr={"agent-toolkit#48": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                {
+                    "id": 11,
+                    "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                    "body": f'Dissecting...\n<!-- pr-review-progress {{"head":"{prog_pr["head"]["sha"]}","base":"main","baseSha":"{prog_pr["base"]["sha"]}","commentId":10,"startedAt":"{outside_ts}"}} -->',
+                },
+            ]},
+        )["outputs"]
+        self.assertEqual(stale_prog["has_targets"], "true")
 
     def test_pr_intake_and_evidence_trust_optional_central_bot_login(self):
         intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
