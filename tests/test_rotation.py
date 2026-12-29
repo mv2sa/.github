@@ -32,7 +32,9 @@ const github = {paginate:async fn=>fn(),rest:{
     listReviews:()=>data.other?[{user:{login:'heydeer[bot]'}}]:[],
     listFiles:()=>[{filename:data.path||'main.js'}]},
   issues:{
-    listComments:()=>data.prior?[{user:{login:'github-actions[bot]'},
+    listComments:()=>data.skip?[{user:{login:'coderabbitai[bot]'},
+      body:'<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n> ## Draft PR not reviewed'}]:
+      data.prior?[{user:{login:'github-actions[bot]'},
       body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[],
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
     addLabels:async arg=>calls.push(...arg.labels),
@@ -94,6 +96,12 @@ class Rotation(unittest.TestCase):
             self.assertEqual(calls[0], "reviewer:copilot")
             self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:"))
             self.assertEqual(calls[2:], ["reviewer:"+name] + ([trigger] if trigger else []))
+
+    def test_draft_skip_is_not_an_assessment(self):
+        calls, out = self.run_route("sourcery", skip=True)
+        self.assertEqual(out, {})
+        self.assertEqual(calls[-1], "sourcery-review")
+        self.assertIn("error", self.run_route("sourcery", skip=True, other=True)[1])
 
     def test_assignment_survives_weight_changes(self):
         self.assertEqual(self.run_route("azure", "sourcery", prior="sourcery")[0],

@@ -200,7 +200,12 @@ jobs:
             const reviews = await github.paginate(github.rest.pulls.listReviews,{...pull,per_page:100});
             const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
               ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
-            const observed = new Set([...comments,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
+            // A draft skip notice is not an assessment. Keep all actual reviews and
+            // unknown managed activity as conflicts, even alongside a skip notice.
+            const activity = comments.filter(c => !(c.user?.login === 'coderabbitai[bot]' &&
+              c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->') &&
+              c.body.includes('## Draft PR not reviewed')));
+            const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
             if (comments.some(c => c.user?.login === 'github-actions[bot]' &&
                 c.body.startsWith('<h3>Code Review Summary</h3>'))) observed.add('custom');
             if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
