@@ -208,12 +208,26 @@ jobs:
             const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
               ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
             // Exclude only known issue notices. Actual PR reviews always count.
+            const isSkipNotice = body => {
+              const text = body.replace(/\r\n/g, '\n').trim();
+              const [notice, tail, ...extra] = text.split('<!-- end of auto-generated comment: skip review by coderabbit.ai -->');
+              if (tail === undefined || extra.length) return false;
+              if (tail.trim() && !/^<!-- autopilot:start -->\n- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> <strong title="[^"\n]+">Autofix<\/strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\n<!-- autopilot:end -->$/.test(tail.trim()))
+                return false;
+              const lines = notice.trim().split('\n').filter(Boolean);
+              if (lines.shift() !== '<!-- coderabbit-ai-generated:v1 -->' ||
+                  lines.shift() !== '<!-- This is an auto-generated comment: summarize by coderabbit.ai -->' ||
+                  lines.shift() !== '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->' ||
+                  lines.shift() !== '> [!IMPORTANT]') return false;
+              const heading = lines.shift();
+              const reason = heading === '> ## Review skipped' ? '> Auto reviews are disabled on this repository.' :
+                heading === '> ## Draft PR not reviewed' ? '> Draft PRs are not automatically reviewed by default.' : null;
+              return reason && lines.every(line => line.startsWith('>') && !line.startsWith('> ##')) &&
+                lines.find(line => line.trim() !== '>')?.startsWith(reason);
+            };
             const activity = comments.filter(c => {
               if (c.user?.login === 'sonarqubecloud[bot]' && c.body.startsWith('## [![Quality Gate ')) return false;
-              if (c.user?.login !== 'coderabbitai[bot]' ||
-                  !c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->')) return true;
-              return !(c.body.includes('## Draft PR not reviewed') ||
-                (c.body.includes('## Review skipped') && c.body.includes('Auto reviews are disabled on this repository.')));
+              return c.user?.login !== 'coderabbitai[bot]' || !isSkipNotice(c.body);
             });
             const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
             const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);

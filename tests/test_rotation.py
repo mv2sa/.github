@@ -14,6 +14,17 @@ import yaml
 WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
 ROUTE, ACCESS = WF["jobs"]["gate"]["steps"]
 FUTURE = "2099-01-01T00:00:00Z"
+NOTICE = """<!-- coderabbit-ai-generated:v1 -->
+
+<!-- This is an auto-generated comment: summarize by coderabbit.ai -->
+<!-- This is an auto-generated comment: skip review by coderabbit.ai -->
+
+> [!IMPORTANT]
+> ## Review skipped
+>
+> Auto reviews are disabled on this repository.
+
+<!-- end of auto-generated comment: skip review by coderabbit.ai -->"""
 HARNESS = r"""
 const data = JSON.parse(process.env.CASE);
 const calls = [], outputs = {};
@@ -36,9 +47,7 @@ const github = {paginate:async fn=>fn(),rest:{
       data.other?[{user:{login:'heydeer[bot]'}}]:[]),
     listFiles:()=>[{filename:data.path||'main.js'}]},
   issues:{
-    listComments:()=>data.comments|| (data.skip?[{user:{login:'coderabbitai[bot]'},
-      body:'<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n> ## Draft PR not reviewed'}]:
-      data.prior?[{user:{login:'github-actions[bot]'},
+    listComments:()=>data.comments|| (data.prior?[{user:{login:'github-actions[bot]'},
       body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[]),
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
     addLabels:async arg=>calls.push(...arg.labels),
@@ -180,15 +189,19 @@ class Rotation(unittest.TestCase):
                 self.assertEqual(scope["issue_comments"],comments if rotate=="false" else comments[:1])
 
     def test_draft_skip_is_not_an_assessment(self):
-        calls, out = self.run_route("sourcery", skip=True)
+        draft = NOTICE.replace("Review skipped","Draft PR not reviewed").replace(
+            "Auto reviews are disabled on this repository.","Draft PRs are not automatically reviewed by default.")
+        comments = [dict(user=dict(login="coderabbitai[bot]",type="Bot"),body=draft)]
+        calls, out = self.run_route("sourcery", comments=comments)
         self.assertEqual(out, {})
         self.assertEqual(calls[-1], "sourcery-review")
-        self.assertIn("error", self.run_route("sourcery", skip=True, other=True)[1])
+        self.assertIn("error", self.run_route("sourcery", comments=comments, other=True)[1])
 
     def test_disabled_review_and_quality_gate_notices(self):
-        rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"),
-                      body="<!-- This is an auto-generated comment: skip review by coderabbit.ai -->\n"
-                           "> ## Review skipped\n> Auto reviews are disabled on this repository.")
+        rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
+        for mixed in (NOTICE+"\nReview findings", "Review findings\n"+NOTICE, NOTICE+NOTICE,
+                      NOTICE.split("<!-- end")[0], NOTICE.replace("\n<!-- end","\n## Findings\n<!-- end")):
+            self.assertIn("error",self.run_route("sourcery",comments=[dict(rabbit,body=mixed)])[1])
         sonar = dict(user=dict(login="sonarqubecloud[bot]",type="Bot"),
                      body="## [![Quality Gate Passed](badge)](dashboard)")
         comments = [rabbit,sonar]
