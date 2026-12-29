@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 116" width="760" height="116" role="img" aria-label="Spell Decomposer — Blockers found, changes requested">
+  <defs>
+    <linearGradient id="sd-b-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#140908"/>
+      <stop offset="50%" stop-color="#16110d"/>
+      <stop offset="100%" stop-color="#190808"/>
+    </linearGradient>
+    <linearGradient id="sd-b-border" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8a3029"/>
+      <stop offset="48%" stop-color="#f9bc2c"/>
+      <stop offset="100%" stop-color="#ef5350"/>
+    </linearGradient>
+    <radialGradient id="sd-b-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ef5350" stop-opacity="0.46"/>
+      <stop offset="55%" stop-color="#b71c1c" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#140908" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .b-outer { animation: bSpin 30s linear infinite; transform-origin: 68px 58px; }
+    .b-petals { animation: bSpin 42s linear infinite; transform-origin: 68px 58px; }
+    .b-mid { animation: bSpinRev 18s linear infinite; transform-origin: 68px 58px; }
+    .b-sigil { animation: bPulse 1.8s ease-in-out infinite; }
+    .b-tw1 { animation: bPulse 1.7s ease-in-out 0s infinite; }
+    .b-tw2 { animation: bPulse 2.2s ease-in-out 0.65s infinite; }
+    .b-sp1 { animation: bSpark 2.0s ease-in-out infinite; }
+    .b-sp2 { animation: bSpark 2.5s ease-in-out 0.6s infinite; }
+    .b-sp3 { animation: bSpark 2.3s ease-in-out 1.15s infinite; }
+    @keyframes bSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes bSpinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+    @keyframes bPulse { 0%,100% { opacity: 0.48; } 50% { opacity: 1; } }
+    @keyframes bSpark { 0%,100% { transform: translateY(0px); opacity: 0.22; } 50% { transform: translateY(-8px); opacity: 1; } }
+  </style>
+
+  <rect x="1.5" y="1.5" width="757" height="113" rx="14" fill="url(#sd-b-bg)" stroke="url(#sd-b-border)" stroke-width="1.5"/>
+  <circle cx="68" cy="58" r="54" fill="url(#sd-b-glow)" class="b-sigil"/>
+
+  <!-- Ominous Cursed Briar-Vine & Ember-Star Halo -->
+  <g class="b-outer">
+    <circle cx="68" cy="58" r="46" fill="none" stroke="#5c231e" stroke-width="1.15" stroke-dasharray="8 4 2 4"/>
+    <circle cx="68" cy="58" r="41" fill="none" stroke="#ff5252" stroke-width="1.05" stroke-dasharray="3 6" opacity="0.88"/>
+    <g transform="rotate(0 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#994635" stroke-width="1.55" stroke-linecap="round"/><path d="M77 11 L82 6.5 L83 12.5 Z" fill="#d94f45"/><path d="M98 22 L105.5 20.5 L102.5 27 Z" fill="#d94f45"/><path d="M88 15 L91 20.5 L85 18 Z" fill="#5e7a28"/><path class="b-tw1" d="M68.0 5.3 L69.2 8.8 L72.7 10.0 L69.2 11.2 L68.0 14.7 L66.8 11.2 L63.3 10.0 L66.8 8.8 Z" fill="#ff5252"/><circle cx="94" cy="18" r="2.2" fill="#f9bc2c" class="b-tw2"/><circle cx="112" cy="40" r="2.0" fill="#ff7961"/></g><g transform="rotate(90 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#994635" stroke-width="1.55" stroke-linecap="round"/><path d="M77 11 L82 6.5 L83 12.5 Z" fill="#d94f45"/><path d="M98 22 L105.5 20.5 L102.5 27 Z" fill="#d94f45"/><path d="M88 15 L91 20.5 L85 18 Z" fill="#5e7a28"/><path class="b-tw2" d="M68.0 5.3 L69.2 8.8 L72.7 10.0 L69.2 11.2 L68.0 14.7 L66.8 11.2 L63.3 10.0 L66.8 8.8 Z" fill="#ff5252"/><circle cx="94" cy="18" r="2.2" fill="#f9bc2c" class="b-tw2"/><circle cx="112" cy="40" r="2.0" fill="#ff7961"/></g><g transform="rotate(180 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#994635" stroke-width="1.55" stroke-linecap="round"/><path d="M77 11 L82 6.5 L83 12.5 Z" fill="#d94f45"/><path d="M98 22 L105.5 20.5 L102.5 27 Z" fill="#d94f45"/><path d="M88 15 L91 20.5 L85 18 Z" fill="#5e7a28"/><path class="b-tw1" d="M68.0 5.3 L69.2 8.8 L72.7 10.0 L69.2 11.2 L68.0 14.7 L66.8 11.2 L63.3 10.0 L66.8 8.8 Z" fill="#ff5252"/><circle cx="94" cy="18" r="2.2" fill="#f9bc2c" class="b-tw2"/><circle cx="112" cy="40" r="2.0" fill="#ff7961"/></g><g transform="rotate(270 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#994635" stroke-width="1.55" stroke-linecap="round"/><path d="M77 11 L82 6.5 L83 12.5 Z" fill="#d94f45"/><path d="M98 22 L105.5 20.5 L102.5 27 Z" fill="#d94f45"/><path d="M88 15 L91 20.5 L85 18 Z" fill="#5e7a28"/><path class="b-tw2" d="M68.0 5.3 L69.2 8.8 L72.7 10.0 L69.2 11.2 L68.0 14.7 L66.8 11.2 L63.3 10.0 L66.8 8.8 Z" fill="#ff5252"/><circle cx="94" cy="18" r="2.2" fill="#f9bc2c" class="b-tw2"/><circle cx="112" cy="40" r="2.0" fill="#ff7961"/></g>
+  </g>
+  <!-- Thorny 8-Petal Seal -->
+  <g class="b-petals">
+    <g transform="rotate(0 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(45 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(90 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(135 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(180 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(225 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(270 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g><g transform="rotate(315 68 58)"><path d="M68 18.5 C73 25, 72.5 31.5, 68 36 C63.5 31.5, 63 25, 68 18.5 Z" fill="#4f201a" fill-opacity="0.45" stroke="#c8533f" stroke-width="1.05"/></g>
+  </g>
+  <!-- Counter-Rotating Fracture Star Polygon -->
+  <g class="b-mid">
+    <polygon points="68.0,31.5 94.5,58.0 68.0,84.5 41.5,58.0" fill="none" stroke="#ff5252" stroke-width="1.25" opacity="0.92"/>
+    <polygon points="86.7,39.3 86.7,76.7 49.3,76.7 49.3,39.3" fill="none" stroke="#f9bc2c" stroke-width="1.05" opacity="0.8"/>
+    <circle cx="68" cy="58" r="18.5" fill="#170a09" stroke="#ef5350" stroke-width="1.35"/>
+  </g>
+  <!-- Faint glowing fracture crack + central ember sigil -->
+  <path class="b-sigil" d="M55 44 L64 55 L61 62 L73 72" fill="none" stroke="#ff5252" stroke-width="1.25" opacity="0.55" stroke-linecap="round"/>
+  <g class="b-sigil">
+    <path d="M59.5 53 L54.5 58 L59.5 63 M76.5 53 L81.5 58 L76.5 63 M70.5 51.5 L65.5 64.5" fill="none" stroke="#ff8f2c" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Rising ember & crimson spark particles -->
+  <circle class="b-sp1" cx="122" cy="34" r="2.3" fill="#ff5252"/>
+  <circle class="b-sp2" cx="134" cy="84" r="2.0" fill="#f9bc2c"/>
+  <circle class="b-sp3" cx="18" cy="34" r="1.8" fill="#ff5252"/>
+  <circle class="b-sp1" cx="722" cy="36" r="2.1" fill="#ff5252"/>
+  <circle class="b-sp2" cx="646" cy="86" r="1.9" fill="#f9bc2c"/>
+
+  <text x="142" y="45" fill="#ebe5cb" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" letter-spacing="0.5">SPELL DECOMPOSER</text>
+  <rect x="374" y="27" width="188" height="24" rx="12" fill="#3a1615" stroke="#ef5350" stroke-width="1.2"/>
+  <circle cx="389" cy="39" r="4" fill="#ff5252" class="b-sigil"/>
+  <text x="399" y="43" fill="#ff9b93" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">CURSED · BLOCKERS FOUND</text>
+
+  <text x="142" y="72" fill="#d9c6b2" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5">Blocking defect(s) unearthed below — resolve before merging.</text>
+  <text x="142" y="94" fill="#f9bc2c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="0.6">P0 CRITICAL / P1 HIGH BLOCKERS EXPANDED BELOW · NO NITS</text>
+
+  <!-- Right area (initial proposal): warning '!' hexagon -->
+  <g transform="translate(658, 28)" opacity="0.94">
+    <polygon points="30,4 54,18 54,46 30,60 6,46 6,18" fill="#2c1412" stroke="#ef5350" stroke-width="1.6"/>
+    <path d="M30 20 L30 35" stroke="#f9bc2c" stroke-width="3.4" stroke-linecap="round"/>
+    <circle cx="30" cy="43" r="2.2" fill="#ff5252"/>
+  </g>
+</svg>

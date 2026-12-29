@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 116" width="760" height="116" role="img" aria-label="Spell Decomposer — Approved, zero blockers">
+  <defs>
+    <linearGradient id="sd-a-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07160d"/>
+      <stop offset="55%" stop-color="#0c2415"/>
+      <stop offset="100%" stop-color="#07160d"/>
+    </linearGradient>
+    <linearGradient id="sd-a-border" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3f6b24"/>
+      <stop offset="50%" stop-color="#88c23b"/>
+      <stop offset="100%" stop-color="#3f6b24"/>
+    </linearGradient>
+    <radialGradient id="sd-a-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#88c23b" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#f9bc2c" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#07160d" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .a-outer { animation: aSpin 36s linear infinite; transform-origin: 68px 58px; }
+    .a-petals { animation: aSpin 48s linear infinite; transform-origin: 68px 58px; }
+    .a-mid { animation: aSpinRev 26s linear infinite; transform-origin: 68px 58px; }
+    .a-sigil { animation: aHalo 3.4s ease-in-out infinite; }
+    .a-tw1 { animation: aHalo 2.8s ease-in-out 0s infinite; }
+    .a-tw2 { animation: aHalo 3.2s ease-in-out 1.1s infinite; }
+    .a-sp1 { animation: aFloat 3.8s ease-in-out infinite; }
+    .a-sp2 { animation: aFloat 4.4s ease-in-out 1.1s infinite; }
+    .a-sp3 { animation: aFloat 4.0s ease-in-out 0.5s infinite; }
+    @keyframes aSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes aSpinRev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
+    @keyframes aHalo { 0%,100% { opacity: 0.62; } 50% { opacity: 1; } }
+    @keyframes aFloat { 0%,100% { transform: translateY(0px); opacity: 0.25; } 50% { transform: translateY(-7px); opacity: 0.92; } }
+  </style>
+
+  <rect x="1.5" y="1.5" width="757" height="113" rx="14" fill="url(#sd-a-bg)" stroke="url(#sd-a-border)" stroke-width="1.5"/>
+  <circle cx="68" cy="58" r="52" fill="url(#sd-a-glow)" class="a-sigil"/>
+
+  <!-- B3 Arcane Botanical Vine & Star Halo -->
+  <g class="a-outer">
+    <circle cx="68" cy="58" r="46" fill="none" stroke="#3f6b24" stroke-width="1.0" stroke-dasharray="6 4"/>
+    <circle cx="68" cy="58" r="41" fill="none" stroke="#88c23b" stroke-width="0.95" stroke-dasharray="2 7" opacity="0.85"/>
+    <g transform="rotate(0 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path class="a-tw1" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#b7eb6b" class="a-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(90 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path class="a-tw2" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#b7eb6b" class="a-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(180 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path class="a-tw1" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#b7eb6b" class="a-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g><g transform="rotate(270 68 58)"><path d="M68 10 C86 10, 104 22, 112 40" fill="none" stroke="#88c23b" stroke-width="1.5" stroke-linecap="round"/><path d="M74 11 C80 7, 86 9, 88 14 C82 14, 78 13, 74 11 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path d="M97 22 C104 21, 109 25, 109 30 C103 28, 100 26, 97 22 Z" fill="#6e9f2f" stroke="#b7eb6b" stroke-width="0.8"/><path class="a-tw2" d="M68.0 5.8 L69.2 8.8 L72.2 10.0 L69.2 11.2 L68.0 14.2 L66.8 11.2 L63.8 10.0 L66.8 8.8 Z" fill="#f9bc2c"/><circle cx="94" cy="18" r="2.1" fill="#b7eb6b" class="a-tw2"/><circle cx="112" cy="40" r="1.9" fill="#ebe5cb"/></g>
+  </g>
+  <!-- 8-Petal Botanical Mandala -->
+  <g class="a-petals">
+    <g transform="rotate(0.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(45.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(90.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(135.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(180.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(225.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(270.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+    <g transform="rotate(315.0 68 58)"><path d="M68 20.0 C73.2 25.0, 73.2 31.0, 68 36.0 C62.8 31.0, 62.8 25.0, 68 20.0 Z" fill="#6e9f2f" fill-opacity="0.30" stroke="#88c23b" stroke-width="1.05"/></g>
+  </g>
+  <!-- Counter-Rotating Sacred Star Polygon -->
+  <g class="a-mid">
+    <polygon points="68.0,32.0 94.0,58.0 68.0,84.0 42.0,58.0" fill="none" stroke="#f9bc2c" stroke-width="1.15" opacity="0.9"/>
+    <polygon points="86.4,39.6 86.4,76.4 49.6,76.4 49.6,39.6" fill="none" stroke="#ebe5cb" stroke-width="1.0" opacity="0.75"/>
+    <circle cx="68" cy="58" r="18.5" fill="#081a0f" stroke="#88c23b" stroke-width="1.2"/>
+  </g>
+  <!-- Central Glowing Code Sigil -->
+  <g class="a-sigil">
+    <path d="M59.5 53 L54.5 58 L59.5 63 M76.5 53 L81.5 58 L76.5 63 M70.5 51.5 L65.5 64.5" fill="none" stroke="#b7eb6b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Drifting emerald & gold spores -->
+  <circle class="a-sp1" cx="122" cy="30" r="2.2" fill="#88c23b"/>
+  <circle class="a-sp2" cx="134" cy="84" r="1.9" fill="#f9bc2c"/>
+  <circle class="a-sp3" cx="18" cy="30" r="1.6" fill="#88c23b"/>
+  <circle class="a-sp1" cx="722" cy="34" r="2.0" fill="#88c23b"/>
+  <circle class="a-sp2" cx="646" cy="86" r="1.7" fill="#f9bc2c"/>
+
+  <text x="142" y="45" fill="#ebe5cb" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" letter-spacing="0.5">SPELL DECOMPOSER</text>
+  <rect x="374" y="27" width="166" height="24" rx="12" fill="#18381d" stroke="#88c23b" stroke-width="1.2"/>
+  <path class="a-sigil" d="M387 39 L391 43 L398 35" fill="none" stroke="#88c23b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="405" y="43" fill="#b7eb6b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">SEAL INTACT · PASS</text>
+
+  <text x="142" y="72" fill="#a8c7a3" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5">No hexes or blockers detected in this revision. Ready to merge.</text>
+  <text x="142" y="94" fill="#6e9f2f" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" letter-spacing="0.6">0 P0 CRITICAL · 0 P1 HIGH · NO NITS</text>
+
+  <!-- Right area (initial proposal): serene checkmark hexagon -->
+  <g transform="translate(658, 28)" opacity="0.9">
+    <polygon points="30,4 54,18 54,46 30,60 6,46 6,18" fill="#132d19" stroke="#88c23b" stroke-width="1.6"/>
+    <path d="M20 32 L27 39 L41 25" fill="none" stroke="#f9bc2c" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -128,10 +128,22 @@ jobs:
             const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|(_test\.go|\.(test|spec)\.[a-z0-9]+)$/i;
             const STRICT_RISK_RE = /(^|\/)(?!(author|tokeni[sz]|secretar)[a-z]*)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
 
-            const rotateList = (list, offset) => {
-              if (list.length <= 1) return list.join(',');
+            const rotateArray = (list, offset) => {
+              if (list.length <= 1) return [...list];
               const shift = ((offset % list.length) + list.length) % list.length;
-              return [...list.slice(shift), ...list.slice(0, shift)].join(',');
+              return [...list.slice(shift), ...list.slice(0, shift)];
+            };
+            const dedupJoin = (lists) => {
+              const seen = new Set();
+              const out = [];
+              for (const list of lists) {
+                for (const item of list) {
+                  if (!item || seen.has(item)) continue;
+                  seen.add(item);
+                  out.push(item);
+                }
+              }
+              return out.join(',');
             };
 
             const parseReviewCommand = (rawLine) => {
@@ -214,12 +226,19 @@ jobs:
 
             const routeModelsForPr = async (repoName, slug, pr, tierOverride) => {
               const { tier, reason } = await classifyPrTier(repoName, pr, tierOverride);
-              const tierModels = tier === 'high' ? highModels : routineModels;
-              const offset = tierModels.length > 1
-                ? createHash('sha256').update(`${slug}#${pr.number}`).digest().readUInt32BE(0) % tierModels.length
+              const primaryTierModels = tier === 'high' ? highModels : routineModels;
+              const fallbackTierModels = tier === 'high' ? routineModels : highModels;
+              const offset = primaryTierModels.length > 1
+                ? createHash('sha256').update(`${slug}#${pr.number}`).digest().readUInt32BE(0) % primaryTierModels.length
                 : 0;
-              const models = rotateList(tierModels, offset);
-              const delta_models = rotateList(tierModels, offset + 1);
+              const models = dedupJoin([
+                rotateArray(primaryTierModels, offset),
+                rotateArray(fallbackTierModels, offset),
+              ]);
+              const delta_models = dedupJoin([
+                rotateArray(primaryTierModels, offset + 1),
+                rotateArray(fallbackTierModels, offset + 1),
+              ]);
               core.notice(`Routing ${repoName}#${pr.number} -> tier=${tier} (${reason}), round1=${models}, round2=${delta_models}`);
               return { models, delta_models, tier };
             };
@@ -386,6 +405,29 @@ jobs:
                 for (const c of comments) {
                   if (!trustedBots.has(c.user?.login)) continue;
                   const text = String(c.body || '').replace(/\r\n/g, '\n');
+                  const progressM = text.match(/<!-- pr-review-progress (\{[^{}\n]*\}) -->\s*$/);
+                  if (progressM) {
+                    try {
+                      const prog = JSON.parse(progressM[1]);
+                      const startedMs = Date.parse(prog.startedAt || c.created_at || '');
+                      const active = Number.isFinite(startedMs) && Date.now() - startedMs < 15 * 60 * 1000;
+                      if (active) {
+                        if (Number(prog.commentId || 0) > maxHandledCommentId) {
+                          maxHandledCommentId = Number(prog.commentId);
+                        }
+                        if (
+                          prog.head === pr.head.sha &&
+                          prog.base === pr.base.ref &&
+                          (!prog.baseSha || prog.baseSha === pr.base.sha)
+                        ) {
+                          alreadyCoveredHead = true;
+                        }
+                      }
+                    } catch {
+                      // ignore malformed progress comment
+                    }
+                    continue;
+                  }
                   const attemptM = text.match(/<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$/);
                   if (attemptM) {
                     try {
@@ -564,6 +606,7 @@ jobs:
       central-trigger-comment-id: ${{ matrix.target.comment_id }}
       central-app-client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
       review-bot-login: ${{ needs.discover.outputs.review-bot-login }}
+      review-tier: ${{ matrix.target.tier }}
       models: ${{ matrix.target.models }}
       delta-models: ${{ matrix.target.delta_models }}
       convergence-cap: 4

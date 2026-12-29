@@ -189,10 +189,12 @@ class Rotation(unittest.TestCase):
 
     def test_intake_survives_label_failure(self):
         post = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("name", "").startswith("Verify verdict"))
-        tail = post[post.index("await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });"):]
+        tail = post[post.index("await upsertSummaryComment(body);"):]
         script = """
         const called=[], owner='o',repo='r',prNumber=1,body='review',enableReviewGate=true,
-          intakeWorkflow='intake.yml',defaultBranch='main',provenance={succeeded:{provider:'azure'}};
+          intakeWorkflow='intake.yml',defaultBranch='main',provenance={succeeded:{provider:'azure'}},
+          meta={verdict:'approved'},inlineAnnotations=[],expectedHead='a'.repeat(40);
+        const upsertSummaryComment=async()=>called.push('post');
         const github={rest:{issues:{createComment:async()=>called.push('post'),
           addLabels:async()=>{throw Error('label');}},actions:{createWorkflowDispatch:async()=>called.push('dispatch')}}};
         const core={warning:()=>called.push('warning')};
