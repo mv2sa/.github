@@ -224,6 +224,7 @@ jobs:
               const reason = content.shift();
               const same = expected => expected.length === content.length &&
                 expected.every((line,i) => line instanceof RegExp ? line.test(content[i]) : line === content[i]);
+              const labelLimited = reason === '> Auto reviews are limited based on label configuration.';
               if (heading === '> ## Draft PR not reviewed') {
                 if (reason !== '> Draft PRs are not automatically reviewed by default.') return false;
                 return !content.length || same([
@@ -234,10 +235,19 @@ jobs:
               } else if (heading === '> ## Review skipped') {
                 const disabled = '> Auto reviews are disabled on this repository.';
                 const help = ' Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.';
-                if (reason !== disabled && reason !== disabled + help) return false;
+                if (labelLimited) {
+                  const required = [
+                    '> <details>',
+                    '> <summary><strong>:label: Required labels (at least one): 1</strong></summary>',
+                    '> <dl>', '> <dd>', '> <br>', '> * reviewer:coderabbit',
+                    '> </dd>', '> </dl>', '> </details>', '>' + help
+                  ];
+                  if (!required.every((line,i) => content[i] === line)) return false;
+                  content.splice(0, required.length);
+                } else if (reason !== disabled && reason !== disabled + help) return false;
               } else return false;
               const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
-              return !content.length || same([
+              return (!labelLimited && !content.length) || same([
                 '> <details>',
                 `> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
                 '> <dl>', '> <dd>', '> <br>', '> - **Source mode**: Auto',
