@@ -1,0 +1,31 @@
+# Replace the existing /review caller. Pin both shared workflows to the reviewed commit.
+name: Review rotation
+on:
+  pull_request_target:
+    types: [opened, ready_for_review]
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+  actions: write
+jobs:
+  review:
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+      (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ')))
+    uses: mv2sa/.github/.github/workflows/pr-review.yml@REPLACE_WITH_REVIEWED_COMMIT_SHA
+    with:
+      rotate: true
+      pr-number: ${{ github.event.pull_request.number || github.event.issue.number }}
+      commenter: ${{ github.actor }}
+      comment-body: ${{ github.event.comment.body || '/review' }}
+      # Preserve any stricter repository sensitive-path-regex and convergence-cap.
+      # Set enable-review-gate: false only where pr-intake.yml is absent.
+    secrets:
+      AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+      AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
