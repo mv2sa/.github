@@ -413,7 +413,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                   return cfg.prs;
                 },
                 rest: {
-                  pulls: { list: () => {} },
+                  pulls: {
+                    get: async () => ({data: {state: "open", head: {sha: cfg.targetSha}}}),
+                    list: () => {},
+                  },
                   repos: {
                     compareCommitsWithBasehead: async () => ({
                       data: { merge_base_commit: { sha: cfg.mergeBase } },
@@ -829,9 +832,6 @@ class PrProvenanceValidatorTests(unittest.TestCase):
     def test_synchronize_preserves_departed_witness_and_rechecks_reused_sha(self):
         # Exercise both embedded steps. Any status write on a sole departed SHA
         # would replace its completed witness as the effective status.
-        self.assertEqual(PREPARE_JOB["outputs"]["active-head-sha"], "${{ steps.resolve.outputs.active_head_sha }}")
-        self.assertEqual(PROVENANCE_JOB["steps"][0]["env"]["ACTIVE_HEAD_SHA"],
-                         "${{ needs.prepare.outputs.active-head-sha }}")
         old = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
                "head": {"sha": HEAD_SHA}, "base": {"ref": "main", "sha": OBS_BASE_SHA},
                "body": make_body(make_valid_payload())}
@@ -849,7 +849,9 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             + """
             };
             (async () => {
-              const {old, current, peers, failList, eventHead} = JSON.parse(process.argv[1]);
+              const {old, current, peers, failList, eventHead, moved, failGet} = JSON.parse(process.argv[1]);
+              let live = current;
+              let prepared = false;
               const outputs = {}, writes = [], events = [];
               const core = {setOutput: (k,v) => outputs[k] = v, info: () => {}, warning: () => {}};
               const context = {repo: {owner:"mv2sa",repo:"example"}, eventName:"pull_request_target",
@@ -858,10 +860,16 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 paginate: async () => {
                   events.push("list");
                   if (failList && process.env.TARGET_HEAD_SHA === old.head.sha) throw Error("503");
-                  return [current, ...peers];
+                  return [live, ...peers];
                 },
                 rest: {
-                  pulls: {get: async () => ({data:current}), list: () => {}},
+                  pulls: {
+                    get: async () => {
+                      if (prepared && failGet) throw Error("lookup 503");
+                      return {data:live};
+                    },
+                    list: () => {},
+                  },
                   repos: {
                     createCommitStatus: async p => {writes.push(p);events.push(p.state);},
                     compareCommitsWithBasehead: async () => ({data:{merge_base_commit:{sha:process.argv[2]}}}),
@@ -871,10 +879,11 @@ class PrProvenanceValidatorTests(unittest.TestCase):
               Object.assign(process.env, {PR_NUMBER:"1", ENABLE_PROVENANCE_GATE:"true",
                 PROVENANCE_SCOPE:"maintainers", PROVENANCE_ENFORCEMENT:"strict"});
               await prepare(github, context, core);
+              prepared = true;
+              if (moved) live = {...current, head:{sha:moved}};
               const runs = {};
               for (const sha of JSON.parse(outputs.provenance_shas)) {
                 process.env.TARGET_HEAD_SHA = sha;
-                process.env.ACTIVE_HEAD_SHA = outputs.active_head_sha || "";
                 events.length = 0;
                 let error = null;
                 try { await evaluate(github, context, core); } catch (err) { error = err.message; }
@@ -909,12 +918,32 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 if peers:
                     self.assertIn("#2@main", departed["writes"][-1]["description"])
 
+        # The PR can move again while the matrix jobs wait on their SHA locks.
+        for mode in ("moved", "lookup_error"):
+            with self.subTest(mode=mode):
+                cfg = {"old": old, "current": new, "peers": [], "eventHead": new_sha,
+                       "moved": PRIOR_SHA if mode == "moved" else None, "failGet": mode == "lookup_error"}
+                result = subprocess.run(["node", "-e", harness, json.dumps(cfg), MERGE_BASE_SHA],
+                                        text=True, capture_output=True, check=True)
+                runs = json.loads(result.stdout)
+                for sha in (new_sha, HEAD_SHA):
+                    if mode == "moved":
+                        self.assertIsNone(runs[sha]["error"])
+                        self.assertEqual(runs[sha]["writes"], [])
+                    else:
+                        self.assertEqual(runs[sha]["error"], "lookup 503")
+                        self.assertEqual(runs[sha]["events"], ["pending"])
+
     def test_last_pr_leaves_after_invalidation_then_sha_is_reused(self):
         pr = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
               "base": {"ref": "main", "sha": OBS_BASE_SHA}, "head": {"sha": HEAD_SHA},
               "body": make_body(make_valid_payload())}
         moved = self._run_gate_orchestrator(prs=[], prs_sequence=[[pr], [], []], perm_map={})
         self.assertEqual([w["state"] for w in moved["published"]], ["pending", "error"])
+        edited = {**pr, "body": pr["body"] + "\nEdited"}
+        last = self._run_gate_orchestrator(prs=[], perm_map={},
+                                           prs_sequence=[[pr], [edited], [edited], [pr], [pr], []])
+        self.assertEqual([w["state"] for w in last["published"]], ["pending", "error"])
         reused = self._run_gate_orchestrator(prs=[{**pr, "number": 2, "body": ""}], perm_map={}, pr_number=2)
         self.assertEqual([w["state"] for w in reused["published"]], ["pending", "failure"])
 
@@ -928,7 +957,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
               const github = {
                 paginate: async () => { throw new Error("transient list 503"); },
                 rest: {
-                  pulls: { list: () => {} },
+                  pulls: {
+                    get: async () => ({data: {state: "open", head: {sha: process.argv[1]}}}),
+                    list: () => {},
+                  },
                   repos: {
                     createCommitStatus: async (params) => { published.push(params); },
                   },
@@ -1033,7 +1065,6 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         prep_out = json.loads(prep_res.stdout)
         self.assertEqual(prep_out["outputs"]["pr_open"], "false")
         self.assertEqual(prep_out["outputs"]["lookup_failed"], "true")
-        self.assertEqual(prep_out["outputs"]["active_head_sha"], HEAD_SHA)
         self.assertEqual(prep_out["outputs"]["has_provenance_shas"], "true")
         self.assertEqual(json.loads(prep_out["outputs"]["provenance_shas"]), [PRIOR_SHA, HEAD_SHA])
         # Intake MUST still run on lookup-failed (even when prepare exits non-zero) so mv2sa/review-gate cannot keep stale success.
@@ -1085,7 +1116,6 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                     check=True,
                 )
                 cout = json.loads(cres.stdout)
-                self.assertEqual(cout["active_head_sha"], "")
                 self.assertEqual(json.loads(cout["provenance_shas"]), expected_shas)
 
 
