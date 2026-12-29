@@ -221,6 +221,11 @@ class Rotation(unittest.TestCase):
             env["ROUTED"] = self.run_route("azure","openai","openrouter")[1]["models"]
             subprocess.run(["bash","-e","-c",ACCESS["run"]], env=env, check=True)
             self.assertIn("resolved_models="+env["ROUTED"],path.read_text())
+            env["ROUTED"] = "azure/example#high,openai/example#low"
+            subprocess.run(["bash","-e","-c",ACCESS["run"]], env=env, check=True)
+            self.assertIn("resolved_models="+env["ROUTED"],path.read_text())
+            env["ROUTED"] = "azure/example#bogus"
+            self.assertNotEqual(subprocess.run(["bash","-e","-c",ACCESS["run"]], env=env, capture_output=True).returncode,0)
             env["ROUTED"] = "openrouter/z-ai/glm-5.3"
             self.assertNotEqual(subprocess.run(["bash","-e","-c",ACCESS["run"]], env=env).returncode,0)
 

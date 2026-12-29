@@ -2200,7 +2200,31 @@ jobs:
               if (errors.length > 0) {
                 return { ok: false, present: true, errors, digest: null, payload: null };
               }
-              return { ok: true, present: true, errors: [], digest: provDigest12(payload), payload };
+              return { ok: true, present: true, errors: [], digest: provDigest12(payload), payload, visibleText };
+            };
+
+            // A presentation hint only. Keep it separate from validation and digest computation.
+            const summaryDrift = ({ visibleText, payload }) => {
+              const lines = visibleText.split(/\r?\n/);
+              const start = lines.findIndex(line => line.trim() === "## Provenance");
+              if (start < 0) return true;
+              const section = lines.slice(start + 1);
+              const end = section.findIndex(line => /^#{1,6}\s/.test(line));
+              const bullets = end < 0 ? section : section.slice(0, end);
+              const bullet = name => bullets.find(line => line.startsWith(`- **${name}:**`)) || "";
+              const auth = bullet("Authorship / telemetry");
+              const dev = bullet("Development");
+              const review = bullet("Internal review");
+              const cur = payload.current;
+              const token = value => "`" + value + "`";
+              const missingModel = (line, ref) => ref && ref.provider !== "unknown" && ref.model !== "unknown" &&
+                !line.includes(token(`${ref.provider}/${ref.model}` + (ref.effort === "unknown" ? "" : `#${ref.effort}`)));
+              return !auth.includes(token(payload.authorship_mode)) || !auth.includes(token(payload.telemetry_status)) ||
+                !auth.includes(`HEAD ${token(cur.head_sha.slice(0, 7))}`) ||
+                !dev || !review.includes(token(cur.internal_review.mode)) ||
+                Boolean(bullet("Coarse tokens")) !== (cur.coarse_tokens !== null) ||
+                cur.development.some(entry => entry.succeeded.some(ref => missingModel(dev, ref))) ||
+                cur.internal_review.passes.some(pass => missingModel(review, pass.succeeded));
             };
 
             // Guarantee full `OK v1 sha256:<12-hex>` witness fits inside GitHub's 140-char Commit Status limit
@@ -2447,6 +2471,12 @@ jobs:
                 if (snapshotFingerprint(afterOpen) !== beforeFp) {
                   core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
                   continue;
+                }
+
+                for (const { pr, authorPolicy, result } of evaluations) {
+                  if (authorPolicy.enforced && result.ok && summaryDrift(result)) {
+                    core.warning(`PR #${pr.number}: visible Provenance may differ from v1; regenerate with toolkit provenance collect --format markdown.`);
+                  }
                 }
 
                 // Every enforced ready PR on targetSha is valid and current. Record intermediate digest
