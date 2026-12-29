@@ -239,6 +239,52 @@ class Rotation(unittest.TestCase):
         self.assertEqual(calls,[])
         self.assertEqual(list(out),["error"])
 
+    def test_positive_label_skip_requires_complete_matching_notice(self):
+        icons = "https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1"
+        body = NOTICE.replace("> Auto reviews are disabled on this repository.", f"""> Auto reviews are limited based on label configuration.
+> <details>
+> <summary><strong>:label: Required labels (at least one): 1</strong></summary>
+> <dl>
+> <dd>
+> <br>
+> * reviewer:coderabbit
+> </dd>
+> </dl>
+> </details>
+> Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.
+> <details>
+> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="{icons}/cog-dark.svg"><img src="{icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>
+> <dl>
+> <dd>
+> <br>
+> - **Source mode**: Auto
+> - **Repository**: Unavailable
+> - **Branch**: Unavailable
+> - **File**: No configuration file from this repository applied
+> - **Commit**: Unavailable
+> - **Layers**: Organization UI
+> - **Review profile**: ASSERTIVE
+> - **Plan**: Advanced
+> - **Run ID**: `00000000-0000-0000-0000-000000000001`
+> </dd>
+> </dl>
+> </details>
+> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.
+> Use the checkbox below for a quick retry:
+> - [ ] <!-- {{"checkboxId":"00000000-0000-0000-0000-000000000002"}} --> Trigger review""")
+        rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"),body=body)
+        calls,out = self.run_route("coderabbit",comments=[rabbit])
+        self.assertEqual(out,{})
+        self.assertEqual(calls[3:],["reviewer:coderabbit"])
+        self.assert_sourcery_dispatch(self.run_route("sourcery",comments=[rabbit])[0])
+        for invalid in (body.replace("reviewer:coderabbit","other"),
+                        body.replace("one): 1","one): 2"),
+                        body.replace("> * reviewer:","> Finding\n> * reviewer:"),
+                        body[:body.index("> <details>",body.index("> Please check"))]+body[body.index("<!-- end"):],
+                        body+"\nFinding"):
+            self.assert_blocked([dict(rabbit,body=invalid)])
+        self.assert_blocked([rabbit],reviews=[rabbit])
+
     def test_disabled_review_and_quality_gate_notices(self):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
         for mixed in (NOTICE+"\nReview findings", "Review findings\n"+NOTICE, NOTICE+NOTICE,
