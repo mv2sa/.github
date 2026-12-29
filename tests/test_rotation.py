@@ -221,9 +221,13 @@ class Rotation(unittest.TestCase):
             self.assert_blocked([dict(rabbit,body=mixed)])
         dashboard = "https://sonarcloud.io/dashboard?id=owner_repo&pullRequest=1"
         badge = "https://sonarsource.github.io/sonarcloud-github-static-resources/v2/checks/QualityGateBadge/qg-passed-20px.png"
+        metric = ("![](https://sonarsource.github.io/sonarcloud-github-static-resources/v2/common/passed-16px.png '') "
+                  "[0 New issues](https://sonarcloud.io/project/issues?id=owner_repo&pullRequest=1&issueStatuses=OPEN,CONFIRMED&sinceLeakPeriod=true)")
         sonar = dict(user=dict(login="sonarqubecloud[bot]",type="Bot"),
                      body=f"## [![Quality Gate Passed]({badge} 'Quality Gate Passed')]({dashboard}) **Quality Gate passed**\n"
-                          f"Issues\nMeasures\n[See analysis details on SonarQube Cloud]({dashboard})")
+                          f"Issues\n{metric}\nMeasures\n[See analysis details on SonarQube Cloud]({dashboard})")
+        for empty in ("", "Issues\nMeasures\n<!-- sqra-placement-anchor -->\n"):
+            self.assert_blocked([dict(sonar,body=sonar["body"].replace(f"Issues\n{metric}\nMeasures\n",empty))])
         edited = dict(sonar,body=sonar["body"].replace("passed**","passed** Findings"))
         for mixed in (sonar["body"]+"\nFindings",sonar["body"].replace("Measures","Measures\nFindings"),edited["body"]):
             self.assert_blocked([dict(sonar,body=mixed)])

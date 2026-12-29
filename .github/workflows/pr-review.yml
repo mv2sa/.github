@@ -266,6 +266,7 @@ jobs:
                   return heading === `## [![Quality Gate ${state}](${badge} 'Quality Gate ${state}')](${dashboard}) **Quality Gate ${state.toLowerCase()}**`;
                 });
                 return !(known && report.pop() === `[See analysis details on SonarQube Cloud](${dashboard})` &&
+                  report.some(line => line.startsWith('![](')) &&
                   report.every(line => ['Issues','Measures','<!-- sqra-placement-anchor -->'].includes(line) ||
                     (/^!\[\]\(https:\/\/sonarsource\.github\.io\/sonarcloud-github-static-resources\/v2\/common\/(?:passed|failed|accepted)-16px\.png ''\) \[(?:[\d,]+ (?:New issues|Accepted issues|Security Hotspots)|\d+(?:\.\d+)?% (?:Coverage|Duplication) on New Code)\]\(https:\/\/sonarcloud\.io\/(?:project\/issues|project\/security_hotspots|component_measures)\?[^)\s]+\)$/.test(line) && line.includes(`?${query}&`))));
               }
