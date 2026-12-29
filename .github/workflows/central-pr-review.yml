@@ -86,8 +86,10 @@ jobs:
           EXCLUDE_REPOS: ${{ vars.CENTRAL_REVIEW_EXCLUDE_REPOS }}
           ALLOW_PRIVATE_REPOS: ${{ vars.CENTRAL_REVIEW_ALLOW_PRIVATE }}
           ENABLE_GATE_DISPATCH: ${{ vars.CENTRAL_REVIEW_ENABLE_GATE }}
-          PR_REVIEW_MODELS: ${{ vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol' }}
-          PR_REVIEW_DELTA_MODELS: ${{ vars.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra' }}
+          PR_REVIEW_ROUTINE_MODELS: ${{ vars.PR_REVIEW_ROUTINE_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium' }}
+          PR_REVIEW_HIGH_MODELS: ${{ vars.PR_REVIEW_HIGH_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium' }}
+          ASTRA_PROD_LINES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_LINES || '800' }}
+          ASTRA_PROD_FILES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_FILES || '10' }}
           INPUT_REPO: ${{ github.event.inputs.repo || github.event.client_payload.repo || '' }}
           INPUT_PR: ${{ github.event.inputs.pr-number || github.event.client_payload.pr_number || 0 }}
           INPUT_COMMENT_BODY: ${{ github.event.inputs.comment-body || '/review' }}
@@ -109,23 +111,117 @@ jobs:
               .split(',')
               .map((s) => s.trim())
               .filter(Boolean);
-            const baseModels = parseModelList(process.env.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol');
-            const baseDeltaModels = parseModelList(process.env.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra');
+            const parseThreshold = (raw, fallback) => {
+              const n = Number(raw);
+              const floored = Math.floor(n);
+              return Number.isFinite(n) && floored >= 1 ? floored : fallback;
+            };
+            const routineModels = parseModelList(
+              process.env.PR_REVIEW_ROUTINE_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium',
+            );
+            const highModels = parseModelList(
+              process.env.PR_REVIEW_HIGH_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium',
+            );
+            const ASTRA_PROD_LINES = parseThreshold(process.env.ASTRA_PROD_LINES, 800);
+            const ASTRA_PROD_FILES = parseThreshold(process.env.ASTRA_PROD_FILES, 10);
+            const NOISE_FILE_RE = /(^|\/)(docs\/|__snapshots__\/|dist\/|build\/)|\.(md|snap|min\.js)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock)$/i;
+            const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|(_test\.go|\.(test|spec)\.[a-z0-9]+)$/i;
+            const STRICT_RISK_RE = /(^|\/)(?!(author|tokeni[sz]|secretar)[a-z]*)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
+
             const rotateList = (list, offset) => {
               if (list.length <= 1) return list.join(',');
               const shift = ((offset % list.length) + list.length) % list.length;
               return [...list.slice(shift), ...list.slice(0, shift)].join(',');
             };
-            const modelsForPr = (slug, prNumber) => {
-              if (baseModels.length <= 1) {
-                return { models: baseModels.join(','), delta_models: baseDeltaModels.join(',') };
+
+            const parseReviewCommand = (rawLine) => {
+              const line1 = String(rawLine || '/review').replace(/\r\n/g, '\n').split('\n')[0].trim().slice(0, 500);
+              if (!/^\/review(?:[ \t]|$)/.test(line1)) return { commentBody: '/review', tierOverride: '' };
+              const rest = line1.slice('/review'.length).trim();
+              if (!rest) return { commentBody: '/review', tierOverride: '' };
+              const tokens = rest.split(/[ \t]+/);
+              let hasFull = false;
+              let tierOverride = '';
+              let idx = 0;
+              while (idx < tokens.length && idx < 2) {
+                const tok = tokens[idx].toLowerCase();
+                if (!hasFull && tok === 'full') {
+                  hasFull = true;
+                  idx += 1;
+                } else if (!tierOverride && tok === 'astra') {
+                  tierOverride = 'high';
+                  idx += 1;
+                } else if (!tierOverride && tok === 'sol') {
+                  tierOverride = 'routine';
+                  idx += 1;
+                } else {
+                  break;
+                }
               }
-              const hash = createHash('sha256').update(`${slug}#${prNumber}`).digest();
-              const offset = hash.readUInt32BE(0) % baseModels.length;
-              return {
-                models: rotateList(baseModels, offset),
-                delta_models: rotateList(baseDeltaModels, offset),
-              };
+              if (!tierOverride) return { commentBody: line1, tierOverride: '' };
+              const remaining = tokens.slice(idx).join(' ').trim();
+              const parts = ['/review'];
+              if (hasFull) parts.push('full');
+              if (remaining) parts.push(remaining);
+              return { commentBody: parts.join(' '), tierOverride };
+            };
+
+            const classifyPrTier = async (repoName, pr, tierOverride) => {
+              if (tierOverride === 'high') return { tier: 'high', reason: 'command:astra' };
+              if (tierOverride === 'routine') return { tier: 'routine', reason: 'command:sol' };
+              const highLabel = Array.isArray(pr.labels)
+                ? pr.labels.find((l) => ['risk:high', 'security'].includes(String(l?.name || '').toLowerCase()))
+                : null;
+              if (highLabel) return { tier: 'high', reason: `label:${highLabel.name}` };
+
+              let files = [];
+              try {
+                files = await github.paginate(github.rest.pulls.listFiles, {
+                  owner,
+                  repo: repoName,
+                  pull_number: pr.number,
+                  per_page: 100,
+                });
+              } catch {
+                return { tier: 'routine', reason: 'files_unavailable' };
+              }
+              if (files.length >= 3000) return { tier: 'high', reason: 'files>=3000' };
+              const isProdPath = (p) => Boolean(p) && !NOISE_FILE_RE.test(p) && !TEST_FILE_RE.test(p);
+              const prodFiles = files.filter((f) => {
+                const cur = String(f?.filename || '');
+                const prev = String(f?.previous_filename || '');
+                return isProdPath(cur) || isProdPath(prev);
+              });
+              const strictRisk = prodFiles.some((f) => {
+                const cur = String(f?.filename || '');
+                const prev = String(f?.previous_filename || '');
+                return (isProdPath(cur) && STRICT_RISK_RE.test(cur)) ||
+                  (isProdPath(prev) && STRICT_RISK_RE.test(prev));
+              });
+              if (strictRisk) return { tier: 'high', reason: 'strict_risk_path' };
+              const prodLines = prodFiles.reduce(
+                (acc, f) => acc + Number(f.additions || 0) + Number(f.deletions || 0),
+                0,
+              );
+              if (prodLines >= ASTRA_PROD_LINES) {
+                return { tier: 'high', reason: `prod_lines=${prodLines}>=${ASTRA_PROD_LINES}` };
+              }
+              if (prodFiles.length >= ASTRA_PROD_FILES) {
+                return { tier: 'high', reason: `prod_files=${prodFiles.length}>=${ASTRA_PROD_FILES}` };
+              }
+              return { tier: 'routine', reason: `prod_lines=${prodLines},prod_files=${prodFiles.length}` };
+            };
+
+            const routeModelsForPr = async (repoName, slug, pr, tierOverride) => {
+              const { tier, reason } = await classifyPrTier(repoName, pr, tierOverride);
+              const tierModels = tier === 'high' ? highModels : routineModels;
+              const offset = tierModels.length > 1
+                ? createHash('sha256').update(`${slug}#${pr.number}`).digest().readUInt32BE(0) % tierModels.length
+                : 0;
+              const models = rotateList(tierModels, offset);
+              const delta_models = rotateList(tierModels, offset + 1);
+              core.notice(`Routing ${repoName}#${pr.number} -> tier=${tier} (${reason}), round1=${models}, round2=${delta_models}`);
+              return { models, delta_models, tier };
             };
 
             const parseRepoList = (raw) => new Set(
@@ -262,18 +358,16 @@ jobs:
                 // Explicit forced manual dispatch by repository owner/maintainer via workflow_dispatch
                 if (forceDispatch && requestedRepo && requestedPr === pr.number) {
                   if (await isMaintainer(repoName, process.env.ACTOR, 'User')) {
-                    const line1 = String(process.env.INPUT_COMMENT_BODY || '/review')
-                      .replace(/\r\n/g, '\n').split('\n')[0].trim().slice(0, 500);
-                    const safeBody = /^\/review(?: |$)/.test(line1) ? line1 : '/review';
+                    const parsed = parseReviewCommand(process.env.INPUT_COMMENT_BODY || '/review');
                     targets.push({
                       repo: repoName,
                       pr_number: pr.number,
                       trigger: 'manual',
                       commenter: process.env.ACTOR,
-                      comment_body: safeBody,
+                      comment_body: parsed.commentBody,
                       comment_id: 0,
                       enable_review_gate: await hasActiveReviewGate(repoName),
-                      ...modelsForPr(repoSlug, pr.number),
+                      ...(await routeModelsForPr(repoName, repoSlug, pr, parsed.tierOverride)),
                     });
                   }
                   continue;
@@ -357,15 +451,16 @@ jobs:
                   }
                 }
                 if (pendingManual) {
+                  const parsed = parseReviewCommand(pendingManual.comment_body);
                   targets.push({
                     repo: repoName,
                     pr_number: pr.number,
                     trigger: 'manual',
                     commenter: pendingManual.commenter,
-                    comment_body: pendingManual.comment_body,
+                    comment_body: parsed.commentBody,
                     comment_id: pendingManual.comment_id,
                     enable_review_gate: await hasActiveReviewGate(repoName),
-                    ...modelsForPr(repoSlug, pr.number),
+                    ...(await routeModelsForPr(repoName, repoSlug, pr, parsed.tierOverride)),
                   });
                   continue;
                 }
@@ -440,7 +535,7 @@ jobs:
                     comment_body: '/review',
                     comment_id: 0,
                     enable_review_gate: await hasActiveReviewGate(repoName),
-                    ...modelsForPr(repoSlug, pr.number),
+                    ...(await routeModelsForPr(repoName, repoSlug, pr, '')),
                   });
                 }
               }
