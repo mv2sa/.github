@@ -58,6 +58,13 @@ by the owner cannot establish that the vendor accepts `github-actions[bot]`.
 For Sourcery, check that the temporary label was removed and both assignment
 labels remain. Count the review only after verifying the submitted assessment.
 
+For CodeRabbit, look for a single `reviewer:coderabbit` label event from
+`github-actions[bot]`. That label requests the initial review. Do not post a
+second command if the review is slow. Check the submitted review and the run
+configuration for the assessed commit. A skip notice, rate limit or neutral
+check provides no review coverage. Record the reported plan and review profile
+separately: a zero-cost trial result does not establish free OSS capacity.
+
 ## Activation
 
 Use [the caller](examples/review-rotation.yml) in place of any existing `/review`
