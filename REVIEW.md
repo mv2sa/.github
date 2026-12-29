@@ -31,13 +31,18 @@ on the expected commit, independence from peer comments, cost and free plan.
 
 ## Manual pilot in `mv2sa/.github`
 
-`review-pilot.yml` accepts an owner `/review` comment on the one PR named by
-the `REVIEW_PILOT_PR` Actions variable. Leave that variable unset between tests.
-No model secrets are passed. Use a new, low-risk PR for each hosted reviewer.
-Check native Copilot and confirm no other reviewer started. Set `REVIEW_POLICY`
-as below with only the tested service covered, then set `REVIEW_PILOT_PR` to
-the decimal PR number. Post `/review` once. Clear the PR variable and disable
-the policy after the run. Verify the actual assessment and revision separately.
+`review-pilot.yml` accepts `/review` only from the individual account that owns
+`mv2sa/.github`. It passes no model secrets. For each hosted reviewer:
+
+1. Leave `REVIEW_PILOT_PR` unset. Before opening the PR, configure `REVIEW_POLICY`
+   as below with `enabled: true`, a UTC `start` at the beginning of this test
+   and only the tested service covered.
+2. Once `start` has passed, open a new low-risk PR targeting the default branch.
+   Confirm native Copilot was requested and no secondary reviewer started.
+3. Set `REVIEW_PILOT_PR` to the decimal PR number. Post `/review` once.
+4. Clear the PR variable and disable the policy after the run, including on
+   failure. Verify the actual assessment and revision separately.
+
 If delivery is uncertain, leave the receipt pending and inspect vendor activity.
 Remove this pilot caller before installing the regular rotation caller.
 
