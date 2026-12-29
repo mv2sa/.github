@@ -105,6 +105,8 @@ jobs:
     outputs:
       allowed: ${{ steps.access.outputs.allowed }}
       copilot-fallback: ${{ steps.copilot_fallback.outputs.allowed }}
+      fallback-event: ${{ steps.copilot_fallback.outputs.event }}
+      retry: ${{ steps.route.outputs.retry }}
       pr-number: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
       head: ${{ steps.route.outputs.head || steps.copilot_fallback.outputs.head }}
       base-sha: ${{ steps.route.outputs.baseSha || steps.copilot_fallback.outputs.baseSha }}
@@ -378,6 +380,7 @@ jobs:
                 core.setOutput('baseRef',pr.base.ref);
                 core.setOutput('baseSha',pr.base.sha);
                 core.setOutput('models',providers.map(k => models[k]).join(','));
+                core.setOutput('retry',retry ? 'true' : 'false');
               }
             }
             await requireLabels(true);
@@ -400,11 +403,12 @@ jobs:
             const {payload, eventName, repo} = context;
             const wfRun = payload.workflow_run;
             if (eventName !== 'workflow_run' || payload.action !== 'completed' ||
-                wfRun?.conclusion !== 'success' || wfRun?.event !== 'pull_request_review') {
+                wfRun?.conclusion !== 'success' ||
+                !['pull_request_review', 'pull_request'].includes(wfRun?.event)) {
               core.notice('Ignoring non-matching workflow_run event.');
               return;
             }
-            if (Number(process.env.GITHUB_RUN_ATTEMPT || 1) !== 1) {
+            if (Number(process.env.GITHUB_RUN_ATTEMPT || 1) !== 1 || Number(wfRun.run_attempt || 1) !== 1) {
               core.notice('Blocking Copilot fallback replay; comment /review to request a fresh run.');
               return;
             }
@@ -419,10 +423,10 @@ jobs:
               if (wfPrs.length === 1 && Number.isInteger(Number(wfPrs[0]?.number)) && Number(wfPrs[0].number) > 0) {
                 number = Number(wfPrs[0].number);
               } else if (wfRun.head_sha) {
-                const {data: associated} = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
                   ...repo,
                   commit_sha: wfRun.head_sha,
-                  per_page: 20,
+                  per_page: 100,
                 });
                 const matches = associated.filter(p =>
                   p.state === 'open' && !p.draft &&
@@ -478,6 +482,7 @@ jobs:
               core.notice(`PR author ${authorLogin} does not have maintainer/write access; skipping Copilot fallback.`);
               return;
             }
+            const isCopilotUser = u => ['copilot-pull-request-reviewer[bot]', 'Copilot'].includes(u?.login);
             const isCopilotFailure = r =>
               r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
               String(r.state || '').toUpperCase() === 'COMMENTED' &&
@@ -487,9 +492,39 @@ jobs:
               r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
               r.commit_id === pr.head.sha &&
               !['PENDING', 'DISMISSED'].includes(String(r.state || '').toUpperCase()));
-            if (copilotOnHead.some(r => !isCopilotFailure(r)) || !copilotOnHead.some(isCopilotFailure)) {
-              core.notice(`Copilot already reviewed or has no active failure on current head ${pr.head.sha}; skipping fallback.`);
+            if (copilotOnHead.some(r => !isCopilotFailure(r))) {
+              core.notice(`Copilot already submitted a review on current head ${pr.head.sha}; skipping fallback.`);
               return;
+            }
+            const hasCopilotFailure = copilotOnHead.some(isCopilotFailure);
+            if (wfRun.event === 'pull_request_review') {
+              if (!hasCopilotFailure) {
+                core.notice(`No active Copilot failure on current head ${pr.head.sha}; skipping fallback.`);
+                return;
+              }
+            } else {
+              // Silent skip detection for pull_request (opened / ready_for_review):
+              // skip if Copilot is currently assigned or recently started work without failing.
+              if (Array.isArray(pr.requested_reviewers) && pr.requested_reviewers.some(isCopilotUser)) {
+                core.notice(`Copilot is currently requested on PR #${number}; skipping silent-skip fallback.`);
+                return;
+              }
+              if (!hasCopilotFailure) {
+                const events = await github.paginate(github.rest.issues.listEvents, {...issue, per_page: 100});
+                const wfCreatedMs = Date.parse(wfRun.created_at || '');
+                const copilotActive = events.some(e => {
+                  const relevant = (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
+                    e.event === 'copilot_work_started';
+                  if (!relevant) return false;
+                  if (!Number.isFinite(wfCreatedMs)) return true;
+                  const evMs = Date.parse(e.created_at || '');
+                  return !Number.isFinite(evMs) || evMs >= wfCreatedMs - 60000;
+                });
+                if (copilotActive) {
+                  core.notice(`Copilot review activity detected for PR #${number}; skipping silent-skip fallback.`);
+                  return;
+                }
+              }
             }
             const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100});
             const botComments = comments.filter(c => c.user?.login === 'github-actions[bot]');
@@ -575,6 +610,7 @@ jobs:
             }
 
             core.setOutput('allowed', 'true');
+            core.setOutput('event', wfRun.event);
             core.setOutput('prNumber', String(pr.number));
             core.setOutput('head', pr.head.sha);
             core.setOutput('baseRef', pr.base.ref);
@@ -745,6 +781,8 @@ jobs:
           ROUTED_BASE_REF: ${{ needs.gate.outputs.base-ref }}
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
+          FALLBACK_EVENT: ${{ needs.gate.outputs.fallback-event }}
+          RETRY: ${{ needs.gate.outputs.retry }}
         with:
           script: |
             const owner = context.repo.owner;
@@ -783,6 +821,38 @@ jobs:
                 core.setOutput("skip", "true");
                 return;
               }
+              const isCopilotUser = (u) => ["copilot-pull-request-reviewer[bot]", "Copilot"].includes(u?.login);
+              const isCopilotFailure = (r) =>
+                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                String(r.state || "").toUpperCase() === "COMMENTED" &&
+                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              });
+              const copilotOnHead = reviews.filter((r) =>
+                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                r.commit_id === pr.head.sha &&
+                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()));
+              const hasFailureOnHead = copilotOnHead.some(isCopilotFailure);
+              if (copilotOnHead.some((r) => !isCopilotFailure(r))) {
+                core.notice(`Copilot submitted a substantive review on ${pr.head.sha}; skipping fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              if (process.env.FALLBACK_EVENT === "pull_request_review" && !hasFailureOnHead) {
+                core.notice(`No active Copilot failure review on ${pr.head.sha}; skipping fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              if (process.env.FALLBACK_EVENT === "pull_request" && !hasFailureOnHead &&
+                  Array.isArray(pr.requested_reviewers) && pr.requested_reviewers.some(isCopilotUser)) {
+                core.notice(`Copilot is currently requested on PR #${prNumber}; skipping silent-skip fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
@@ -804,6 +874,34 @@ jobs:
               });
               if (alreadyReviewed) {
                 core.notice(`Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+            } else if (process.env.ROTATE === "true" && process.env.RETRY !== "true") {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNumber,
+                per_page: 100,
+              });
+              const fallbackCovered = comments.some((c) => {
+                if (c.user?.login !== "github-actions[bot]") return false;
+                const text = String(c.body || "").replace(/\r\n/g, "\n");
+                if (!text.startsWith("<h3>Code Review Summary</h3>")) return false;
+                const m = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
+                if (!m) return false;
+                try {
+                  const prov = JSON.parse(m[1]);
+                  const meta = JSON.parse(m[2]);
+                  return prov.trigger === "copilot_fallback" &&
+                    meta.head === pr.head.sha && meta.base === pr.base.ref &&
+                    (!meta.baseSha || meta.baseSha === pr.base.sha);
+                } catch {
+                  return false;
+                }
+              });
+              if (fallbackCovered) {
+                core.notice(`Copilot fallback already reviewed ${pr.head.sha}; skipping duplicate rotation review.`);
                 core.setOutput("skip", "true");
                 return;
               }

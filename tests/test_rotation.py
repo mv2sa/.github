@@ -426,6 +426,7 @@ cat response"""
           head: {sha: data.headSha ?? 'abc', repo: data.fork ? {full_name: 'forker/repo'} : {full_name: 'owner/repo'}},
           base: {sha: data.baseSha ?? 'def', ref: data.baseRef ?? 'main'},
           labels: (data.labels ?? []).map(name => ({name})),
+          requested_reviewers: (data.requestedReviewers ?? []).map(login => ({login})),
           user: {login: data.author ?? 'owner', type: data.authorType ?? 'User'},
           changed_files: 1,
           additions: 10,
@@ -437,6 +438,8 @@ cat response"""
           workflow_run: {
             conclusion: data.conclusion ?? 'success',
             event: data.wfEvent ?? 'pull_request_review',
+            run_attempt: data.wfRunAttempt ?? 1,
+            created_at: data.wfCreatedAt ?? '2026-01-01T00:05:00Z',
             head_sha: data.wfHeadSha ?? 'abc',
             head_repository: data.wfFork ? {full_name: 'forker/repo'} : {full_name: 'owner/repo'},
             pull_requests: data.wfPrs !== undefined ? data.wfPrs : [{number: pr.number}],
@@ -453,9 +456,10 @@ cat response"""
             },
             issues: {
               listComments: async () => data.comments ?? [],
+              listEvents: async () => data.events ?? [],
             },
             repos: {
-              listPullRequestsAssociatedWithCommit: async () => ({data: data.associatedPrs ?? [pr]}),
+              listPullRequestsAssociatedWithCommit: async () => data.associatedPrs ?? [pr],
               getCollaboratorPermissionLevel: async () => {
                 if (data.permError) throw Error('404 Not Found');
                 return {data: {permission: data.role ?? 'write', role_name: data.role ?? 'write'}};
@@ -491,10 +495,18 @@ cat response"""
         # Happy path: same-repo maintainer PR where Copilot failed due to quota.
         res = self.run_fallback()
         self.assertEqual(res["outputs"], {
-            "allowed": "true", "prNumber": "1", "head": "abc", "baseRef": "main", "baseSha": "def",
+            "allowed": "true", "event": "pull_request_review", "prNumber": "1",
+            "head": "abc", "baseRef": "main", "baseSha": "def",
         })
 
-        # Resolves PR number via commit lookup when workflow_run.pull_requests is empty.
+        # Silent-skip happy path: pull_request open/ready where Copilot was never requested and never reviewed.
+        silent = self.run_fallback(wfEvent="pull_request", reviews=[], events=[])
+        self.assertEqual(silent["outputs"], {
+            "allowed": "true", "event": "pull_request", "prNumber": "1",
+            "head": "abc", "baseRef": "main", "baseSha": "def",
+        })
+
+        # Resolves PR number via paginated commit lookup when workflow_run.pull_requests is empty.
         lookup = self.run_fallback(number=0, wfPrs=[])
         self.assertEqual(lookup["outputs"]["prNumber"], "1")
         self.assertEqual(lookup["outputs"]["allowed"], "true")
@@ -512,8 +524,17 @@ cat response"""
         for label, overrides in [
             ("skipped_sentinel", dict(conclusion="skipped")),
             ("wrong_wf_event", dict(wfEvent="push")),
+            ("upstream_wf_replay", dict(wfRunAttempt=2)),
             ("wf_fork_repo", dict(wfFork=True)),
             ("normal_copilot_review", dict(reviewBody="<!-- ccr-overview-v2 -->\n### Changes recommended")),
+            ("silent_skip_copilot_requested", dict(wfEvent="pull_request", reviews=[], requestedReviewers=["Copilot"])),
+            ("silent_skip_copilot_started", dict(wfEvent="pull_request", reviews=[], events=[
+                dict(event="copilot_work_started", created_at="2026-01-01T00:05:10Z"),
+            ])),
+            ("silent_skip_copilot_already_reviewed", dict(wfEvent="pull_request", reviews=[
+                dict(id=101, user=dict(login="copilot-pull-request-reviewer[bot]"), state="COMMENTED",
+                     commit_id="abc", body="<!-- ccr-overview-v2 -->\n### Changes recommended"),
+            ])),
             ("spoofed_reviewer", dict(reviewer="other-bot[bot]")),
             ("non_commented_state", dict(reviewState="APPROVED")),
             ("fork_pr", dict(fork=True)),
@@ -615,22 +636,42 @@ cat response"""
 
     def test_review_pin_skips_copilot_fallback_when_approved_or_already_reviewed(self):
         pin_script = WF["jobs"]["review"]["steps"][0]["with"]["script"]
-        for label, pr_labels, comments, expected_skip in [
-            ("approved_pr", [{"name": "review:approved"}], [], "true"),
-            ("already_reviewed", [], [dict(user=dict(login="github-actions[bot]"),
+        copilot_fail = dict(
+            id=10, commit_id="abc", state="COMMENTED",
+            user=dict(login="copilot-pull-request-reviewer[bot]"),
+            body="Copilot was unable to review this pull request because the user who requested the review has insufficient remaining quota.",
+        )
+        copilot_ok = dict(
+            id=11, commit_id="abc", state="COMMENTED",
+            user=dict(login="copilot-pull-request-reviewer[bot]"),
+            body="<!-- ccr-overview-v2 -->\n### Changes recommended",
+        )
+        fallback_comment = dict(
+            user=dict(login="github-actions[bot]"),
+            body='<h3>Code Review Summary</h3>\n'
+                 '<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\n'
+                 '<!-- pr-review-advisory {"head":"abc","base":"main","baseSha":"def","verdict":"approved"} -->',
+        )
+        for label, extra_env, pr_labels, reviews, comments, expected_skip in [
+            ("approved_pr", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [{"name": "review:approved"}], [copilot_fail], [], "true"),
+            ("copilot_succeeded_before_review", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail, copilot_ok], [], "true"),
+            ("already_reviewed", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [dict(user=dict(login="github-actions[bot]"),
                 body='<h3>Code Review Summary</h3>\n<!-- pr-review-meta {"head":"abc","base":"main","baseSha":"def","verdict":"needs-changes"} -->')], "true"),
-            ("clean_fallback", [], [], "false"),
+            ("clean_fallback", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [], "false"),
+            ("ordinary_rotation_covered_by_fallback", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="false"), [], [], [fallback_comment], "true"),
+            ("explicit_rotation_retry_allowed", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="true"), [], [], [fallback_comment], "false"),
         ]:
             with self.subTest(case=label):
                 harness = f"""
                 const outputs = {{}}, dispatches = [];
                 const context = {{repo: {{owner: 'owner', repo: 'repo'}}, payload: {{repository: {{default_branch: 'main'}}}}}};
-                const pr = {{state: 'open', draft: false, head: {{sha: 'abc', ref: 'feat'}}, base: {{sha: 'def', ref: 'main'}}, labels: {json.dumps(pr_labels)}}};
+                const pr = {{state: 'open', draft: false, head: {{sha: 'abc', ref: 'feat'}}, base: {{sha: 'def', ref: 'main'}}, labels: {json.dumps(pr_labels)}, requested_reviewers: []}};
+                const reviews = {json.dumps(reviews)};
                 const comments = {json.dumps(comments)};
                 const github = {{
-                  paginate: async () => comments,
+                  paginate: async fn => fn(),
                   rest: {{
-                    pulls: {{get: async () => ({{data: pr}})}},
+                    pulls: {{get: async () => ({{data: pr}}), listReviews: async () => reviews}},
                     issues: {{listComments: async () => comments}},
                     actions: {{createWorkflowDispatch: async () => dispatches.push('dispatch')}},
                   }},
@@ -640,11 +681,13 @@ cat response"""
                 """ + pin_script + """
                 })().finally(() => console.log(JSON.stringify({outputs, dispatches})));
                 """
-                env = dict(
-                    PATH=os.environ["PATH"], PR_NUMBER="1", ROTATE="false", COPILOT_FALLBACK="true",
-                    ROUTED_HEAD="abc", ROUTED_BASE_SHA="def", ROUTED_BASE_REF="main",
-                    GITHUB_RUN_ATTEMPT="1", ENABLE_REVIEW_GATE="true",
-                )
+                env = {
+                    "PATH": os.environ["PATH"], "PR_NUMBER": "1", "ROTATE": "false", "COPILOT_FALLBACK": "false",
+                    "FALLBACK_EVENT": "", "RETRY": "false",
+                    "ROUTED_HEAD": "abc", "ROUTED_BASE_SHA": "def", "ROUTED_BASE_REF": "main",
+                    "GITHUB_RUN_ATTEMPT": "1", "ENABLE_REVIEW_GATE": "true",
+                    **extra_env,
+                }
                 res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
                 data = json.loads(res.stdout)
                 self.assertEqual(data["outputs"]["skip"], expected_skip)

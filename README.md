@@ -182,7 +182,7 @@ jobs:
         (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review '))) ||
       (github.event_name == 'workflow_run' &&
         github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'pull_request_review' &&
+        (github.event.workflow_run.event == 'pull_request_review' || github.event.workflow_run.event == 'pull_request') &&
         github.event.workflow_run.head_repository.full_name == github.repository)
     uses: mv2sa/.github/.github/workflows/pr-review.yml@<commit-sha>
     with:
