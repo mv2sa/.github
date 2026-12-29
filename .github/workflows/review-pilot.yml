@@ -19,7 +19,7 @@ jobs:
       github.event.comment.user.id == github.event.repository.owner.id &&
       github.event.comment.body == '/review' &&
       vars.REVIEW_PILOT_PR == format('{0}', github.event.issue.number)
-    uses: mv2sa/.github/.github/workflows/pr-review.yml@9bef53ccf226941a0c0e4cc214d223129ec83a94
+    uses: mv2sa/.github/.github/workflows/pr-review.yml@bf94af0362a5b7b37f4799f9b3c3c5b398581373
     with:
       rotate: true
       pr-number: ${{ github.event.issue.number }}
