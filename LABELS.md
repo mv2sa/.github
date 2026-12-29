@@ -70,6 +70,10 @@ Only `review:*` labels record review disposition.
 | `reviewer:sourcery` | The workflow adds `sourcery-review` separately. Sourcery removes it after processing. |
 | `reviewer:codeant` | The workflow posts a CodeAnt command. |
 
+`no-ants-allowed` is the CodeAnt exclusion label. It requires a matching
+exclusion rule in CodeAnt. Creating the label does not enable that rule or
+assign a reviewer. Applying it after a review starts may be too late.
+
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
 
