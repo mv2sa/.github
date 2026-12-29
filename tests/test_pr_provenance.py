@@ -934,6 +934,39 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                         self.assertEqual(runs[sha]["error"], "lookup 503")
                         self.assertEqual(runs[sha]["events"], ["pending"])
 
+    def test_invalid_provenance_rechecks_departure_before_publishing(self):
+        invalid = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
+                   "base": {"ref": "main", "sha": OBS_BASE_SHA}, "head": {"sha": HEAD_SHA},
+                   "body": "missing provenance"}
+        moved = {**invalid, "head": {"sha": PRIOR_SHA}}
+        for mode, stable_state in (("advisory", "success"), ("strict", "failure")):
+            with self.subTest(mode=mode):
+                stable = self._run_gate_orchestrator(prs=[invalid], perm_map={}, enforcement=mode)
+                self.assertEqual([w["state"] for w in stable["published"]], ["pending", stable_state])
+                self.assertEqual(bool(stable["warnings"]), mode == "advisory")
+                departed = self._run_gate_orchestrator(
+                    prs=[], prs_sequence=[[invalid], [moved]], perm_map={}, enforcement=mode
+                )
+                self.assertEqual([w["state"] for w in departed["published"]], ["pending", "error"])
+                self.assertIn("No open PR remains", departed["published"][-1]["description"])
+                self.assertEqual(departed["warnings"], [])
+
+    def test_invalid_record_is_rechecked_after_edit_or_peer_departure(self):
+        payload = make_valid_payload()
+        valid = {"number": 2, "draft": False, "user": {"login": "mv2sa", "type": "User"},
+                 "base": {"ref": "main", "sha": OBS_BASE_SHA}, "head": {"sha": HEAD_SHA},
+                 "body": make_body(payload)}
+        invalid = {**valid, "number": 1, "body": ""}
+        for before, after in [([invalid, valid], valid), ([invalid], {**valid, "number": 1})]:
+            with self.subTest(remaining=after["number"]):
+                out = self._run_gate_orchestrator(
+                    prs=[], prs_sequence=[before, [after]], perm_map={}, enforcement="advisory"
+                )
+                self.assertEqual([w["state"] for w in out["published"]], ["pending", "success"])
+                witness = f"#{after['number']}@main | OK v1 sha256:{python_canonical_digest12(payload)}"
+                self.assertIn(witness, out["published"][-1]["description"])
+                self.assertFalse(any("advisory failure" in warning for warning in out["warnings"]))
+
     def test_last_pr_leaves_after_invalidation_then_sha_is_reused(self):
         pr = {"number": 1, "draft": False, "user": {"login": "mv2sa", "type": "User"},
               "base": {"ref": "main", "sha": OBS_BASE_SHA}, "head": {"sha": HEAD_SHA},

@@ -2466,7 +2466,7 @@ jobs:
               });
 
               // Re-read ALL open PRs INSIDE the SHA-serialized lock and verify snapshots have not mutated
-              // before publishing success (bounded 3 passes).
+              // before publishing a validation result (bounded 3 passes).
               for (let pass = 1; pass <= 3; pass += 1) {
                 const matchingOpen = await fetchMatchingOpen();
                 if (matchingOpen.length === 0) return departed();
@@ -2483,6 +2483,14 @@ jobs:
                 const evaluations = [];
                 for (const candidate of readyPrs) {
                   evaluations.push(await evalOne(candidate));
+                }
+
+                // Invalid records can also become stale, including advisory successes.
+                const afterOpen = await fetchMatchingOpen();
+                if (afterOpen.length === 0) return departed();
+                if (snapshotFingerprint(afterOpen) !== beforeFp) {
+                  core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
+                  continue;
                 }
 
                 const primary = evaluations.find((e) => e.pr.number === prNumber) || evaluations[0];
@@ -2502,15 +2510,6 @@ jobs:
                   return publish(primary.pr.number, primary.pr.base.ref, "failure", {
                     summary: `Invalid provenance: ${reason}`,
                   });
-                }
-
-                // Reject stale peer snapshots before publishing success so a concurrent body edit cannot
-                // be overwritten by an older valid snapshot.
-                const afterOpen = await fetchMatchingOpen();
-                if (afterOpen.length === 0) return departed();
-                if (snapshotFingerprint(afterOpen) !== beforeFp) {
-                  core.info(`PR state on ${targetSha} changed during provenance evaluation (pass ${pass}); re-evaluating.`);
-                  continue;
                 }
 
                 for (const { pr, authorPolicy, result } of evaluations) {
