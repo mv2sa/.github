@@ -200,10 +200,15 @@ class Rotation(unittest.TestCase):
     def test_disabled_review_and_quality_gate_notices(self):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
         for mixed in (NOTICE+"\nReview findings", "Review findings\n"+NOTICE, NOTICE+NOTICE,
+                      NOTICE.replace("\n<!-- end","\n> Unexpected finding\n<!-- end"),
+                      NOTICE.replace("repository.","repository. Unexpected finding"),
                       NOTICE.split("<!-- end")[0], NOTICE.replace("\n<!-- end","\n## Findings\n<!-- end")):
             self.assertIn("error",self.run_route("sourcery",comments=[dict(rabbit,body=mixed)])[1])
         sonar = dict(user=dict(login="sonarqubecloud[bot]",type="Bot"),
-                     body="## [![Quality Gate Passed](badge)](dashboard)")
+                     body="## [![Quality Gate Passed](badge)](dashboard)\nIssues\nMeasures\n"
+                          "[See analysis details on SonarQube Cloud](https://sonarcloud.io/dashboard?id=test)")
+        for mixed in (sonar["body"]+"\nFindings",sonar["body"].replace("Measures","Measures\nFindings")):
+            self.assertIn("error",self.run_route("sourcery",comments=[dict(sonar,body=mixed)])[1])
         comments = [rabbit,sonar]
         calls, out = self.run_route("sourcery",comments=comments)
         self.assertEqual(out,{})

@@ -220,13 +220,35 @@ jobs:
                   lines.shift() !== '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->' ||
                   lines.shift() !== '> [!IMPORTANT]') return false;
               const heading = lines.shift();
-              const reason = heading === '> ## Review skipped' ? '> Auto reviews are disabled on this repository.' :
-                heading === '> ## Draft PR not reviewed' ? '> Draft PRs are not automatically reviewed by default.' : null;
-              return reason && lines.every(line => line.startsWith('>') && !line.startsWith('> ##')) &&
-                lines.find(line => line.trim() !== '>')?.startsWith(reason);
+              const content = lines.filter(line => line.trim() !== '>');
+              const reason = content.shift();
+              if (heading === '> ## Draft PR not reviewed') {
+                if (reason !== '> Draft PRs are not automatically reviewed by default.') return false;
+              } else if (heading === '> ## Review skipped') {
+                const disabled = '> Auto reviews are disabled on this repository.';
+                const help = ' Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.';
+                if (reason !== disabled && reason !== disabled + help) return false;
+              } else return false;
+              // Fail closed on new quoted prose, even inside a valid skip envelope.
+              return content.every(line =>
+                /^> (?:<\/?(?:details|dl|dd)>|<br>)$/.test(line) ||
+                /^> <summary><strong><picture>(?:<[^>]+>)+ Run configuration<\/strong><\/summary>$/.test(line) ||
+                /^> - \*\*(?:Source mode|Repository|Branch|File|Commit|Layers|Review profile|Plan|Run ID)\*\*: [^<>]+$/.test(line) ||
+                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger (?:a manual )?review$/.test(line) ||
+                line === '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.' ||
+                line === '> Use the checkbox below for a quick retry:' ||
+                line === '> To automatically review draft PRs, update your CodeRabbit configuration:' ||
+                ['> ```yaml','> reviews:','>   auto_review:','>     drafts: true','> ```'].includes(line));
             };
             const activity = comments.filter(c => {
-              if (c.user?.login === 'sonarqubecloud[bot]' && c.body.startsWith('## [![Quality Gate ')) return false;
+              if (c.user?.login === 'sonarqubecloud[bot]') {
+                // Quality metrics are independent of reviewer assignments.
+                const report = c.body.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+                return !(report.shift()?.startsWith('## [![Quality Gate ') &&
+                  /^\[See analysis details on SonarQube Cloud\]\(https:\/\/sonarcloud\.io\/dashboard\?[^)\s]+\)$/.test(report.pop()) &&
+                  report.every(line => ['Issues','Measures','<!-- sqra-placement-anchor -->'].includes(line) ||
+                    /^!\[\]\(https:\/\/sonarsource\.github\.io\/[^)]+\) \[[^\]]+\]\(https:\/\/sonarcloud\.io\/[^)\s]+\)$/.test(line)));
+              }
               return c.user?.login !== 'coderabbitai[bot]' || !isSkipNotice(c.body);
             });
             const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
