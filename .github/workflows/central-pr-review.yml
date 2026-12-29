@@ -258,36 +258,66 @@ jobs:
                   per_page: 100,
                 });
 
-                let latestBotMarkerId = 0;
-                const botRevisionCovered = (c) => {
-                  const text = String(c.body || '').replace(/\r\n/g, '\n');
-                  const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-                  if (!m) return null;
-                  try {
-                    return JSON.parse(m[1]);
-                  } catch {
-                    return null;
-                  }
-                };
+                let latestUnhandledByIdWatermark = 0;
+                let maxHandledCommentId = 0;
                 let alreadyCoveredHead = false;
                 for (const c of comments) {
                   if (!trustedBots.has(c.user?.login)) continue;
-                  const meta = botRevisionCovered(c);
-                  if (!meta) continue;
-                  if (c.id > latestBotMarkerId) latestBotMarkerId = c.id;
-                  if (
-                    meta.head === pr.head.sha &&
-                    meta.base === pr.base.ref &&
-                    (!meta.baseSha || meta.baseSha === pr.base.sha)
-                  ) {
-                    alreadyCoveredHead = true;
+                  const text = String(c.body || '').replace(/\r\n/g, '\n');
+                  const attemptM = text.match(/<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$/);
+                  if (attemptM) {
+                    try {
+                      const attempt = JSON.parse(attemptM[1]);
+                      if (Number(attempt.commentId || 0) > maxHandledCommentId) {
+                        maxHandledCommentId = Number(attempt.commentId);
+                      }
+                      if (
+                        attempt.head === pr.head.sha &&
+                        attempt.base === pr.base.ref &&
+                        (!attempt.baseSha || attempt.baseSha === pr.base.sha)
+                      ) {
+                        alreadyCoveredHead = true;
+                      }
+                    } catch {
+                      // ignore malformed attempt comment
+                    }
+                    continue;
+                  }
+                  const metaM = text.match(/<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/);
+                  if (!metaM) continue;
+                  try {
+                    const meta = JSON.parse(metaM[1]);
+                    const provM = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/);
+                    let recordedCommentId = 0;
+                    if (provM) {
+                      try {
+                        recordedCommentId = Number(JSON.parse(provM[1]).handled_comment_id || 0);
+                      } catch {
+                        recordedCommentId = 0;
+                      }
+                    }
+                    if (recordedCommentId > 0) {
+                      if (recordedCommentId > maxHandledCommentId) maxHandledCommentId = recordedCommentId;
+                    } else if (c.id > latestUnhandledByIdWatermark) {
+                      latestUnhandledByIdWatermark = c.id;
+                    }
+                    if (
+                      meta.head === pr.head.sha &&
+                      meta.base === pr.base.ref &&
+                      (!meta.baseSha || meta.baseSha === pr.base.sha)
+                    ) {
+                      alreadyCoveredHead = true;
+                    }
+                  } catch {
+                    // ignore malformed review comment
                   }
                 }
 
                 // 1. Check for a newer maintainer `/review` comment (works for both same-repo and fork PRs).
                 let pendingManual = null;
+                const manualCutoffId = Math.max(latestUnhandledByIdWatermark, maxHandledCommentId);
                 for (const c of comments) {
-                  if (c.id <= latestBotMarkerId) continue;
+                  if (c.id <= manualCutoffId) continue;
                   const line1 = String(c.body || '').replace(/\r\n/g, '\n').split('\n')[0].trim().slice(0, 500);
                   if (!/^\/review(?: |$)/.test(line1)) continue;
                   if (await isMaintainer(repoName, c.user?.login, c.user?.type)) {
@@ -347,13 +377,27 @@ jobs:
                       if (Number.isFinite(t) && (!Number.isFinite(readyAtMs) || t > readyAtMs)) readyAtMs = t;
                     }
                   }
-                  if (!Number.isFinite(readyAtMs) || Date.now() - readyAtMs < SILENT_SKIP_WAIT_MS) continue;
+                  let headAvailableMs = readyAtMs;
+                  try {
+                    const { data: commitData } = await github.rest.repos.getCommit({
+                      owner,
+                      repo: repoName,
+                      ref: pr.head.sha,
+                    });
+                    const commitMs = Date.parse(commitData.commit?.committer?.date || commitData.commit?.author?.date || '');
+                    if (Number.isFinite(commitMs) && (!Number.isFinite(headAvailableMs) || commitMs > headAvailableMs)) {
+                      headAvailableMs = commitMs;
+                    }
+                  } catch {
+                    // Fall back to readyAtMs when commit metadata cannot be read.
+                  }
+                  if (!Number.isFinite(headAvailableMs) || Date.now() - headAvailableMs < SILENT_SKIP_WAIT_MS) continue;
                   const copilotActive = events.some((e) => {
                     const relevant = (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
                       e.event === 'copilot_work_started';
                     if (!relevant) return false;
                     const evMs = Date.parse(e.created_at || '');
-                    return !Number.isFinite(evMs) || evMs >= readyAtMs - 60_000;
+                    return !Number.isFinite(evMs) || evMs >= headAvailableMs - 60_000;
                   });
                   if (!copilotActive) needsFallback = true;
                 }
@@ -406,7 +450,6 @@ jobs:
       AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
       AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     permissions:
       contents: read
       issues: read

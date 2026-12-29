@@ -58,6 +58,10 @@ class CentralReviewTests(unittest.TestCase):
                 if (!(repo in intakeByRepo)) throw Error('404');
                 return { data: { content: Buffer.from(intakeByRepo[repo], 'utf8').toString('base64') } };
               },
+              getCommit: async ({ ref }) => {
+                const commits = data.commitsBySha ?? {};
+                return { data: { commit: { committer: { date: commits[ref] ?? '2026-01-01T00:00:00Z' } } } };
+              },
             },
           },
         };
@@ -147,19 +151,31 @@ class CentralReviewTests(unittest.TestCase):
             prsByRepo={"agent-toolkit": [pr]},
         )["outputs"]["has_targets"], "false")
 
-        # After central bot posts a review (or failed attempt) with higher comment id -> skipped.
+        # After central bot posts a review (or failed attempt) with higher comment id -> skipped,
+        # but a concurrent request #11 arriving before failure #12 (commentId: 10) is NOT discarded.
         for marker in (
-            f'<h3>Code Review Summary</h3>\n<!-- pr-review-meta {{"head":"{pr["head"]["sha"]}","base":"main","baseSha":"{pr["base"]["sha"]}","verdict":"approved"}} -->',
+            f'<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 {{"handled_comment_id":10}} -->\n<!-- pr-review-meta {{"head":"{pr["head"]["sha"]}","base":"main","baseSha":"{pr["base"]["sha"]}","verdict":"approved"}} -->',
             f'Central automated PR review failed.\n<!-- pr-review-attempt {{"head":"{pr["head"]["sha"]}","base":"main","baseSha":"{pr["base"]["sha"]}","commentId":10}} -->',
         ):
             done = self.run_scan(
                 prsByRepo={"agent-toolkit": [pr]},
                 commentsByPr={"agent-toolkit#57": [
                     {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
-                    {"id": 11, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"}, "body": marker},
+                    {"id": 12, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"}, "body": marker},
                 ]},
             )["outputs"]
             self.assertEqual(done["has_targets"], "false")
+
+            concurrent = self.run_scan(
+                prsByRepo={"agent-toolkit": [pr]},
+                commentsByPr={"agent-toolkit#57": [
+                    {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                    {"id": 11, "user": {"login": "mv2sa", "type": "User"}, "body": "/review full"},
+                    {"id": 12, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"}, "body": marker},
+                ]},
+            )["outputs"]
+            self.assertEqual(concurrent["has_targets"], "true")
+            self.assertEqual(json.loads(concurrent["targets"])[0]["comment_id"], 11)
 
     def test_discover_handles_copilot_failure_and_silent_skip_safely(self):
         pr = self.make_pr(number=58)
@@ -178,8 +194,15 @@ class CentralReviewTests(unittest.TestCase):
         self.assertEqual(t["trigger"], "copilot_fallback")
         self.assertFalse(t["enable_review_gate"])
 
-        # Silent skip (>90s old, no Copilot request/review/event) triggers copilot_fallback.
-        silent = self.run_scan(prsByRepo={"agent-toolkit": [pr]})["outputs"]
+        # Silent skip (>90s old, no Copilot request/review/event) triggers copilot_fallback,
+        # even if an OLDER head had Copilot activity prior to the current head's commit timestamp.
+        silent = self.run_scan(
+            prsByRepo={"agent-toolkit": [pr]},
+            commitsBySha={pr["head"]["sha"]: "2026-01-01T01:00:00Z"},
+            eventsByPr={"agent-toolkit#58": [
+                {"event": "copilot_work_started", "created_at": "2026-01-01T00:02:00Z"},
+            ]},
+        )["outputs"]
         self.assertEqual(silent["has_targets"], "true")
         self.assertEqual(json.loads(silent["targets"])[0]["trigger"], "copilot_fallback")
 

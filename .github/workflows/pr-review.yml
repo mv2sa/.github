@@ -592,11 +592,21 @@ jobs:
                       if (Number.isFinite(t) && (!Number.isFinite(readyAtMs) || t > readyAtMs)) readyAtMs = t;
                     }
                   }
-                  if (!Number.isFinite(readyAtMs) || Date.now() - readyAtMs < 90000) {
-                    core.notice(`PR #${number} became ready less than 90s ago; waiting for Copilot assignment.`);
+                  let headAvailableMs = readyAtMs;
+                  try {
+                    const {data: commitData} = await github.rest.repos.getCommit({...repo, ref: pr.head.sha});
+                    const commitMs = Date.parse(commitData.commit?.committer?.date || commitData.commit?.author?.date || '');
+                    if (Number.isFinite(commitMs) && (!Number.isFinite(headAvailableMs) || commitMs > headAvailableMs)) {
+                      headAvailableMs = commitMs;
+                    }
+                  } catch {
+                    // Fall back to readyAtMs when commit metadata cannot be read.
+                  }
+                  if (!Number.isFinite(headAvailableMs) || Date.now() - headAvailableMs < 90000) {
+                    core.notice(`PR #${number} head became ready less than 90s ago; waiting for Copilot assignment.`);
                     return;
                   }
-                  referenceMs = readyAtMs;
+                  referenceMs = headAvailableMs;
                 } else {
                   referenceMs = Date.parse(wfRun.created_at || '');
                 }
@@ -851,6 +861,48 @@ jobs:
           echo "resolved_delta_models=${resolved_delta}" >> "$GITHUB_OUTPUT"
           echo "allowed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Record failed central gate attempt to prevent poll retry loops
+        if: failure() && inputs.central-trigger != '' && inputs.target-repo != '' && inputs.central-app-client-id != ''
+        id: gate_fail_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ inputs.central-app-client-id }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.target-repo }}
+          permission-issues: write
+          permission-pull-requests: read
+      - name: Post central gate failure attempt marker
+        if: failure() && inputs.central-trigger != '' && steps.gate_fail_token.outputs.token != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+          PR_NUMBER: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
+          TRIGGER: ${{ inputs.central-trigger }}
+          COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+        with:
+          github-token: ${{ steps.gate_fail_token.outputs.token }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = String(process.env.TARGET_REPO || "").trim();
+            const prNumber = Number(process.env.PR_NUMBER || 0);
+            if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const payload = {
+              head: pr.head.sha,
+              base: pr.base.ref,
+              baseSha: pr.base.sha,
+              trigger: process.env.TRIGGER,
+              commentId: Number(process.env.COMMENT_ID || 0),
+              outcome: "failed",
+            };
+            const body = [
+              `Central automated PR review gate failed for \`${payload.head.slice(0, 7)}\` ([view Actions run](${runUrl})). Check provider secrets/vars and comment \`/review\` to retry.`,
+              `<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`,
+            ].join("\n");
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+
   review:
     name: Read-only PR review
     needs: gate
@@ -1047,9 +1099,31 @@ jobs:
                 per_page: 100,
               });
               const alreadyHandled = comments.some((c) => {
-                if (c.id <= triggerCommentId || !trustedBots.has(c.user?.login)) return false;
+                if (!trustedBots.has(c.user?.login)) return false;
                 const text = String(c.body || "").replace(/\r\n/g, "\n");
-                return /<!-- pr-review-(?:meta|advisory|attempt) \{[^{}\n]*\} -->\s*$/.test(text);
+                const attemptM = text.match(/<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$/);
+                if (attemptM) {
+                  try {
+                    const attempt = JSON.parse(attemptM[1]);
+                    if (Number(attempt.commentId || 0) > 0) return Number(attempt.commentId) >= triggerCommentId;
+                  } catch {
+                    return false;
+                  }
+                  return false;
+                }
+                const provM = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/);
+                if (provM) {
+                  try {
+                    const prov = JSON.parse(provM[1]);
+                    if (Number(prov.handled_comment_id || 0) > 0) return Number(prov.handled_comment_id) >= triggerCommentId;
+                  } catch {
+                    // fall through to id comparison
+                  }
+                }
+                if (/<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/.test(text)) {
+                  return c.id > triggerCommentId;
+                }
+                return false;
               });
               if (alreadyHandled) {
                 core.notice(`Manual /review comment #${triggerCommentId} already handled; skipping duplicate central run.`);
@@ -1070,49 +1144,41 @@ jobs:
             // writer and confirm revocation BEFORE running a re-review so a later failure or
             // cancellation cannot leave an earlier successful gate intact.
             if (enableReviewGate && pr.labels.some((l) => l.name === "review:approved")) {
-              try {
-                await github.rest.actions.createWorkflowDispatch({
-                  owner,
-                  repo,
-                  workflow_id: intakeWorkflow,
-                  ref: defaultBranch,
-                  inputs: {
-                    "pr-number": String(prNumber),
-                    "invalidate-approval": "true",
-                  },
-                });
-                let revoked = false;
-                for (let attempt = 0; attempt < 20; attempt += 1) {
-                  await new Promise((r) => setTimeout(r, 3000));
-                  const { data: latestPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
-                  if (latestPr.head.sha !== pr.head.sha || !latestPr.labels.some((l) => l.name === "review:approved")) {
-                    const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
-                      owner,
-                      repo,
-                      ref: pr.head.sha,
-                      per_page: 100,
-                    });
-                    let latestGate = null;
-                    for (const s of statuses) {
-                      if (s.context === "mv2sa/review-gate" && s.creator?.login === "github-actions[bot]") {
-                        if (!latestGate || s.id > latestGate.id) latestGate = s;
-                      }
-                    }
-                    if (!latestGate || latestGate.state !== "success") {
-                      revoked = true;
-                      break;
+              await github.rest.actions.createWorkflowDispatch({
+                owner,
+                repo,
+                workflow_id: intakeWorkflow,
+                ref: defaultBranch,
+                inputs: {
+                  "pr-number": String(prNumber),
+                  "invalidate-approval": "true",
+                },
+              });
+              let revoked = false;
+              for (let attempt = 0; attempt < 20; attempt += 1) {
+                await new Promise((r) => setTimeout(r, 3000));
+                const { data: latestPr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+                if (latestPr.head.sha !== pr.head.sha || !latestPr.labels.some((l) => l.name === "review:approved")) {
+                  const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                    owner,
+                    repo,
+                    ref: pr.head.sha,
+                    per_page: 100,
+                  });
+                  let latestGate = null;
+                  for (const s of statuses) {
+                    if (s.context === "mv2sa/review-gate" && s.creator?.login === "github-actions[bot]") {
+                      if (!latestGate || s.id > latestGate.id) latestGate = s;
                     }
                   }
+                  if (!latestGate || latestGate.state !== "success") {
+                    revoked = true;
+                    break;
+                  }
                 }
-                if (!revoked) {
-                  throw new Error(`Timed out waiting for ${intakeWorkflow} to revoke prior review:approved before re-review.`);
-                }
-              } catch (err) {
-                if (process.env.TARGET_REPO) {
-                  core.warning(`Could not revoke prior review:approved via ${intakeWorkflow} in ${owner}/${repo}: ${err.message}`);
-                } else {
-                  throw err;
-                }
+              }
+              if (!revoked) {
+                throw new Error(`Timed out waiting for ${intakeWorkflow} to revoke prior review:approved before re-review.`);
               }
             }
 
@@ -1286,13 +1352,7 @@ jobs:
                   await new Promise((r) => setTimeout(r, attempt * 2000));
                 }
               }
-              if (lastErr) {
-                if (process.env.TARGET_REPO) {
-                  core.warning(`Could not dispatch ${intakeWorkflow} in ${owner}/${repo}: ${lastErr.message}`);
-                } else {
-                  throw lastErr;
-                }
-              }
+              if (lastErr) throw lastErr;
             }
 
       - name: Setup Node.js
@@ -1313,16 +1373,16 @@ jobs:
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
-          GITHUB_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
+          REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
         run: |
           context=".review-context"
-          gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+          gh pr view "$PR_NUMBER" --repo "$REVIEW_REPOSITORY" \
             --json number,title,body,author,baseRefName,headRefName,headRefOid,labels,commits,comments,reviews,url \
             > "$context/pr.json"
 
           # Paginated issue comments ensure PRs with >100 comments never truncate prior review metadata.
-          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+          gh api "repos/${REVIEW_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             | jq -s 'add // []' > "$context/issue-comments.json"
 
           jq -r --slurpfile comments "$context/issue-comments.json" \
@@ -1331,17 +1391,17 @@ jobs:
             (.reviews[] | select((.body // "") != "") | "\n## Review by @\(.author.login), \(.state), \(.submittedAt)\n\n\(.body)")' \
             "$context/pr.json" > "$context/pr.md"
 
-          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/comments" --paginate \
+          gh api "repos/${REVIEW_REPOSITORY}/pulls/${PR_NUMBER}/comments" --paginate \
             | jq -s 'add // []' > "$context/review-comments.json"
 
           jq -r '.body // ""' "$context/pr.json" \
-            | grep -oE "(#|github\.com/${GITHUB_REPOSITORY}/(issues|pull)/)[0-9]+" \
+            | grep -oE "(#|github\.com/${REVIEW_REPOSITORY}/(issues|pull)/)[0-9]+" \
             | grep -oE '[0-9]+$' | grep -vx "$PR_NUMBER" | sort -un | head -n 10 \
             | while read -r number; do
                 [ -n "$number" ] || continue
-                gh issue view "$number" --repo "$GITHUB_REPOSITORY" \
+                gh issue view "$number" --repo "$REVIEW_REPOSITORY" \
                   --json number,title,body,state,labels,comments,closedAt,url > "$context/linked/${number}.json" 2>/dev/null \
-                  || gh pr view "$number" --repo "$GITHUB_REPOSITORY" \
+                  || gh pr view "$number" --repo "$REVIEW_REPOSITORY" \
                     --json number,title,body,state,labels,comments,closedAt,url > "$context/linked/${number}.json" 2>/dev/null \
                   || rm -f "$context/linked/${number}.json"
               done
@@ -1352,7 +1412,7 @@ jobs:
         env:
           ROTATE: ${{ inputs.rotate }}
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
-          GITHUB_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
+          REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
@@ -1371,7 +1431,7 @@ jobs:
           base_sha = os.environ["BASE_SHA"]
           base_ref = os.environ["BASE_REF"]
           head_sha = os.environ["REVIEW_HEAD_SHA"]
-          repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
+          repo_slug = os.environ.get("REVIEW_REPOSITORY") or os.environ.get("GITHUB_REPOSITORY", "")
           comment_body = os.environ.get("COMMENT_BODY", "/review")
           resolved_models = os.environ["RESOLVED_MODELS"]
           resolved_delta_models = os.environ.get("RESOLVED_DELTA_MODELS") or resolved_models
@@ -2147,12 +2207,14 @@ jobs:
           PY
 
       - name: Verify verdict, post signed review comment, and dispatch single serialized writer
+        id: post
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
+          HANDLED_COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -2305,6 +2367,7 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback = false,
+              handledCommentId = 0,
             }) => {
               const s = provenance?.succeeded;
               if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
@@ -2363,6 +2426,7 @@ jobs:
                 mode: reviewMode,
                 verdict,
                 ...(copilotFallback ? { trigger: "copilot_fallback" } : {}),
+                ...(Number(handledCommentId) > 0 ? { handled_comment_id: Number(handledCommentId) } : {}),
                 configured: Array.isArray(provenance.configured) ? provenance.configured : [],
                 attempts: Array.isArray(provenance.attempts) ? provenance.attempts : [],
                 succeeded: {
@@ -2403,6 +2467,7 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback: process.env.COPILOT_FALLBACK === "true",
+              handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
             });
 
             // Keep clean rotation results advisory. Intake must never infer owner approval.
@@ -2410,6 +2475,7 @@ jobs:
               ? cleanComment.replace(/<!-- pr-review-meta (?=\{[^\n]*\} -->$)/, '<!-- pr-review-advisory ')
               : cleanComment;
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            if (typeof core.setOutput === "function") core.setOutput("posted", "true");
             if (process.env.ROTATE === 'true') {
               try {
                 await github.rest.issues.addLabels({owner,repo,issue_number:prNumber,
@@ -2439,17 +2505,11 @@ jobs:
                   await new Promise((r) => setTimeout(r, attempt * 2000));
                 }
               }
-              if (lastErr) {
-                if (process.env.TARGET_REPO) {
-                  core.warning(`Could not dispatch ${intakeWorkflow} in ${owner}/${repo}: ${lastErr.message}`);
-                } else {
-                  throw lastErr;
-                }
-              }
+              if (lastErr) throw lastErr;
             }
 
       - name: Record failed central review attempt to prevent poll retry loops
-        if: failure() && inputs.central-trigger != '' && steps.pr.outputs.skip != 'true' && steps.pr.outputs.head_sha != ''
+        if: failure() && inputs.central-trigger != '' && steps.pr.outputs.skip != 'true' && steps.pr.outputs.head_sha != '' && steps.post.outputs.posted != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
