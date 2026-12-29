@@ -81,6 +81,8 @@ class CentralReviewTests(unittest.TestCase):
             EXCLUDE_REPOS=case.get("excludeRepos", ""),
             ALLOW_PRIVATE_REPOS="true" if case.get("allowPrivate") else "false",
             ENABLE_GATE_DISPATCH="true" if case.get("enableGateDispatch") else "false",
+            PR_REVIEW_MODELS=case.get("prReviewModels", "openai/gpt-6.3-astra,azure/gpt-6.2-sol"),
+            PR_REVIEW_DELTA_MODELS=case.get("prReviewDeltaModels", "azure/gpt-6.2-sol,openai/gpt-6.3-astra"),
             INPUT_REPO=case.get("inputRepo", ""),
             INPUT_PR=str(case.get("inputPr", 0)),
             INPUT_COMMENT_BODY=case.get("inputCommentBody", "/review"),
@@ -224,6 +226,58 @@ class CentralReviewTests(unittest.TestCase):
             with self.subTest(case=label):
                 out = self.run_scan(**overrides)["outputs"]
                 self.assertEqual(out["has_targets"], "false")
+
+    def test_discover_rotates_round1_and_delta_models_deterministically_per_pr(self):
+        seen_round1 = set()
+        for num in range(1, 21):
+            pr = self.make_pr(number=num)
+            out = self.run_scan(
+                prsByRepo={"agent-toolkit": [pr]},
+                commentsByPr={f"agent-toolkit#{num}": [
+                    {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+                ]},
+            )["outputs"]
+            target = json.loads(out["targets"])[0]
+            seen_round1.add(target["models"])
+            r1 = target["models"].split(",")
+            r2 = target["delta_models"].split(",")
+            self.assertEqual(len(r1), 2)
+            self.assertEqual(len(r2), 2)
+            self.assertNotEqual(r1[0], r2[0], "Round 2+ must start with the alternate provider")
+            self.assertEqual(set(r1), {"openai/gpt-6.3-astra", "azure/gpt-6.2-sol"})
+            self.assertEqual(set(r2), {"openai/gpt-6.3-astra", "azure/gpt-6.2-sol"})
+
+        # Both orderings appear across PR numbers, and a repeat scan for PR #1 is deterministic.
+        self.assertEqual(seen_round1, {
+            "openai/gpt-6.3-astra,azure/gpt-6.2-sol",
+            "azure/gpt-6.2-sol,openai/gpt-6.3-astra",
+        })
+        repeat = json.loads(self.run_scan(
+            prsByRepo={"agent-toolkit": [self.make_pr(number=1)]},
+            commentsByPr={"agent-toolkit#1": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+            ]},
+        )["outputs"]["targets"])[0]
+        again = json.loads(self.run_scan(
+            prsByRepo={"agent-toolkit": [self.make_pr(number=1)]},
+            commentsByPr={"agent-toolkit#1": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+            ]},
+        )["outputs"]["targets"])[0]
+        self.assertEqual(repeat["models"], again["models"])
+        self.assertEqual(repeat["delta_models"], again["delta_models"])
+
+        # Single-model configuration passes through unchanged.
+        single = json.loads(self.run_scan(
+            prReviewModels="azure/gpt-6.2-sol",
+            prReviewDeltaModels="azure/gpt-6.2-sol",
+            prsByRepo={"agent-toolkit": [self.make_pr(number=7)]},
+            commentsByPr={"agent-toolkit#7": [
+                {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"},
+            ]},
+        )["outputs"]["targets"])[0]
+        self.assertEqual(single["models"], "azure/gpt-6.2-sol")
+        self.assertEqual(single["delta_models"], "azure/gpt-6.2-sol")
 
     def test_pr_intake_and_evidence_trust_optional_central_bot_login(self):
         intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
