@@ -30,7 +30,8 @@ Keep one focused change per PR. Write in plain words—skip generated file lists
 
 <!-- Maintainers (optional for external contributors): replace this entire section, including
      the heading, with verbatim `toolkit provenance collect --format markdown` output.
-     Use --base origin/<target> and --prior-body <file> when updating an existing PR.
+     When updating an existing PR, save its current body first and pass both
+     --base origin/<target> and --prior-body <saved-body-file>.
      Keep the single unfenced v1 comment. Omit the optional Coarse tokens bullet when null.
      Put round notes under a separate Review follow-up heading. See mv2sa/.github/PROVENANCE.md.
      Never include secrets, local paths, session IDs, prompts, or raw transcripts. -->

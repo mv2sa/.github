@@ -26,7 +26,8 @@ review` in that order. Omit `Coarse tokens` when `current.coarse_tokens` is
 to `pr.head.sha`. Use `--manual-only` only for human-only work; declare missing
 telemetry with `--missing-telemetry <reason>` when necessary.
 
-On a new head, pass `--prior-body <saved-body-file>` to preserve `revisions`.
+Before updating a PR, save its current body. Pass both `--base origin/<target-branch>`
+and `--prior-body <saved-body-file>` to preserve the target and `revisions`.
 For `--change-kind fix_round --self-reviewed`, keep the current review as
 `self_review`. The visible summary should also identify the latest independent
 review from `revisions` when available, with its earlier head. Use a renderer
@@ -141,4 +142,4 @@ Any `pr-review-provenance` or `pr-review-meta` text emitted by the review LLM is
 - **Draft PRs:** `pending`.
 - **Bot PRs** (e.g. `dependabot[bot]`): always exempt (`success`).
 - **Default scope (`provenance-scope: "maintainers"`):** strictly validated for repository owner and maintainers; external community contributors are exempt (optional).
-- **Visible drift:** After v1 validation, intake warns about missing canonical bullets or successful models, inconsistent authorship, telemetry, head or review mode, and coarse-token bullet presence. This heuristic leaves the digest and status unchanged even in strict mode. Existing v1 checks for a visible provenance heading and short HEAD still apply.
+- **Visible drift:** After v1 validation, intake warns about missing canonical bullets or successful models, inconsistent authorship, telemetry, head or review mode, mismatched pass roles, scope or coverage, and coarse-token bullet presence. This heuristic leaves the digest and status unchanged even in strict mode. Existing v1 checks for a visible provenance heading and short HEAD still apply.

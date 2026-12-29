@@ -479,24 +479,45 @@ class PrProvenanceValidatorTests(unittest.TestCase):
     def test_summary_drift_only_warns_and_preserves_witness(self):
         payload = make_valid_payload()
         payload["current"]["coarse_tokens"] = None
+        review = payload["current"]["internal_review"]
+        review["strategy"] = "dual_code_and_security"
+        code = copy.deepcopy(review["passes"][0])
+        model = {"provider": "openai", "model": "example", "effort": "high"}
+        code.update({"pass": 2, "role": "code_reviewer", "configured": model, "succeeded": model,
+                     "attempts": [{**model, "outcome": "succeeded", "failure_category": None}],
+                     "coverage": "INCOMPLETE"})
+        review["passes"].append(code)
         summary = (
             "- **Authorship / telemetry:** `ai_assisted` (`auto_collected`) — HEAD `a1b2c3d`\n"
             "- **Development:** `primary_author`: `openai/gpt-6.3-astra#high`\n"
-            "- **Internal review:** `independent_subagent` (`single_pass_security`) — "
-            "P1 `security_reviewer` `github-copilot/claude-opus-5.5#medium` (`full_diff`, `LGTM`, @`a1b2c3d`)\n"
+            "- **Internal review:** `independent_subagent` (`dual_code_and_security`) — "
+            "P1 `security_reviewer` `github-copilot/claude-opus-5.5#medium` (`full_diff`, `LGTM`, @`a1b2c3d`); "
+            "P2 `code_reviewer` `openai/example#high` (`full_diff`, `INCOMPLETE`, @`a1b2c3d`)\n"
         )
         body = make_body(payload).replace("- HEAD `a1b2c3d` (base `main`)", summary)
         pr = {"number": 1, "draft": False, "user": {"login": "alice", "type": "User"},
               "head": {"sha": HEAD_SHA}, "base": {"ref": "main", "sha": OBS_BASE_SHA}}
-        for visible in (summary, summary.replace("#high", "#low"),
+        swapped = summary.replace("openai/example#high", "TEMP").replace(
+            "github-copilot/claude-opus-5.5#medium", "openai/example#high"
+        ).replace("TEMP", "github-copilot/claude-opus-5.5#medium")
+        for visible in (summary, summary.replace("#high", "#low"), swapped,
+                        summary.replace("INCOMPLETE", "LGTM"), summary.replace("P2 ", "P3 "),
+                        summary.replace("`openai/gpt-6.3-astra#high`",
+                                        "`azure/failed` (fallback after `openai/gpt-6.3-astra#high`)"),
+                        "   ## Notes\n" + summary,
                         summary.replace("independent_subagent", "none"), summary.replace("#medium", "#high"),
                         summary + "- **Coarse tokens:** N/A\n",
                         "See notes for a1b2c3d\n## Notes\n" + summary):
             pr["body"] = body.replace(summary, visible)
             out = self._run_gate_orchestrator(prs=[pr], perm_map={}, scope="all")
             self.assertEqual(len(out["warnings"]), int(visible != summary), out)
+            if out["warnings"]:
+                self.assertIn("--prior-body", out["warnings"][0])
+                self.assertIn("--base", out["warnings"][0])
             self.assertEqual(out["published"][-1]["state"], "success")
             self.assertIn(python_canonical_digest12(payload), out["published"][-1]["description"])
+        pr["body"] = "    ## Provenance\n\n## Notes\n" + body
+        self.assertFalse(self._run_gate_orchestrator(prs=[pr], perm_map={}, scope="all")["warnings"])
 
     def test_permission_lookup_failure_fails_closed_for_current_and_peer_prs(self):
         valid_body = make_body(make_valid_payload())
