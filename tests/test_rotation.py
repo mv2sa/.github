@@ -42,8 +42,15 @@ const pr = {created_at:'2026-01-01',draft:data.draft,state:'open',head:{sha:'abc
 let count = 0, reads = 0, reviewReads = 0;
 const github = {paginate:async fn=>fn(),rest:{
   repos:{getCollaboratorPermissionLevel:async()=>({data:{permission:data.role||'write'}})},
-  pulls:{get:async()=>({data:++count >= (data.changeAt||2) && data.stale ?
-    {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : pr}),
+  pulls:{get:async()=>{
+    ++count;
+    if (count === data.editAt) {
+      pr.labels = pr.labels.filter(l=>l.name!==data.remove);
+      if (data.insert) pr.labels.push({name:data.insert});
+    }
+    return {data:count >= (data.changeAt||2) && data.stale ?
+    {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : structuredClone(pr)};
+  },
     listReviews:()=>++reviewReads > 1 && data.nextReviews ? data.nextReviews : data.reviews || (data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
       data.other?[{user:{login:'heydeer[bot]'}}]:[]),
     listFiles:()=>[{filename:data.path||'main.js'}]},
@@ -51,7 +58,11 @@ const github = {paginate:async fn=>fn(),rest:{
     listComments:()=>++reads > 1 && data.nextComments ? data.nextComments : data.comments|| (data.prior?[{user:{login:'github-actions[bot]'},
       body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[]),
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
-    addLabels:async arg=>calls.push(...arg.labels),
+    addLabels:async arg=>{
+      calls.push(...arg.labels);
+      for (const name of arg.labels)
+        if (!pr.labels.some(l=>l.name===name)) pr.labels.push({name});
+    },
     createComment:async arg=>({data:{id:calls.push(arg.body)}}),
     updateComment:async arg=>{calls[arg.comment_id-1]=arg.body}
   }
@@ -125,6 +136,22 @@ class Rotation(unittest.TestCase):
         calls, out = self.run_route("heydeer", stale=True,changeAt=3)
         self.assertIn("changed",out["error"])
         self.assertNotIn("@heydeer review standard",calls)
+
+    def test_assignment_changes_stop_dispatch(self):
+        for provider in ("sourcery","heydeer","codeant","azure","coderabbit"):
+            name = "reviewer:" + ("custom" if provider == "azure" else provider)
+            for edit in (dict(editAt=3,insert="reviewer:other"),
+                         dict(editAt=4,remove="reviewer:copilot"),
+                         dict(editAt=4,insert="reviewer:other"),
+                         dict(editAt=4,insert=name) if provider=="coderabbit" else dict(editAt=4,remove=name)):
+                with self.subTest(provider=provider,edit=edit):
+                    calls,out = self.run_route(provider,**edit)
+                    self.assertEqual(list(out),["error"])
+                    self.assertIn("Dispatch pending",calls[2])
+                    self.assertEqual(calls[3:],[] if edit["editAt"]==3 or provider=="coderabbit" else [name])
+        calls,out = self.run_route("coderabbit",manual=True,prior="coderabbit",editAt=4,remove="reviewer:coderabbit")
+        self.assertEqual(list(out),["error"])
+        self.assertIn("Dispatch pending",calls[-1])
 
     def test_retry_needs_maintainer_and_receipt(self):
         calls, _ = self.run_route("heydeer")

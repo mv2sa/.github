@@ -316,12 +316,22 @@ jobs:
             if (!records.length) await comment(`${prefix}${selected} -->\nAssigned Copilot + ${selected} (${risk}). Assignment alone does not confirm coverage.`);
             const assignment = `reviewer:${selected}`;
             const receipt = await comment(`${marker}\nDispatch pending for ${selected} on ${pr.head.sha}.`);
-            if (selected !== 'coderabbit' && !latest.labels.some(l => l.name === assignment))
+            // CodeRabbit's initial label is itself a trigger. Never switch trigger
+            // modes on a concurrent edit or remove a label another writer may own.
+            const wasAssigned = latest.labels.some(l => l.name === assignment);
+            const requireLabels = async expected => {
+              const {labels} = await verify();
+              if (!labels.some(l => l.name === 'reviewer:copilot') ||
+                  labels.some(l => l.name === assignment) !== expected)
+                throw Error('Reviewer labels changed; reconcile before retry');
+            };
+            await requireLabels(wasAssigned);
+            if (selected !== 'coderabbit' && !wasAssigned)
               await label(assignment);
             await verifyActivity(await listComments());
-            const present = (await verify()).labels.some(l => l.name === assignment);
+            await requireLabels(selected !== 'coderabbit' || wasAssigned);
             if (selected === 'coderabbit') {
-              if (present) await comment('@coderabbitai review');
+              if (wasAssigned) await comment('@coderabbitai review');
               else await label(assignment);
             }
             if (selected === 'heydeer') await comment('@heydeer review standard');
@@ -333,7 +343,7 @@ jobs:
               core.setOutput('baseSha',pr.base.sha);
               core.setOutput('models',providers.map(k => models[k]).join(','));
             }
-            await verify();
+            await requireLabels(true);
             await github.rest.issues.updateComment({...repo,comment_id:receipt.data.id,
               body:`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.`});
       - name: Verify commenter has maintainer/write access and at least one configured model credential
