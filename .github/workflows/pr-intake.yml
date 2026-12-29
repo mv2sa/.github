@@ -404,10 +404,11 @@ jobs:
               for (const c of comments) {
                 if (c.user?.login !== "github-actions[bot]" || typeof c.body !== "string") continue;
                 const finalLine = c.body.replace(/\r\n/g, "\n").trim().split("\n").at(-1) || "";
-                const m = /^\s*<!-- pr-review-meta (\{[^{}\n]*\}) -->\s*$/.exec(finalLine);
+                const m = /^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/.exec(finalLine);
                 if (!m) continue;
                 try {
                   const parsed = JSON.parse(m[1]);
+                  if (finalLine.trimStart().startsWith("<!-- pr-review-advisory ")) parsed.advisory = true;
                   if (
                     parsed.head === headSha &&
                     parsed.base === baseRef &&
@@ -766,7 +767,9 @@ jobs:
                     (botIdx >= 0 ? lastManualReviewEvent._idx > botIdx : lastManualReviewEvent.created_at >= latestBotReview.createdAt),
                 );
                 if (!manualAfterBot) {
-                  const target = latestBotReview.meta.verdict === "approved" ? "review:approved" : "review:needs-changes";
+                  const target = latestBotReview.meta.verdict === "approved"
+                    ? (latestBotReview.meta.advisory ? "review:needed" : "review:approved")
+                    : "review:needs-changes";
                   for (const name of REVIEW_STATE_NAMES) {
                     if (name !== target) await removeLabel(liveLabels, name);
                   }
@@ -854,7 +857,8 @@ jobs:
                 liveLabels.has(TRADEOFF_APPROVED_NAME) &&
                 tradeoffApprovedByOwner &&
                 statusBody.includes(TRADEOFF_TAG);
-              const reviewBotApproved = latestBotReview?.meta?.verdict === "approved";
+              const reviewBotApproved = latestBotReview?.meta?.verdict === "approved" &&
+                latestBotReview.meta.advisory !== true;
               const reviewBotNeedsChanges = latestBotReview?.meta?.verdict === "needs-changes";
               const headAlreadyApproved = statusWitnessApproved || reviewBotApproved;
 
@@ -1437,13 +1441,16 @@ jobs:
             if (action === "converted_to_draft") {
               await removeLabel(currentLabels, "review:needed");
             } else if (action === "synchronize" && pr.draft) {
-              const hasWitness =
-                Boolean(await latestNonPendingStatus(pr.head.sha, prNumber, pr.base.ref)) ||
-                Boolean(await latestReviewBotMeta(pr.head.sha, pr.base.ref));
-              if (!hasWitness) {
+              const draftReview = await latestReviewBotMeta(pr.head.sha, pr.base.ref);
+              const history = await readGateStatuses(pr.head.sha, prNumber, pr.base.ref);
+              const status = history.latest?.description.slice(`#${prNumber}@${pr.base.ref} | `.length) || "";
+              const verdict = draftReview && !draftReview.meta.advisory &&
+                (!history.latestInvalidatedAt || draftReview.createdAt > history.latestInvalidatedAt)
+                ? draftReview.meta.verdict : null;
+              if (!/^(Approved\b|Code approved\b)/.test(status) && verdict !== "approved")
                 await removeLabel(currentLabels, "review:approved");
+              if (!status.includes("review:needs-changes") && verdict !== "needs-changes")
                 await removeLabel(currentLabels, "review:needs-changes");
-              }
             } else if (!pr.draft) {
               const hasAnyReviewState = REVIEW_STATE_NAMES.some((name) => currentLabels.has(name));
               if (!hasAnyReviewState) {

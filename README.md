@@ -128,6 +128,9 @@ jobs:
 
 ### `pr-review.yml`
 
+See [account review rotation](REVIEW.md) for the optional Copilot plus one pilot,
+its admission checks and rollback. Existing pinned callers keep their current behavior.
+
 Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
 
 When a model command fails, look for `category=… http=… exit=…` in the **Run read-only PR review agent** step. `quota` indicates a reported budget or usage limit; `rate-limit` indicates reported throttling. A bare `http-429` leaves the cause open. Check credentials or permissions for `auth`, the provider and deployment for `model-route` or `model-not-found`, and request size for `context-limit`. `runner-timeout` is the outer command timeout. `unknown` means the workflow had insufficient structured evidence. A failed review never grants approval.

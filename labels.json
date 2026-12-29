@@ -1,6 +1,16 @@
 {
   "version": 1,
   "labels": [
+    {"name":"reviewer:copilot","color":"3156a8","scope":"pr","description":"Required native GitHub Copilot review."},
+    {"name":"reviewer:custom","color":"3156a8","scope":"pr","description":"Assigned to the shared read-only review runner."},
+    {"name":"reviewer:coderabbit","color":"3156a8","scope":"pr","description":"Assigned to CodeRabbit. Adding this label can start a review."},
+    {"name":"reviewer:heydeer","color":"3156a8","scope":"pr","description":"Assigned to HeyDeer."},
+    {"name":"reviewer:sourcery","color":"3156a8","scope":"pr","description":"Assigned to Sourcery."},
+    {"name":"reviewer:codeant","color":"3156a8","scope":"pr","description":"Assigned to CodeAnt."},
+    {"name":"sourcery-review","color":"7953b2","scope":"pr","description":"Request one Sourcery review. Removed by Sourcery after processing."},
+    {"name":"inference:azure","color":"007a69","scope":"pr","description":"Custom review completed via Azure."},
+    {"name":"inference:openai","color":"007a69","scope":"pr","description":"Custom review completed via OpenAI."},
+    {"name":"inference:openrouter","color":"007a69","scope":"pr","description":"Custom review completed via OpenRouter."},
     {
       "name": "triaged",
       "color": "bfdadc",

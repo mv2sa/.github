@@ -1,0 +1,96 @@
+# Account review rotation
+
+## Before enabling
+
+Use public repositories only. Keep existing CI and required checks. Require native
+Copilot at ready time, with draft and push reviews off. Verify its allowance first.
+Use SonarQube Cloud OSS for eligible repositories: bind the default branch, enable
+PR decoration, verify a fork and a same-repo PR, then require the observed new-code
+quality gate after a reporting period. Choose automatic analysis or CI with coverage,
+never both. Never give untrusted builds credentials. Disable other AI integrations
+that start reviews without selection, even if their weight is zero.
+
+Install the canonical labels via `node scripts/sync-labels.mjs --repo mv2sa/REPO`
+(inspect, then repeat with `--apply`). Disable autonomous fixes, approvals and
+merges, auto-reload and overages. Canary each service on a separate PR alongside
+Copilot. Test an unassigned PR and a later push for silence. Confirm a real review
+on the expected commit, independence from peer comments, cost and free plan.
+
+* CodeRabbit: `reviews.auto_review.enabled: false`, `auto_incremental_review: false`,
+  positive `labels: ["reviewer:coderabbit"]`, no description keyword. Test the
+  follow-up command `@coderabbitai review` from Actions.
+* HeyDeer: Manual only, Standard, authorize `github-actions[bot]` only after
+  checking every workflow with comment permissions. No Autopilot.
+* Sourcery: verify automated runs are suppressed with the command label
+  `sourcery-review` still functional. Keep `reviewer:sourcery` after execution.
+* CodeAnt: verify manual-only operation and bot acceptance of `@codeant-ai: review`.
+* Custom: validate dedicated, hard-capped credentials. Use a free-only OpenRouter
+  account without paid fallback. Check GLM alias support on the pinned CLI.
+  The catalog guard rejects missing, ambiguous or nonzero prices. The alias is
+  recorded as requested; do not infer the underlying model from its name.
+
+## Activation
+
+Use [the caller](examples/review-rotation.yml) in place of any existing `/review`
+caller, preserving stricter local guards. Pin the intake and review workflows
+to the same reviewed SHA. Allow the trusted `pull_request_target` caller in the
+Actions event policy. Never run a PR checkout there. Audit the base branch's
+OpenCode configuration and plugin sources before granting inference credentials.
+Remove unused secrets and `actions: write` where intake dispatch is disabled
+(the reusable workflow must also have matching job permissions).
+
+Set the repository Actions variable `REVIEW_POLICY` to JSON. This example is inert:
+
+```json
+{
+  "enabled": false,
+  "start": "2026-01-01T00:00:00Z",
+  "coveredUntil": {},
+  "creditExpiry": {},
+  "weights": {"custom":40,"coderabbit":20,"heydeer":20,"sourcery":10,"codeant":10},
+  "inference": {
+    "low":{"azure":25,"openai":25,"openrouter":50},
+    "medium":{"azure":35,"openai":35,"openrouter":30},
+    "high":{"azure":50,"openai":50,"openrouter":0}
+  }
+}
+```
+
+Set `start` to rollout time, then enable. Use UTC expirations in `coveredUntil`
+for validated `azure`, `openai`, `openrouter`, `coderabbit`, `heydeer`, `sourcery`
+and `codeant` capacity. Remove an entry when exhausted. Leave at least 30 minutes
+of headroom. These are operator attestations. They cannot enforce shared budgets.
+Only grant capacity with account-level hard stops and reconciled repository allocations.
+`creditExpiry` prioritizes credits expiring within seven days. Optional `authorFamily`
+maps verified commit SHAs to `gpt` or `glm`. Set `frontier: true` for a stricter
+repository. High-risk routes require Azure Sol xhigh or OpenAI Astra medium.
+
+## Operations and rollback
+
+The first ready event reserves one secondary in a bot comment before dispatch.
+Persistent labels show identity. Never manually apply trigger labels. Treat all
+other Actions writers as trusted; an out-of-band command can bypass orchestration.
+Existing PRs pre-dating rollout require manual reconciliation. External submissions
+need a maintainer `/review`. Request `/review` after substantial revisions. No
+automatic push reruns. A dispatch receipt suppresses repeated requests for the same
+head, base SHA and target branch. A recorded trigger does not prove completion.
+If dispatch failed, inspect the Actions run and vendor activity first. Only a
+maintainer or admin should use `/review retry` to explicitly request another attempt
+after confirming no work remains in flight. Replaying a job is blocked. PR labels
+and comment APIs cannot atomically bind to a commit; the workflow checks revisions
+around dispatch and flags changes for reconciliation. No third reviewer.
+Custom clean results remain advisory; resolve
+owner holds and apply authorized approval separately.
+
+`python3 scripts/review-evidence.py mv2sa/REPO NUMBER` collects bot review IDs and
+custom review metadata for comparison. Verify the actual reviews, not merely labels,
+checks or bot comments. For custom reports `current: null` means missing base evidence.
+Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
+For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
+latency, failure rate, usage, incremental spend and maintainer minutes. Match head
+SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns
+explicit. Stop on unexpected spend, unselected activity or mismatched coverage.
+
+To pause, set `enabled: false` and cancel active jobs; inspect pending vendor work.
+Restore previous caller pins only for new PRs or after reconciling existing assignments.
+Keep review history, labels, mandatory checks and manual holds intact.

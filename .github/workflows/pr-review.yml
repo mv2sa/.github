@@ -3,6 +3,10 @@ name: Reusable owner-triggered PR review
 on:
   workflow_call:
     inputs:
+      rotate:
+        description: Use the repository's validated REVIEW_POLICY and lifetime assignments
+        type: boolean
+        default: false
       pr-number:
         description: Pull request number to review
         required: true
@@ -74,6 +78,9 @@ on:
       OPENAI_API_KEY:
         description: OpenAI API key (for openai/* models)
         required: false
+      OPENROUTER_API_KEY:
+        description: Dedicated free-only OpenRouter key
+        required: false
 
 permissions:
   contents: read
@@ -86,21 +93,190 @@ jobs:
     name: Check maintainer permission
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: review-assignment-${{ inputs.pr-number }}
+      cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: write
+      issues: read
     outputs:
       allowed: ${{ steps.access.outputs.allowed }}
+      head: ${{ steps.route.outputs.head }}
+      base-sha: ${{ steps.route.outputs.baseSha }}
+      base-ref: ${{ steps.route.outputs.baseRef }}
       configured-models: ${{ steps.access.outputs.configured_models }}
       configured-delta-models: ${{ steps.access.outputs.configured_delta_models }}
       resolved-models: ${{ steps.access.outputs.resolved_models }}
       resolved-delta-models: ${{ steps.access.outputs.resolved_delta_models }}
     steps:
+      - name: Reserve and dispatch a single secondary reviewer
+        id: route
+        if: inputs.rotate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        env:
+          NUMBER: ${{ inputs.pr-number }}
+          POLICY: ${{ vars.REVIEW_POLICY }}
+          AZURE: ${{ secrets.AZURE_API_KEY != '' && secrets.AZURE_RESOURCE_NAME != '' }}
+          OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
+          OPENROUTER: ${{ secrets.OPENROUTER_API_KEY != '' }}
+        with:
+          script: |
+            const {createHash} = require('node:crypto');
+            const policy = JSON.parse(process.env.POLICY || '{}');
+            const number = Number(process.env.NUMBER);
+            const {payload, eventName, repo} = context;
+            const manual = eventName === 'issue_comment' && payload.action === 'created'
+              && payload.issue?.pull_request && payload.issue.number === number
+              && /^\/review(?: |$)/.test(payload.comment.body);
+            const automatic = eventName === 'pull_request_target'
+              && ['opened','ready_for_review'].includes(payload.action)
+              && payload.pull_request.number === number;
+            if (!manual && !automatic) throw Error('Unsupported review event');
+            if (policy.enabled !== true || payload.repository.private !== false)
+              throw Error('Public repository pilot is disabled');
+            const pull = {...repo, pull_number:number};
+            const issue = {...repo, issue_number:number};
+            const getPR = async () => (await github.rest.pulls.get(pull)).data;
+            const pr = await getPR();
+            if (pr.draft || pr.state !== 'open') return;
+            if (!(Date.parse(pr.created_at) >= Date.parse(policy.start)))
+              throw Error('Missing pilot start or pre-existing PR; reconcile previous coverage manually');
+            if (pr.base.ref !== payload.repository.default_branch) throw Error('Default branch only');
+            const user = manual ? payload.comment.user : payload.sender;
+            const {data:access} = await github.rest.repos.getCollaboratorPermissionLevel({...repo,username:user.login});
+            if (!['write','admin','maintain'].includes(access.permission))
+              throw Error('A maintainer must request /review before spending shared capacity');
+            const retry = manual && /^\/review\s+retry(?:\s|$)/.test(payload.comment.body);
+            if (retry && (!['admin','maintain'].includes(access.role_name || access.permission) ||
+                payload.comment.body.trim() !== '/review retry'))
+              throw Error('Only a maintainer or admin can request /review retry as a standalone command');
+            if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1)
+              throw Error('Use a new /review request instead of replaying dispatch');
+            const seed = `${payload.repository.id}:${number}:v1`;
+            const order = (weights, group) => Object.keys(weights)
+              .filter(k => Number.isFinite(weights[k]) && weights[k] > 0)
+              .map(k => {
+                const hash = createHash('sha256').update(`${seed}:${group}:${k}`).digest().readUInt32BE();
+                return [k,-Math.log((hash+1)/4294967297)/weights[k]];
+              }).sort((a,b) => a[1]-b[1]).map(([k]) => k);
+            const files = await github.paginate(github.rest.pulls.listFiles,{...pull,per_page:100});
+            const paths = files.flatMap(f => [f.filename,f.previous_filename].filter(Boolean));
+            const high = files.length !== pr.changed_files || paths.some(p =>
+              /(^|\/)(\.github|infra|auth|permissions|migration|schema|billing|security|deploy|concurrency|crypto|storage|api|database)/i.test(p));
+            const risk = high ? 'high' : paths.every(p => /^(docs\/|[^/]+\.md$)/i.test(p)) ? 'trivial'
+              : files.length >= 5 || pr.additions + pr.deletions >= 200 ? 'medium' : 'low';
+            const frontier = high || policy.frontier === true;
+            const models = {azure:'azure/gpt-6.2-sol#xhigh',openai:'openai/gpt-6.3-astra#medium',
+              openrouter:'openrouter/~z-ai/glm-latest:free'};
+            // Expiring authorization for an externally enforced, non-overage allowance.
+            const covered = k => Date.parse(policy.coveredUntil?.[k]) > Date.now()+30*60*1000;
+            const tier = frontier ? 'high' : risk === 'medium' ? 'medium' : 'low';
+            const defaults = {low:[25,25,50],medium:[35,35,30],high:[50,50,0]};
+            const weights = {};
+            for (const [i,k] of Object.keys(models).entries()) {
+              if (!covered(k) || process.env[k.toUpperCase()] !== 'true' || (frontier && k === 'openrouter')) continue;
+              weights[k] = policy.inference?.[tier]?.[k] ?? defaults[tier][i];
+            }
+            const family = k => k === 'openrouter' ? 'glm' : 'gpt';
+            const expiry = k => {
+              const date = Date.parse(policy.creditExpiry?.[k]);
+              return date < Date.now()+7*86400000 ? date : Infinity;
+            };
+            const providers = order(weights,'model').filter(k => expiry(k) > Date.now()+1800000)
+              .sort((a,b) => expiry(a)-expiry(b) ||
+                Number(family(a) === policy.authorFamily?.[pr.head.sha]) -
+                Number(family(b) === policy.authorFamily?.[pr.head.sha]));
+            const pool = {custom:40,coderabbit:20,heydeer:20,sourcery:10,codeant:10};
+            for (const k of Object.keys(pool)) {
+              const eligible = k === 'custom' ? providers.length > 0 : !frontier && covered(k);
+              pool[k] = eligible ? (policy.weights?.[k] ?? pool[k]) : 0;
+            }
+            const comments = await github.paginate(github.rest.issues.listComments,{...issue,per_page:100});
+            const prefix = `<!-- mv2sa-assignment:${seed}:`;
+            const botComments = comments.filter(c => c.user?.login === 'github-actions[bot]');
+            const records = botComments.filter(c => c.body.startsWith(prefix));
+            const history = await github.paginate(github.rest.issues.listEvents,{...issue,per_page:100});
+            const previous = history.filter(e => ['labeled','unlabeled'].includes(e.event) &&
+              e.label.name.startsWith('reviewer:') && e.label.name !== 'reviewer:copilot');
+            if (records.length > 1 || (!records.length && previous.length))
+              throw Error('Ambiguous assignment history; maintainer reconciliation required');
+            const selected = records.length ? records[0].body.slice(prefix.length).split(' ')[0] : order(pool,'reviewer')[0];
+            if (records.length && (!Object.hasOwn(pool,selected) || previous.some(e => e.label.name !== `reviewer:${selected}`)))
+              throw Error('Conflicting reviewer history');
+            const reviews = await github.paginate(github.rest.pulls.listReviews,{...pull,per_page:100});
+            const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
+              ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
+            // A draft skip notice is not an assessment. Keep all actual reviews and
+            // unknown managed activity as conflicts, even alongside a skip notice.
+            const activity = comments.filter(c => !(c.user?.login === 'coderabbitai[bot]' &&
+              c.body.includes('<!-- This is an auto-generated comment: skip review by coderabbit.ai -->') &&
+              c.body.includes('## Draft PR not reviewed')));
+            const observed = new Set([...activity,...reviews].map(c => apps.get(c.user?.login)).filter(Boolean));
+            const exempt = new Set(['copilot-pull-request-reviewer[bot]','Copilot','github-actions[bot]','sonarcloud[bot]']);
+            if ([...activity,...reviews].some(c => c.user?.type === 'Bot' &&
+                !apps.has(c.user.login) && !exempt.has(c.user.login)))
+              throw Error('Unrecognized bot activity; reconcile before dispatch');
+            if (comments.some(c => c.user?.login === 'github-actions[bot]' &&
+                c.body.startsWith('<h3>Code Review Summary</h3>'))) observed.add('custom');
+            if (observed.size && (!records.length || observed.size > 1 || !observed.has(selected)))
+              throw Error('Unscheduled reviewer activity; reconcile before dispatch');
+            const verify = async () => {
+              const latest = await getPR();
+              if (latest.labels.some(l => l.name.startsWith('reviewer:') &&
+                  !['reviewer:copilot',`reviewer:${selected}`].includes(l.name)))
+                throw Error('Existing reviewer label conflicts with assignment');
+              if (latest.head.sha !== pr.head.sha || latest.base.sha !== pr.base.sha ||
+                  latest.base.ref !== pr.base.ref || latest.draft || latest.state !== 'open')
+                throw Error('PR changed during selection');
+              return latest;
+            };
+            const latest = await verify();
+            const label = async name => github.rest.issues.addLabels({...issue,labels:[name]});
+            const comment = async body => github.rest.issues.createComment({...issue,body});
+            if (!selected || !Number.isFinite(pool[selected]) || pool[selected] <= 0)
+              throw Error('Secondary coverage unavailable. Do not substitute another reviewer.');
+            const revision = createHash('sha256').update(JSON.stringify([pr.head.sha,pr.base.sha,pr.base.ref])).digest('hex');
+            const marker = `<!-- mv2sa-dispatch:${seed}:${selected}:${revision} -->`;
+            const attempts = botComments.filter(c => c.body.startsWith(marker));
+            if (retry && (!attempts.length || !records.length))
+              throw Error('Retry requires an existing assignment and dispatch receipt');
+            await label('reviewer:copilot');
+            if (attempts.length && !retry) {
+              if (attempts.at(-1).body.includes('Dispatch recorded.')) return;
+              throw Error('Dispatch unconfirmed. Inspect the previous run before authorizing /review retry.');
+            }
+            if (records.length && !manual) {
+              throw Error('Assignment exists without dispatch for this revision; request /review after inspection');
+            }
+            if (!records.length) await comment(`${prefix}${selected} -->\nAssigned Copilot + ${selected} (${risk}). Assignment alone does not confirm coverage.`);
+            const assignment = `reviewer:${selected}`;
+            const receipt = await comment(`${marker}\nDispatch pending for ${selected} on ${pr.head.sha}.`);
+            const present = (await verify()).labels.some(l => l.name === assignment);
+            if (!present) await label(assignment);
+            if (selected !== 'coderabbit') await verify();
+            if (selected === 'coderabbit' && present) await comment('@coderabbitai review');
+            if (selected === 'heydeer') await comment('@heydeer review standard');
+            if (selected === 'sourcery') await label('sourcery-review');
+            if (selected === 'codeant') await comment('@codeant-ai: review');
+            if (selected === 'custom') {
+              core.setOutput('head',pr.head.sha);
+              core.setOutput('baseRef',pr.base.ref);
+              core.setOutput('baseSha',pr.base.sha);
+              core.setOutput('models',providers.map(k => models[k]).join(','));
+            }
+            await verify();
+            await github.rest.issues.updateComment({...repo,comment_id:receipt.data.id,
+              body:`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.`});
       - name: Verify commenter has maintainer/write access and at least one configured model credential
         id: access
+        if: ${{ !inputs.rotate || steps.route.outputs.models != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           COMMENTER: ${{ inputs.commenter }}
           AUTHOR_ASSOCIATION: ${{ inputs.author-association }}
+          ROTATE: ${{ inputs.rotate }}
+          ROUTED: ${{ steps.route.outputs.models }}
           MODEL_INPUT: ${{ inputs.model }}
           MODELS_INPUT: ${{ inputs.models }}
           DELTA_MODELS_INPUT: ${{ inputs.delta-models }}
@@ -108,9 +284,14 @@ jobs:
           HAS_AZURE_KEY: ${{ secrets.AZURE_API_KEY != '' }}
           HAS_AZURE_RESOURCE: ${{ secrets.AZURE_RESOURCE_NAME != '' }}
           HAS_OPENAI_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+          HAS_OPENROUTER_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
         run: |
           authorized="false"
-          if [ "$AUTHOR_ASSOCIATION" = "OWNER" ]; then
+          if [ "$ROTATE" = true ] && [ -n "$ROUTED" ]; then
+            authorized=true
+            MODELS_INPUT="$ROUTED"
+            DELTA_MODELS_INPUT=""
+          elif [ "$AUTHOR_ASSOCIATION" = "OWNER" ]; then
             authorized="true"
           else
             perm_json="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENTER}/permission" 2>/dev/null || echo '{}')"
@@ -135,7 +316,7 @@ jobs:
             for raw in "${candidates[@]}"; do
               m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -n "$m" ] || continue
-              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*$ ]]; then
+              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*(#(medium|xhigh))?$ || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
                 echo "::error::Invalid model identifier format: ${m}" >&2
                 return 1
               fi
@@ -152,13 +333,20 @@ jobs:
             for raw in "${candidates[@]}"; do
               m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -n "$m" ] || continue
-              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*$ ]]; then
+              if ! [[ "$m" =~ ^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:@/-]*(#(medium|xhigh))?$ || "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
                 echo "::error::Invalid model identifier format: ${m}" >&2
                 return 1
               fi
               provider="${m%%/*}"
               ready="false"
               case "$provider" in
+                openrouter)
+                  if [[ "$ROTATE" == true && "$HAS_OPENROUTER_KEY" == true && "$m" == "openrouter/~z-ai/glm-latest:free" ]]; then
+                    ready=true
+                  else
+                    return 1
+                  fi
+                  ;;
                 opencode-go|opencode)
                   [ "$HAS_OPENCODE_KEY" = "true" ] && ready="true"
                   ;;
@@ -231,6 +419,10 @@ jobs:
           PR_NUMBER: ${{ inputs.pr-number }}
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
+          ROUTED_HEAD: ${{ needs.gate.outputs.head }}
+          ROUTED_BASE_SHA: ${{ needs.gate.outputs.base-sha }}
+          ROUTED_BASE_REF: ${{ needs.gate.outputs.base-ref }}
+          ROTATE: ${{ inputs.rotate }}
         with:
           script: |
             const owner = context.repo.owner;
@@ -240,6 +432,13 @@ jobs:
             const enableReviewGate = process.env.ENABLE_REVIEW_GATE !== "false";
 
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (process.env.ROTATE === 'true') {
+              if (Number(process.env.GITHUB_RUN_ATTEMPT) !== 1)
+                throw Error('Review job replay blocked; request a freshly authorized review');
+              if (pr.head.sha !== process.env.ROUTED_HEAD || pr.base.sha !== process.env.ROUTED_BASE_SHA ||
+                  pr.base.ref !== process.env.ROUTED_BASE_REF)
+                throw Error("PR changed after routing");
+            }
             if (pr.state !== "open") {
               core.notice(`PR #${prNumber} is ${pr.state}; skipping /review.`);
               core.setOutput("skip", "true");
@@ -529,6 +728,7 @@ jobs:
         id: state
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         env:
+          ROTATE: ${{ inputs.rotate }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -573,7 +773,9 @@ jobs:
 
           force_full = False
           focus = rest
-          if rest == "full":
+          if rest == "retry" and os.environ.get("ROTATE") == "true":
+              focus = ""
+          elif rest == "full":
               force_full = True
               focus = ""
           elif rest.startswith("full ") or rest.startswith("full\t"):
@@ -583,7 +785,7 @@ jobs:
           (ctx / "focus.txt").write_text(focus, encoding="utf-8")
 
           sha_re = re.compile(r"^[0-9a-f]{40}$")
-          meta_re = re.compile(r"^\s*<!-- pr-review-meta (\{[^{}\n]*\}) -->\s*$")
+          meta_re = re.compile(r"^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$")
           issue_comments = json.loads((ctx / "issue-comments.json").read_text("utf-8"))
 
           prior_reviews = []
@@ -620,6 +822,25 @@ jobs:
 
           prior_reviews.sort(key=lambda item: item["id"])
           review_round = len(prior_reviews) + 1
+          # Remove peer reviews from all first-round model context.
+          if review_round == 1 and os.environ.get("ROTATE") == "true":
+              initial = json.loads((ctx / "pr.json").read_text())
+              def discussion(items):
+                  return [c for c in items if c.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")
+                          and not (c.get("author") or {}).get("login", "").endswith(("[bot]", "-bot"))]
+              initial.update(comments=[], reviews=[])
+              (ctx / "pr.json").write_text(json.dumps(initial))
+              issue_comments = [c for c in issue_comments if (c.get("user") or {}).get("type") == "User"
+                                and (c.get("author_association") in ("OWNER", "MEMBER", "COLLABORATOR")
+                                     or (c.get("user") or {}).get("login") == (initial.get("author") or {}).get("login"))]
+              (ctx / "issue-comments.json").write_text(json.dumps(issue_comments))
+              (ctx / "review-comments.json").write_text("[]")
+              (ctx / "pr.md").write_text(f"# {initial['title']}\n\n{initial.get('body') or ''}\n" +
+                  "\n".join(f"## Comment by @{c['user']['login']}\n{c.get('body') or ''}" for c in issue_comments))
+              for linked in (ctx / "linked").glob("*.json"):
+                  obj = json.loads(linked.read_text())
+                  obj["comments"] = discussion(obj.get("comments", []))
+                  linked.write_text(json.dumps(obj))
           latest_prior = prior_reviews[-1] if prior_reviews else None
           prior_head = latest_prior["meta"]["head"] if latest_prior else ""
           prior_verdict = str(latest_prior["meta"].get("verdict") or "") if latest_prior else ""
@@ -1021,6 +1242,8 @@ jobs:
           AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
           AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ROTATE: ${{ inputs.rotate }}
           ACTIVE_MODELS: ${{ steps.state.outputs.active_models }}
           CONFIGURED_MODELS: ${{ steps.state.outputs.configured_models }}
           PR_NUMBER: ${{ inputs.pr-number }}
@@ -1214,25 +1437,48 @@ jobs:
             echo "Trying PR review model (${REVIEW_MODE}, round ${REVIEW_ROUND}): ${candidate}"
             rm -f "$output"
             provider="${candidate%%/*}"
-            unset_args=()
+            unset_args=(-u OPENROUTER_API_KEY)
             case "$provider" in
+              openrouter)
+                if [[ "${ROTATE:-}" != true || "$candidate" != 'openrouter/~z-ai/glm-latest:free' ]] ||
+                   ! curl -qfsS --max-time 15 https://openrouter.ai/api/v1/models |
+                     jq -e '[.data[] | select(.id == "~z-ai/glm-latest:free")] |
+                       length == 1 and (.[0].pricing | .prompt == "0" and .completion == "0" and
+                         all(.[]; . == "0" or . == 0))' >/dev/null; then
+                  record_attempt "$candidate" "skipped" "unverified-free-route" "none" ""
+                  continue
+                fi
+                unset_args=(-u OPENCODE_API_KEY -u AZURE_API_KEY -u AZURE_RESOURCE_NAME -u OPENAI_API_KEY)
+                ;;
               opencode-go|opencode)
-                unset_args=(-u AZURE_API_KEY -u AZURE_RESOURCE_NAME -u OPENAI_API_KEY)
+                unset_args+=(-u AZURE_API_KEY -u AZURE_RESOURCE_NAME -u OPENAI_API_KEY)
                 ;;
               azure)
-                unset_args=(-u OPENCODE_API_KEY -u OPENAI_API_KEY)
+                unset_args+=(-u OPENCODE_API_KEY -u OPENAI_API_KEY)
                 ;;
               openai)
-                unset_args=(-u OPENCODE_API_KEY -u AZURE_API_KEY -u AZURE_RESOURCE_NAME)
+                unset_args+=(-u OPENCODE_API_KEY -u AZURE_API_KEY -u AZURE_RESOURCE_NAME)
                 ;;
+              *) exit 1 ;;
             esac
-            if timeout --signal=TERM --kill-after=30s 12m \
+            attempt_timeout=12m
+            if [[ "${ROTATE:-}" == true ]]; then attempt_timeout=5m; fi
+            if timeout --signal=TERM --kill-after=15s "$attempt_timeout" \
               env "${unset_args[@]}" opencode run --standalone --format json --agent mv2sa-pr-review -m "$candidate" "$prompt" \
               > "$output" 2>/dev/null; then
               message="$(jq -Rrs '[split("\n")[] | fromjson? | select(.type == "text")] as $texts
                 | ($texts | last | .part.messageID) as $mid
                 | [$texts[] | select(.part.messageID == $mid) | .part.text] | join("\n\n")' "$output")"
-              if [[ "$message" == *"$heading"* && "$message" == *"<!-- pr-review-meta "* ]]; then
+              valid=true
+              if [[ "${ROTATE:-}" == true ]]; then
+                jq -eRs --arg head "$REVIEW_HEAD_SHA" --arg base "$BASE_REF" '
+                  (capture("<!-- pr-review-meta (?<meta>\\{[^\\n]*\\}) -->\\s*$").meta | fromjson) as $m |
+                  $m.head == $head and ($m.base // $base) == $base and
+                  ($m.verdict == "approved" or $m.verdict == "needs-changes") and
+                  ($m.tradeoff|type) == "boolean" and ($m.needsEvidence|type) == "boolean" and
+                  contains("Reviewed HEAD: `" + $head + "`")' <<<"$message" >/dev/null 2>&1 || valid=false
+              fi
+              if [[ "$valid" == true && "$message" == *"$heading"* && "$message" == *"<!-- pr-review-meta "* ]]; then
                 printf '%s\n' "${heading}${message#*"$heading"}" > "${RUNNER_TEMP}/review-comment.md"
                 record_attempt "$candidate" "succeeded" "" "none" "0"
                 succeeded="true"
@@ -1267,7 +1513,7 @@ jobs:
           import os, pathlib, sys
           for fname in ("review-comment.md", "review-provenance.json"):
               body = pathlib.Path(os.environ["RUNNER_TEMP"], fname).read_text("utf-8")
-              for var in ("OPENCODE_API_KEY", "AZURE_API_KEY", "OPENAI_API_KEY"):
+              for var in ("OPENCODE_API_KEY", "AZURE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
                   val = os.environ.get(var, "")
                   if val and len(val) >= 8 and val in body:
                       print(f"::error::Refusing to post review: matched configured secret value for {var}.", file=sys.stderr)
@@ -1278,6 +1524,7 @@ jobs:
         if: steps.pr.outputs.skip != 'true' && steps.trust.outputs.sensitive_hit != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          ROTATE: ${{ inputs.rotate }}
           PR_NUMBER: ${{ inputs.pr-number }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
@@ -1391,7 +1638,7 @@ jobs:
               core.notice(`PR #${prNumber} is no longer an open ready PR (state=${pr.state}, draft=${pr.draft}); skipping.`);
               return;
             }
-            if (pr.head.sha !== expectedHead || pr.base.ref !== baseRef) {
+            if (pr.head.sha !== expectedHead || pr.base.ref !== baseRef || pr.base.sha !== expectedBaseSha) {
               throw new Error(
                 `PR target moved from (${baseRef}, ${expectedHead}) to (${pr.base.ref}, ${pr.head.sha}) during review; refusing to post stale verdict.`,
               );
@@ -1523,7 +1770,19 @@ jobs:
               needsEvidence,
             });
 
-            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: cleanComment });
+            // Keep clean rotation results advisory. Intake must never infer owner approval.
+            const body = process.env.ROTATE === 'true' && meta.verdict === 'approved'
+              ? cleanComment.replace(/<!-- pr-review-meta (?=\{[^\n]*\} -->$)/, '<!-- pr-review-advisory ')
+              : cleanComment;
+            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            if (process.env.ROTATE === 'true') {
+              try {
+                await github.rest.issues.addLabels({owner,repo,issue_number:prNumber,
+                  labels:[`inference:${provenance.succeeded.provider}`]});
+              } catch {
+                core.warning('Inference label missing; see published review provenance.');
+              }
+            }
 
             // Delegate ALL label transitions and mv2sa/review-gate status publication to pr-intake.yml
             // so blockers are applied before approval inside one serialized concurrency group.
