@@ -419,11 +419,19 @@ jobs:
               let latest = null;
               for (const c of comments) {
                 if (!trustedBots.has(c.user?.login) || typeof c.body !== "string") continue;
-                const finalLine = c.body.replace(/\r\n/g, "\n").trim().split("\n").at(-1) || "";
+                const normBody = c.body.replace(/\r\n/g, "\n").trim();
+                const finalLine = normBody.split("\n").at(-1) || "";
                 const m = /^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$/.exec(finalLine);
                 if (!m) continue;
                 try {
                   const parsed = JSON.parse(m[1]);
+                  if (parsed.benchmark === true) continue;
+                  const provM = /\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/.exec(normBody);
+                  if (provM) {
+                    try {
+                      if (JSON.parse(provM[1]).trigger === "benchmark") continue;
+                    } catch (_) {}
+                  }
                   if (finalLine.trimStart().startsWith("<!-- pr-review-advisory ")) parsed.advisory = true;
                   if (
                     parsed.head === headSha &&

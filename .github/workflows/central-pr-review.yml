@@ -540,6 +540,7 @@ jobs:
                       repo: repoName,
                       pr_number: pr.number,
                       trigger: 'benchmark',
+                      head_sha: pr.head.sha,
                       commenter: pr.user.login,
                       comment_body: '/review',
                       comment_id: 0,
@@ -633,6 +634,7 @@ jobs:
       review-bot-login: ${{ needs.discover.outputs.review-bot-login }}
       review-tier: ${{ matrix.target.tier }}
       blind-context: ${{ matrix.target.trigger == 'benchmark' }}
+      expected-head: ${{ matrix.target.head_sha || '' }}
       models: ${{ matrix.target.models }}
       delta-models: ${{ matrix.target.delta_models }}
       convergence-cap: 4

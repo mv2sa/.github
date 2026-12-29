@@ -441,6 +441,7 @@ class CentralReviewTests(unittest.TestCase):
             if out["has_targets"] == "true":
                 t = json.loads(out["targets"])[0]
                 self.assertEqual(t["trigger"], "benchmark")
+                self.assertEqual(t["head_sha"], pr["head"]["sha"])
                 self.assertFalse(t["enable_review_gate"])
                 sampled.append(num)
         self.assertGreaterEqual(len(sampled), 10)
@@ -471,10 +472,39 @@ class CentralReviewTests(unittest.TestCase):
             }]},
             commentsByPr={f"agent-toolkit#{sampled[0]}": [{
                 "id": 600, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
-                "body": f'<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 {{"trigger":"benchmark"}} -->\n<!-- pr-review-advisory {{"head":"{sample_pr["head"]["sha"]}","base":"main","baseSha":"{sample_pr["base"]["sha"]}","verdict":"approved"}} -->',
+                "body": f'<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 {{"trigger":"benchmark"}} -->\n<!-- pr-review-advisory {{"head":"{sample_pr["head"]["sha"]}","base":"main","baseSha":"{sample_pr["base"]["sha"]}","verdict":"approved","benchmark":true}} -->',
             }]},
         )["outputs"]
         self.assertEqual(covered["has_targets"], "false")
+
+        # pr-intake.yml must ignore benchmark advisory comments (even with needs-changes/tradeoff/evidence),
+        # while still honoring normal non-benchmark advisory reviews.
+        intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())
+        source = intake_wf["jobs"]["intake"]["steps"][0]["with"]["script"]
+        parser = source[source.index("const latestReviewBotMeta ="):source.index("// Read latest non-pending")]
+        script = """
+        const assert = require('node:assert/strict');
+        const listComments = async () => [
+          { id: 1, created_at: 't1', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"approved"} -->' },
+          { id: 2, created_at: 't2', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"benchmark"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"needs-changes","tradeoff":true,"needsEvidence":true,"benchmark":true} -->' },
+          { id: 3, created_at: 't3', user: { login: 'mv2sa-pr-reviewer[bot]' },
+            body: '<h3>Code Review Summary</h3>\\n<!-- pr-review-provenance:v1 {"trigger":"benchmark"} -->\\n<!-- pr-review-advisory {"head":"H","base":"main","verdict":"needs-changes","tradeoff":true} -->' },
+        ];
+        (async () => {
+        """ + parser + """
+          const res = await latestReviewBotMeta('H', 'main');
+          assert.equal(res.id, 1);
+          assert.equal(res.meta.verdict, 'approved');
+          assert.equal(res.meta.advisory, true);
+        })();
+        """
+        subprocess.run(
+            ["node", "-e", script],
+            env={**os.environ, "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]"},
+            check=True,
+        )
 
     def test_pr_intake_and_evidence_trust_optional_central_bot_login(self):
         intake_wf = yaml.safe_load(Path(".github/workflows/pr-intake.yml").read_text())

@@ -102,6 +102,11 @@ on:
         required: false
         type: boolean
         default: false
+      expected-head:
+        description: Optional expected PR head SHA (used by blind benchmark runs to bind strictly to the Copilot-reviewed revision)
+        required: false
+        type: string
+        default: ""
     secrets:
       CENTRAL_REVIEW_APP_PRIVATE_KEY:
         description: Private key for the central GitHub App when target-repo is set
@@ -959,6 +964,7 @@ jobs:
           REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
           CENTRAL_TRIGGER: ${{ inputs.central-trigger }}
           CENTRAL_TRIGGER_COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
           INTAKE_WORKFLOW: ${{ inputs.intake-workflow }}
           ENABLE_REVIEW_GATE: ${{ inputs.enable-review-gate }}
@@ -1067,6 +1073,62 @@ jobs:
               });
               if (alreadyReviewed) {
                 core.notice(`Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+            } else if (process.env.CENTRAL_TRIGGER === "benchmark") {
+              const expectedHead = String(process.env.EXPECTED_HEAD || "").trim();
+              if (expectedHead && pr.head.sha !== expectedHead) {
+                core.notice(`PR #${prNumber} head moved from Copilot-reviewed ${expectedHead} to ${pr.head.sha}; skipping stale benchmark.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === "review:approved")) {
+                core.notice(`PR #${prNumber} already holds review:approved; skipping benchmark.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              const isCopilotFailure = (r) =>
+                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                String(r.state || "").toUpperCase() === "COMMENTED" &&
+                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner,
+                repo,
+                pull_number: prNumber,
+                per_page: 100,
+              });
+              const hasCopilotReview = reviews.some((r) =>
+                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
+                r.commit_id === pr.head.sha &&
+                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()) &&
+                !isCopilotFailure(r));
+              if (!hasCopilotReview) {
+                core.notice(`No substantive Copilot review on ${pr.head.sha}; skipping benchmark.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNumber,
+                per_page: 100,
+              });
+              const alreadyBenchmarked = comments.some((c) => {
+                if (!trustedBots.has(c.user?.login)) return false;
+                const text = String(c.body || "").replace(/\r\n/g, "\n");
+                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
+                if (!m) return false;
+                try {
+                  const meta = JSON.parse(m[1]);
+                  return meta.head === pr.head.sha && meta.base === pr.base.ref &&
+                    (!meta.baseSha || meta.baseSha === pr.base.sha);
+                } catch {
+                  return false;
+                }
+              });
+              if (alreadyBenchmarked) {
+                core.notice(`Benchmark or custom review already recorded for ${pr.head.sha}; skipping duplicate.`);
                 core.setOutput("skip", "true");
                 return;
               }
@@ -1588,17 +1650,10 @@ jobs:
                   obj["comments"] = discussion(obj.get("comments", []))
                   linked.write_text(json.dumps(obj))
           elif review_round > 1 and os.environ.get("BLIND_CONTEXT") == "true":
+              # Strip GraphQL reviews/comments from pr.json (which omit [bot] suffixes on bot logins);
+              # prior-reviews.json, issue-comments.json, and review-comments.json provide REST user.type-verified records.
               initial = json.loads((ctx / "pr.json").read_text())
-              initial["reviews"] = [
-                  r for r in (initial.get("reviews") or [])
-                  if ((r.get("author") or {}).get("login") in trusted_review_bots)
-                  or not str((r.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
-              ]
-              initial["comments"] = [
-                  c for c in (initial.get("comments") or [])
-                  if ((c.get("author") or {}).get("login") in trusted_review_bots)
-                  or not str((c.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
-              ]
+              initial.update(comments=[], reviews=[])
               (ctx / "pr.json").write_text(json.dumps(initial))
               issue_comments = [
                   c for c in issue_comments
@@ -1620,6 +1675,7 @@ jobs:
                   obj["comments"] = [
                       c for c in (obj.get("comments") or [])
                       if c.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")
+                      and (c.get("author") or {}).get("__typename", "User") != "Bot"
                       and not str((c.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
                   ]
                   linked.write_text(json.dumps(obj))
@@ -2836,6 +2892,7 @@ jobs:
                 verdict,
                 tradeoff,
                 needsEvidence,
+                ...(benchmarkMode ? { benchmark: true } : {}),
                 round: reviewRound,
                 mode: reviewMode,
                 succeededModel: `${s.provider}/${s.model}`,
