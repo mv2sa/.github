@@ -133,6 +133,18 @@ per-revision deduplicated custom fallback; fork PRs still require an explicit
 maintainer `/review`. Verify the actual reviews, not merely labels,
 checks or bot comments. For custom reports `current: null` means missing base evidence.
 Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
+
+For example, if Copilot and the secondary reviewer both assess commit A and only
+the secondary assesses commit B, the collector shows two `current: false` rows
+and one `current: true` row while B is the head. Compare the two reviews of A
+for the initial assessment. Use B to check whether the fix addressed the finding.
+Count a finding reported by both reviewers once and mark the overlap.
+
+If a vendor posts only an issue comment, the hosted review rows will omit it.
+Keep the comment link as diagnostic evidence and verify the assessed revision
+before drawing conclusions. An empty result alone cannot establish why a
+review is missing.
+
 For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns
