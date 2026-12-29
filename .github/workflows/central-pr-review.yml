@@ -90,6 +90,7 @@ jobs:
           PR_REVIEW_HIGH_MODELS: ${{ vars.PR_REVIEW_HIGH_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium' }}
           ASTRA_PROD_LINES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_LINES || '800' }}
           ASTRA_PROD_FILES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_FILES || '10' }}
+          BENCHMARK_PCT: ${{ vars.CENTRAL_REVIEW_BENCHMARK_PCT || '0' }}
           INPUT_REPO: ${{ github.event.inputs.repo || github.event.client_payload.repo || '' }}
           INPUT_PR: ${{ github.event.inputs.pr-number || github.event.client_payload.pr_number || 0 }}
           INPUT_COMMENT_BODY: ${{ github.event.inputs.comment-body || '/review' }}
@@ -124,6 +125,16 @@ jobs:
             );
             const ASTRA_PROD_LINES = parseThreshold(process.env.ASTRA_PROD_LINES, 800);
             const ASTRA_PROD_FILES = parseThreshold(process.env.ASTRA_PROD_FILES, 10);
+            const rawBenchPct = Number(process.env.BENCHMARK_PCT);
+            const BENCHMARK_PCT = Number.isFinite(rawBenchPct) && Math.floor(rawBenchPct) >= 1
+              ? Math.min(100, Math.floor(rawBenchPct))
+              : 0;
+            const isBenchmarkPr = (slug, prNumber) => {
+              if (BENCHMARK_PCT <= 0) return false;
+              if (BENCHMARK_PCT >= 100) return true;
+              const bucket = createHash('sha256').update(`${slug}#${prNumber}:benchmark`).digest().readUInt32BE(0) % 100;
+              return bucket < BENCHMARK_PCT;
+            };
             const NOISE_FILE_RE = /(^|\/)(docs\/|__snapshots__\/|dist\/|build\/)|\.(md|snap|min\.js)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock)$/i;
             const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|(_test\.go|\.(test|spec)\.[a-z0-9]+)$/i;
             const STRICT_RISK_RE = /(^|\/)(?!(author|tokeni[sz]|secretar)[a-z]*)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
@@ -523,7 +534,21 @@ jobs:
                   rev?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
                   rev.commit_id === pr.head.sha &&
                   !['PENDING', 'DISMISSED'].includes(String(rev.state || '').toUpperCase()));
-                if (copilotOnHead.some((rev) => !isCopilotFailure(rev))) continue;
+                if (copilotOnHead.some((rev) => !isCopilotFailure(rev))) {
+                  if (isBenchmarkPr(repoSlug, pr.number)) {
+                    targets.push({
+                      repo: repoName,
+                      pr_number: pr.number,
+                      trigger: 'benchmark',
+                      commenter: pr.user.login,
+                      comment_body: '/review',
+                      comment_id: 0,
+                      enable_review_gate: false,
+                      ...(await routeModelsForPr(repoName, repoSlug, pr, '')),
+                    });
+                  }
+                  continue;
+                }
 
                 let needsFallback = copilotOnHead.some(isCopilotFailure);
                 if (!needsFallback) {
@@ -607,6 +632,7 @@ jobs:
       central-app-client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
       review-bot-login: ${{ needs.discover.outputs.review-bot-login }}
       review-tier: ${{ matrix.target.tier }}
+      blind-context: ${{ matrix.target.trigger == 'benchmark' }}
       models: ${{ matrix.target.models }}
       delta-models: ${{ matrix.target.delta_models }}
       convergence-cap: 4

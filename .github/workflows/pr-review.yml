@@ -97,6 +97,11 @@ on:
         required: false
         type: string
         default: ""
+      blind-context:
+        description: Hide peer bot reviews and inline bot comments from model context for blind head-to-head benchmarking
+        required: false
+        type: boolean
+        default: false
     secrets:
       CENTRAL_REVIEW_APP_PRIVATE_KEY:
         description: Private key for the central GitHub App when target-repo is set
@@ -1468,6 +1473,7 @@ jobs:
           GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
           REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
+          BLIND_CONTEXT: ${{ inputs.blind-context }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -1562,8 +1568,8 @@ jobs:
 
           prior_reviews.sort(key=lambda item: item["id"])
           review_round = len(prior_reviews) + 1
-          # Remove peer reviews from all first-round model context.
-          if review_round == 1 and os.environ.get("ROTATE") == "true":
+          # Remove peer reviews from first-round rotation context or any blind-benchmark pass.
+          if review_round == 1 and (os.environ.get("ROTATE") == "true" or os.environ.get("BLIND_CONTEXT") == "true"):
               initial = json.loads((ctx / "pr.json").read_text())
               def discussion(items):
                   return [c for c in items if c.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")
@@ -1580,6 +1586,42 @@ jobs:
               for linked in (ctx / "linked").glob("*.json"):
                   obj = json.loads(linked.read_text())
                   obj["comments"] = discussion(obj.get("comments", []))
+                  linked.write_text(json.dumps(obj))
+          elif review_round > 1 and os.environ.get("BLIND_CONTEXT") == "true":
+              initial = json.loads((ctx / "pr.json").read_text())
+              initial["reviews"] = [
+                  r for r in (initial.get("reviews") or [])
+                  if ((r.get("author") or {}).get("login") in trusted_review_bots)
+                  or not str((r.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
+              ]
+              initial["comments"] = [
+                  c for c in (initial.get("comments") or [])
+                  if ((c.get("author") or {}).get("login") in trusted_review_bots)
+                  or not str((c.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
+              ]
+              (ctx / "pr.json").write_text(json.dumps(initial))
+              issue_comments = [
+                  c for c in issue_comments
+                  if ((c.get("user") or {}).get("login") in trusted_review_bots)
+                  or ((c.get("user") or {}).get("type") == "User")
+              ]
+              (ctx / "issue-comments.json").write_text(json.dumps(issue_comments))
+              raw_inline = json.loads((ctx / "review-comments.json").read_text("utf-8"))
+              filtered_inline = [
+                  c for c in raw_inline
+                  if ((c.get("user") or {}).get("login") in trusted_review_bots)
+                  or ((c.get("user") or {}).get("type") == "User")
+              ]
+              (ctx / "review-comments.json").write_text(json.dumps(filtered_inline))
+              (ctx / "pr.md").write_text(f"# {initial['title']}\n\n{initial.get('body') or ''}\n" +
+                  "\n".join(f"## Comment by @{(c.get('user') or {}).get('login', 'unknown')}\n{c.get('body') or ''}" for c in issue_comments))
+              for linked in (ctx / "linked").glob("*.json"):
+                  obj = json.loads(linked.read_text())
+                  obj["comments"] = [
+                      c for c in (obj.get("comments") or [])
+                      if c.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR")
+                      and not str((c.get("author") or {}).get("login") or "").endswith(("[bot]", "-bot"))
+                  ]
                   linked.write_text(json.dumps(obj))
           latest_prior = prior_reviews[-1] if prior_reviews else None
           prior_head = latest_prior["meta"]["head"] if latest_prior else ""
@@ -2324,6 +2366,7 @@ jobs:
           TARGET_REPO: ${{ inputs.target-repo }}
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
+          BENCHMARK_MODE: ${{ inputs.central-trigger == 'benchmark' }}
           HANDLED_COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
           PROGRESS_COMMENT_ID: ${{ steps.progress.outputs.comment_id }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
@@ -2713,6 +2756,7 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback = false,
+              benchmarkMode = false,
               handledCommentId = 0,
             }) => {
               const s = provenance?.succeeded;
@@ -2746,7 +2790,9 @@ jobs:
               const modelLine = formatReviewedModelLine(provenance);
               const headerLines = copilotFallback
                 ? `${modelLine}\nTrigger: automated fallback (GitHub Copilot was unable to review this revision)`
-                : modelLine;
+                : benchmarkMode
+                  ? `${modelLine}\nTrigger: blind benchmark (head-to-head vs GitHub Copilot)`
+                  : modelLine;
               const headAnchor = `Reviewed HEAD: \`${expectedHead}\``;
               const detailsIdx = stripped.indexOf("<details>");
               const searchEnd = detailsIdx >= 0 ? detailsIdx : stripped.length;
@@ -2771,7 +2817,7 @@ jobs:
                 round: reviewRound,
                 mode: reviewMode,
                 verdict,
-                ...(copilotFallback ? { trigger: "copilot_fallback" } : {}),
+                ...(copilotFallback ? { trigger: "copilot_fallback" } : benchmarkMode ? { trigger: "benchmark" } : {}),
                 ...(Number(handledCommentId) > 0 ? { handled_comment_id: Number(handledCommentId) } : {}),
                 configured: Array.isArray(provenance.configured) ? provenance.configured : [],
                 attempts: Array.isArray(provenance.attempts) ? provenance.attempts : [],
@@ -2828,11 +2874,13 @@ jobs:
               tradeoff,
               needsEvidence,
               copilotFallback: process.env.COPILOT_FALLBACK === "true",
+              benchmarkMode: process.env.BENCHMARK_MODE === "true",
               handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
             });
 
-            // Keep clean rotation results advisory. Intake must never infer owner approval.
-            const body = process.env.ROTATE === 'true' && meta.verdict === 'approved'
+            // Keep clean rotation and blind-benchmark results advisory so intake never infers owner approval
+            // or overrides Copilot on the merge gate.
+            const body = (process.env.ROTATE === 'true' && meta.verdict === 'approved') || process.env.BENCHMARK_MODE === 'true'
               ? cleanComment.replace(/<!-- pr-review-meta (?=\{[^\n]*\} -->$)/, '<!-- pr-review-advisory ')
               : cleanComment;
             // Create a fresh comment at completion time so timeline ordering stays accurate for pr-intake.yml,
