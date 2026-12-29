@@ -8,12 +8,15 @@ Record unknowns explicitly. Keep credentials and private dashboard data out of p
 - Repository, PR, head SHA and base SHA:
 - Selected reviewer, effective plan, profile and confirmed spending limit:
 - Vendor settings verified at (UTC):
+- Effective trigger settings and values (for CodeRabbit, `reviews.auto_review.enabled`,
+  `reviews.auto_review.auto_incremental_review` and `reviews.auto_review.labels`):
 - For label triggers, exact positive label in the vendor settings and matching GitHub label:
 - Native Copilot request and evidence of initial secondary reviewer silence:
 
 ## After dispatch
 
 - Actions run URL, trigger actor, event and time (UTC):
+- Vendor response to each trigger, including any skip reason and time (UTC):
 - Persistent assignments, receipt state and temporary label cleanup, if applicable:
 - Submitted review links, reviewed SHAs and submission times (UTC):
 - Unselected reviewer activity, CI and SonarQube results:
