@@ -156,12 +156,17 @@ Convergence controls built into `pr-review.yml`:
 - **Clean base sync (`base-sync`):** When the previous reviewed HEAD was `approved` and the new HEAD is a cryptographically verified clean sync with the base branch (`git merge-tree --write-tree`), checks only base-change compatibility instead of re-auditing already-approved PR code.
 - **Convergence checkpoint (`convergence-cap`, default `4`):** If a PR still returns `needs-changes` at or past `convergence-cap`, `pr-review.yml` deterministically escalates `human:tradeoff-review` with a plain-English owner decision checkpoint.
 
+- **Copilot failure fallback (`copilot-review-watcher.yml` -> `workflow_run`):** Pair `pr-review.yml` with the zero-permission, zero-secret [`examples/copilot-review-watcher.yml`](examples/copilot-review-watcher.yml) sentinel. When `copilot-pull-request-reviewer[bot]` submits a `"Copilot was unable to review this pull request..."` review (for example, exhausted quota) on an open, non-draft, same-repo maintainer PR, the sentinel completes and wakes `pr-review.yml` on the protected default branch via `workflow_run`. `pr-review.yml` never trusts sentinel outputs—it re-verifies the live PR, human maintainer author, absence of `review:approved`, live Copilot failure review on `pr.head.sha`, and per-revision deduplication before running the custom review (fork PRs still require an explicit maintainer `/review`).
+
 ```yaml
 name: PR review
 
 on:
   issue_comment:
     types: [created]
+  workflow_run:
+    workflows: ["Copilot review watcher"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -172,16 +177,21 @@ permissions:
 jobs:
   review:
     if: >-
-      github.event.issue.pull_request &&
-      (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review '))
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review '))) ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        (github.event.workflow_run.event == 'pull_request_review' || github.event.workflow_run.event == 'pull_request') &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
     uses: mv2sa/.github/.github/workflows/pr-review.yml@<commit-sha>
     with:
-      pr-number: ${{ github.event.issue.number }}
-      commenter: ${{ github.event.comment.user.login }}
-      author-association: ${{ github.event.comment.author_association }}
-      comment-body: ${{ github.event.comment.body }}
-      models: ${{ vars.PR_REVIEW_MODELS || vars.ISSUE_TRIAGE_MODELS }}
-      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS }}
+      pr-number: ${{ github.event.issue.number || github.event.workflow_run.pull_requests[0].number || 0 }}
+      commenter: ${{ github.event.comment.user.login || '' }}
+      author-association: ${{ github.event.comment.author_association || '' }}
+      comment-body: ${{ github.event.comment.body || '/review' }}
+      models: ${{ vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra,azure/gpt-6.2-sol' }}
+      delta-models: ${{ vars.PR_REVIEW_DELTA_MODELS || 'azure/gpt-6.2-sol,openai/gpt-6.3-astra' }}
       convergence-cap: 4
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
