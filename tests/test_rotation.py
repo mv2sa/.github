@@ -23,7 +23,7 @@ const payload = {repository:{id:42,private:false,default_branch:'main'},
 const context = {payload,repo:{owner:'owner',repo:'repo'},eventName:'pull_request_target'};
 if (data.manual) {
   context.eventName = 'issue_comment';
-  Object.assign(payload,{action:'created',issue:{number:1,pull_request:{}},comment:{user,body:'/review'}});
+  Object.assign(payload,{action:'created',issue:{number:1,pull_request:{}},comment:{user,body:data.command||'/review'}});
 }
 const pr = {created_at:'2026-01-01',draft:data.draft,state:'open',head:{sha:'abc'},
   base:{sha:'def',ref:'main'},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
@@ -116,10 +116,21 @@ class Rotation(unittest.TestCase):
         self.assertIn("changed",out["error"])
         self.assertNotIn("@heydeer review standard",calls)
 
+    def test_retry_needs_maintainer_and_receipt(self):
+        calls, _ = self.run_route("heydeer")
+        comments = [dict(user=dict(login="github-actions[bot]"),body=c) for c in calls[1:3]]
+        for role, history in (("write", []), ("write", comments), ("maintain", [])):
+            calls, out = self.run_route("heydeer",manual=True,command="/review retry",role=role,comments=history)
+            self.assertIn("error",out)
+            self.assertFalse(calls)
+        calls, out = self.run_route("heydeer",manual=True,command="/review retry",role="maintain",comments=comments)
+        self.assertFalse(out)
+        self.assertEqual(calls.count("@heydeer review standard"),1)
+
     def test_pin_before_invalidation(self):
         pin = WF["jobs"]["review"]["steps"][0]["with"]["script"]
         check = pin[pin.index("if (process.env.ROTATE"):pin.index("if (pr.state")]
-        env = dict(ROTATE="true", ROUTED_HEAD="abc", ROUTED_BASE_REF="main",
+        env = dict(PATH=os.environ["PATH"], ROTATE="true", ROUTED_HEAD="abc", ROUTED_BASE_REF="main",
                    ROUTED_BASE_SHA="def", GITHUB_RUN_ATTEMPT="1")
         for key in (None,"ROUTED_HEAD","ROUTED_BASE_REF","ROUTED_BASE_SHA","GITHUB_RUN_ATTEMPT"):
             script = "const pr={head:{sha:'abc'},base:{ref:'main',sha:'def'}};\n"+check
@@ -152,7 +163,7 @@ class Rotation(unittest.TestCase):
         require('node:assert/strict').deepEqual(called,['post','warning','dispatch']);
         })();
         """
-        subprocess.run(["node","-e",script],env={"ROTATE":"true"},check=True)
+        subprocess.run(["node","-e",script],env={"PATH":os.environ["PATH"],"ROTATE":"true"},check=True)
 
     def test_context_isolation_only_for_rotation(self):
         state = next(s["run"] for s in WF["jobs"]["review"]["steps"] if s.get("id")=="state")

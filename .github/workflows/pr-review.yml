@@ -147,6 +147,10 @@ jobs:
             const {data:access} = await github.rest.repos.getCollaboratorPermissionLevel({...repo,username:user.login});
             if (!['write','admin','maintain'].includes(access.permission))
               throw Error('A maintainer must request /review before spending shared capacity');
+            const retry = manual && /^\/review\s+retry(?:\s|$)/.test(payload.comment.body);
+            if (retry && (!['admin','maintain'].includes(access.role_name || access.permission) ||
+                payload.comment.body.trim() !== '/review retry'))
+              throw Error('Only a maintainer or admin can request /review retry as a standalone command');
             if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1)
               throw Error('Use a new /review request instead of replaying dispatch');
             const seed = `${payload.repository.id}:${number}:v1`;
@@ -232,14 +236,12 @@ jobs:
             const comment = async body => github.rest.issues.createComment({...issue,body});
             if (!selected || !Number.isFinite(pool[selected]) || pool[selected] <= 0)
               throw Error('Secondary coverage unavailable. Do not substitute another reviewer.');
-            await label('reviewer:copilot');
             const revision = createHash('sha256').update(JSON.stringify([pr.head.sha,pr.base.sha,pr.base.ref])).digest('hex');
             const marker = `<!-- mv2sa-dispatch:${seed}:${selected}:${revision} -->`;
             const attempts = botComments.filter(c => c.body.startsWith(marker));
-            const retry = manual && payload.comment.body.trim() === '/review retry' &&
-              ['admin','maintain'].includes(access.role_name || access.permission);
             if (retry && (!attempts.length || !records.length))
               throw Error('Retry requires an existing assignment and dispatch receipt');
+            await label('reviewer:copilot');
             if (attempts.length && !retry) {
               if (attempts.at(-1).body.includes('Dispatch recorded.')) return;
               throw Error('Dispatch unconfirmed. Inspect the previous run before authorizing /review retry.');
