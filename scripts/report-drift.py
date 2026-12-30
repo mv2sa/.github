@@ -664,12 +664,20 @@ def _eval_pins(
 
     allow_local = pins_policy.get("allow_local") is True
     approved_revisions = pins_policy.get("approved_workflow_revisions")
+    approved_sha_union: set[str] = set()
+    if isinstance(approved_revisions, dict):
+        for approved_shas in approved_revisions.values():
+            if isinstance(approved_shas, list):
+                approved_sha_union.update(
+                    sha for sha in approved_shas if isinstance(sha, str)
+                )
     central = inventory.get("central_review") if isinstance(inventory.get("central_review"), dict) else {}
     source_head_unknown = central.get("head_sha") in (None, "", "unknown")
     for caller in callers:
         status = caller.get("pin_status", MISSING)
         details = _caller_details(caller)
         target_workflow = caller.get("target_workflow")
+        identity_missing = not isinstance(target_workflow, str) or not target_workflow
         approved_shas = (
             approved_revisions.get(target_workflow)
             if isinstance(approved_revisions, dict) and isinstance(target_workflow, str)
@@ -688,7 +696,22 @@ def _eval_pins(
                 out.drift("pins", "pins.reusable_callers", "current", "local", details)
             continue
         if status in ("stale", "unpinned"):
-            out.drift("pins", "pins.reusable_callers", "current", status, details)
+            ambiguous_approval = (
+                identity_missing
+                and bool(approved_sha_union)
+                and caller.get("ref_kind") == "sha"
+                and caller.get("ref") in approved_sha_union
+            )
+            if ambiguous_approval:
+                ambiguous_details = {**details, "approval_ambiguous": True}
+                out.unknown(
+                    "pins",
+                    "pins.reusable_callers",
+                    "missing_observation",
+                    ambiguous_details,
+                )
+            else:
+                out.drift("pins", "pins.reusable_callers", "current", status, details)
             continue
         if status is MISSING:
             reason = "missing_observation"

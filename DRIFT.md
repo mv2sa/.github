@@ -126,9 +126,11 @@ counts by area, per-repository `drift` and `indeterminate` entries, plus
   including positive unpinned step-action counts from successfully parsed
   files and stale or unpinned valid caller siblings. Caller entries with
   missing identity or invalid types keep required-workflow absence
-  indeterminate instead of confirmed missing. Compound review modes with an
-  unknown component (such as `unknown+copilot_watcher`) are also indeterminate
-  rather than drift.
+  indeterminate instead of confirmed missing; when approved revisions are
+  configured, an unidentified stale SHA that could match an approved workflow
+  revision is also indeterminate rather than confirmed drift. Compound review
+  modes with an unknown component (such as `unknown+copilot_watcher`) are also
+  indeterminate rather than drift.
   Protection fields are evaluated independently from aggregate ruleset-listing
   availability, so known effective-rule drift is preserved when only the
   ruleset listing request fails.

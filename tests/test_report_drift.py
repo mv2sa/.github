@@ -32,6 +32,7 @@ INV = dr.INV
 
 HEAD_SHA = "a" * 40
 STALE_SHA = "b" * 40
+OTHER_SHA = "c" * 40
 
 
 def _meta(
@@ -1241,6 +1242,70 @@ class ReportDriftTests(unittest.TestCase):
         self.assertEqual(
             mixed_item["indeterminate"][0].get("details"), {"invalid_callers": 1}
         )
+
+    def test_missing_caller_identity_with_approved_revision_is_indeterminate(self):
+        inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/callers-approved-identity",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [
+                            {
+                                "caller_file": ".github/workflows/pr-intake.yml",
+                                "job": "intake",
+                                "ref_kind": "sha",
+                                "ref": STALE_SHA,
+                                "pin_status": "stale",
+                            },
+                            {
+                                "caller_file": ".github/workflows/issue-triage.yml",
+                                "job": "triage",
+                                "target_workflow": "issue-triage.yml",
+                                "ref_kind": "sha",
+                                "ref": OTHER_SHA,
+                                "pin_status": "stale",
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/callers-approved-identity": {
+                    "pins": {
+                        "approved_workflow_revisions": {
+                            "pr-intake.yml": [STALE_SHA],
+                        }
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in item["drift"]],
+            [("pins.reusable_callers", "stale")],
+        )
+        self.assertEqual(
+            item["drift"][0]["details"]["target_workflow"], "issue-triage.yml"
+        )
+        ambiguous = [
+            entry
+            for entry in item["indeterminate"]
+            if entry["field"] == "pins.reusable_callers"
+            and entry.get("details", {}).get("approval_ambiguous") is True
+        ]
+        self.assertEqual(len(ambiguous), 1)
+        self.assertEqual(ambiguous[0]["reason"], "missing_observation")
+        self.assertEqual(ambiguous[0]["details"]["ref"], STALE_SHA)
+        self.assertIsNone(ambiguous[0]["details"]["target_workflow"])
 
     def test_missing_effective_protection_field_is_indeterminate_not_false_drift(self):
         inventory = {
