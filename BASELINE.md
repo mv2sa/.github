@@ -1,0 +1,60 @@
+# Delivery Baseline Records (`v1`)
+
+Read-only baseline instrumentation for pull request delivery records (**4.1**) and timer-free timing/overhead decomposition (**4.2**) per `mv2sa/.github#46`.
+
+`scripts/delivery-baseline.py` reuses `scripts/review-evidence.py` for hosted review routes and at-merge reconstruction, and optionally links `scripts/inventory-rules.py` policy snapshots by reference. It never mutates GitHub settings, never requires manual timers, and never emits raw PR descriptions, review/comment bodies, local filesystem paths, tokens, or session IDs.
+
+## Usage
+
+```sh
+# Single PR (JSON or Markdown)
+python3 scripts/delivery-baseline.py mv2sa/.github 50 --format json
+python3 scripts/delivery-baseline.py mv2sa/.github 50 --inventory inventory.json --format markdown
+
+# Batch recent merged PRs, deduplicating into an existing JSONL ledger
+python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory inventory.json \
+  --merge-ledger baseline.jsonl --format jsonl
+
+# Include automatic agent session activity spans (no manual timers)
+python3 scripts/delivery-baseline.py mv2sa/.github 50 --agent-spans spans.json --format json
+
+# Offline snapshot replay & ledger deduplication
+python3 scripts/delivery-baseline.py --stdin-snapshot < snapshot.json
+python3 scripts/delivery-baseline.py --dedupe existing.jsonl --incoming incoming.jsonl
+```
+
+## Versioned Record Contract (`schema_version: 1`)
+
+Each `delivery_baseline` record has a canonical `record_id` (`delivery:v1:<owner>/<repo>#<number>`) and a deterministic `record_digest` (12-hex canonical SHA-256 over normalized record content excluding ephemeral `collected_at` / observation timestamps).
+
+| Section | Trust Layer | Contents (by reference) |
+| --- | --- | --- |
+| `repository` | `platform_verified` | Repo slug, default branch, visibility, private/archived flags (`unknown` if unavailable). |
+| `pr` | `platform_verified` | Number, URL, state, draft, timestamps, head/base/merge SHAs, author type, labels, diff counts. |
+| `revisions` | mixed | Chronological per-`head_sha` list joining commits, force-pushes, `pr-provenance:v1` revisions, review refs, and verification refs. |
+| `policy` | `platform_verified` | Optional reference (`digest`, `generated_at`, `schema_version`) to an `inventory-rules.py` snapshot plus PR-observed gates/labels; marked `missing`/`partial` when omitted. |
+| `authorship` | `author_claimed` + `bot_witnessed_claim` | Allowlisted summary from `pr-provenance:v1` cross-checked against the `mv2sa/pr-provenance` witness digest (`verified`, `mismatch`, `unfinalized`, `absent`, `exempt`). |
+| `review_evidence` | `platform_verified` | Delegated to `scripts/review-evidence.py`: normalized review refs, failures (Copilot stubs), invalid markers, dismissed refs, hosted wrappers, and at-merge reconstruction summary. |
+| `verification` | `platform_verified` | Deduplicated check-run and commit-status references distinguishing pre-merge vs post-merge results and required-check coverage. |
+| `merge` | `platform_verified` | Merge state, timestamps, merge commit, verified `merge_base_sha`, at-merge approval/gate/provenance statuses, post-merge event count. |
+| `follow_up` | `platform_verified` | Linked issue keywords and timeline cross-references; 7/30/90-day regression windows explicitly marked `not_evaluated` (`deferred_4_4`). |
+| `cost` | deferred | Explicit placeholder `{ "status": "deferred", "deferred_item": "4.3" }`. |
+| `timing` | `platform_verified` (+ optional telemetry) | Disjoint timeline partition, raw category totals, parallel overlap, unknown accounting, owner interruptions, and per-review overhead. |
+| `deduplication` | — | Counts of duplicate reviews, comments, statuses, check runs, commits, and timeline/issue events removed. |
+| `missing_data` / `incomplete` | — | Explicit structured gaps (`{ section, field, reason, detail }`); inaccessible data stays `unknown`, never `0`/`false`. |
+
+## Deduplication Rules
+
+- **Intra-record:** Reviews, comments, statuses, check runs, commits, and merged `/events` + `/timeline` entries (including `id: null` `committed` and `cross-referenced` events) are deduplicated before joining.
+- **Cross-record (`merge_records` / `--merge-ledger` / `--dedupe`):** Keyed by `record_id`. Identical `record_digest` updates `last_observed_at` without duplicating. Updates follow monotonic precedence (`merged > closed > open`, then latest watermark) while preserving historical revision and follow-up references. Stale replays are skipped (`skipped_stale`); divergent payloads at identical watermarks are reported under `conflicts` rather than silently overwritten.
+
+## Timing & Overhead Semantics (`4.2`)
+
+- **Disjoint `timeline_partition`** spans `[pr.created_at, merged_at | closed_at | observed_at]` using exact microsecond sweep-line partitioning so measured buckets plus explicit `unknown` sum identically to `total_pr_elapsed_seconds`. Priority order on overlap: `active_agent_work > owner_wait > ci_wait > review_wait > correction_wait > merge_wait > unknown`. Non-exclusive raw durations and `parallel_overlap_seconds` are reported alongside it.
+- **Explicit unknown time:**
+  - `active_agent_work` is credited **only** from automatic session-activity spans (`--agent-spans`). Without session spans, `active_agent_work` is `null` (`status: "unknown"`), pre-PR active work is `unknown`, and correction windows explicitly report `unseparated_active_vs_wait_seconds`.
+  - Draft intervals without agent spans, unattributed gaps, and missing endpoints are recorded under `unknown_accounting.unknown_intervals` with explicit reasons.
+  - Clock-skew anomalies (e.g., GitHub API check runs with `completed_at < started_at`) are recorded under `timing.anomalies` rather than producing negative durations.
+  - Open PRs are marked `censored: true` and `incomplete: true`. Post-merge events never inflate pre-merge waiting.
+- **Owner interruptions:** Automatically classifies human owner/maintainer actions (excluding bots and automated Copilot review requests), separating `mid_flight_count` (`tradeoff_or_hold_resolutions`, `manual_review_commands`, `human_review_submissions`, `human_comments`, `manual_label_edits`) from routine `manual_merges`.
+- **Per-review overhead:** Attributes `review_wait_seconds` (split into `queue_wait_seconds` and `execution_seconds` when start signals like `copilot_work_started` or review check runs exist), `follow_up_correction_seconds`, and follow-up `re_ci_seconds` per review and per reviewer (`median` / `p90` / totals), listing missing components in `unknown_fields`.

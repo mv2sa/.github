@@ -35,6 +35,17 @@ python3 scripts/inventory-rules.py --repo mv2sa/agent-toolkit --format markdown
 
 Inaccessible settings are recorded explicitly as `unknown` with a reason code (for example, `plan_restricted` for private repository rulesets on free plans, `requires_github_app_auth` for GitHub App repository installations under a user token, `not_exposed_by_api` for per-workflow `pull_request_target` event policies and Copilot quota, and `dynamic_expression` for non-literal workflow inputs). Use `--scope public-participating` whenever sharing output publicly so private repository metadata stays local.
 
+## Delivery baseline records and timing
+
+Collect versioned PR delivery baseline records (`schema_version: 1`) joining repository, PR, revisions, inventory policy, authorship provenance, hosted review evidence, verification checks, merge state, follow-up references, and timer-free timing/overhead breakdowns without emitting raw PR or comment text:
+
+```sh
+python3 scripts/delivery-baseline.py mv2sa/.github 50 --format markdown
+python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory inventory.json --format jsonl
+```
+
+See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, explicit unknown-time rules, and deferred items (`4.3` cost accounting and `4.4` 7/30/90-day regression linkage).
+
 ## Reusable workflows
 
 ### `pr-intake.yml`

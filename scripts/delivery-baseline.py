@@ -1,0 +1,3424 @@
+#!/usr/bin/env python3
+"""Build versioned delivery baseline records (4.1) and timing/overhead breakdowns (4.2).
+
+Reuses `scripts/review-evidence.py` for revision-bound review evidence and at-merge
+reconstruction, and optionally joins `scripts/inventory-rules.py` policy snapshots by
+reference. Never emits raw PR or comment text, local filesystem paths, tokens, or
+session IDs. Unknown or inaccessible inputs stay explicitly `unknown` rather than
+being coerced to `0` or `false`.
+
+Deferred items per mv2sa/.github#46:
+- 4.3 (cost accounting): explicit placeholder `{ "status": "deferred", "deferred_item": "4.3" }`.
+- 4.4 (7/30/90-day regression linkage): captures cheap existing issue/cross-reference
+  links by reference while marking 7/30/90-day windows `not_evaluated` (`deferred_4_4`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+
+
+SCHEMA_VERSION = 1
+RECORD_KIND = "delivery_baseline"
+UNKNOWN = "unknown"
+
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+$")
+OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+TOKEN_LEAK_RE = re.compile(
+    r"(?:\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
+)
+PATH_LEAK_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\)[^\s\"']+")
+SESSION_LEAK_RE = re.compile(r"\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b")
+SAFE_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
+
+ALLOWED_AUTHORSHIP_MODES = frozenset({"ai_assisted", "manual_only", "unknown"})
+ALLOWED_TELEMETRY_STATUSES = frozenset({"auto_collected", "partial", "manual_declared", "missing"})
+ALLOWED_MISSING_REASONS = frozenset({
+    "no_local_db",
+    "external_client",
+    "multi_machine",
+    "pre_tooling_session",
+    "telemetry_unavailable",
+})
+ALLOWED_CHANGE_KINDS = frozenset({
+    "initial",
+    "fix_round",
+    "feature_update",
+    "base_sync",
+    "docs_only",
+    "manual_edit",
+})
+ALLOWED_DEV_ROLES = frozenset({
+    "primary_author",
+    "fix_round",
+    "architect_escalation",
+    "recon_explorer",
+    "visual_artist",
+    "test_author",
+    "docs_author",
+    "human_manual",
+    "other",
+})
+ALLOWED_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "unknown"})
+ALLOWED_INTERNAL_REVIEW_MODES = frozenset({
+    "none",
+    "self_review",
+    "independent_subagent",
+    "independent_fresh_session",
+    "independent_human_local",
+    "mixed",
+    "unknown",
+})
+ALLOWED_INTERNAL_REVIEW_STRATEGIES = frozenset({
+    "none",
+    "single_pass_code",
+    "single_pass_security",
+    "dual_code_and_security",
+    "bounded_2pass",
+    "sibling_sweep",
+    "custom",
+    "unknown",
+})
+
+OWNER_HOLD_LABELS = frozenset({
+    "human:tradeoff-review",
+    "needs:clarification",
+    "needs:evidence",
+    "needs:issue",
+})
+OWNER_HOLD_CLEAR_LABELS = frozenset({
+    "human:tradeoff-approved",
+    "human:reviewed",
+})
+OWNER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+MANUAL_REVIEW_CMD_RE = re.compile(
+    r"(?:^|\n)\s*(?:/review(?:\s+retry|\b)|@coderabbitai\s+review\b|@heydeer\s+review\b|@codeant-ai:\s*review\b)",
+    re.IGNORECASE,
+)
+
+ISSUE_REF_RE = re.compile(
+    r"\b(?P<rel>fixes|fixed|fix|closes|closed|close|resolves|resolved|resolve|part\s+of|refs|ref)\s+"
+    r"(?:(?P<url>https://github\.com/(?P<url_repo>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)/issues/(?P<url_num>\d+))"
+    r"|(?:(?P<slug>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)?#(?P<num>\d+)))\b",
+    re.IGNORECASE,
+)
+
+REVIEW_BOT_APP_SLUGS = frozenset({
+    "coderabbitai",
+    "sourcery-ai",
+    "heydeer",
+    "codeant-ai",
+    "copilot-pull-request-reviewer",
+})
+REVIEW_BOT_CHECK_NAMES = (
+    "coderabbit",
+    "sourcery",
+    "heydeer",
+    "codeant",
+    "copilot",
+    "spell decomposer",
+)
+GOVERNANCE_CHECK_PREFIXES = (
+    "provenance /",
+    "pr intake",
+    "intake /",
+)
+
+# Priority order for the disjoint PR timeline partition (highest first).
+BUCKET_PRIORITY = (
+    "active_agent_work",
+    "owner_wait",
+    "ci_wait",
+    "review_wait",
+    "correction_wait",
+    "merge_wait",
+    "unknown",
+)
+
+STATE_RANK = {
+    "merged": 3,
+    "closed": 2,
+    "open": 1,
+}
+
+
+def _load_review_evidence_module():
+    script_path = Path(__file__).resolve().parent / "review-evidence.py"
+    spec = importlib.util.spec_from_file_location("_mv2sa_review_evidence", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load sibling module {script_path.name}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+REV = _load_review_evidence_module()
+
+
+# ---------------------------------------------------------------------------
+# Sanitization, validation, and timestamp helpers
+# ---------------------------------------------------------------------------
+
+def sanitize_detail(text: str | None, max_len: int = 160) -> str | None:
+    if not text:
+        return None
+    cleaned = " ".join(str(text).split())
+    cleaned = TOKEN_LEAK_RE.sub("<redacted-token>", cleaned)
+    cleaned = PATH_LEAK_RE.sub("<redacted-path>", cleaned)
+    cleaned = SESSION_LEAK_RE.sub("<redacted-id>", cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3] + "..."
+    return cleaned or None
+
+
+def has_privacy_leak(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(
+            TOKEN_LEAK_RE.search(value)
+            or PATH_LEAK_RE.search(value)
+            or SESSION_LEAK_RE.search(value)
+        )
+    if isinstance(value, list):
+        return any(has_privacy_leak(item) for item in value)
+    if isinstance(value, dict):
+        return any(has_privacy_leak(k) or has_privacy_leak(v) for k, v in value.items())
+    return False
+
+
+def validate_repo_slug(repo: str) -> str:
+    if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo) or repo.endswith(("/.", "/..")) or ".." in repo:
+        raise ValueError(f"Invalid repository slug '{repo}': expected <owner>/<repo>")
+    return repo
+
+
+def parse_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def fmt_ts(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    utc = dt.astimezone(timezone.utc)
+    if utc.microsecond:
+        return utc.isoformat().replace("+00:00", "Z")
+    return utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _delta_us(start: datetime, end: datetime) -> int:
+    delta = end - start
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _us_to_seconds(us: int) -> int | float:
+    if us % 1_000_000 == 0:
+        return us // 1_000_000
+    return round(us / 1_000_000, 3)
+
+
+def merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    valid = sorted((s, e) for s, e in intervals if e > s)
+    if not valid:
+        return []
+    merged: list[tuple[datetime, datetime]] = [valid[0]]
+    for start, end in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e:
+            if end > prev_e:
+                merged[-1] = (prev_s, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def clip_intervals(
+    intervals: list[tuple[datetime, datetime]],
+    lo: datetime,
+    hi: datetime,
+) -> list[tuple[datetime, datetime]]:
+    if hi <= lo:
+        return []
+    clipped: list[tuple[datetime, datetime]] = []
+    for s, e in intervals:
+        cs = s if s > lo else lo
+        ce = e if e < hi else hi
+        if ce > cs:
+            clipped.append((cs, ce))
+    return merge_intervals(clipped)
+
+
+def sum_intervals_us(intervals: list[tuple[datetime, datetime]]) -> int:
+    return sum(_delta_us(s, e) for s, e in merge_intervals(intervals))
+
+
+def _percentile(values: list[int | float], p: float) -> int | float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        val = ordered[0]
+        return int(val) if isinstance(val, int) or float(val).is_integer() else round(float(val), 3)
+    idx = (len(ordered) - 1) * p
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        val = ordered[lo]
+    else:
+        val = ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo)
+    return int(val) if float(val).is_integer() else round(float(val), 3)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_bot_actor(actor: dict[str, Any] | None) -> bool:
+    if not isinstance(actor, dict):
+        return False
+    if actor.get("type") == "Bot":
+        return True
+    login = str(actor.get("login") or "").lower()
+    return login.endswith("[bot]") or login == "copilot"
+
+
+def _actor_login(actor: dict[str, Any] | None) -> str | None:
+    if not isinstance(actor, dict):
+        return None
+    login = actor.get("login")
+    return login if isinstance(login, str) and login else None
+
+
+# ---------------------------------------------------------------------------
+# Intra-record deduplication helpers
+# ---------------------------------------------------------------------------
+
+def _hash_short(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def dedupe_reviews(reviews: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[Any, dict[str, Any]] = {}
+    dups = 0
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        rid = rev.get("id")
+        if _is_int(rid):
+            key: Any = ("id", rid)
+        else:
+            key = (
+                "composite",
+                _actor_login(rev.get("user")),
+                rev.get("commit_id"),
+                rev.get("submitted_at"),
+                rev.get("state"),
+            )
+        if key in seen:
+            dups += 1
+        else:
+            seen[key] = rev
+    ordered = sorted(
+        seen.values(),
+        key=lambda r: (str(r.get("submitted_at") or ""), r.get("id") if _is_int(r.get("id")) else 0),
+    )
+    return ordered, dups
+
+
+def dedupe_comments(comments: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[Any, dict[str, Any]] = {}
+    dups = 0
+    for c in comments:
+        if not isinstance(c, dict):
+            continue
+        cid = c.get("id")
+        if _is_int(cid):
+            key: Any = ("id", cid)
+        else:
+            key = (
+                "composite",
+                _actor_login(c.get("user")),
+                c.get("created_at"),
+                _hash_short(str(c.get("body") or "")),
+            )
+        if key in seen:
+            dups += 1
+        else:
+            seen[key] = c
+    ordered = sorted(
+        seen.values(),
+        key=lambda c: (str(c.get("created_at") or ""), c.get("id") if _is_int(c.get("id")) else 0),
+    )
+    return ordered, dups
+
+
+def dedupe_statuses(statuses: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[Any, dict[str, Any]] = {}
+    dups = 0
+    for st in statuses:
+        if not isinstance(st, dict):
+            continue
+        sid = st.get("id")
+        if _is_int(sid):
+            key: Any = ("id", sid)
+        else:
+            key = (
+                "composite",
+                st.get("context"),
+                st.get("state"),
+                st.get("created_at"),
+                st.get("description"),
+            )
+        if key in seen:
+            dups += 1
+        else:
+            seen[key] = st
+    ordered = sorted(
+        seen.values(),
+        key=lambda s: (str(s.get("created_at") or ""), s.get("id") if _is_int(s.get("id")) else 0),
+    )
+    return ordered, dups
+
+
+def dedupe_check_runs(check_runs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[Any, dict[str, Any]] = {}
+    dups = 0
+    for cr in check_runs:
+        if not isinstance(cr, dict):
+            continue
+        cid = cr.get("id")
+        if _is_int(cid):
+            key: Any = ("id", cid)
+        else:
+            key = (
+                "composite",
+                cr.get("head_sha"),
+                cr.get("name"),
+                cr.get("started_at"),
+                cr.get("completed_at"),
+                cr.get("conclusion"),
+            )
+        if key in seen:
+            dups += 1
+        else:
+            seen[key] = cr
+    ordered = sorted(
+        seen.values(),
+        key=lambda c: (
+            str(c.get("started_at") or c.get("completed_at") or ""),
+            c.get("id") if _is_int(c.get("id")) else 0,
+        ),
+    )
+    return ordered, dups
+
+
+def dedupe_commits(commits: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[str, dict[str, Any]] = {}
+    dups = 0
+    order: list[str] = []
+    for cm in commits:
+        if not isinstance(cm, dict):
+            continue
+        sha = cm.get("sha")
+        if not isinstance(sha, str) or not sha:
+            continue
+        if sha in seen:
+            dups += 1
+        else:
+            seen[sha] = cm
+            order.append(sha)
+    return [seen[s] for s in order], dups
+
+
+def _event_timestamp(ev: dict[str, Any]) -> str | None:
+    for key in ("created_at", "submitted_at"):
+        val = ev.get(key)
+        if isinstance(val, str) and val:
+            return val
+    committer = ev.get("committer")
+    if isinstance(committer, dict) and isinstance(committer.get("date"), str) and committer["date"]:
+        return committer["date"]
+    author = ev.get("author")
+    if isinstance(author, dict) and isinstance(author.get("date"), str) and author["date"]:
+        return author["date"]
+    return None
+
+
+def _event_dedupe_key(ev: dict[str, Any]) -> tuple[Any, ...]:
+    etype = str(ev.get("event") or UNKNOWN)
+    eid = ev.get("id")
+    ts = _event_timestamp(ev)
+    if etype == "committed":
+        sha = ev.get("sha") or ev.get("commit_id")
+        return ("committed", sha, ts)
+    if etype == "cross-referenced":
+        issue = (ev.get("source") or {}).get("issue") or {}
+        repo = (issue.get("repository") or {}).get("full_name") or issue.get("repository_url")
+        return ("cross-referenced", repo, issue.get("number"), ts)
+    if _is_int(eid):
+        return (etype, "id", eid)
+    actor = _actor_login(ev.get("actor") or ev.get("user"))
+    label = (ev.get("label") or {}).get("name")
+    req_rev = _actor_login(ev.get("requested_reviewer"))
+    sha = ev.get("commit_id") or ev.get("sha")
+    return (etype, "composite", actor, ts, label, req_rev, sha, ev.get("state"))
+
+
+def dedupe_events(
+    issue_events: list[dict[str, Any]],
+    timeline_events: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Merge /issues/{n}/events and /issues/{n}/timeline without duplicating shared events."""
+    seen: dict[tuple[Any, ...], dict[str, Any]] = {}
+    dups = 0
+    for ev in list(issue_events) + list(timeline_events):
+        if not isinstance(ev, dict):
+            continue
+        key = _event_dedupe_key(ev)
+        if key in seen:
+            dups += 1
+            # Prefer the richer record (e.g., timeline may include actor/source fields).
+            if len(ev) > len(seen[key]):
+                seen[key] = ev
+        else:
+            seen[key] = ev
+    ordered = sorted(
+        seen.values(),
+        key=lambda e: (str(_event_timestamp(e) or ""), e.get("id") if _is_int(e.get("id")) else 0, str(e.get("event") or "")),
+    )
+    return ordered, dups
+
+
+# ---------------------------------------------------------------------------
+# Authorship extraction from pr-provenance:v1 (author_claimed, allowlisted)
+# ---------------------------------------------------------------------------
+
+def _safe_model_token(val: Any) -> str:
+    if (
+        isinstance(val, str)
+        and val
+        and SAFE_MODEL_TOKEN_RE.fullmatch(val)
+        and not has_privacy_leak(val)
+    ):
+        return val
+    return UNKNOWN
+
+
+def _fmt_model_ref(ref: Any) -> str | None:
+    if not isinstance(ref, dict):
+        return None
+    p_str = _safe_model_token(ref.get("provider"))
+    m_str = _safe_model_token(ref.get("model"))
+    effort = ref.get("effort")
+    e_str = effort if isinstance(effort, str) and effort in ALLOWED_EFFORTS else UNKNOWN
+    if p_str == UNKNOWN and m_str == UNKNOWN:
+        return UNKNOWN
+    return f"{p_str}/{m_str}#{e_str}"
+
+
+def extract_authorship(
+    pr_body: str | None,
+    pr_head_sha: str | None,
+    pr_author_type: str | None,
+    reconstruction: dict[str, Any],
+    missing_data: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse allowlisted authorship metadata from pr-provenance:v1 without emitting raw PR text."""
+    body_meta = REV.body_provenance(pr_body)
+    blocks, unterminated = REV._blocks(REV._strip_fences(pr_body or ""))
+
+    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    prov_status = view.get("provenance") or {}
+    exemptions = reconstruction.get("exemptions") or []
+    is_exempt = any(e.get("context") == REV.PROVENANCE_CONTEXT for e in exemptions)
+
+    status_digest = prov_status.get("digest")
+    if is_exempt:
+        witness_status = "exempt"
+    elif status_digest:
+        if body_meta["digest"] == status_digest:
+            witness_status = "verified"
+        else:
+            witness_status = "mismatch"
+            missing_data.append({
+                "section": "authorship",
+                "field": "provenance_witness",
+                "reason": "digest_mismatch",
+                "detail": f"status={status_digest} body={body_meta['digest'] or body_meta['status']}",
+            })
+    elif prov_status:
+        witness_status = "unfinalized"
+    else:
+        witness_status = "absent"
+
+    base_out: dict[str, Any] = {
+        "trust": "author_claimed",
+        "pr_author_type": pr_author_type or UNKNOWN,
+        "body_status": body_meta["status"],
+        "body_digest": body_meta["digest"],
+        "witness_status": witness_status,
+        "witness_digest": status_digest,
+        "authorship_mode": UNKNOWN,
+        "telemetry_status": UNKNOWN,
+        "missing_reason": None,
+        "head_sha_claimed": None,
+        "head_matches_pr": None,
+        "change_kind": UNKNOWN,
+        "recorded_at": None,
+        "development": [],
+        "internal_review": {
+            "mode": UNKNOWN,
+            "strategy": UNKNOWN,
+            "pass_count": 0,
+            "succeeded_models": [],
+        },
+        "coarse_tokens_present": False,
+        "claimed_revisions_count": 0,
+    }
+
+    if unterminated or body_meta["status"] != "present" or len(blocks) != 1:
+        reason = f"body_block_{body_meta['status']}"
+        if not is_exempt and pr_author_type != "Bot":
+            missing_data.append({
+                "section": "authorship",
+                "field": "pr_provenance_v1",
+                "reason": reason,
+                "detail": None,
+            })
+        return base_out, []
+
+    try:
+        payload = json.loads(blocks[0])
+    except (ValueError, TypeError, RecursionError):
+        base_out["body_status"] = "invalid"
+        missing_data.append({
+            "section": "authorship",
+            "field": "pr_provenance_v1",
+            "reason": "invalid_json",
+            "detail": None,
+        })
+        return base_out, []
+
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        base_out["body_status"] = "invalid"
+        missing_data.append({
+            "section": "authorship",
+            "field": "pr_provenance_v1",
+            "reason": "unsupported_schema_version",
+            "detail": None,
+        })
+        return base_out, []
+
+    if has_privacy_leak(payload):
+        missing_data.append({
+            "section": "authorship",
+            "field": "pr_provenance_v1",
+            "reason": "privacy_leak_detected",
+            "detail": "Redacted sensitive pattern in author-claimed provenance payload.",
+        })
+
+    mode = payload.get("authorship_mode")
+    base_out["authorship_mode"] = mode if mode in ALLOWED_AUTHORSHIP_MODES else UNKNOWN
+
+    tel = payload.get("telemetry_status")
+    base_out["telemetry_status"] = tel if tel in ALLOWED_TELEMETRY_STATUSES else UNKNOWN
+
+    mreason = payload.get("missing_reason")
+    base_out["missing_reason"] = mreason if mreason in ALLOWED_MISSING_REASONS else None
+    if base_out["telemetry_status"] in ("partial", "missing"):
+        missing_data.append({
+            "section": "authorship",
+            "field": "telemetry_status",
+            "reason": base_out["missing_reason"] or base_out["telemetry_status"],
+            "detail": None,
+        })
+
+    current = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+    claimed_head = current.get("head_sha")
+    if isinstance(claimed_head, str) and SHA_RE.fullmatch(claimed_head):
+        base_out["head_sha_claimed"] = claimed_head
+        if pr_head_sha:
+            base_out["head_matches_pr"] = claimed_head == pr_head_sha
+            if claimed_head != pr_head_sha:
+                missing_data.append({
+                    "section": "authorship",
+                    "field": "current.head_sha",
+                    "reason": "provenance_head_mismatch",
+                    "detail": f"claimed={claimed_head[:7]} pr={pr_head_sha[:7]}",
+                })
+
+    ckind = current.get("change_kind")
+    base_out["change_kind"] = ckind if ckind in ALLOWED_CHANGE_KINDS else UNKNOWN
+    rec_dt = parse_ts(current.get("recorded_at"))
+    base_out["recorded_at"] = fmt_ts(rec_dt)
+
+    dev_out: list[dict[str, Any]] = []
+    for entry in current.get("development") or []:
+        if not isinstance(entry, dict):
+            continue
+        attempts = entry.get("attempts") if isinstance(entry.get("attempts"), list) else []
+        succeeded_refs = [
+            m for m in (_fmt_model_ref(s) for s in (entry.get("succeeded") or [])) if m
+        ]
+        dev_out.append({
+            "role": entry.get("role") if entry.get("role") in ALLOWED_DEV_ROLES else UNKNOWN,
+            "actor_type": entry.get("actor_type") if entry.get("actor_type") in ("ai", "human", "hybrid", "unknown") else UNKNOWN,
+            "succeeded_models": sorted(set(succeeded_refs)),
+            "attempts_count": len(attempts),
+            "failed_attempts": sum(1 for a in attempts if isinstance(a, dict) and a.get("outcome") == "failed"),
+        })
+    base_out["development"] = dev_out
+
+    ir = current.get("internal_review") if isinstance(current.get("internal_review"), dict) else {}
+    ir_passes = ir.get("passes") if isinstance(ir.get("passes"), list) else []
+    ir_models: set[str] = set()
+    for p in ir_passes:
+        if not isinstance(p, dict):
+            continue
+        for s in p.get("succeeded") or []:
+            m = _fmt_model_ref(s)
+            if m:
+                ir_models.add(m)
+    ir_mode = ir.get("mode")
+    ir_strat = ir.get("strategy")
+    base_out["internal_review"] = {
+        "mode": ir_mode if ir_mode in ALLOWED_INTERNAL_REVIEW_MODES else UNKNOWN,
+        "strategy": ir_strat if ir_strat in ALLOWED_INTERNAL_REVIEW_STRATEGIES else UNKNOWN,
+        "pass_count": len(ir_passes),
+        "succeeded_models": sorted(ir_models),
+    }
+
+    ct = current.get("coarse_tokens")
+    base_out["coarse_tokens_present"] = bool(isinstance(ct, dict) and ct.get("granularity") == "1k")
+
+    claimed_revisions: list[dict[str, Any]] = []
+    for rev in payload.get("revisions") or []:
+        if not isinstance(rev, dict):
+            continue
+        h = rev.get("head_sha")
+        if not isinstance(h, str) or not SHA_RE.fullmatch(h):
+            continue
+        mb = rev.get("merge_base_sha")
+        rck = rev.get("change_kind")
+        rmode = rev.get("internal_review_mode")
+        claimed_revisions.append({
+            "head_sha": h,
+            "merge_base_sha": mb if isinstance(mb, str) and SHA_RE.fullmatch(mb) else None,
+            "change_kind": rck if rck in ALLOWED_CHANGE_KINDS else UNKNOWN,
+            "recorded_at": fmt_ts(parse_ts(rev.get("recorded_at"))),
+            "internal_review_mode": rmode if rmode in ALLOWED_INTERNAL_REVIEW_MODES else UNKNOWN,
+        })
+    if base_out["head_sha_claimed"]:
+        mb_cur = current.get("merge_base_sha")
+        claimed_revisions.append({
+            "head_sha": base_out["head_sha_claimed"],
+            "merge_base_sha": mb_cur if isinstance(mb_cur, str) and SHA_RE.fullmatch(mb_cur) else None,
+            "change_kind": base_out["change_kind"],
+            "recorded_at": base_out["recorded_at"],
+            "internal_review_mode": base_out["internal_review"]["mode"],
+        })
+    base_out["claimed_revisions_count"] = len(claimed_revisions)
+    return base_out, claimed_revisions
+
+
+# ---------------------------------------------------------------------------
+# Review evidence collection from payloads (reusing review-evidence.py)
+# ---------------------------------------------------------------------------
+
+def _verify_merge_base_from_commit(
+    merge_commit_obj: dict[str, Any] | None,
+    head: str | None,
+    pr_commits: int | None,
+    pr_base_sha: str | None,
+) -> str | None:
+    """Pure equivalent of review-evidence.py._merge_base_sha over a pre-fetched commit dict."""
+    if not isinstance(merge_commit_obj, dict) or not head:
+        return None
+    parents = merge_commit_obj.get("parents")
+    if not isinstance(parents, list) or not parents or not isinstance(parents[0], dict):
+        return None
+    parent0 = parents[0].get("sha")
+    if not isinstance(parent0, str) or not parent0:
+        return None
+    if len(parents) >= 2 and isinstance(parents[1], dict) and parents[1].get("sha") == head:
+        return parent0
+    if len(parents) == 1:
+        if pr_commits == 1:
+            return parent0
+        if _is_int(pr_commits) and pr_commits > 1 and pr_base_sha and parent0 == pr_base_sha:
+            return parent0
+    return None
+
+
+def collect_review_evidence_from_payloads(
+    repo: str,
+    number: int,
+    pr: dict[str, Any],
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    statuses: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    *,
+    review_bot: str | None = None,
+    merge_commit_obj: dict[str, Any] | None = None,
+    merge_base_sha: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build normalized review-evidence & at-merge reconstruction reusing review-evidence.py."""
+    trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
+    rows: list[dict[str, Any]] = []
+    dismissed: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    invalid: list[dict[str, Any]] = []
+    wrappers: list[dict[str, Any]] = []
+    unresolved_wrappers: list[dict[str, Any]] = []
+
+    for review in reviews:
+        user = review.get("user") or {}
+        if user.get("type") != "Bot" or review.get("state") == "PENDING":
+            continue
+        login = user.get("login")
+        if REV._matches_inline_wrapper(review):
+            entry = dict(
+                actor=login,
+                head=review.get("commit_id"),
+                id=review.get("id"),
+                submitted=review.get("submitted_at"),
+            )
+            (wrappers if login in trusted_bots else unresolved_wrappers).append(entry)
+            continue
+        if review.get("state") == "DISMISSED":
+            dismissed.append(dict(
+                source="review",
+                actor=login,
+                head=review.get("commit_id"),
+                id=review.get("id"),
+                submitted=review.get("submitted_at"),
+                state="DISMISSED",
+            ))
+            continue
+        if (
+            login == "copilot-pull-request-reviewer[bot]"
+            and review.get("state") == "COMMENTED"
+            and REV.UNABLE.match((review.get("body") or "").strip())
+        ):
+            failures.append(dict(
+                actor=login,
+                head=review.get("commit_id"),
+                id=review.get("id"),
+                submitted=review.get("submitted_at"),
+                kind="unable_to_review",
+            ))
+            continue
+        rows.append(dict(
+            source="review",
+            actor=login,
+            head=review.get("commit_id"),
+            id=review.get("id"),
+            submitted=review.get("submitted_at"),
+            state=review.get("state"),
+        ))
+
+    for comment in comments:
+        if (comment.get("user") or {}).get("login") not in trusted_bots:
+            continue
+        body = (comment.get("body") or "").replace("\r\n", "\n")
+        match = re.search(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$", body)
+        if not match or not body.startswith("<h3>Code Review Summary</h3>"):
+            continue
+        try:
+            meta = json.loads(match[2])
+            head, verdict = meta["head"], meta["verdict"]
+        except (json.JSONDecodeError, KeyError, TypeError):
+            invalid.append(dict(id=comment.get("id"), reason="malformed_review_meta"))
+            continue
+        prov_match = re.search(
+            r"\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$",
+            body,
+        )
+        prov: Any = None
+        if prov_match:
+            try:
+                prov = json.loads(prov_match[1])
+            except json.JSONDecodeError:
+                prov = ""
+        path = REV.route(prov, meta)
+        bound = prov if path["status"] == "present" else {}
+        trigger = bound.get("trigger")
+        schema = meta.get("schemaVersion")
+        row: dict[str, Any] = dict(
+            source="comment",
+            actor="custom",
+            head=head,
+            id=comment.get("id"),
+            advisory=match[1] == "advisory",
+            base=meta.get("base"),
+            baseSha=meta.get("baseSha"),
+            submitted=comment.get("created_at"),
+            model=meta.get("succeededModel"),
+            state=verdict,
+            round=meta.get("round"),
+            mode=meta.get("mode"),
+            benchmark=(
+                True
+                if meta.get("benchmark") or trigger == "benchmark"
+                else False
+                if _is_int(schema) and schema >= 2
+                else None
+            ),
+            provenance=path["status"],
+            route=path,
+        )
+        if bound.get("handled_comment_id"):
+            row["handledCommentId"] = bound["handled_comment_id"]
+        if trigger:
+            row["trigger"] = trigger
+        rows.append(row)
+
+    head_sha = (pr.get("head") or {}).get("sha")
+    base_ref = (pr.get("base") or {}).get("ref")
+    base_sha = (pr.get("base") or {}).get("sha")
+    for row in rows:
+        row["current"] = row["head"] == head_sha
+        if row["current"] and row["actor"] == "custom":
+            row["current"] = (
+                row["base"] == base_ref and row["baseSha"] == base_sha
+                if row["base"] and row["baseSha"] and base_ref and base_sha
+                else None
+            )
+
+    verified_merge_base = merge_base_sha
+    if verified_merge_base is None and pr.get("merged_at") and merge_commit_obj is not None:
+        verified_merge_base = _verify_merge_base_from_commit(
+            merge_commit_obj,
+            head_sha,
+            pr.get("commits"),
+            base_sha,
+        )
+
+    evidence = dict(
+        repo=repo,
+        number=number,
+        head=head_sha,
+        baseRef=base_ref,
+        baseSha=base_sha,
+        commits=pr.get("commits"),
+        labels=[
+            lbl["name"]
+            for lbl in (pr.get("labels") or [])
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].startswith("reviewer:")
+        ],
+        state=pr.get("state"),
+        merged=bool(pr.get("merged_at")),
+        mergedAt=pr.get("merged_at"),
+        mergeCommit=pr.get("merge_commit_sha"),
+        mergeBaseSha=verified_merge_base,
+        authorType=(pr.get("user") or {}).get("type"),
+        body=REV.body_provenance(pr.get("body")),
+        revisions=REV.revisions(rows, head_sha),
+        dismissedReviews=dismissed,
+        hostedWrappers=wrappers,
+        unresolvedWrappers=unresolved_wrappers,
+        failures=failures,
+        invalid=invalid,
+        evidence=rows,
+    )
+
+    # Filter statuses and events to ones with valid timestamps so review-evidence.reconstruct never crashes.
+    safe_statuses = [s for s in statuses if isinstance(s.get("created_at"), str) and s["created_at"]]
+    safe_label_events = [
+        e for e in events
+        if isinstance(e.get("created_at"), str)
+        and e["created_at"]
+        and e.get("event") in ("labeled", "unlabeled", "review_dismissed", "base_ref_changed")
+    ]
+    reconstruction = REV.reconstruct(evidence, safe_statuses, safe_label_events)
+    return evidence, reconstruction
+
+
+def summarize_review_evidence(
+    evidence: dict[str, Any],
+    reconstruction: dict[str, Any],
+    central_reviewer: dict[str, Any] | None,
+) -> dict[str, Any]:
+    entries: list[dict[str, Any]] = []
+    for row in sorted(evidence.get("evidence") or [], key=lambda r: (str(r.get("submitted") or ""), str(r.get("source")), r.get("id") or 0)):
+        path = row.get("route") or {}
+        succeeded = path.get("succeeded") if path.get("status") == "present" else None
+        attempts = path.get("attempts") or []
+        declared_raw = row.get("model")
+        declared_model = (
+            declared_raw
+            if isinstance(declared_raw, str) and SAFE_MODEL_TOKEN_RE.fullmatch(declared_raw) and not has_privacy_leak(declared_raw)
+            else None
+        )
+        entries.append({
+            "source": row["source"],
+            "id": row["id"],
+            "actor": row["actor"],
+            "head": row["head"],
+            "submitted": row["submitted"],
+            "state": row["state"],
+            "current": row.get("current"),
+            "advisory": bool(row.get("advisory")),
+            "round": row.get("round"),
+            "mode": row.get("mode"),
+            "trigger": row.get("trigger"),
+            "benchmark": row.get("benchmark"),
+            "provenance_status": row.get("provenance"),
+            "succeeded_model": _fmt_model_ref(succeeded) if (path.get("status") == "present" and succeeded) else None,
+            "declared_model": declared_model,
+            "fallback": path.get("fallback") if path else None,
+            "failed_attempts": sum(1 for a in attempts if a.get("outcome") == "failed"),
+        })
+
+    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    return {
+        "trust": "platform_verified",
+        "central_reviewer": central_reviewer,
+        "entries": entries,
+        "failures": list(evidence.get("failures") or []),
+        "invalid": list(evidence.get("invalid") or []),
+        "dismissed_refs": [
+            {"id": d.get("id"), "actor": d.get("actor"), "head": d.get("head"), "submitted": d.get("submitted")}
+            for d in (evidence.get("dismissedReviews") or [])
+        ],
+        "hosted_wrappers_count": len(evidence.get("hostedWrappers") or []),
+        "unresolved_wrappers_count": len(evidence.get("unresolvedWrappers") or []),
+        "at_merge_summary": {
+            "scope": "at_merge" if reconstruction.get("merged") else "latest",
+            "approved_on_final": view.get("approvedOnFinal"),
+            "final_revision_refs": [
+                {
+                    "source": r.get("source"),
+                    "id": r.get("id"),
+                    "actor": r.get("actor"),
+                    "state": r.get("state"),
+                    "current": r.get("current"),
+                    "advisory": bool(r.get("advisory")),
+                }
+                for r in (view.get("finalRevision") or [])
+            ],
+            "stale_approval_refs": list(view.get("staleApprovals") or []),
+            "exemptions": list(reconstruction.get("exemptions") or []),
+            "missing": list(reconstruction.get("missing") or []),
+            "absent_gates": list(reconstruction.get("absentGates") or []),
+            "changed_since_merge": list(reconstruction.get("changedSinceMerge") or []),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Policy join by reference (from inventory-rules.py snapshot)
+# ---------------------------------------------------------------------------
+
+def join_policy_reference(
+    repo: str,
+    pr: dict[str, Any],
+    reconstruction: dict[str, Any],
+    inventory: dict[str, Any] | None,
+    missing_data: list[dict[str, Any]],
+) -> dict[str, Any]:
+    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    reviewer_labels = sorted(
+        lbl["name"]
+        for lbl in (pr.get("labels") or [])
+        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"].startswith("reviewer:")
+    )
+    observed_gates = {
+        "review_gate_present": bool(view.get("gate")),
+        "provenance_gate_present": bool(view.get("provenance")),
+    }
+
+    base_out: dict[str, Any] = {
+        "status": "missing",
+        "ref": None,
+        "observed_gates": observed_gates,
+        "observed_reviewer_labels": reviewer_labels,
+        "branch_protection_status": UNKNOWN,
+        "required_checks": UNKNOWN,
+        "copilot_status": UNKNOWN,
+        "provenance_policy": UNKNOWN,
+        "reviewer_mode": UNKNOWN,
+        "workflow_pin_summary": UNKNOWN,
+        "pinned_workflows": [],
+        "inventory_unknowns": [],
+    }
+
+    if inventory is None:
+        base_out["status"] = "partial" if (observed_gates["review_gate_present"] or observed_gates["provenance_gate_present"] or reviewer_labels) else "missing"
+        missing_data.append({
+            "section": "policy",
+            "field": "repository_inventory",
+            "reason": "not_provided",
+            "detail": "Pass --inventory <inventory-rules.json> to link repository rules by reference.",
+        })
+        return base_out
+
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("repositories"), list):
+        base_out["status"] = "missing"
+        missing_data.append({
+            "section": "policy",
+            "field": "repository_inventory",
+            "reason": "invalid_inventory_format",
+            "detail": None,
+        })
+        return base_out
+
+    target_lower = repo.lower()
+    matched = next(
+        (r for r in inventory["repositories"] if isinstance(r, dict) and str(r.get("repo") or "").lower() == target_lower),
+        None,
+    )
+    if matched is None:
+        base_out["status"] = "partial" if (observed_gates["review_gate_present"] or observed_gates["provenance_gate_present"]) else "missing"
+        missing_data.append({
+            "section": "policy",
+            "field": "repository_inventory",
+            "reason": "repo_not_in_inventory",
+            "detail": repo,
+        })
+        return base_out
+
+    bp = matched.get("branch_rules") or {}
+    if isinstance(bp, dict):
+        if bp.get("protected") is True:
+            bp_status = "protected"
+        elif bp.get("protected") is False:
+            bp_status = "unprotected"
+        else:
+            bp_status = bp.get("status") if bp.get("status") in ("protected", "unprotected", UNKNOWN) else UNKNOWN
+    else:
+        bp_status = UNKNOWN
+
+    checks = matched.get("required_checks")
+    if isinstance(checks, dict):
+        if checks.get("status") == "known" and isinstance(checks.get("contexts"), list):
+            req_checks: Any = checks["contexts"]
+        else:
+            req_checks = UNKNOWN
+    elif isinstance(checks, list):
+        req_checks = checks
+    else:
+        req_checks = UNKNOWN
+
+    copilot = matched.get("copilot")
+    copilot_status = UNKNOWN
+    if isinstance(copilot, dict):
+        rule = copilot.get("ruleset_rule")
+        if isinstance(rule, dict) and rule.get("status") == "known":
+            if rule.get("enabled") is True:
+                copilot_status = "enabled"
+            elif rule.get("enabled") is False:
+                copilot_status = "disabled"
+        elif isinstance(copilot.get("effective_state"), str):
+            copilot_status = copilot["effective_state"]
+
+    prov = matched.get("provenance")
+    prov_policy = (
+        {
+            "enabled": prov.get("enabled"),
+            "effective_mode": prov.get("effective_mode", UNKNOWN),
+            "scope": prov.get("scope"),
+            "status_check": prov.get("status_check", UNKNOWN),
+        }
+        if isinstance(prov, dict)
+        else UNKNOWN
+    )
+
+    reviewers = matched.get("reviewers")
+    if isinstance(reviewers, dict):
+        rg = reviewers.get("review_gate") if isinstance(reviewers.get("review_gate"), dict) else {}
+        prr = reviewers.get("per_repo_review") if isinstance(reviewers.get("per_repo_review"), dict) else {}
+        crv = reviewers.get("central_review") if isinstance(reviewers.get("central_review"), dict) else {}
+        rev_mode: Any = {
+            "review_gate_mode": rg.get("effective_mode", UNKNOWN),
+            "per_repo_mode": prr.get("mode", UNKNOWN),
+            "central_mode": crv.get("effective_mode", UNKNOWN),
+            "central_policy_eligible": crv.get("policy_eligible"),
+        }
+    else:
+        rev_mode = UNKNOWN
+
+    wf = matched.get("workflows") if isinstance(matched.get("workflows"), dict) else {}
+    callers_raw = wf.get("reusable_callers") or []
+    pins_summary = []
+    if isinstance(callers_raw, list):
+        for p in callers_raw:
+            if isinstance(p, dict):
+                pins_summary.append({
+                    "caller_file": p.get("caller_file") or UNKNOWN,
+                    "target_workflow": p.get("target_workflow") or UNKNOWN,
+                    "uses": p.get("uses") or UNKNOWN,
+                    "pin_status": p.get("pin_status") or UNKNOWN,
+                })
+
+    inv_unknowns = [
+        {"field": u.get("field", UNKNOWN), "reason": u.get("reason", UNKNOWN)}
+        for u in (matched.get("unknowns") or [])
+        if isinstance(u, dict)
+    ]
+
+    base_out.update({
+        "status": "linked",
+        "ref": {
+            "inventory_schema_version": inventory.get("schema_version"),
+            "generated_at": inventory.get("generated_at"),
+            "repo": matched.get("repo"),
+            "digest": REV.digest12(matched),
+        },
+        "branch_protection_status": bp_status,
+        "required_checks": req_checks,
+        "copilot_status": copilot_status,
+        "provenance_policy": prov_policy,
+        "reviewer_mode": rev_mode,
+        "workflow_pin_summary": wf.get("pin_summary", UNKNOWN),
+        "pinned_workflows": pins_summary,
+        "inventory_unknowns": inv_unknowns,
+    })
+    return base_out
+
+
+# ---------------------------------------------------------------------------
+# Verification join by reference (check runs + commit statuses)
+# ---------------------------------------------------------------------------
+
+def classify_check_run(cr: dict[str, Any], review_bot: str | None = None) -> str:
+    app_slug = str((cr.get("app") or {}).get("slug") or "").lower()
+    name = str(cr.get("name") or "").lower()
+    bot_prefix = (review_bot or "").lower().removesuffix("[bot]")
+    if app_slug in REVIEW_BOT_APP_SLUGS or (bot_prefix and app_slug == bot_prefix):
+        return "review_bot"
+    if any(token in name for token in REVIEW_BOT_CHECK_NAMES):
+        return "review_bot"
+    if any(name.startswith(prefix) for prefix in GOVERNANCE_CHECK_PREFIXES):
+        return "governance"
+    return "ci"
+
+
+def build_verification(
+    check_runs: list[dict[str, Any]],
+    statuses: list[dict[str, Any]],
+    pr_head_sha: str | None,
+    merged_at: datetime | None,
+    policy: dict[str, Any],
+    *,
+    review_bot: str | None = None,
+    check_runs_available: bool = True,
+    statuses_available: bool = True,
+) -> dict[str, Any]:
+    refs: list[dict[str, Any]] = []
+    counts = dict(total=0, passed=0, failed=0, skipped_or_neutral=0, pending=0, unknown=0)
+    final_passed_names: set[str] = set()
+
+    for cr in check_runs:
+        cid = cr.get("id")
+        head = cr.get("head_sha") or pr_head_sha
+        name = str(cr.get("name") or UNKNOWN)
+        app_slug = str((cr.get("app") or {}).get("slug") or UNKNOWN)
+        status = str(cr.get("status") or UNKNOWN).lower()
+        conclusion = str(cr.get("conclusion") or "").lower() or None
+        started = parse_ts(cr.get("started_at"))
+        completed = parse_ts(cr.get("completed_at"))
+        cat = classify_check_run(cr, review_bot=review_bot)
+        at_merge = None
+        if merged_at is not None:
+            ts_ref = completed or started
+            at_merge = bool(ts_ref is not None and ts_ref <= merged_at)
+
+        refs.append({
+            "source": "check_run",
+            "id": cid,
+            "head_sha": head,
+            "name": name,
+            "app": app_slug,
+            "category": cat,
+            "status": status,
+            "conclusion": conclusion,
+            "started_at": fmt_ts(started),
+            "completed_at": fmt_ts(completed),
+            "at_merge": at_merge,
+        })
+
+        if head == pr_head_sha and (merged_at is None or at_merge is not False):
+            counts["total"] += 1
+            if conclusion in ("success",):
+                counts["passed"] += 1
+                final_passed_names.add(name)
+            elif conclusion in ("failure", "timed_out", "action_required", "cancelled", "startup_failure"):
+                counts["failed"] += 1
+            elif conclusion in ("skipped", "neutral", "stale"):
+                counts["skipped_or_neutral"] += 1
+            elif status in ("queued", "in_progress", "pending", "waiting", "requested"):
+                counts["pending"] += 1
+            else:
+                counts["unknown"] += 1
+
+    # Include latest commit status per context for the final head.
+    latest_by_ctx: dict[str, dict[str, Any]] = {}
+    for st in statuses:
+        ctx = str(st.get("context") or UNKNOWN)
+        created = parse_ts(st.get("created_at"))
+        at_merge = bool(created is not None and created <= merged_at) if merged_at is not None else None
+        refs.append({
+            "source": "commit_status",
+            "id": st.get("id"),
+            "head_sha": pr_head_sha,
+            "name": ctx,
+            "app": _actor_login(st.get("creator")) or UNKNOWN,
+            "category": "governance" if ctx in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT) else "ci",
+            "status": "completed" if st.get("state") in ("success", "failure", "error") else str(st.get("state") or UNKNOWN),
+            "conclusion": st.get("state"),
+            "started_at": fmt_ts(created),
+            "completed_at": fmt_ts(created),
+            "at_merge": at_merge,
+        })
+        if merged_at is None or at_merge is not False:
+            prev = latest_by_ctx.get(ctx)
+            prev_ts = parse_ts(prev.get("created_at")) if prev else None
+            if prev is None or (created is not None and (prev_ts is None or created >= prev_ts)):
+                latest_by_ctx[ctx] = st
+
+    for ctx, st in latest_by_ctx.items():
+        state = str(st.get("state") or UNKNOWN).lower()
+        counts["total"] += 1
+        if state == "success":
+            counts["passed"] += 1
+            final_passed_names.add(ctx)
+        elif state in ("failure", "error"):
+            counts["failed"] += 1
+        elif state == "pending":
+            counts["pending"] += 1
+        else:
+            counts["unknown"] += 1
+
+    req_checks = policy.get("required_checks")
+    if isinstance(req_checks, list) and req_checks:
+        missing_req = [c for c in req_checks if c not in final_passed_names]
+        req_coverage = "verified" if not missing_req else "partial"
+    elif isinstance(req_checks, list) and not req_checks:
+        req_coverage = "none_required"
+    else:
+        req_coverage = UNKNOWN
+
+    avail = (
+        "present"
+        if (check_runs_available and statuses_available)
+        else "partial"
+        if (check_runs_available or statuses_available)
+        else "unavailable"
+    )
+
+    return {
+        "trust": "platform_verified",
+        "status": avail,
+        "final_head_summary": counts,
+        "required_checks_coverage": req_coverage,
+        "refs": refs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Revisions join by reference
+# ---------------------------------------------------------------------------
+
+def build_revisions(
+    pr_head_sha: str | None,
+    commits: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    review_entries: list[dict[str, Any]],
+    verification_refs: list[dict[str, Any]],
+    claimed_revisions: list[dict[str, Any]],
+    verified_merge_base_sha: str | None,
+) -> list[dict[str, Any]]:
+    by_sha: dict[str, dict[str, Any]] = {}
+
+    def ensure(sha: str) -> dict[str, Any]:
+        if sha not in by_sha:
+            by_sha[sha] = {
+                "head_sha": sha,
+                "is_final": sha == pr_head_sha,
+                "observed_at": None,
+                "observed_source": UNKNOWN,
+                "push_count": 0,
+                "change_kind": UNKNOWN,
+                "merge_base_sha": None,
+                "claimed_merge_base_sha": None,
+                "claimed_recorded_at": None,
+                "provenance_claimed": False,
+                "review_refs": [],
+                "verification_refs": [],
+            }
+        return by_sha[sha]
+
+    def record_obs(sha: str, ts: datetime | None, source: str) -> None:
+        rec = ensure(sha)
+        if ts is None:
+            return
+        cur = parse_ts(rec["observed_at"])
+        if cur is None or ts < cur:
+            rec["observed_at"] = fmt_ts(ts)
+            rec["observed_source"] = source
+
+    for cm in commits:
+        sha = cm.get("sha")
+        if not isinstance(sha, str) or not sha:
+            continue
+        commit_obj = cm.get("commit") or {}
+        ts = parse_ts((commit_obj.get("committer") or {}).get("date")) or parse_ts((commit_obj.get("author") or {}).get("date"))
+        record_obs(sha, ts, "commit")
+        ensure(sha)["push_count"] = max(ensure(sha)["push_count"], 1)
+
+    for ev in events:
+        etype = ev.get("event")
+        if etype == "committed":
+            sha = ev.get("sha") or ev.get("commit_id")
+            if isinstance(sha, str) and sha:
+                record_obs(sha, parse_ts(_event_timestamp(ev)), "timeline_commit")
+                ensure(sha)["push_count"] = max(ensure(sha)["push_count"], 1)
+        elif etype == "head_ref_force_pushed":
+            sha = ev.get("commit_id") or ev.get("after")
+            if isinstance(sha, str) and sha:
+                record_obs(sha, parse_ts(_event_timestamp(ev)), "force_push")
+                ensure(sha)["push_count"] += 1
+
+    for crev in claimed_revisions:
+        sha = crev["head_sha"]
+        rec = ensure(sha)
+        rec["provenance_claimed"] = True
+        if crev.get("change_kind") and crev["change_kind"] != UNKNOWN:
+            rec["change_kind"] = crev["change_kind"]
+        # Keep author-claimed merge_base_sha and recorded_at separate from platform-verified fields.
+        if crev.get("merge_base_sha") and not rec["claimed_merge_base_sha"]:
+            rec["claimed_merge_base_sha"] = crev["merge_base_sha"]
+        if crev.get("recorded_at") and not rec["claimed_recorded_at"]:
+            rec["claimed_recorded_at"] = crev["recorded_at"]
+
+    for r in review_entries:
+        sha = r.get("head")
+        if not isinstance(sha, str) or not sha:
+            continue
+        rec = ensure(sha)
+        record_obs(sha, parse_ts(r.get("submitted")), "review")
+        rec["review_refs"].append({
+            "source": r["source"],
+            "id": r["id"],
+            "actor": r["actor"],
+            "state": r["state"],
+            "current": r.get("current"),
+        })
+
+    for v in verification_refs:
+        sha = v.get("head_sha")
+        if not isinstance(sha, str) or not sha:
+            continue
+        rec = ensure(sha)
+        rec["verification_refs"].append({
+            "source": v["source"],
+            "id": v["id"],
+            "name": v["name"],
+            "category": v["category"],
+            "conclusion": v["conclusion"],
+        })
+
+    if isinstance(pr_head_sha, str) and pr_head_sha:
+        final_rec = ensure(pr_head_sha)
+        final_rec["is_final"] = True
+        if verified_merge_base_sha:
+            final_rec["merge_base_sha"] = verified_merge_base_sha
+
+    ordered = sorted(
+        by_sha.values(),
+        key=lambda r: (
+            1 if r["is_final"] else 0,
+            str(r["observed_at"] or "9999-99-99T99:99:99Z"),
+            r["head_sha"],
+        ),
+    )
+    for idx, rec in enumerate(ordered, start=1):
+        rec["index"] = idx
+    return ordered
+
+
+# ---------------------------------------------------------------------------
+# Follow-up references (4.4 deferred explicitly)
+# ---------------------------------------------------------------------------
+
+def build_follow_up(
+    repo: str,
+    pr_body: str | None,
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    linked_seen: dict[tuple[str, int, str], dict[str, Any]] = {}
+    clean_body = REV._strip_fences(pr_body or "")
+    for m in ISSUE_REF_RE.finditer(clean_body):
+        rel = re.sub(r"\s+", "_", m.group("rel").lower())
+        if rel in ("fix", "fixes", "fixed"):
+            rel = "fixes"
+        elif rel in ("close", "closes", "closed"):
+            rel = "closes"
+        elif rel in ("resolve", "resolves", "resolved"):
+            rel = "resolves"
+        elif rel in ("ref", "refs"):
+            rel = "refs"
+        target_repo = m.group("url_repo") or m.group("slug") or repo
+        num = int(m.group("url_num") or m.group("num"))
+        key = (target_repo.lower(), num, rel)
+        if key not in linked_seen:
+            linked_seen[key] = {
+                "repo": target_repo,
+                "number": num,
+                "relation": rel,
+                "source": "pr_body",
+            }
+
+    xref_seen: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for ev in events:
+        if ev.get("event") != "cross-referenced":
+            continue
+        issue = (ev.get("source") or {}).get("issue") or {}
+        num = issue.get("number")
+        if not _is_int(num):
+            continue
+        src_repo = (issue.get("repository") or {}).get("full_name")
+        if not src_repo:
+            rurl = str(issue.get("repository_url") or "")
+            rm = re.search(r"/repos/([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)$", rurl)
+            src_repo = rm.group(1) if rm else repo
+        kind = "pull_request" if issue.get("pull_request") else "issue"
+        key = (src_repo.lower(), num, kind)
+        if key not in xref_seen:
+            xref_seen[key] = {
+                "repo": src_repo,
+                "number": num,
+                "kind": kind,
+                "created_at": fmt_ts(parse_ts(_event_timestamp(ev))),
+                "actor_type": ((ev.get("actor") or {}).get("type") or UNKNOWN),
+            }
+
+    return {
+        "status": "deferred_4_4",
+        "deferred_item": "4.4",
+        "linked_issues": sorted(linked_seen.values(), key=lambda x: (x["repo"].lower(), x["number"], x["relation"])),
+        "cross_references": sorted(xref_seen.values(), key=lambda x: (x["repo"].lower(), x["number"], x["kind"])),
+        "observation_windows": {
+            "d7": {"status": "not_evaluated", "reason": "deferred_4_4"},
+            "d30": {"status": "not_evaluated", "reason": "deferred_4_4"},
+            "d90": {"status": "not_evaluated", "reason": "deferred_4_4"},
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Item 4.2: Timing decomposition, owner interruptions, per-review overhead
+# ---------------------------------------------------------------------------
+
+def _is_owner_actor(
+    actor: dict[str, Any] | None,
+    author_association: str | None,
+    owner_logins: set[str],
+) -> tuple[bool, str]:
+    if _is_bot_actor(actor):
+        return False, "bot"
+    login = (_actor_login(actor) or "").lower()
+    if login and login in owner_logins:
+        return True, "owner"
+    assoc = str(author_association or "").upper()
+    if assoc in OWNER_ASSOCIATIONS:
+        return True, assoc.lower()
+    return False, "external_human" if login else UNKNOWN
+
+
+def _parse_agent_spans(
+    agent_spans: list[dict[str, Any]] | None,
+    window_start: datetime,
+    window_end: datetime,
+    anomalies: list[dict[str, Any]],
+) -> tuple[bool, list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]]:
+    """Return (telemetry_provided, in_pr_intervals, pre_pr_intervals)."""
+    if agent_spans is None:
+        return False, [], []
+    in_pr: list[tuple[datetime, datetime]] = []
+    pre_pr: list[tuple[datetime, datetime]] = []
+    for idx, span in enumerate(agent_spans):
+        if not isinstance(span, dict):
+            anomalies.append({"kind": "invalid_agent_span", "index": idx, "reason": "not_an_object"})
+            continue
+        s = parse_ts(span.get("start"))
+        e = parse_ts(span.get("end"))
+        if s is None or e is None:
+            anomalies.append({"kind": "invalid_agent_span", "index": idx, "reason": "unparseable_timestamp"})
+            continue
+        if e <= s:
+            anomalies.append({
+                "kind": "invalid_agent_span",
+                "index": idx,
+                "reason": "non_positive_duration",
+                "delta_seconds": _us_to_seconds(_delta_us(s, e)),
+            })
+            continue
+        if s < window_start:
+            pre_end = e if e < window_start else window_start
+            if pre_end > s:
+                pre_pr.append((s, pre_end))
+        if e > window_start and s < window_end:
+            cs = s if s > window_start else window_start
+            ce = e if e < window_end else window_end
+            if ce > cs:
+                in_pr.append((cs, ce))
+    return True, merge_intervals(in_pr), merge_intervals(pre_pr)
+
+
+def _extract_draft_intervals(
+    pr: dict[str, Any],
+    events: list[dict[str, Any]],
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    transitions: list[tuple[datetime, str]] = []
+    for ev in events:
+        etype = ev.get("event")
+        if etype in ("ready_for_review", "convert_to_draft", "converted_to_draft"):
+            ts = parse_ts(_event_timestamp(ev))
+            if ts is not None and window_start <= ts <= window_end:
+                transitions.append((ts, etype))
+    transitions.sort(key=lambda x: x[0])
+
+    # Determine initial draft state at window_start.
+    if transitions:
+        is_draft = transitions[0][1] == "ready_for_review"
+    else:
+        is_draft = bool(pr.get("draft"))
+
+    intervals: list[tuple[datetime, datetime]] = []
+    draft_start: datetime | None = window_start if is_draft else None
+    for ts, etype in transitions:
+        if etype == "ready_for_review":
+            if draft_start is not None and ts > draft_start:
+                intervals.append((draft_start, ts))
+            draft_start = None
+        else:
+            if draft_start is None:
+                draft_start = ts
+    if draft_start is not None and window_end > draft_start:
+        intervals.append((draft_start, window_end))
+    return merge_intervals(intervals)
+
+
+def _extract_owner_wait_and_interruptions(
+    pr: dict[str, Any],
+    events: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+    window_start: datetime,
+    window_end: datetime,
+    owner_logins: set[str],
+    timeline_available: bool,
+) -> tuple[list[tuple[datetime, datetime]], dict[str, Any]]:
+    wait_intervals: list[tuple[datetime, datetime]] = []
+    hold_open_since: dict[str, datetime] = {}
+    human_review_req_since: dict[str, datetime] = {}
+
+    interruption_events: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def add_interruption(category: str, kind: str, at: datetime, source: str, item_id: Any, role: str) -> None:
+        key = (category, kind, source, item_id if _is_int(item_id) else fmt_ts(at))
+        if key not in interruption_events:
+            interruption_events[key] = {
+                "category": category,
+                "kind": kind,
+                "at": fmt_ts(at),
+                "source": source,
+                "id": item_id,
+                "actor_role": role,
+            }
+
+    # Pre-index owner comments and owner reviews for interruptions and chronological owner-request closing.
+    owner_responses: list[tuple[datetime, str]] = []
+    for c in comments:
+        ts = parse_ts(c.get("created_at"))
+        if ts is None or ts < window_start or ts > window_end:
+            continue
+        actor = c.get("user")
+        is_owner, role = _is_owner_actor(actor, c.get("author_association"), owner_logins)
+        if not is_owner:
+            continue
+        login = (_actor_login(actor) or "").lower()
+        if login:
+            owner_responses.append((ts, login))
+        body = str(c.get("body") or "")
+        if MANUAL_REVIEW_CMD_RE.search(body):
+            add_interruption("manual_review_commands", "comment_command", ts, "comment", c.get("id"), role)
+        else:
+            add_interruption("human_comments", "comment", ts, "comment", c.get("id"), role)
+
+    for r in reviews:
+        if str(r.get("state") or "").upper() == "PENDING":
+            continue
+        ts = parse_ts(r.get("submitted_at"))
+        if ts is None or ts < window_start or ts > window_end:
+            continue
+        actor = r.get("user")
+        is_owner, role = _is_owner_actor(actor, r.get("author_association"), owner_logins)
+        if not is_owner:
+            continue
+        login = (_actor_login(actor) or "").lower()
+        if login:
+            owner_responses.append((ts, login))
+        add_interruption("human_review_submissions", str(r.get("state") or "reviewed").lower(), ts, "review", r.get("id"), role)
+
+    # Track owner-scoped human review requests chronologically alongside owner responses so multi-round requests close cleanly.
+    owner_req_stream: list[tuple[datetime, int, str, str]] = []
+    for resp_ts, resp_login in owner_responses:
+        owner_req_stream.append((resp_ts, 0, "response", resp_login))
+
+    for ev in events:
+        ts = parse_ts(_event_timestamp(ev))
+        if ts is None or ts < window_start or ts > window_end:
+            continue
+        etype = ev.get("event")
+        actor = ev.get("actor") or ev.get("user")
+        is_owner, role = _is_owner_actor(actor, ev.get("author_association"), owner_logins)
+
+        if etype == "labeled":
+            lname = (ev.get("label") or {}).get("name") or ""
+            if lname in OWNER_HOLD_LABELS:
+                hold_open_since.setdefault(lname, ts)
+                if is_owner:
+                    add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
+            elif lname in OWNER_HOLD_CLEAR_LABELS:
+                if "human:tradeoff-review" in hold_open_since:
+                    wait_intervals.append((hold_open_since.pop("human:tradeoff-review"), ts))
+                if is_owner:
+                    add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
+            elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
+                add_interruption("manual_label_edits", f"labeled:{lname}", ts, "event", ev.get("id"), role)
+
+        elif etype == "unlabeled":
+            lname = (ev.get("label") or {}).get("name") or ""
+            if lname in hold_open_since:
+                wait_intervals.append((hold_open_since.pop(lname), ts))
+                if is_owner:
+                    add_interruption("tradeoff_or_hold_resolutions", f"unlabeled:{lname}", ts, "event", ev.get("id"), role)
+            elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
+                add_interruption("manual_label_edits", f"unlabeled:{lname}", ts, "event", ev.get("id"), role)
+
+        elif etype == "review_requested":
+            req = ev.get("requested_reviewer")
+            if isinstance(req, dict) and not _is_bot_actor(req):
+                req_is_owner, _ = _is_owner_actor(req, None, owner_logins)
+                req_login = (_actor_login(req) or "").lower()
+                if req_is_owner and req_login:
+                    owner_req_stream.append((ts, 1, "requested", req_login))
+                if is_owner:
+                    add_interruption("manual_review_commands", "human_review_requested", ts, "event", ev.get("id"), role)
+
+        elif etype == "review_request_removed":
+            req = ev.get("requested_reviewer")
+            if isinstance(req, dict) and not _is_bot_actor(req):
+                req_is_owner, _ = _is_owner_actor(req, None, owner_logins)
+                req_login = (_actor_login(req) or "").lower()
+                if req_is_owner and req_login:
+                    owner_req_stream.append((ts, 0, "removed", req_login))
+                if is_owner:
+                    add_interruption("manual_review_commands", "human_review_request_removed", ts, "event", ev.get("id"), role)
+
+        elif etype == "merged" and is_owner:
+            add_interruption("manual_merges", "merged", ts, "event", ev.get("id"), role)
+
+    # Close any open hold intervals at window_end.
+    for start_ts in hold_open_since.values():
+        if window_end > start_ts:
+            wait_intervals.append((start_ts, window_end))
+
+    # Replay owner human review requests/responses chronologically across multiple rounds.
+    owner_req_stream.sort(key=lambda item: (item[0], item[1]))
+    for ts, _prio, kind, req_login in owner_req_stream:
+        if kind == "requested":
+            human_review_req_since.setdefault(req_login, ts)
+        elif req_login in human_review_req_since:
+            start_ts = human_review_req_since.pop(req_login)
+            if ts > start_ts:
+                wait_intervals.append((start_ts, ts))
+
+    for start_ts in human_review_req_since.values():
+        if window_end > start_ts:
+            wait_intervals.append((start_ts, window_end))
+
+    merged_wait = clip_intervals(wait_intervals, window_start, window_end)
+    ordered_events = sorted(interruption_events.values(), key=lambda e: (e["at"] or "", e["category"], str(e["id"])))
+
+    by_category = {
+        "tradeoff_or_hold_resolutions": 0,
+        "manual_review_commands": 0,
+        "human_review_submissions": 0,
+        "human_comments": 0,
+        "manual_label_edits": 0,
+        "manual_merges": 0,
+    }
+    for item in ordered_events:
+        cat = item["category"]
+        by_category[cat] = by_category.get(cat, 0) + 1
+
+    mid_flight = sum(v for k, v in by_category.items() if k != "manual_merges")
+    summary = {
+        "status": "measured" if timeline_available else "partial",
+        "owner_logins_configured": sorted(owner_logins),
+        "mid_flight_count": mid_flight,
+        "total_owner_actions": sum(by_category.values()),
+        "by_category": by_category,
+        "owner_wait_seconds": _us_to_seconds(sum_intervals_us(merged_wait)),
+        "events": ordered_events,
+    }
+    return merged_wait, summary
+
+
+def _extract_ci_intervals(
+    check_runs: list[dict[str, Any]],
+    window_start: datetime,
+    window_end: datetime,
+    anomalies: list[dict[str, Any]],
+    *,
+    review_bot: str | None = None,
+) -> tuple[list[tuple[datetime, datetime]], dict[str, list[tuple[datetime, datetime]]], list[datetime]]:
+    """Return (merged_ci_intervals, ci_intervals_by_head, failed_ci_completed_times)."""
+    all_ci: list[tuple[datetime, datetime]] = []
+    by_head: dict[str, list[tuple[datetime, datetime]]] = {}
+    failed_times: list[datetime] = []
+
+    for cr in check_runs:
+        cat = classify_check_run(cr, review_bot=review_bot)
+        if cat not in ("ci", "governance"):
+            continue
+        conclusion = str(cr.get("conclusion") or "").lower()
+        if conclusion in ("skipped", "neutral"):
+            continue
+        started = parse_ts(cr.get("started_at"))
+        completed = parse_ts(cr.get("completed_at"))
+        if started is None:
+            continue
+        if completed is not None and completed < started:
+            anomalies.append({
+                "kind": "clock_skew",
+                "source": "check_run",
+                "id": cr.get("id"),
+                "name": cr.get("name"),
+                "delta_seconds": _us_to_seconds(_delta_us(started, completed)),
+            })
+            continue
+        end = completed if completed is not None else window_end
+        if started >= window_end or end <= window_start:
+            continue
+        cs = started if started > window_start else window_start
+        ce = end if end < window_end else window_end
+        if ce > cs:
+            all_ci.append((cs, ce))
+            head = str(cr.get("head_sha") or "")
+            if head:
+                by_head.setdefault(head, []).append((cs, ce))
+        if cat == "ci" and conclusion in ("failure", "timed_out") and completed is not None and window_start <= completed <= window_end:
+            failed_times.append(completed)
+
+    merged_all = merge_intervals(all_ci)
+    merged_by_head = {h: merge_intervals(iv) for h, iv in by_head.items()}
+    return merged_all, merged_by_head, sorted(failed_times)
+
+
+def _revision_boundaries(
+    revisions: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, str, str]]:
+    """Sorted list of (timestamp, head_sha_or_empty, source) representing push/revision boundaries."""
+    bounds: list[tuple[datetime, str, str]] = []
+    seen: set[tuple[datetime, str]] = set()
+
+    def add(ts: datetime | None, sha: str, src: str) -> None:
+        if ts is None or ts > window_end:
+            return
+        k = (ts, sha)
+        if k not in seen:
+            seen.add(k)
+            bounds.append((ts, sha, src))
+
+    for rev in revisions:
+        # Only use platform-verified commit/push timestamps as revision boundaries (never review or author-claimed timestamps).
+        if rev.get("observed_source") not in ("commit", "timeline_commit", "force_push"):
+            continue
+        ts = parse_ts(rev.get("observed_at"))
+        if ts is not None:
+            add(ts, rev["head_sha"], rev["observed_source"])
+
+    for ev in events:
+        etype = ev.get("event")
+        if etype in ("committed", "head_ref_force_pushed", "ready_for_review"):
+            ts = parse_ts(_event_timestamp(ev))
+            sha = str(ev.get("sha") or ev.get("commit_id") or "")
+            if ts is not None and ts >= window_start:
+                add(ts, sha, etype)
+
+    bounds.sort(key=lambda x: (x[0], x[1]))
+    return bounds
+
+
+def _analyze_reviews_and_corrections(
+    pr: dict[str, Any],
+    evidence: dict[str, Any],
+    events: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    check_runs: list[dict[str, Any]],
+    revisions: list[dict[str, Any]],
+    ci_by_head: dict[str, list[tuple[datetime, datetime]]],
+    failed_ci_times: list[datetime],
+    draft_intervals: list[tuple[datetime, datetime]],
+    window_start: datetime,
+    window_end: datetime,
+    *,
+    review_bot: str | None = None,
+    check_runs_available: bool = True,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]], dict[str, Any]]:
+    bounds = _revision_boundaries(revisions, events, window_start, window_end)
+    comment_ts_by_id = {
+        c.get("id"): parse_ts(c.get("created_at"))
+        for c in comments
+        if _is_int(c.get("id"))
+    }
+    cmd_comment_times = sorted(
+        ts
+        for c in comments
+        if MANUAL_REVIEW_CMD_RE.search(str(c.get("body") or ""))
+        for ts in [parse_ts(c.get("created_at"))]
+        if ts is not None and window_start <= ts <= window_end
+    )
+    copilot_started = sorted(
+        ts
+        for ev in events
+        if ev.get("event") == "copilot_work_started"
+        for ts in [parse_ts(_event_timestamp(ev))]
+        if ts is not None and window_start <= ts <= window_end
+    )
+    bot_review_requests: list[tuple[datetime, str]] = []
+    for ev in events:
+        if ev.get("event") == "review_requested":
+            ts = parse_ts(_event_timestamp(ev))
+            req = ev.get("requested_reviewer")
+            if ts is not None and window_start <= ts <= window_end and isinstance(req, dict) and _is_bot_actor(req):
+                bot_review_requests.append((ts, (_actor_login(req) or "").lower()))
+    bot_review_requests.sort(key=lambda x: x[0])
+
+    review_bot_checks: list[tuple[str, str, datetime, datetime | None]] = []
+    for cr in check_runs:
+        if classify_check_run(cr, review_bot=review_bot) != "review_bot":
+            continue
+        if str(cr.get("conclusion") or "").lower() == "skipped":
+            continue
+        s = parse_ts(cr.get("started_at"))
+        e = parse_ts(cr.get("completed_at"))
+        if s is not None and (e is None or e >= s):
+            review_bot_checks.append((
+                str((cr.get("app") or {}).get("slug") or "").lower(),
+                str(cr.get("head_sha") or ""),
+                s,
+                e,
+            ))
+
+    # Build combined review list (counting reviews + failures within window).
+    combined_items: list[dict[str, Any]] = []
+    for row in evidence.get("evidence") or []:
+        ts = parse_ts(row.get("submitted"))
+        if ts is not None and window_start <= ts <= window_end:
+            combined_items.append({"kind": "review", "row": row, "submitted_dt": ts})
+    for fail in evidence.get("failures") or []:
+        ts = parse_ts(fail.get("submitted"))
+        if ts is not None and window_start <= ts <= window_end:
+            combined_items.append({"kind": "failure", "row": fail, "submitted_dt": ts})
+    combined_items.sort(key=lambda x: (x["submitted_dt"], str(x["row"].get("id"))))
+
+    ready_times = sorted(
+        ts
+        for ev in events
+        if ev.get("event") == "ready_for_review"
+        for ts in [parse_ts(_event_timestamp(ev))]
+        if ts is not None and window_start <= ts <= window_end
+    )
+    opened_as_draft = bool(draft_intervals and draft_intervals[0][0] == window_start)
+
+    review_wait_intervals: list[tuple[datetime, datetime]] = []
+    correction_intervals: list[tuple[datetime, datetime]] = []
+    per_review_rows: list[dict[str, Any]] = []
+
+    # Track last review submission per actor so consecutive rounds bound trigger search cleanly.
+    last_submitted_by_actor: dict[str, datetime] = {}
+
+    for item in combined_items:
+        row = item["row"]
+        is_failure = item["kind"] == "failure"
+        submitted: datetime = item["submitted_dt"]
+        actor = str(row.get("actor") or UNKNOWN)
+        head = str(row.get("head") or "")
+        state = str(row.get("kind") if is_failure else (row.get("state") or UNKNOWN)).lower()
+        is_blocking = (not is_failure) and (state in REV.BLOCKING_STATES)
+
+        prev_actor_ts = last_submitted_by_actor.get(actor)
+        floor_ts = max(window_start, prev_actor_ts) if prev_actor_ts else window_start
+
+        # Find latest revision boundary <= submitted (matching head if available).
+        head_bounds = [b for b in bounds if b[1] == head and b[0] <= submitted]
+        any_bounds = [b for b in bounds if b[0] <= submitted and b[0] >= floor_ts]
+        rev_bound = head_bounds[-1] if head_bounds else (any_bounds[-1] if any_bounds else None)
+        if rev_bound is not None and rev_bound[0] < window_start:
+            # Initial commit authored before PR opened; review could not start before PR open / ready.
+            rev_bound = (ready_times[0], head, "ready_for_review") if ready_times and ready_times[0] <= submitted else (
+                (window_start, head, "pr_created") if not opened_as_draft else None
+            )
+        elif rev_bound is not None:
+            # If the commit occurred while the PR was in draft, automatic review wait begins at ready_for_review.
+            for ds, de in draft_intervals:
+                if ds <= rev_bound[0] < de <= submitted:
+                    rev_bound = (de, head, "ready_for_review")
+                    break
+
+        trigger_at: datetime | None = None
+        trigger_source = UNKNOWN
+        started_at: datetime | None = None
+
+        # 1. Explicit handledCommentId on custom review.
+        hcid = row.get("handledCommentId")
+        if _is_int(hcid) and comment_ts_by_id.get(hcid) is not None and comment_ts_by_id[hcid] <= submitted:
+            trigger_at = comment_ts_by_id[hcid]
+            trigger_source = "handled_comment"
+
+        # 2. Native Copilot signals (review_requested / copilot_work_started).
+        if actor == "copilot-pull-request-reviewer[bot]":
+            req_floor = rev_bound[0] if rev_bound else floor_ts
+            c_reqs = [t for t, login in bot_review_requests if "copilot" in login and req_floor <= t <= submitted]
+            c_starts = [t for t in copilot_started if req_floor <= t <= submitted]
+            if c_starts:
+                started_at = c_starts[-1]
+            if trigger_at is None:
+                if c_reqs:
+                    trigger_at = c_reqs[-1]
+                    trigger_source = "review_requested"
+                elif started_at is not None:
+                    trigger_at = started_at
+                    trigger_source = "copilot_work_started"
+
+        # 3. Third-party review bot check run start time.
+        if started_at is None and actor != "custom":
+            actor_slug = actor.lower().removesuffix("[bot]")
+            matching_checks = [
+                s for slug, ch_head, s, _e in review_bot_checks
+                if (slug == actor_slug or actor_slug in slug)
+                and (not head or not ch_head or ch_head == head)
+                and floor_ts <= s <= submitted
+            ]
+            if matching_checks:
+                started_at = matching_checks[-1]
+
+        # 4. Command comment or revision boundary fallback.
+        if trigger_at is None:
+            cand_floor = rev_bound[0] if rev_bound else floor_ts
+            cmds = [t for t in cmd_comment_times if cand_floor <= t <= submitted]
+            if cmds and actor == "custom":
+                trigger_at = cmds[-1]
+                trigger_source = "command_comment"
+            elif rev_bound is not None and rev_bound[0] <= submitted:
+                trigger_at = rev_bound[0]
+                trigger_source = rev_bound[2]
+            elif ready_times and ready_times[0] <= submitted:
+                trigger_at = ready_times[0]
+                trigger_source = "ready_for_review"
+            elif not opened_as_draft:
+                trigger_at = window_start
+                trigger_source = "pr_created"
+
+        if trigger_at is not None and trigger_at < window_start:
+            trigger_at = window_start
+
+        unknown_fields: list[str] = []
+        review_wait_us: int | None = None
+        queue_wait_us: int | None = None
+        exec_us: int | None = None
+
+        if trigger_at is not None and submitted >= trigger_at:
+            review_wait_us = _delta_us(trigger_at, submitted)
+            if submitted > trigger_at:
+                review_wait_intervals.append((trigger_at, submitted))
+        else:
+            unknown_fields.extend(["trigger_at", "review_wait_seconds"])
+
+        if started_at is not None and submitted >= started_at:
+            exec_us = _delta_us(started_at, submitted)
+            if trigger_at is not None and started_at >= trigger_at:
+                queue_wait_us = _delta_us(trigger_at, started_at)
+            else:
+                unknown_fields.append("queue_wait_seconds")
+        else:
+            unknown_fields.extend(["queue_wait_seconds", "execution_seconds"])
+
+        # Follow-up correction window and re-CI on the next revision(s) after blocking feedback.
+        follow_up_corr_us: int | None = None
+        re_ci_us: int | None = None
+        next_head: str | None = None
+        if is_blocking:
+            next_review_times = [
+                other["submitted_dt"]
+                for other in combined_items
+                if other["submitted_dt"] > submitted and other["row"].get("head") != head
+            ]
+            next_review_cutoff = next_review_times[0] if next_review_times else window_end
+            next_bounds = [
+                b for b in bounds
+                if submitted < b[0] <= next_review_cutoff and b[1] and b[1] != head
+            ]
+            if not next_bounds:
+                next_bounds = [
+                    b for b in bounds
+                    if b[0] > submitted and b[1] and b[1] != head
+                ]
+            if next_bounds:
+                # For a multi-commit fix burst before the next review, end correction at the burst's final head.
+                burst_bounds = [b for b in next_bounds if b[0] <= next_review_cutoff] or [next_bounds[0]]
+                burst_end_ts, next_head, _ = burst_bounds[-1]
+                follow_up_corr_us = _delta_us(submitted, burst_end_ts)
+                correction_intervals.append((submitted, burst_end_ts))
+                if check_runs_available:
+                    burst_heads = list(dict.fromkeys(b[1] for b in burst_bounds if b[1]))
+                    burst_ci: list[tuple[datetime, datetime]] = []
+                    for bh in burst_heads:
+                        burst_ci.extend(ci_by_head.get(bh, []))
+                    re_ci_us = sum_intervals_us(burst_ci)
+                else:
+                    unknown_fields.append("re_ci_seconds")
+            else:
+                # Blocking review remained unaddressed until window_end.
+                if window_end > submitted:
+                    follow_up_corr_us = _delta_us(submitted, window_end)
+                    correction_intervals.append((submitted, window_end))
+                if not check_runs_available:
+                    unknown_fields.append("re_ci_seconds")
+
+        known_parts = [x for x in (review_wait_us, follow_up_corr_us, re_ci_us) if x is not None]
+        total_overhead_us = sum(known_parts) if known_parts else None
+
+        per_review_rows.append({
+            "review_ref": {
+                "source": "failure" if is_failure else row.get("source"),
+                "id": row.get("id"),
+                "actor": actor,
+                "head": head or None,
+                "round": row.get("round"),
+                "state": state,
+                "advisory": bool(row.get("advisory")),
+                "outcome": "failed" if is_failure else "completed",
+            },
+            "trigger_at": fmt_ts(trigger_at),
+            "trigger_source": trigger_source,
+            "started_at": fmt_ts(started_at),
+            "submitted_at": fmt_ts(submitted),
+            "queue_wait_seconds": _us_to_seconds(queue_wait_us) if queue_wait_us is not None else None,
+            "execution_seconds": _us_to_seconds(exec_us) if exec_us is not None else None,
+            "review_wait_seconds": _us_to_seconds(review_wait_us) if review_wait_us is not None else None,
+            "follow_up_head": next_head,
+            "follow_up_correction_seconds": _us_to_seconds(follow_up_corr_us) if follow_up_corr_us is not None else None,
+            "re_ci_seconds": _us_to_seconds(re_ci_us) if re_ci_us is not None else None,
+            "total_known_overhead_seconds": _us_to_seconds(total_overhead_us) if total_overhead_us is not None else None,
+            "unknown_fields": sorted(set(unknown_fields)),
+        })
+        last_submitted_by_actor[actor] = submitted
+
+    # Also capture correction intervals triggered by failed CI or `review:needs-changes` label.
+    needs_changes_start: datetime | None = None
+    for ev in events:
+        ts = parse_ts(_event_timestamp(ev))
+        if ts is None or ts < window_start or ts > window_end:
+            continue
+        lname = (ev.get("label") or {}).get("name") or ""
+        if ev.get("event") == "labeled" and lname == "review:needs-changes":
+            if needs_changes_start is None:
+                needs_changes_start = ts
+        elif ev.get("event") == "unlabeled" and lname == "review:needs-changes":
+            if needs_changes_start is not None and ts > needs_changes_start:
+                correction_intervals.append((needs_changes_start, ts))
+            needs_changes_start = None
+    if needs_changes_start is not None and window_end > needs_changes_start:
+        next_b = [b[0] for b in bounds if b[0] > needs_changes_start]
+        correction_intervals.append((needs_changes_start, next_b[0] if next_b else window_end))
+
+    for fail_ts in failed_ci_times:
+        next_b = [b[0] for b in bounds if b[0] > fail_ts]
+        end_ts = next_b[0] if next_b else window_end
+        if end_ts > fail_ts:
+            correction_intervals.append((fail_ts, end_ts))
+
+    # Pending review wait if `review:needed` is still open at window_end (censored PR).
+    review_needed_since: datetime | None = None
+    for ev in events:
+        ts = parse_ts(_event_timestamp(ev))
+        if ts is None or ts < window_start or ts > window_end:
+            continue
+        lname = (ev.get("label") or {}).get("name") or ""
+        if ev.get("event") == "labeled" and lname == "review:needed":
+            review_needed_since = ts
+        elif ev.get("event") == "unlabeled" and lname == "review:needed":
+            review_needed_since = None
+    if review_needed_since is not None and window_end > review_needed_since:
+        review_wait_intervals.append((review_needed_since, window_end))
+
+    # Aggregate per-reviewer stats.
+    by_reviewer: dict[str, dict[str, Any]] = {}
+    waits_by_reviewer: dict[str, list[int | float]] = {}
+    for entry in per_review_rows:
+        actor = entry["review_ref"]["actor"]
+        bucket = by_reviewer.setdefault(actor, {
+            "reviews": 0,
+            "blocking_reviews": 0,
+            "failed_reviews": 0,
+            "unknown_wait_count": 0,
+            "total_review_wait_seconds": 0,
+            "median_review_wait_seconds": None,
+            "p90_review_wait_seconds": None,
+            "total_known_overhead_seconds": 0,
+        })
+        bucket["reviews"] += 1
+        if entry["review_ref"]["outcome"] == "failed":
+            bucket["failed_reviews"] += 1
+        elif entry["review_ref"]["state"] in REV.BLOCKING_STATES:
+            bucket["blocking_reviews"] += 1
+        rw = entry["review_wait_seconds"]
+        if rw is None:
+            bucket["unknown_wait_count"] += 1
+        else:
+            waits_by_reviewer.setdefault(actor, []).append(rw)
+            bucket["total_review_wait_seconds"] = round(bucket["total_review_wait_seconds"] + rw, 3)
+        oh = entry["total_known_overhead_seconds"]
+        if oh is not None:
+            bucket["total_known_overhead_seconds"] = round(bucket["total_known_overhead_seconds"] + oh, 3)
+
+    for actor, bucket in by_reviewer.items():
+        wlist = waits_by_reviewer.get(actor, [])
+        bucket["median_review_wait_seconds"] = _percentile(wlist, 0.50)
+        bucket["p90_review_wait_seconds"] = _percentile(wlist, 0.90)
+        for k in ("total_review_wait_seconds", "total_known_overhead_seconds"):
+            if float(bucket[k]).is_integer():
+                bucket[k] = int(bucket[k])
+
+    total_oh = sum(
+        r["total_known_overhead_seconds"]
+        for r in per_review_rows
+        if r["total_known_overhead_seconds"] is not None
+    )
+    if float(total_oh).is_integer():
+        total_oh = int(total_oh)
+    else:
+        total_oh = round(total_oh, 3)
+
+    overhead_summary = {
+        "reviews_count": len(per_review_rows),
+        "total_known_overhead_seconds": total_oh if per_review_rows else 0,
+        "by_reviewer": by_reviewer,
+        "reviews": per_review_rows,
+    }
+    return (
+        clip_intervals(review_wait_intervals, window_start, window_end),
+        clip_intervals(correction_intervals, window_start, window_end),
+        overhead_summary,
+    )
+
+
+def _extract_merge_wait_with_reviews(
+    pr: dict[str, Any],
+    evidence: dict[str, Any],
+    reconstruction: dict[str, Any],
+    ci_by_head: dict[str, list[tuple[datetime, datetime]]],
+    owner_wait_intervals: list[tuple[datetime, datetime]],
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    approved_final = bool(view.get("approvedOnFinal"))
+    gate = view.get("gate") or {}
+    gate_ok = gate.get("state") == "success"
+    if not approved_final and not gate_ok:
+        return []
+
+    head = str((pr.get("head") or {}).get("sha") or "")
+    submitted_lookup = {
+        (r.get("source"), r.get("id")): parse_ts(r.get("submitted"))
+        for r in (evidence.get("evidence") or [])
+    }
+
+    # Ensure no unresolved blocking final-head decision exists.
+    latest_by_actor: dict[str, tuple[datetime, str]] = {}
+    candidates: list[datetime] = []
+    for row in view.get("finalRevision") or []:
+        if row.get("advisory") or row.get("current") is not True:
+            continue
+        state = str(row.get("state") or "").lower()
+        ts = submitted_lookup.get((row.get("source"), row.get("id")))
+        if ts is not None and window_start <= ts <= window_end:
+            if state in REV.DECISION_STATES:
+                prev = latest_by_actor.get(str(row.get("actor")))
+                if prev is None or ts >= prev[0]:
+                    latest_by_actor[str(row.get("actor"))] = (ts, state)
+            candidates.append(ts)
+    if any(st in REV.BLOCKING_STATES for _ts, st in latest_by_actor.values()):
+        return []
+
+    if gate_ok:
+        gts = parse_ts(gate.get("at"))
+        if gts is not None and window_start <= gts <= window_end:
+            candidates.append(gts)
+
+    for _s, e in ci_by_head.get(head, []):
+        if window_start <= e <= window_end:
+            candidates.append(e)
+
+    for _s, e in owner_wait_intervals:
+        if e < window_end:
+            candidates.append(e)
+        elif e == window_end:
+            return []
+
+    if not candidates:
+        return []
+    ready_at = max(candidates)
+    if window_end > ready_at:
+        return [(ready_at, window_end)]
+    return []
+
+
+def compute_timing(
+    pr: dict[str, Any],
+    evidence: dict[str, Any],
+    reconstruction: dict[str, Any],
+    events: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+    check_runs: list[dict[str, Any]],
+    revisions: list[dict[str, Any]],
+    *,
+    owner_logins: set[str],
+    agent_spans: list[dict[str, Any]] | None = None,
+    observed_at: datetime | None = None,
+    review_bot: str | None = None,
+    timeline_available: bool = True,
+    check_runs_available: bool = True,
+    missing_data: list[dict[str, Any]],
+) -> dict[str, Any]:
+    anomalies: list[dict[str, Any]] = []
+    window_start = parse_ts(pr.get("created_at"))
+    merged_dt = parse_ts(pr.get("merged_at"))
+    closed_dt = parse_ts(pr.get("closed_at"))
+    censored = merged_dt is None and closed_dt is None
+    window_end = merged_dt or closed_dt or observed_at or datetime.now(timezone.utc)
+
+    if window_start is None or window_end is None or window_end < window_start:
+        reason = "missing_pr_created_at" if window_start is None else "inverted_pr_window"
+        missing_data.append({
+            "section": "timing",
+            "field": "pr_window",
+            "reason": reason,
+            "detail": None,
+        })
+        return {
+            "status": UNKNOWN,
+            "window": {
+                "start": fmt_ts(window_start),
+                "end": fmt_ts(window_end),
+                "censored": censored,
+                "total_pr_elapsed_seconds": None,
+            },
+            "timeline_partition": {
+                b: {"seconds": None, "status": UNKNOWN, "reason": reason}
+                for b in BUCKET_PRIORITY
+            },
+            "category_totals": {},
+            "parallel_overlap_seconds": None,
+            "unknown_accounting": {
+                "pre_pr_active_work": {"seconds": None, "status": UNKNOWN, "reason": reason},
+                "unattributed_pr_seconds": None,
+                "unseparated_active_vs_wait_seconds": None,
+                "unknown_intervals": [],
+            },
+            "owner_interruptions": {
+                "status": UNKNOWN,
+                "owner_logins_configured": sorted(owner_logins),
+                "mid_flight_count": None,
+                "total_owner_actions": None,
+                "by_category": {},
+                "owner_wait_seconds": None,
+                "events": [],
+            },
+            "per_review_overhead": {
+                "reviews_count": 0,
+                "total_known_overhead_seconds": None,
+                "by_reviewer": {},
+                "reviews": [],
+            },
+            "anomalies": anomalies,
+        }
+
+    total_us = _delta_us(window_start, window_end)
+
+    spans_provided, active_intervals, pre_pr_spans = _parse_agent_spans(
+        agent_spans, window_start, window_end, anomalies
+    )
+    draft_intervals = _extract_draft_intervals(pr, events, window_start, window_end)
+    owner_intervals, owner_interruptions = _extract_owner_wait_and_interruptions(
+        pr, events, comments, reviews, window_start, window_end, owner_logins, timeline_available
+    )
+    ci_intervals, ci_by_head, failed_ci_times = _extract_ci_intervals(
+        check_runs, window_start, window_end, anomalies, review_bot=review_bot
+    )
+    review_intervals, correction_intervals, per_review_overhead = _analyze_reviews_and_corrections(
+        pr,
+        evidence,
+        events,
+        comments,
+        check_runs,
+        revisions,
+        ci_by_head,
+        failed_ci_times,
+        draft_intervals,
+        window_start,
+        window_end,
+        review_bot=review_bot,
+        check_runs_available=check_runs_available,
+    )
+    merge_intervals_list = _extract_merge_wait_with_reviews(
+        pr, evidence, reconstruction, ci_by_head, owner_intervals, window_start, window_end
+    )
+
+    bucket_intervals: dict[str, list[tuple[datetime, datetime]]] = {
+        "active_agent_work": active_intervals,
+        "owner_wait": owner_intervals,
+        "ci_wait": ci_intervals if check_runs_available else [],
+        "review_wait": review_intervals,
+        "correction_wait": correction_intervals,
+        "merge_wait": merge_intervals_list,
+    }
+
+    # Exact microsecond sweep-line partition across [window_start, window_end].
+    points: set[datetime] = {window_start, window_end}
+    for ivs in bucket_intervals.values():
+        for s, e in ivs:
+            points.add(s)
+            points.add(e)
+    for s, e in draft_intervals:
+        points.add(s)
+        points.add(e)
+    sorted_pts = sorted(points)
+
+    def _covers(ivs: list[tuple[datetime, datetime]], s: datetime, e: datetime) -> bool:
+        for a, b in ivs:
+            if a <= s and e <= b:
+                return True
+            if a > s:
+                break
+        return False
+
+    partition_us: dict[str, int] = {b: 0 for b in BUCKET_PRIORITY}
+    unknown_segments: list[dict[str, Any]] = []
+
+    for i in range(len(sorted_pts) - 1):
+        seg_s, seg_e = sorted_pts[i], sorted_pts[i + 1]
+        if seg_e <= seg_s:
+            continue
+        seg_us = _delta_us(seg_s, seg_e)
+        chosen = "unknown"
+        for b in BUCKET_PRIORITY[:-1]:
+            if _covers(bucket_intervals[b], seg_s, seg_e):
+                chosen = b
+                break
+        partition_us[chosen] += seg_us
+        if chosen == "unknown":
+            if _covers(draft_intervals, seg_s, seg_e):
+                ureason = "draft_without_agent_telemetry" if not spans_provided else "draft_idle"
+            elif not timeline_available:
+                ureason = "missing_timeline_events"
+            else:
+                ureason = "unattributed_pr_gap"
+            if unknown_segments and unknown_segments[-1]["end"] == fmt_ts(seg_s) and unknown_segments[-1]["reason"] == ureason:
+                unknown_segments[-1]["end"] = fmt_ts(seg_e)
+                prev_us = unknown_segments[-1]["_us"] + seg_us
+                unknown_segments[-1]["_us"] = prev_us
+                unknown_segments[-1]["seconds"] = _us_to_seconds(prev_us)
+            else:
+                unknown_segments.append({
+                    "start": fmt_ts(seg_s),
+                    "end": fmt_ts(seg_e),
+                    "seconds": _us_to_seconds(seg_us),
+                    "reason": ureason,
+                    "_us": seg_us,
+                })
+
+    for seg in unknown_segments:
+        seg.pop("_us", None)
+
+    timeline_partition: dict[str, dict[str, Any]] = {}
+    for b in BUCKET_PRIORITY:
+        if b == "active_agent_work" and not spans_provided:
+            timeline_partition[b] = {
+                "seconds": None,
+                "status": UNKNOWN,
+                "reason": "no_agent_session_telemetry",
+            }
+        elif b == "ci_wait" and not check_runs_available:
+            timeline_partition[b] = {
+                "seconds": None,
+                "status": UNKNOWN,
+                "reason": "check_runs_unavailable",
+            }
+        elif b == "correction_wait" and not spans_provided and partition_us[b] > 0:
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "partial",
+                "reason": "includes_unmeasured_active_agent_work",
+            }
+        elif b == "unknown":
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "explicit_unknown",
+            }
+        else:
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "measured" if timeline_available else "partial",
+            }
+
+    # Raw non-exclusive category totals & parallel overlap.
+    category_totals: dict[str, Any] = {}
+    raw_measured_us = 0
+    partition_measured_us = 0
+    for b in BUCKET_PRIORITY[:-1]:
+        if b == "active_agent_work" and not spans_provided:
+            category_totals[b] = None
+            continue
+        if b == "ci_wait" and not check_runs_available:
+            category_totals[b] = None
+            continue
+        raw_us = sum_intervals_us(bucket_intervals[b])
+        category_totals[b] = _us_to_seconds(raw_us)
+        raw_measured_us += raw_us
+        partition_measured_us += partition_us[b]
+
+    overlap_us = max(0, raw_measured_us - partition_measured_us)
+
+    if spans_provided:
+        pre_pr_out = {
+            "seconds": _us_to_seconds(sum_intervals_us(pre_pr_spans)),
+            "status": "measured",
+        }
+        unseparated_us = 0
+    else:
+        pre_pr_out = {
+            "seconds": None,
+            "status": UNKNOWN,
+            "reason": "no_agent_session_telemetry",
+        }
+        unseparated_us = partition_us["correction_wait"]
+        missing_data.append({
+            "section": "timing",
+            "field": "active_agent_work",
+            "reason": "no_agent_session_telemetry",
+            "detail": "Pre-PR and in-PR active agent work require automatic session spans (--agent-spans).",
+        })
+
+    return {
+        "status": "measured" if (spans_provided and timeline_available and check_runs_available and not censored) else "partial",
+        "window": {
+            "start": fmt_ts(window_start),
+            "end": fmt_ts(window_end),
+            "censored": censored,
+            "total_pr_elapsed_seconds": _us_to_seconds(total_us),
+        },
+        "timeline_partition": timeline_partition,
+        "category_totals": category_totals,
+        "parallel_overlap_seconds": _us_to_seconds(overlap_us),
+        "unknown_accounting": {
+            "pre_pr_active_work": pre_pr_out,
+            "unattributed_pr_seconds": _us_to_seconds(partition_us["unknown"]),
+            "unseparated_active_vs_wait_seconds": _us_to_seconds(unseparated_us),
+            "unknown_intervals": unknown_segments,
+        },
+        "owner_interruptions": owner_interruptions,
+        "per_review_overhead": per_review_overhead,
+        "anomalies": anomalies,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Top-level record assembly & digest
+# ---------------------------------------------------------------------------
+
+def record_digest(record: dict[str, Any]) -> str:
+    """Deterministic SHA-256-12 over normalized record content, excluding ephemeral timestamps."""
+    stable = {
+        k: v
+        for k, v in record.items()
+        if k not in ("record_digest", "collected_at", "first_observed_at", "last_observed_at")
+    }
+    return REV.digest12(stable)
+
+
+def build_delivery_record(
+    repo: str,
+    number: int,
+    *,
+    pr: dict[str, Any],
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    statuses: list[dict[str, Any]],
+    issue_events: list[dict[str, Any]] | None = None,
+    timeline_events: list[dict[str, Any]] | None = None,
+    check_runs: list[dict[str, Any]] | None = None,
+    commits: list[dict[str, Any]] | None = None,
+    repo_meta: dict[str, Any] | None = None,
+    merge_commit_obj: dict[str, Any] | None = None,
+    merge_base_sha: str | None = None,
+    inventory: dict[str, Any] | None = None,
+    central_reviewer: dict[str, Any] | None = None,
+    review_bot: str | None = None,
+    owner_logins: set[str] | None = None,
+    agent_spans: list[dict[str, Any]] | None = None,
+    collected_at: str | None = None,
+    observed_at: datetime | None = None,
+    endpoint_errors: list[dict[str, Any]] | None = None,
+    timeline_available: bool = True,
+    check_runs_available: bool = True,
+    statuses_available: bool = True,
+) -> dict[str, Any]:
+    repo = validate_repo_slug(repo)
+    if not _is_int(number) or number < 1:
+        raise ValueError(f"PR number must be a positive integer, got {number!r}")
+
+    owner_part, name_part = repo.split("/", 1)
+    effective_owners = {o.lower() for o in (owner_logins or {owner_part}) if isinstance(o, str) and o}
+    bot_login = review_bot or ((central_reviewer or {}).get("login") if isinstance(central_reviewer, dict) else None)
+
+    missing_data: list[dict[str, Any]] = []
+    for err in endpoint_errors or []:
+        missing_data.append({
+            "section": err.get("section", "collection"),
+            "field": err.get("field", UNKNOWN),
+            "reason": err.get("reason", "api_error"),
+            "detail": sanitize_detail(err.get("detail")),
+        })
+
+    # 1. Deduplicate all incoming event/entity lists before joining.
+    d_reviews, dup_reviews = dedupe_reviews(reviews or [])
+    d_comments, dup_comments = dedupe_comments(comments or [])
+    d_statuses, dup_statuses = dedupe_statuses(statuses or [])
+    d_checks, dup_checks = dedupe_check_runs(check_runs or [])
+    d_commits, dup_commits = dedupe_commits(commits or [])
+    d_events, dup_events = dedupe_events(issue_events or [], timeline_events or [])
+
+    # 2. Review evidence & at-merge reconstruction (reusing review-evidence.py).
+    evidence, reconstruction = collect_review_evidence_from_payloads(
+        repo,
+        number,
+        pr,
+        d_reviews,
+        d_comments,
+        d_statuses,
+        d_events,
+        review_bot=bot_login,
+        merge_commit_obj=merge_commit_obj,
+        merge_base_sha=merge_base_sha,
+    )
+    if isinstance(central_reviewer, dict) and central_reviewer.get("status") == "unverified":
+        missing_data.append({
+            "section": "review_evidence",
+            "field": "central_reviewer",
+            "reason": central_reviewer.get("reason") or "unverified",
+            "detail": None,
+        })
+    for gap in reconstruction.get("missing") or []:
+        missing_data.append({
+            "section": "review_evidence",
+            "field": "at_merge_reconstruction",
+            "reason": gap,
+            "detail": None,
+        })
+    review_summary = summarize_review_evidence(evidence, reconstruction, central_reviewer)
+
+    # 3. Repository metadata.
+    rm = repo_meta if isinstance(repo_meta, dict) else {}
+    if not rm:
+        missing_data.append({
+            "section": "repository",
+            "field": "repository_metadata",
+            "reason": "unavailable",
+            "detail": None,
+        })
+    repository_section = {
+        "repo": repo,
+        "owner": owner_part,
+        "name": name_part,
+        "default_branch": rm.get("default_branch") or UNKNOWN,
+        "visibility": rm.get("visibility") or ("private" if rm.get("private") is True else "public" if rm.get("private") is False else UNKNOWN),
+        "private": rm.get("private") if isinstance(rm.get("private"), bool) else UNKNOWN,
+        "archived": rm.get("archived") if isinstance(rm.get("archived"), bool) else UNKNOWN,
+    }
+
+    # 4. PR metadata (no raw body text).
+    pr_head_sha = (pr.get("head") or {}).get("sha")
+    pr_base_ref = (pr.get("base") or {}).get("ref")
+    pr_base_sha = (pr.get("base") or {}).get("sha")
+    merged_dt = parse_ts(pr.get("merged_at"))
+    pr_labels = sorted(
+        lbl["name"]
+        for lbl in (pr.get("labels") or [])
+        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+    )
+    pr_section = {
+        "number": number,
+        "url": pr.get("html_url") or f"https://github.com/{repo}/pull/{number}",
+        "state": "merged" if pr.get("merged_at") else (pr.get("state") or UNKNOWN),
+        "draft": pr.get("draft") if isinstance(pr.get("draft"), bool) else UNKNOWN,
+        "created_at": fmt_ts(parse_ts(pr.get("created_at"))),
+        "updated_at": fmt_ts(parse_ts(pr.get("updated_at"))),
+        "closed_at": fmt_ts(parse_ts(pr.get("closed_at"))),
+        "merged": bool(pr.get("merged_at")),
+        "merged_at": fmt_ts(merged_dt),
+        "base_ref": pr_base_ref or UNKNOWN,
+        "base_sha": pr_base_sha,
+        "head_sha": pr_head_sha,
+        "merge_commit_sha": pr.get("merge_commit_sha"),
+        "author_type": (pr.get("user") or {}).get("type") or UNKNOWN,
+        "labels": pr_labels,
+        "commits_count": pr.get("commits") if _is_int(pr.get("commits")) else None,
+        "changed_files": pr.get("changed_files") if _is_int(pr.get("changed_files")) else None,
+        "additions": pr.get("additions") if _is_int(pr.get("additions")) else None,
+        "deletions": pr.get("deletions") if _is_int(pr.get("deletions")) else None,
+    }
+
+    # 5. Policy join by reference.
+    policy_section = join_policy_reference(repo, pr, reconstruction, inventory, missing_data)
+
+    # 6. Authorship join from pr-provenance:v1.
+    authorship_section, claimed_revisions = extract_authorship(
+        pr.get("body"),
+        pr_head_sha,
+        pr_section["author_type"],
+        reconstruction,
+        missing_data,
+    )
+
+    # 7. Verification join by reference.
+    verification_section = build_verification(
+        d_checks,
+        d_statuses,
+        pr_head_sha,
+        merged_dt,
+        policy_section,
+        review_bot=bot_login,
+        check_runs_available=check_runs_available,
+        statuses_available=statuses_available,
+    )
+
+    # 8. Revisions join by reference.
+    revisions_section = build_revisions(
+        pr_head_sha,
+        d_commits,
+        d_events,
+        review_summary["entries"],
+        verification_section["refs"],
+        claimed_revisions,
+        evidence.get("mergeBaseSha"),
+    )
+
+    # 9. Merge section.
+    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    merge_section = {
+        "merged": bool(reconstruction.get("merged")),
+        "state": pr_section["state"],
+        "merged_at": pr_section["merged_at"],
+        "closed_at": pr_section["closed_at"],
+        "merge_commit_sha": pr_section["merge_commit_sha"],
+        "merge_base_sha": evidence.get("mergeBaseSha"),
+        "merge_base_verified": bool(evidence.get("mergeBaseSha")),
+        "approved_on_final_at_merge": view.get("approvedOnFinal") if reconstruction.get("merged") else None,
+        "gate_status_at_merge": (view.get("gate") or {}).get("state") if view.get("gate") else UNKNOWN,
+        "provenance_status_at_merge": (view.get("provenance") or {}).get("state") if view.get("provenance") else UNKNOWN,
+        "post_merge_events_count": len(reconstruction.get("postMerge") or []),
+    }
+
+    # 10. Follow-up refs (4.4 deferred).
+    follow_up_section = build_follow_up(repo, pr.get("body"), d_events)
+
+    # 11. Timing decomposition & overhead (4.2).
+    obs_dt = observed_at or parse_ts(collected_at) or datetime.now(timezone.utc)
+    timing_section = compute_timing(
+        pr,
+        evidence,
+        reconstruction,
+        d_events,
+        d_comments,
+        d_reviews,
+        d_checks,
+        revisions_section,
+        owner_logins=effective_owners,
+        agent_spans=agent_spans,
+        observed_at=obs_dt,
+        review_bot=bot_login,
+        timeline_available=timeline_available,
+        check_runs_available=check_runs_available,
+        missing_data=missing_data,
+    )
+
+    # Deduplicate missing_data entries cleanly.
+    uniq_missing: list[dict[str, Any]] = []
+    seen_missing: set[tuple[Any, ...]] = set()
+    for m in missing_data:
+        mk = (m.get("section"), m.get("field"), m.get("reason"), m.get("detail"))
+        if mk not in seen_missing:
+            seen_missing.add(mk)
+            uniq_missing.append(m)
+
+    collected_iso = fmt_ts(parse_ts(collected_at) or obs_dt)
+    record: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": RECORD_KIND,
+        "record_id": f"delivery:v1:{repo.lower()}#{number}",
+        "collected_at": collected_iso,
+        "repository": repository_section,
+        "pr": pr_section,
+        "revisions": revisions_section,
+        "policy": policy_section,
+        "authorship": authorship_section,
+        "review_evidence": review_summary,
+        "verification": verification_section,
+        "merge": merge_section,
+        "follow_up": follow_up_section,
+        "cost": {
+            "status": "deferred",
+            "deferred_item": "4.3",
+            "note": "Cost accounting deferred per mv2sa/.github#46 scope.",
+        },
+        "timing": timing_section,
+        "deduplication": {
+            "duplicate_reviews_removed": dup_reviews,
+            "duplicate_comments_removed": dup_comments,
+            "duplicate_statuses_removed": dup_statuses,
+            "duplicate_check_runs_removed": dup_checks,
+            "duplicate_commits_removed": dup_commits,
+            "duplicate_events_removed": dup_events,
+            "total_duplicates_removed": (
+                dup_reviews + dup_comments + dup_statuses + dup_checks + dup_commits + dup_events
+            ),
+        },
+        "missing_data": uniq_missing,
+        "incomplete": bool(uniq_missing or timing_section["window"]["censored"]),
+    }
+    record["record_digest"] = record_digest(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Cross-record ledger deduplication / monotonic merge (4.1)
+# ---------------------------------------------------------------------------
+
+def _watermark(rec: dict[str, Any]) -> tuple[int, str, str, int, int, int, str]:
+    pr = rec.get("pr") or {}
+    state = str(pr.get("state") or UNKNOWN)
+    rank = STATE_RANK.get(state, 0)
+    terminal_at = str(pr.get("merged_at") or pr.get("closed_at") or "")
+    updated_at = str(pr.get("updated_at") or "")
+    rev_count = len(rec.get("revisions") or [])
+    ev_count = len((rec.get("review_evidence") or {}).get("entries") or [])
+    fu = rec.get("follow_up") or {}
+    fu_count = len(fu.get("linked_issues") or []) + len(fu.get("cross_references") or [])
+    window = (rec.get("timing") or {}).get("window") or {}
+    censored_end = str(window.get("end") or "") if window.get("censored") else ""
+    return (rank, terminal_at, updated_at, rev_count, ev_count, fu_count, censored_end)
+
+
+def _max_ts_str(*values: Any) -> str | None:
+    present = [str(v) for v in values if isinstance(v, str) and v]
+    return max(present) if present else None
+
+
+def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = json.loads(json.dumps(incoming))
+    # Preserve earliest first_observed_at and latest last_observed_at across updates.
+    first_candidates = [
+        str(v) for v in (existing.get("first_observed_at"), existing.get("collected_at"), incoming.get("first_observed_at"), incoming.get("collected_at"))
+        if isinstance(v, str) and v
+    ]
+    if first_candidates:
+        merged["first_observed_at"] = min(first_candidates)
+    merged["last_observed_at"] = _max_ts_str(
+        existing.get("last_observed_at"),
+        existing.get("collected_at"),
+        incoming.get("last_observed_at"),
+        incoming.get("collected_at"),
+    )
+
+    # Preserve any previously observed revisions not present in incoming (e.g., force-pushed-away SHAs).
+    inc_shas = {r.get("head_sha") for r in (merged.get("revisions") or []) if isinstance(r, dict)}
+    extra_revs = [
+        dict(r, is_final=False)
+        for r in (existing.get("revisions") or [])
+        if isinstance(r, dict) and r.get("head_sha") and r["head_sha"] not in inc_shas
+    ]
+    if extra_revs:
+        all_revs = extra_revs + list(merged.get("revisions") or [])
+        all_revs.sort(key=lambda r: (1 if r.get("is_final") else 0, str(r.get("observed_at") or "9999"), str(r.get("head_sha") or "")))
+        for idx, r in enumerate(all_revs, start=1):
+            r["index"] = idx
+        merged["revisions"] = all_revs
+
+    # Union follow-up linked issues and cross-references.
+    ex_fu = existing.get("follow_up") or {}
+    in_fu = merged.get("follow_up") or {}
+    if isinstance(ex_fu, dict) and isinstance(in_fu, dict):
+        li_map = {
+            (str(x.get("repo", "")).lower(), x.get("number"), x.get("relation")): x
+            for x in list(ex_fu.get("linked_issues") or []) + list(in_fu.get("linked_issues") or [])
+            if isinstance(x, dict)
+        }
+        xr_map = {
+            (str(x.get("repo", "")).lower(), x.get("number"), x.get("kind")): x
+            for x in list(ex_fu.get("cross_references") or []) + list(in_fu.get("cross_references") or [])
+            if isinstance(x, dict)
+        }
+        in_fu["linked_issues"] = sorted(li_map.values(), key=lambda x: (str(x.get("repo", "")).lower(), x.get("number", 0), str(x.get("relation", ""))))
+        in_fu["cross_references"] = sorted(xr_map.values(), key=lambda x: (str(x.get("repo", "")).lower(), x.get("number", 0), str(x.get("kind", ""))))
+        merged["follow_up"] = in_fu
+
+    merged["record_digest"] = record_digest(merged)
+    return merged
+
+
+def merge_records(
+    existing_records: list[dict[str, Any]],
+    incoming_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deduplicate and monotonically merge delivery baseline records by canonical record_id."""
+    store: dict[str, dict[str, Any]] = {}
+    stats = {"inserted": 0, "unchanged": 0, "updated": 0, "skipped_stale": 0, "conflicts": 0}
+    conflicts: list[dict[str, Any]] = []
+
+    def _upsert(rec: dict[str, Any], *, is_seed: bool) -> None:
+        if not isinstance(rec, dict) or not isinstance(rec.get("record_id"), str):
+            return
+        rid = rec["record_id"].lower()
+        rec_copy = json.loads(json.dumps(rec))
+        rec_copy["record_digest"] = record_digest(rec_copy)
+        if rid not in store:
+            rec_copy.setdefault("first_observed_at", rec_copy.get("collected_at"))
+            rec_copy["last_observed_at"] = _max_ts_str(rec_copy.get("last_observed_at"), rec_copy.get("collected_at"))
+            store[rid] = rec_copy
+            if not is_seed:
+                stats["inserted"] += 1
+            return
+
+        cur = store[rid]
+        cur_digest = record_digest(cur)
+        inc_digest = rec_copy["record_digest"]
+        if cur_digest == inc_digest:
+            cur["last_observed_at"] = _max_ts_str(
+                cur.get("last_observed_at"),
+                rec_copy.get("last_observed_at"),
+                rec_copy.get("collected_at"),
+            )
+            stats["unchanged"] += 1
+            return
+
+        # Idempotency check: if merging historical refs from cur into incoming reproduces cur identically, treat as unchanged.
+        candidate = _merge_historical_refs(cur, rec_copy)
+        if candidate["record_digest"] == cur_digest:
+            cur["last_observed_at"] = candidate.get("last_observed_at")
+            stats["unchanged"] += 1
+            return
+
+        cur_wm = _watermark(cur)
+        inc_wm = _watermark(rec_copy)
+        if inc_wm > cur_wm:
+            store[rid] = candidate
+            stats["updated"] += 1
+        elif inc_wm < cur_wm:
+            stats["skipped_stale"] += 1
+        else:
+            stats["conflicts"] += 1
+            conflicts.append({
+                "record_id": rid,
+                "existing_digest": cur_digest,
+                "incoming_digest": inc_digest,
+                "watermark": list(cur_wm),
+                "reason": "divergent_content_at_identical_watermark",
+            })
+
+    for rec in existing_records:
+        _upsert(rec, is_seed=True)
+    for rec in incoming_records:
+        _upsert(rec, is_seed=False)
+
+    ordered = sorted(
+        store.values(),
+        key=lambda r: (
+            str((r.get("repository") or {}).get("repo") or "").lower(),
+            int((r.get("pr") or {}).get("number") or 0),
+        ),
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "records": ordered,
+        "stats": stats,
+        "conflicts": conflicts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Live GitHub API client & snapshot loader
+# ---------------------------------------------------------------------------
+
+def _gh_api_json(path: str, *, paginate: bool = False) -> tuple[Any, dict[str, Any] | None]:
+    cmd = ["gh", "api"]
+    if paginate:
+        cmd.extend(["--paginate", "--slurp"])
+    cmd.append(path)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        return None, {"reason": "gh_exec_error", "detail": sanitize_detail(str(exc))}
+    if proc.returncode != 0:
+        detail = sanitize_detail(proc.stderr or proc.stdout)
+        reason = "not_found" if "404" in (detail or "") else "forbidden" if "403" in (detail or "") else "api_error"
+        return None, {"reason": reason, "detail": detail}
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        return None, {"reason": "invalid_json", "detail": sanitize_detail(str(exc))}
+    if paginate and isinstance(data, list):
+        flat: list[Any] = []
+        for page in data:
+            if isinstance(page, list):
+                flat.extend(page)
+            elif isinstance(page, dict):
+                flat.append(page)
+        return flat, None
+    return data, None
+
+
+def _gh_check_runs(repo: str, sha: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    pages_data, err = _gh_api_json(f"repos/{repo}/commits/{sha}/check-runs?per_page=100", paginate=True)
+    if err is not None:
+        return None, err
+    runs: list[dict[str, Any]] = []
+    for page in pages_data or []:
+        if isinstance(page, dict):
+            for cr in page.get("check_runs") or []:
+                if isinstance(cr, dict):
+                    runs.append(cr)
+    return runs, None
+
+
+def collect_pr_live(
+    repo: str,
+    number: int,
+    *,
+    inventory: dict[str, Any] | None = None,
+    review_bot: str | None = None,
+    central_reviewer: dict[str, Any] | None = None,
+    owner_logins: set[str] | None = None,
+    agent_spans: list[dict[str, Any]] | None = None,
+    include_prior_checks: bool = True,
+) -> dict[str, Any]:
+    repo = validate_repo_slug(repo)
+    endpoint_errors: list[dict[str, Any]] = []
+
+    pr, err = _gh_api_json(f"repos/{repo}/pulls/{number}")
+    if err is not None or not isinstance(pr, dict):
+        raise RuntimeError(f"Failed to fetch {repo}#{number}: {(err or {}).get('detail') or 'unknown error'}")
+
+    repo_meta, err = _gh_api_json(f"repos/{repo}")
+    if err is not None:
+        endpoint_errors.append({"section": "repository", "field": "repo_metadata", **err})
+        repo_meta = None
+
+    reviews, err = _gh_api_json(f"repos/{repo}/pulls/{number}/reviews?per_page=100", paginate=True)
+    if err is not None:
+        endpoint_errors.append({"section": "review_evidence", "field": "reviews", **err})
+        reviews = []
+
+    comments, err = _gh_api_json(f"repos/{repo}/issues/{number}/comments?per_page=100", paginate=True)
+    if err is not None:
+        endpoint_errors.append({"section": "review_evidence", "field": "comments", **err})
+        comments = []
+
+    issue_events, err = _gh_api_json(f"repos/{repo}/issues/{number}/events?per_page=100", paginate=True)
+    if err is not None:
+        endpoint_errors.append({"section": "timing", "field": "issue_events", **err})
+        issue_events = []
+
+    timeline_events, tl_err = _gh_api_json(f"repos/{repo}/issues/{number}/timeline?per_page=100", paginate=True)
+    timeline_available = tl_err is None
+    if tl_err is not None:
+        endpoint_errors.append({"section": "timing", "field": "timeline_events", **tl_err})
+        timeline_events = []
+
+    commits, err = _gh_api_json(f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True)
+    if err is not None:
+        endpoint_errors.append({"section": "revisions", "field": "commits", **err})
+        commits = []
+
+    head_sha = (pr.get("head") or {}).get("sha")
+    statuses: list[dict[str, Any]] = []
+    statuses_available = False
+    if isinstance(head_sha, str) and head_sha:
+        st_data, st_err = _gh_api_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100", paginate=True)
+        if st_err is not None:
+            endpoint_errors.append({"section": "verification", "field": "commit_statuses", **st_err})
+        else:
+            statuses = st_data or []
+            statuses_available = True
+
+    # Collect check runs for the final head and (optionally) up to 15 prior revision heads.
+    shas_for_checks: list[str] = []
+    if isinstance(head_sha, str) and head_sha:
+        shas_for_checks.append(head_sha)
+    if include_prior_checks:
+        extra_shas: list[str] = []
+        for cm in commits or []:
+            s = cm.get("sha")
+            if isinstance(s, str) and s and s not in shas_for_checks and s not in extra_shas:
+                extra_shas.append(s)
+        for rev in reviews or []:
+            s = rev.get("commit_id")
+            if isinstance(s, str) and s and s not in shas_for_checks and s not in extra_shas:
+                extra_shas.append(s)
+        shas_for_checks.extend(extra_shas[:15])
+
+    all_check_runs: list[dict[str, Any]] = []
+    check_runs_available = False
+    for sha in shas_for_checks:
+        cr_data, cr_err = _gh_check_runs(repo, sha)
+        if cr_err is not None:
+            if sha == head_sha:
+                endpoint_errors.append({"section": "verification", "field": "check_runs", **cr_err})
+        else:
+            all_check_runs.extend(cr_data or [])
+            if sha == head_sha:
+                check_runs_available = True
+
+    merge_commit_obj: dict[str, Any] | None = None
+    msha = pr.get("merge_commit_sha")
+    if pr.get("merged_at") and isinstance(msha, str) and msha:
+        mc_data, mc_err = _gh_api_json(f"repos/{repo}/commits/{msha}")
+        if mc_err is None and isinstance(mc_data, dict):
+            merge_commit_obj = mc_data
+
+    resolved_central = central_reviewer
+    if resolved_central is None:
+        resolved_central = REV.resolve_review_bot(repo, review_bot)
+
+    return build_delivery_record(
+        repo,
+        number,
+        pr=pr,
+        reviews=reviews or [],
+        comments=comments or [],
+        statuses=statuses,
+        issue_events=issue_events or [],
+        timeline_events=timeline_events or [],
+        check_runs=all_check_runs,
+        commits=commits or [],
+        repo_meta=repo_meta,
+        merge_commit_obj=merge_commit_obj,
+        inventory=inventory,
+        central_reviewer=resolved_central,
+        review_bot=review_bot,
+        owner_logins=owner_logins,
+        agent_spans=agent_spans,
+        endpoint_errors=endpoint_errors,
+        timeline_available=timeline_available,
+        check_runs_available=check_runs_available,
+        statuses_available=statuses_available,
+    )
+
+
+def build_from_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    inventory: dict[str, Any] | None = None,
+    agent_spans: list[dict[str, Any]] | None = None,
+    review_bot: str | None = None,
+    owner_logins: set[str] | None = None,
+) -> dict[str, Any]:
+    """Build a delivery record completely offline from a sanitized API snapshot bundle."""
+    repo = snapshot["repo"]
+    number = snapshot["number"]
+    inv = inventory if inventory is not None else snapshot.get("inventory")
+    spans = agent_spans if agent_spans is not None else snapshot.get("agent_spans")
+    owners = owner_logins
+    if owners is None and isinstance(snapshot.get("owner_logins"), list):
+        owners = {str(o) for o in snapshot["owner_logins"] if o}
+    return build_delivery_record(
+        repo,
+        number,
+        pr=snapshot.get("pr") or {},
+        reviews=snapshot.get("reviews") or [],
+        comments=snapshot.get("comments") or [],
+        statuses=snapshot.get("statuses") or [],
+        issue_events=snapshot.get("issue_events") or [],
+        timeline_events=snapshot.get("timeline_events") or [],
+        check_runs=snapshot.get("check_runs") or [],
+        commits=snapshot.get("commits") or [],
+        repo_meta=snapshot.get("repo_meta"),
+        merge_commit_obj=snapshot.get("merge_commit"),
+        merge_base_sha=snapshot.get("merge_base_sha"),
+        inventory=inv,
+        central_reviewer=snapshot.get("central_reviewer"),
+        review_bot=review_bot or snapshot.get("review_bot"),
+        owner_logins=owners,
+        agent_spans=spans,
+        collected_at=snapshot.get("collected_at"),
+        observed_at=parse_ts(snapshot.get("observed_at")),
+        endpoint_errors=snapshot.get("endpoint_errors") or [],
+        timeline_available=snapshot.get("timeline_available", True),
+        check_runs_available=snapshot.get("check_runs_available", True),
+        statuses_available=snapshot.get("statuses_available", True),
+    )
+
+
+def list_pr_numbers(repo: str, limit: int, state: str = "merged") -> list[int]:
+    api_state = "closed" if state == "merged" else state
+    listing, err = _gh_api_json(f"repos/{repo}/pulls?state={api_state}&per_page=100", paginate=True)
+    if err is not None or not isinstance(listing, list):
+        raise RuntimeError(f"Failed to list PRs for {repo}: {(err or {}).get('detail') or 'unknown error'}")
+    items = [p for p in listing if isinstance(p, dict)]
+    if state == "merged":
+        items = [p for p in items if p.get("merged_at")]
+        items.sort(key=lambda p: (str(p.get("merged_at") or ""), int(p.get("number") or 0)), reverse=True)
+    else:
+        items.sort(key=lambda p: (str(p.get("updated_at") or ""), int(p.get("number") or 0)), reverse=True)
+    return [int(p["number"]) for p in items[:limit]]
+
+
+# ---------------------------------------------------------------------------
+# Rendering & ledger I/O
+# ---------------------------------------------------------------------------
+
+def _fmt_dur(seconds: int | float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    total = int(round(float(seconds)))
+    if total < 60:
+        return f"{total}s"
+    mins, secs = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m {secs}s"
+
+
+def format_markdown(records: list[dict[str, Any]]) -> str:
+    lines = [
+        "# Delivery Baseline Report (`v1`)",
+        "",
+        "| PR | State | Revisions | Reviews | Elapsed | Active Agent | CI Wait | Review Wait | Correction | Owner Wait | Merge Wait | Unknown | Owner Interrupts | Incomplete |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for r in records:
+        pr = r["pr"]
+        repo = r["repository"]["repo"]
+        timing = r["timing"]
+        part = timing["timeline_partition"]
+        oi = timing["owner_interruptions"]
+        row = [
+            f"`{repo}#{pr['number']}`",
+            str(pr["state"]),
+            str(len(r["revisions"])),
+            str(len(r["review_evidence"]["entries"])),
+            _fmt_dur(timing["window"]["total_pr_elapsed_seconds"]),
+            _fmt_dur(part["active_agent_work"]["seconds"]),
+            _fmt_dur(part["ci_wait"]["seconds"]),
+            _fmt_dur(part["review_wait"]["seconds"]),
+            _fmt_dur(part["correction_wait"]["seconds"]),
+            _fmt_dur(part["owner_wait"]["seconds"]),
+            _fmt_dur(part["merge_wait"]["seconds"]),
+            _fmt_dur(part["unknown"]["seconds"]),
+            str(oi["mid_flight_count"]) if oi["mid_flight_count"] is not None else "unknown",
+            "yes" if r["incomplete"] else "no",
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _load_json_or_jsonl(path: Path) -> list[dict[str, Any]]:
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    if raw.startswith("{") or raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [x for x in parsed if isinstance(x, dict)]
+        if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+            return [x for x in parsed["records"] if isinstance(x, dict)]
+        if isinstance(parsed, dict):
+            return [parsed]
+    records: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        if isinstance(item, dict):
+            records.append(item)
+    return records
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", nargs="?", help="Repository slug (<owner>/<repo>)")
+    parser.add_argument("number", type=int, nargs="?", help="Pull request number (omit when using --limit)")
+    parser.add_argument("--limit", type=int, default=None, help="Collect latest N pull requests from repo")
+    parser.add_argument("--state", choices=("merged", "closed", "all"), default="merged", help="PR state filter for --limit")
+    parser.add_argument("--inventory", default=None, help="Path to inventory-rules.py JSON output to join by reference")
+    parser.add_argument("--agent-spans", default=None, help="Path to JSON array of automatic agent activity spans [{start, end, role?, phase?}]")
+    parser.add_argument("--review-bot", default=None, help="Optional central GitHub App bot login (e.g. spell-decomposer[bot])")
+    parser.add_argument("--owner", action="append", default=[], help="Owner/maintainer login(s) for interruption detection (defaults to repo owner)")
+    parser.add_argument("--no-prior-checks", action="store_true", help="Skip fetching check runs for prior revisions in live mode")
+    parser.add_argument("--stdin-snapshot", action="store_true", help="Read offline raw API snapshot JSON from stdin")
+    parser.add_argument("--merge-ledger", default=None, help="Existing JSON/JSONL ledger file to merge/deduplicate with collected records")
+    parser.add_argument("--dedupe", default=None, help="Offline dedupe/merge mode: existing JSON/JSONL ledger file")
+    parser.add_argument("--incoming", default=None, help="Offline dedupe/merge mode: incoming JSON/JSONL records file")
+    parser.add_argument("--format", choices=("json", "jsonl", "markdown"), default="json", help="Output format")
+    args = parser.parse_args(argv)
+
+    for owner in args.owner:
+        if not OWNER_RE.fullmatch(owner):
+            parser.error(f"Invalid --owner '{owner}'")
+
+    inventory = json.loads(Path(args.inventory).read_text(encoding="utf-8")) if args.inventory else None
+    agent_spans = json.loads(Path(args.agent_spans).read_text(encoding="utf-8")) if args.agent_spans else None
+    owners = set(args.owner) if args.owner else None
+
+    if args.dedupe:
+        if not args.incoming:
+            parser.error("--dedupe requires --incoming")
+        existing = _load_json_or_jsonl(Path(args.dedupe))
+        incoming = _load_json_or_jsonl(Path(args.incoming))
+        merged = merge_records(existing, incoming)
+        if args.format == "jsonl":
+            sys.stdout.write("\n".join(json.dumps(r, sort_keys=True) for r in merged["records"]) + ("\n" if merged["records"] else ""))
+        elif args.format == "markdown":
+            sys.stdout.write(format_markdown(merged["records"]))
+        else:
+            sys.stdout.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+        return 0
+
+    records: list[dict[str, Any]] = []
+    single_mode = False
+
+    if args.stdin_snapshot:
+        snapshot = json.loads(sys.stdin.read())
+        records = [
+            build_from_snapshot(
+                snapshot,
+                inventory=inventory,
+                agent_spans=agent_spans,
+                review_bot=args.review_bot,
+                owner_logins=owners,
+            )
+        ]
+        single_mode = True
+    else:
+        if not args.repo:
+            parser.error("Provide <owner>/<repo>, --stdin-snapshot, or --dedupe")
+        try:
+            validate_repo_slug(args.repo)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if (args.number is not None) == (args.limit is not None):
+            parser.error("Provide either a positive PR number or --limit N (not both)")
+        if args.number is not None and args.number < 1:
+            parser.error("PR number must be >= 1")
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit must be >= 1")
+
+        central = REV.resolve_review_bot(args.repo, args.review_bot)
+        if args.number is not None:
+            single_mode = True
+            records = [
+                collect_pr_live(
+                    args.repo,
+                    args.number,
+                    inventory=inventory,
+                    review_bot=central["login"],
+                    central_reviewer=central,
+                    owner_logins=owners,
+                    agent_spans=agent_spans,
+                    include_prior_checks=not args.no_prior_checks,
+                )
+            ]
+        else:
+            numbers = list_pr_numbers(args.repo, args.limit, state=args.state)
+            for num in numbers:
+                records.append(
+                    collect_pr_live(
+                        args.repo,
+                        num,
+                        inventory=inventory,
+                        review_bot=central["login"],
+                        central_reviewer=central,
+                        owner_logins=owners,
+                        agent_spans=agent_spans,
+                        include_prior_checks=not args.no_prior_checks,
+                    )
+                )
+
+    if args.merge_ledger:
+        existing = _load_json_or_jsonl(Path(args.merge_ledger))
+        merged = merge_records(existing, records)
+        if args.format == "jsonl":
+            sys.stdout.write("\n".join(json.dumps(r, sort_keys=True) for r in merged["records"]) + ("\n" if merged["records"] else ""))
+        elif args.format == "markdown":
+            sys.stdout.write(format_markdown(merged["records"]))
+        else:
+            sys.stdout.write(json.dumps(merged, indent=2, sort_keys=True) + "\n")
+        return 0
+
+    if args.format == "markdown":
+        sys.stdout.write(format_markdown(records))
+    elif args.format == "jsonl":
+        sys.stdout.write("\n".join(json.dumps(r, sort_keys=True) for r in records) + ("\n" if records else ""))
+    elif single_mode:
+        sys.stdout.write(json.dumps(records[0], indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"schema_version": SCHEMA_VERSION, "records": records}, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
