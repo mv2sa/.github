@@ -80,6 +80,10 @@ assume removing a label cancels an accepted request.
 exclusion rule in CodeAnt. Creating the label does not enable that rule or
 assign a reviewer. Applying it after a review starts may be too late.
 
+Keep `reviewer:codeant` as the assignment record. To confirm the workflow
+triggered the review, check that CodeAnt started after the workflow command
+and reviewed the expected commit.
+
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
 
