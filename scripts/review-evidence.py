@@ -28,8 +28,11 @@ def approved(row):
     return str(row["state"]).lower() == "approved"
 
 
-def approved_on(final):
-    """Approved only when each actor's latest verified decision is non-blocking and one approved."""
+def approved_on(final, unresolved_dismissals=False):
+    """Approved only when each actor's latest verified decision is non-blocking, one approved,
+    and no unresolved final-head dismissal could have been a blocker."""
+    if unresolved_dismissals:
+        return False
     latest = {}
     for row in sorted(
         (
@@ -48,6 +51,28 @@ def approved_on(final):
 def pages(path):
     result = subprocess.check_output(["gh", "api", "--paginate", "--slurp", path])
     return [item for page in json.loads(result) for item in page]
+
+
+def _opt_str(value):
+    return value is None or isinstance(value, str)
+
+
+def _opt_int(value):
+    return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def _valid_model_dict(value):
+    return isinstance(value, dict) and all(_opt_str(value.get(k)) for k in ("provider", "model", "effort"))
+
+
+def _valid_attempt_dict(value):
+    return (
+        _valid_model_dict(value)
+        and _opt_str(value.get("outcome"))
+        and _opt_str(value.get("failure_category"))
+        and _opt_int(value.get("http_status"))
+        and _opt_int(value.get("exit_code"))
+    )
 
 
 def _text(value):
@@ -83,12 +108,14 @@ def route(prov, meta):
     elif prov["head_sha"] != meta.get("head"):
         status = "head_mismatch"
     else:
-        for list_key in ("configured", "attempts"):
-            val = prov.get(list_key)
-            if val is not None and (not isinstance(val, list) or any(not isinstance(x, dict) for x in val)):
-                status = "malformed"
-                break
-        if status == "present" and prov.get("succeeded") is not None and not isinstance(prov.get("succeeded"), dict):
+        cfg = prov.get("configured")
+        att = prov.get("attempts")
+        suc = prov.get("succeeded")
+        if cfg is not None and (not isinstance(cfg, list) or any(not _valid_model_dict(x) for x in cfg)):
+            status = "malformed"
+        elif att is not None and (not isinstance(att, list) or any(not _valid_attempt_dict(x) for x in att)):
+            status = "malformed"
+        elif suc is not None and not _valid_model_dict(suc):
             status = "malformed"
 
     configured, attempts, succeeded = [], [], None
@@ -209,11 +236,9 @@ def revisions(rows, head):
     return [dict(head=h, final=h == head, reviews=ids) for h, ids in seen.items()]
 
 
-def _is_hosted_inline_wrapper(review, trusted_bots):
-    login = (review.get("user") or {}).get("login")
+def _matches_inline_wrapper(review):
     return (
-        login in trusted_bots
-        and review.get("state") == "COMMENTED"
+        review.get("state") in ("COMMENTED", "DISMISSED")
         and bool(INLINE_WRAPPER.match((review.get("body") or "").strip()))
     )
 
@@ -222,30 +247,29 @@ def collect(repo, number, review_bot=None):
     url = f"repos/{repo}"
     pr = json.loads(subprocess.check_output(["gh", "api", f"{url}/pulls/{number}"]))
     trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
-    rows, dismissed, failures, invalid, wrappers = [], [], [], [], []
+    rows, dismissed, failures, invalid, wrappers, unresolved_wrappers = [], [], [], [], [], []
     for review in pages(f"{url}/pulls/{number}/reviews?per_page=100"):
         user = review.get("user") or {}
         if user.get("type") != "Bot" or review["state"] == "PENDING":
             continue
+        login = user.get("login")
+        if _matches_inline_wrapper(review):
+            entry = dict(actor=login, head=review["commit_id"], id=review["id"], submitted=review["submitted_at"])
+            (wrappers if login in trusted_bots else unresolved_wrappers).append(entry)
+            continue
         if review["state"] == "DISMISSED":
-            if _is_hosted_inline_wrapper(review, trusted_bots):
-                continue
-            dismissed.append(dict(source="review", actor=user["login"], head=review["commit_id"], id=review["id"],
+            dismissed.append(dict(source="review", actor=login, head=review["commit_id"], id=review["id"],
                                   submitted=review["submitted_at"], state="DISMISSED"))
             continue
         if (
-            user.get("login") == "copilot-pull-request-reviewer[bot]"
+            login == "copilot-pull-request-reviewer[bot]"
             and review["state"] == "COMMENTED"
             and UNABLE.match((review.get("body") or "").strip())
         ):
-            failures.append(dict(actor=user["login"], head=review["commit_id"], id=review["id"],
+            failures.append(dict(actor=login, head=review["commit_id"], id=review["id"],
                                  submitted=review["submitted_at"], kind="unable_to_review"))
             continue
-        if _is_hosted_inline_wrapper(review, trusted_bots):
-            wrappers.append(dict(actor=user["login"], head=review["commit_id"], id=review["id"],
-                                 submitted=review["submitted_at"]))
-            continue
-        rows.append(dict(source="review", actor=user["login"], head=review["commit_id"], id=review["id"],
+        rows.append(dict(source="review", actor=login, head=review["commit_id"], id=review["id"],
                          submitted=review["submitted_at"], state=review["state"]))
     for comment in pages(f"{url}/issues/{number}/comments?per_page=100"):
         if (comment.get("user") or {}).get("login") not in trusted_bots:
@@ -298,7 +322,7 @@ def collect(repo, number, review_bot=None):
                 state=pr.get("state"), merged=bool(pr.get("merged_at")), mergedAt=pr.get("merged_at"),
                 mergeCommit=pr.get("merge_commit_sha"), authorType=(pr.get("user") or {}).get("type"),
                 body=body_provenance(pr.get("body")), revisions=revisions(rows, pr["head"]["sha"]),
-                dismissedReviews=dismissed, hostedWrappers=wrappers,
+                dismissedReviews=dismissed, hostedWrappers=wrappers, unresolvedWrappers=unresolved_wrappers,
                 failures=failures, invalid=invalid, evidence=rows)
 
 
@@ -307,25 +331,22 @@ def _is_trusted_status(status):
 
 
 def _gate_prefix_ok(description, number, base_ref):
-    text = description or ""
-    if base_ref:
-        return text.startswith(f"#{number}@{base_ref} | ")
-    return bool(re.match(rf"^#{number}@[^|\s]+ \| ", text))
+    if not base_ref:
+        return False
+    return (description or "").startswith(f"#{number}@{base_ref} | ")
 
 
 def _prov_prefix_ok(description, number, base_ref):
     text = description or ""
     if text.startswith(f"#{number} | "):
         return True
-    if base_ref:
-        if text.startswith(f"#{number}@{base_ref} | "):
-            return True
-        # formatProvenanceStatusDescription truncates long base names with an ellipsis
-        m = re.match(rf"^#{number}@([^|]+) \| ", text)
-        if m and m[1].endswith("…") and base_ref.startswith(m[1][:-1]):
-            return True
+    if not base_ref:
         return False
-    return bool(re.match(rf"^#{number}@[^|]+ \| ", text))
+    if text.startswith(f"#{number}@{base_ref} | "):
+        return True
+    # formatProvenanceStatusDescription truncates long base names with an ellipsis
+    m = re.match(rf"^#{number}@([^|]+) \| ", text)
+    return bool(m and m[1].endswith("…") and base_ref.startswith(m[1][:-1]))
 
 
 def _latest(items, key):
@@ -353,22 +374,41 @@ def _gate_status_at(statuses, number, base_ref, until=None):
 
 def _prov_status_at(statuses, number, base_ref, until=None):
     """Distinguish effective SHA-wide provenance status from this PR's bound witness."""
-    trusted = [
-        s for s in statuses
-        if s.get("context") == PROVENANCE_CONTEXT
-        and _is_trusted_status(s)
-        and (until is None or s["created_at"] <= until)
-    ]
+    trusted = sorted(
+        (
+            s for s in statuses
+            if s.get("context") == PROVENANCE_CONTEXT
+            and _is_trusted_status(s)
+            and (until is None or s["created_at"] <= until)
+        ),
+        key=lambda s: (s["created_at"], s.get("id") or 0),
+    )
     if not trusted:
         return None
-    effective = _latest(trusted, lambda s: (s["created_at"], s.get("id") or 0))
-    witness_items = [s for s in trusted if _prov_prefix_ok(s.get("description"), number, base_ref)]
-    witness = _latest(witness_items, lambda s: (s["created_at"], s.get("id") or 0))
+    effective = trusted[-1]
+    witness_idx = None
+    for idx, s in enumerate(trusted):
+        if _prov_prefix_ok(s.get("description"), number, base_ref):
+            witness_idx = idx
+    witness = trusted[witness_idx] if witness_idx is not None else None
     eff_view = _status_view(effective)
     wit_view = _status_view(witness)
-    # Only expose this PR's witness digest as active if the effective SHA status is success
-    # (including when a peer PR holds a pending witness while the primary PR finalized success).
-    digest = wit_view["digest"] if (wit_view and eff_view["state"] == "success") else None
+    digest = None
+    if witness is not None and eff_view["state"] == "success":
+        if witness_idx == len(trusted) - 1:
+            digest = wit_view["digest"]
+        elif witness["state"] == "pending" and wit_view["digest"]:
+            # Bind a pending peer witness strictly to the evaluation that finalized `effective`:
+            # matching target_url when present, and no intervening invalidation/failure/error/success.
+            eff_url, wit_url = effective.get("target_url"), witness.get("target_url")
+            same_run = (eff_url == wit_url) if (eff_url or wit_url) else True
+            between = trusted[witness_idx + 1:-1]
+            clean_chain = all(
+                s["state"] == "pending" and "OK v1 sha256:" in (s.get("description") or "")
+                for s in between
+            )
+            if same_run and clean_chain:
+                digest = wit_view["digest"]
     return dict(
         state=eff_view["state"],
         description=eff_view["description"],
@@ -396,8 +436,11 @@ def _exemption(status, label):
         return None
     witness = status.get("witness")
     text = (witness.get("description") or "") if witness else ""
-    if re.search(r"\bExempt\b|\boptional \(external\)", text):
-        return dict(context=label, reason="bot" if "Exempt: automated bot" in text else "external")
+    payload = text.split(" | ", 1)[1] if " | " in text else ""
+    if payload.startswith("Exempt: automated bot"):
+        return dict(context=label, reason="bot")
+    if payload.startswith("Exempt") or payload == "optional (external)" or " | optional (external)" in payload:
+        return dict(context=label, reason="external")
     return None
 
 
@@ -412,7 +455,7 @@ def _dismissal_map(events):
     return out
 
 
-def _historical_current(row, head, base_ref, base_sha, base_changes, until):
+def _historical_current(row, head, merge_base_ref, merge_base_sha, base_changes, until):
     if row["head"] != head:
         return False
     if row["actor"] != "custom":
@@ -423,15 +466,19 @@ def _historical_current(row, head, base_ref, base_sha, base_changes, until):
     # If base ref changed after the review was submitted (and up to `until`), the review is stale.
     if any(row["submitted"] < at and (until is None or at <= until) for at in base_changes):
         return False
-    if row.get("base") and row.get("baseSha") and base_ref and base_sha:
-        return row["base"] == base_ref and row["baseSha"] == base_sha
+    if merge_base_ref and row.get("base") and row["base"] != merge_base_ref:
+        return False
+    # Only certify merge-time base SHA from historical merge-commit evidence, never latest pr.base.sha.
+    if merge_base_ref and merge_base_sha and row.get("base") and row.get("baseSha"):
+        return row["base"] == merge_base_ref and row["baseSha"] == merge_base_sha
     return None
 
 
 def reconstruct(evidence, statuses, label_events):
     """Rebuild the state as of merge, separately from the latest state, for the final head."""
     number, head, merged_at = evidence["number"], evidence["head"], evidence.get("mergedAt")
-    base_ref, base_sha = evidence.get("baseRef"), evidence.get("baseSha")
+    base_ref = evidence.get("baseRef")
+    merge_base_sha = evidence.get("mergeBaseSha")
     rows = evidence["evidence"]
     dismissed = evidence.get("dismissedReviews") or []
     dismissals = _dismissal_map(label_events)
@@ -440,31 +487,38 @@ def reconstruct(evidence, statuses, label_events):
     merge_base_ref = None if post_merge_base_changed else base_ref
 
     def active_rows(until):
-        out = []
+        out, unresolved_final = [], False
         for r in rows:
             if until is not None and r["submitted"] > until:
                 continue
-            cur = _historical_current(r, head, base_ref, base_sha, base_changes, until) if until is not None else r["current"]
+            cur = (_historical_current(r, head, merge_base_ref, merge_base_sha, base_changes, until)
+                   if until is not None else r["current"])
             out.append(dict(r, current=cur))
         if until is not None:
             for r in dismissed:
                 if r["submitted"] > until:
                     continue
                 ev = dismissals.get(r["id"])
-                if ev and ev["at"] > until:
-                    out.append(dict(r, state=ev["state"], current=(r["head"] == head)))
-        return sorted(out, key=lambda r: (r["submitted"], r["id"]))
+                if not ev:
+                    if r["head"] == head:
+                        unresolved_final = True
+                elif ev["at"] > until:
+                    known = ev["state"] != UNKNOWN
+                    if r["head"] == head and not known:
+                        unresolved_final = True
+                    out.append(dict(r, state=ev["state"], current=(r["head"] == head) if known else None))
+        return sorted(out, key=lambda r: (r["submitted"], r["id"])), unresolved_final
 
     def view(until, effective_base_ref):
         gate = _gate_status_at(statuses, number, effective_base_ref, until)
         prov = _prov_status_at(statuses, number, effective_base_ref, until)
-        scoped = active_rows(until)
+        scoped, unresolved_final = active_rows(until)
         final = [r for r in scoped if r["head"] == head]
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
             finalRevision=[dict(_ref(r), actor=r["actor"], state=r["state"], current=r["current"],
                                 advisory=bool(r.get("advisory"))) for r in final],
-            approvedOnFinal=approved_on(final),
+            approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
                                                   for r in scoped if r["head"] == h])
                             for h in dict.fromkeys(r["head"] for r in scoped if r["head"] != head)],
@@ -495,7 +549,7 @@ def reconstruct(evidence, statuses, label_events):
 
     any_trusted_gate = any(
         s.get("context") == GATE_CONTEXT and _is_trusted_status(s)
-        and _gate_prefix_ok(s.get("description"), number, base_ref)
+        and (s.get("description") or "").startswith(f"#{number}@")
         for s in statuses
     )
     any_trusted_prov = any(
@@ -509,9 +563,11 @@ def reconstruct(evidence, statuses, label_events):
         (missing if any_trusted_prov else absent_gates).append("provenance_status_at_merge")
     if not merge_view["finalRevision"]:
         missing.append("no_review_on_final_revision")
-    if post_merge_base_changed:
+    if post_merge_base_changed or (
+        not merge_base_sha and any(r["actor"] == "custom" for r in merge_view["finalRevision"])
+    ):
         missing.append("merge_base_unverified")
-    if any(r["current"] is None for r in merge_view["finalRevision"]):
+    if any(r["actor"] == "custom" and r["current"] is None for r in merge_view["finalRevision"]):
         missing.append("custom_review_base_unverified")
     for r in dismissed:
         if r["submitted"] <= merged_at:
@@ -532,12 +588,61 @@ def reconstruct(evidence, statuses, label_events):
                                    if merge_view[k] != latest[k]])
 
 
+def _merge_base_sha(repo, merge_commit, head):
+    if not merge_commit:
+        return None
+    try:
+        commit = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/commits/{merge_commit}"]))
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or not parents or not isinstance(parents[0], dict):
+        return None
+    if len(parents) >= 2 and isinstance(parents[1], dict) and parents[1].get("sha") == head:
+        return parents[0].get("sha")
+    if len(parents) == 1:
+        return parents[0].get("sha")
+    return None
+
+
 def at_merge(repo, number, review_bot=None):
     evidence = collect(repo, number, review_bot)
+    if evidence.get("merged"):
+        evidence["mergeBaseSha"] = _merge_base_sha(repo, evidence.get("mergeCommit"), evidence["head"])
     url = f"repos/{repo}"
     statuses = pages(f"{url}/commits/{evidence['head']}/statuses?per_page=100")
     events = pages(f"{url}/issues/{number}/events?per_page=100")
     return dict(evidence, reconstruction=reconstruct(evidence, statuses, events))
+
+
+def _resolve_central_bot_from_runs():
+    """Read the verified REVIEW_BOT_LOGIN emitted by a successful main-branch central-pr-review run."""
+    try:
+        runs = json.loads(subprocess.check_output([
+            "gh", "api",
+            "repos/mv2sa/.github/actions/workflows/central-pr-review.yml/runs?branch=main&status=completed&per_page=5",
+        ]))
+        for run in runs.get("workflow_runs") or []:
+            if run.get("conclusion") != "success":
+                continue
+            jobs = json.loads(subprocess.check_output([
+                "gh", "api", f"repos/mv2sa/.github/actions/runs/{run['id']}/jobs",
+            ]))
+            discover = next((j for j in jobs.get("jobs") or []
+                             if j.get("name") == "Discover PRs needing custom review"), None)
+            if not discover:
+                continue
+            log = subprocess.check_output(
+                ["gh", "run", "view", str(run["id"]), "--repo", "mv2sa/.github",
+                 "--job", str(discover["id"]), "--log"],
+                text=True,
+            )
+            m = re.search(r"REVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
+            if m:
+                return dict(status="configured", login=m[1], source=f"central_workflow_run:{run['id']}")
+    except (subprocess.CalledProcessError, ValueError, KeyError):
+        pass
+    return None
 
 
 def resolve_review_bot(repo, review_bot=None):
@@ -570,6 +675,9 @@ def resolve_review_bot(repo, review_bot=None):
     if vars_map.get("CENTRAL_REVIEW_BOT_LOGIN"):
         return dict(status="configured", login=vars_map["CENTRAL_REVIEW_BOT_LOGIN"], source="central_variable")
     if vars_map.get("CENTRAL_REVIEW_APP_CLIENT_ID"):
+        resolved = _resolve_central_bot_from_runs()
+        if resolved:
+            return resolved
         return dict(status="unverified", login=None, source="central_variable",
                     reason="central_app_client_id_without_verified_login")
     return dict(status="inactive", login=None, source="central_variable")
@@ -586,7 +694,8 @@ def report(entries, central_reviewer=None):
     counted apart from failed execution (failed attempts, Copilot stubs); skipped attempts are
     neither. Native reviewers expose no model identity by design (`identityNotExposed`) and do not
     make a report incomplete. Known evidence gaps (unparsed markers, undated dismissals, unverified
-    bases, unverified central reviewer identity) always mark the report incomplete.
+    bases, missing statuses for configured gates, unverified central reviewer identity) always mark
+    the report incomplete.
     """
     clients = {}
     pairs = dict(matched=[], nativeOnly=[], customOnly=[], unverified=[])
@@ -620,7 +729,8 @@ def report(entries, central_reviewer=None):
                     if attempt["outcome"] == "skipped":
                         c["skippedAttempts"] += 1
                     elif attempt["outcome"] == "failed":
-                        cat = attempt["failure_category"] or UNKNOWN
+                        raw_cat = attempt["failure_category"]
+                        cat = raw_cat if isinstance(raw_cat, str) and raw_cat else UNKNOWN
                         c["failedExecution"] += 1
                         c["failureCategories"][cat] = c["failureCategories"].get(cat, 0) + 1
         for failure in evidence.get("failures") or []:
@@ -633,10 +743,15 @@ def report(entries, central_reviewer=None):
         view = (rec.get("atMerge") if rec.get("merged") else None) or rec["latest"]
         final = view.get("finalRevision") or []
         for gap in rec.get("missing") or []:
-            if gap.startswith(("undated_dismissed_review_", "dismissed_review_state_unknown_", "merge_base_unverified")):
+            if gap in ("review_gate_status_at_merge", "provenance_status_at_merge") or gap.startswith(
+                ("undated_dismissed_review_", "dismissed_review_state_unknown_", "merge_base_unverified")
+            ):
                 recon_gaps.append(dict(pr=key, gap=gap))
 
-        verified_native = [r for r in final if r["actor"] != "custom" and r.get("current") is True]
+        verified_native = [
+            r for r in final
+            if r["actor"] != "custom" and r.get("current") is True and str(r.get("state") or "").upper() != "UNKNOWN"
+        ]
         verified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is True]
         unverified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is None]
 

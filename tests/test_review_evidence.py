@@ -45,19 +45,25 @@ def native(rid, head, state="APPROVED", at=BEFORE, body="", login="copilot-pull-
     return dict(id=rid, commit_id=head, state=state, submitted_at=at, body=body, user=dict(login=login, type="Bot"))
 
 
-def run_collect(comments, reviews=(), pr_extra=None, review_bot=None):
+def run_collect(comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE):
     pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
               merged_at=MERGED, merge_commit_sha="c" * 40, user=dict(type="User"), body="")
     pr.update(pr_extra or {})
     with patch("subprocess.check_output", side_effect=[json.dumps(pr), json.dumps([list(reviews)]), json.dumps([comments])]):
-        return collect("mv2sa/example", 7, review_bot=review_bot)
+        out = collect("mv2sa/example", 7, review_bot=review_bot)
+    if out.get("merged") and merge_base_sha is not None:
+        out["mergeBaseSha"] = merge_base_sha
+    return out
 
 
-def status(context, state, at, number=7, text="", sid=0, base="main", creator="github-actions[bot]", description=None):
+def status(context, state, at, number=7, text="", sid=0, base="main", creator="github-actions[bot]",
+           description=None, target_url="https://github.com/mv2sa/example/actions/runs/1"):
     desc = description if description is not None else (f"#{number}@{base} | {text}" if base else f"#{number} | {text}")
     out = dict(id=sid, context=context, state=state, created_at=at, description=desc)
     if creator is not None:
         out["creator"] = dict(login=creator)
+    if target_url is not None:
+        out["target_url"] = target_url
     return out
 
 
@@ -370,10 +376,11 @@ class BlockerRegressions(unittest.TestCase):
             json.dumps(dict(content=wf_yml)),
         ]):
             self.assertEqual(resolve_review_bot("mv2sa/a")["login"], "spell-decomposer[bot]")
-        # Client ID set without verified login -> unverified attribution gap
+        # Client ID set without verified login and no successful central run -> unverified attribution gap
         with patch("subprocess.check_output", side_effect=[
             json.dumps([]),
             json.dumps(dict(variables=[dict(name="CENTRAL_REVIEW_APP_CLIENT_ID", value="Iv23abc")])),
+            json.dumps(dict(workflow_runs=[])),
         ]):
             central = resolve_review_bot("mv2sa/a")
         self.assertEqual(central["status"], "unverified")
@@ -419,6 +426,138 @@ class BlockerRegressions(unittest.TestCase):
         rep_stale = report([(ev_stale, reconstruct(ev_stale, [], []))])
         self.assertEqual(rep_stale["pairs"]["matched"], [])
         self.assertEqual(rep_stale["pairs"]["nativeOnly"], [f"mv2sa/example#4@{H2[:7]}"])
+
+
+class Round2Regressions(unittest.TestCase):
+    def test_r2_blocker1_malformed_nested_attempt_does_not_abort_report(self):
+        bad_prov = prov(attempts=[dict(provider="azure", model="sol", effort="xhigh", outcome="failed",
+                                       failure_category=["unhashable"], http_status=429, exit_code=1)])
+        ev_bad = run_collect([comment(1, meta(), bad_prov)])
+        ev_bad["number"] = 1
+        self.assertEqual(ev_bad["evidence"][0]["provenance"], "malformed")
+        ev_good = run_collect([comment(2, meta(), prov())])
+        ev_good["number"] = 2
+        out = report([(ev_bad, reconstruct(ev_bad, [], [])), (ev_good, reconstruct(ev_good, [], []))])
+        self.assertEqual(out["prs"], 2)
+        self.assertEqual(out["clients"]["custom"]["modelKnown"], 1)
+        self.assertEqual(out["clients"]["custom"]["provenanceMissing"], 1)
+        self.assertTrue(out["incomplete"])
+        # Non-int http_status (including bool) also marks malformed
+        self.assertEqual(route(prov(attempts=[dict(provider="a", model="b", effort="low", outcome="failed",
+                                                   http_status=True)]), meta())["status"], "malformed")
+
+    def test_r2_blocker2_interrupted_peer_witness_not_activated_and_exempt_branch_not_exemption(self):
+        ev = run_collect([comment(1, meta(), prov())])
+        # Interrupted run 1 leaves pending peer witness; unrelated run 2 posts advisory success
+        statuses = [
+            status(MOD["PROVENANCE_CONTEXT"], "pending", "2026-01-01T08:00:00Z", number=7,
+                   text="OK v1 sha256:111111111111", sid=1, target_url="https://github.com/mv2sa/example/actions/runs/1"),
+            status(MOD["PROVENANCE_CONTEXT"], "pending", "2026-01-01T09:00:00Z", number=8, base="",
+                   text="Evaluating PR provenance...", sid=2, target_url="https://github.com/mv2sa/example/actions/runs/2"),
+            status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T09:01:00Z", number=8,
+                   text="Advisory (would fail): missing", sid=3, target_url="https://github.com/mv2sa/example/actions/runs/2"),
+        ]
+        p = reconstruct(ev, statuses, [])["atMerge"]["provenance"]
+        self.assertEqual(p["state"], "success")
+        self.assertIsNone(p["digest"])
+        self.assertEqual(p["witness"]["digest"], "111111111111")
+
+        # Base branch containing "Exempt" must not trigger exemption
+        ev_ex = run_collect([comment(1, meta(), prov())], pr_extra=dict(base=dict(ref="release/Exempt", sha=BASE)))
+        st_ex = status(MOD["PROVENANCE_CONTEXT"], "success", BEFORE, number=7, base="release/Exempt",
+                       text="OK v1 sha256:abcdef012345 | ai_assisted/auto_collected")
+        self.assertEqual(reconstruct(ev_ex, [st_ex], [])["exemptions"], [])
+
+    def test_r2_blocker3_same_ref_sha_drift_and_unknown_merge_base_no_gate_wildcard(self):
+        # Same-ref SHA drift: pr.base.sha moved to DRIFT, but mergeBaseSha was BASE -> valid at merge, stale in latest
+        drift = "d" * 40
+        ev_drift = run_collect([comment(1, meta(baseSha=BASE), prov())],
+                               pr_extra=dict(base=dict(ref="main", sha=drift)), merge_base_sha=BASE)
+        rec_drift = reconstruct(ev_drift, [], [])
+        self.assertIs(rec_drift["atMerge"]["finalRevision"][0]["current"], True)
+        self.assertTrue(rec_drift["atMerge"]["approvedOnFinal"])
+        self.assertIs(rec_drift["latest"]["finalRevision"][0]["current"], False)
+
+        # Without historical mergeBaseSha, latest pr.base.sha must NOT certify merge-time custom binding
+        ev_no_mb = run_collect([comment(1, meta(baseSha=BASE), prov())], merge_base_sha=None)
+        rec_no_mb = reconstruct(ev_no_mb, [], [])
+        self.assertIsNone(rec_no_mb["atMerge"]["finalRevision"][0]["current"])
+        self.assertFalse(rec_no_mb["atMerge"]["approvedOnFinal"])
+        self.assertIn("merge_base_unverified", rec_no_mb["missing"])
+
+        # Unknown merge base (post-merge base_ref_changed) with gate statuses for multiple targets -> gate is None
+        ev_multi = run_collect([comment(1, meta(), prov())])
+        statuses = [
+            status(MOD["GATE_CONTEXT"], "success", "2026-01-01T07:00:00Z", number=7, base="dev", sid=1),
+            status(MOD["GATE_CONTEXT"], "failure", "2026-01-01T08:00:00Z", number=7, base="main", sid=2),
+        ]
+        rec_multi = reconstruct(ev_multi, statuses, [dict(event="base_ref_changed", created_at=AFTER)])
+        self.assertIsNone(rec_multi["atMerge"]["gate"])
+
+    def test_r2_blocker4_unresolved_dismissals_withhold_approval_and_do_not_count_as_coverage(self):
+        # Bot A approved, Bot B dismissed on final head at unknown time -> withhold positive approval
+        ev_undated = run_collect([], reviews=[
+            native(1, H2, state="APPROVED", at=BEFORE, login="copilot-pull-request-reviewer[bot]"),
+            native(2, H2, state="DISMISSED", at=BEFORE, login="coderabbitai[bot]"),
+        ])
+        self.assertFalse(reconstruct(ev_undated, [], [])["atMerge"]["approvedOnFinal"])
+
+        # Post-merge dismissal with unknown prior state -> withholds approval and does not count as verified coverage
+        ev_unk = run_collect([], reviews=[
+            native(1, H2, state="APPROVED", at=BEFORE, login="copilot-pull-request-reviewer[bot]"),
+            native(2, H2, state="DISMISSED", at=BEFORE, login="coderabbitai[bot]"),
+        ])
+        events_unk = [dict(event="review_dismissed", created_at=AFTER,
+                           dismissed_review=dict(review_id=2, state=None))]
+        rec_unk = reconstruct(ev_unk, [], events_unk)
+        self.assertFalse(rec_unk["atMerge"]["approvedOnFinal"])
+        self.assertIn("dismissed_review_state_unknown_2", rec_unk["missing"])
+
+        ev_only_unk = run_collect([], reviews=[native(2, H2, state="DISMISSED", at=BEFORE, login="coderabbitai[bot]")])
+        ev_only_unk["number"] = 7
+        rep_only_unk = report([(ev_only_unk, reconstruct(ev_only_unk, [], events_unk))])
+        self.assertEqual(rep_only_unk["finalCoverage"]["uncovered"], [f"mv2sa/example#7@{H2[:7]}"])
+        self.assertTrue(rep_only_unk["incomplete"])
+
+    def test_r2_blocker5_central_only_run_resolution_and_unresolved_wrapper_excluded(self):
+        # Central-only deployment: no repo caller, no CENTRAL_REVIEW_BOT_LOGIN, only CLIENT_ID -> resolves from main run log
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps([]),
+            json.dumps(dict(variables=[dict(name="CENTRAL_REVIEW_APP_CLIENT_ID", value="Iv23abc")])),
+            json.dumps(dict(workflow_runs=[dict(id=555, conclusion="success")])),
+            json.dumps(dict(jobs=[dict(id=777, name="Discover PRs needing custom review")])),
+            "2026-12-30T05:56:25Z   REVIEW_BOT_LOGIN: spell-decomposer[bot]\n",
+        ]):
+            central = resolve_review_bot("mv2sa/example")
+        self.assertEqual(central, dict(status="configured", login="spell-decomposer[bot]",
+                                       source="central_workflow_run:555"))
+
+        # Even if identity is unavailable (review_bot=None), Spell Decomposer wrapper is kept out of native coverage
+        wrapper = native(
+            50, H2, state="COMMENTED", at=BEFORE, login="spell-decomposer[bot]",
+            body=f"Spell Decomposer attached 2 inline blocker annotation(s) for HEAD `{H2[:7]}`.",
+        )
+        ev = run_collect([], reviews=[wrapper], review_bot=None)
+        ev["number"] = 7
+        self.assertEqual(ev["evidence"], [])
+        self.assertEqual(len(ev["unresolvedWrappers"]), 1)
+        out = report([(ev, reconstruct(ev, [], []))])
+        self.assertEqual(out["finalCoverage"]["uncovered"], [f"mv2sa/example#7@{H2[:7]}"])
+
+    def test_r2_blocker6_late_gate_status_propagates_to_report_incomplete(self):
+        full = prov(configured=[], attempts=[dict(provider="openai", model="astra", effort="medium", outcome="succeeded")])
+        ev = run_collect([comment(1, meta(), full)])
+        ev["number"] = 7
+        # Absent gate (never configured) -> complete
+        rep_absent = report([(ev, reconstruct(ev, [], []))])
+        self.assertFalse(rep_absent["incomplete"])
+        self.assertEqual(rep_absent["reconstructionGaps"], [])
+        # Configured gate first observed post-merge -> missing at merge -> incomplete in report
+        rec_late = reconstruct(ev, [status(MOD["GATE_CONTEXT"], "success", AFTER)], [])
+        rep_late = report([(ev, rec_late)])
+        self.assertTrue(rep_late["incomplete"])
+        self.assertEqual(rep_late["reconstructionGaps"],
+                         [dict(pr=f"mv2sa/example#7@{H2[:7]}", gap="review_gate_status_at_merge")])
 
 
 class Completeness(unittest.TestCase):

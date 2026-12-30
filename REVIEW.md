@@ -146,26 +146,32 @@ hosted publishers are excluded from independent reviews (`hostedWrappers`). Copi
 review" stubs are listed under `failures`, not as reviews. Unparseable markers go under `invalid`.
 
 `--at-merge` adds a `reconstruction` of the final head's state at merge time, kept apart from
-the latest state: authenticated `github-actions[bot]` `mv2sa/review-gate` (PR/base-bound) and
-`mv2sa/pr-provenance` (effective SHA status plus PR-bound `witness`) statuses, `review:*` /
-`human:*` labels, post-merge review dismissals (`review_dismissed`) and base changes
-(`base_ref_changed`) replayed up to `merged_at`, reviews on the final versus prior revisions, stale
-approvals, exemptions, `missing` evidence, `absentGates` (gates never configured on the SHA),
-`postMerge` events, and `changedSinceMerge`. Statuses, labels, dismissals and base changes after
-merge never overwrite the at-merge view (unverifiable historical state stays unknown).
-`approvedOnFinal` requires each actor's latest verified decision-bearing review (`current: true`;
-comment-only reviews do not clear `CHANGES_REQUESTED`) on the final head to be non-blocking, with
-at least one approval; advisory, unverified and superseded-base reviews do not count. Rows carry
-`source` (`review` or `comment`) because their ids are separate id spaces. Check `latest` only for current state.
+the latest state: authenticated `github-actions[bot]` `mv2sa/review-gate` (exact PR/base-bound)
+and `mv2sa/pr-provenance` (effective SHA status plus PR-bound `witness`, activating a pending peer
+digest only for the same evaluation that finalized `success`) statuses, `review:*` / `human:*`
+labels, merge-commit base SHA (`mergeBaseSha`), post-merge review dismissals (`review_dismissed`)
+and base changes (`base_ref_changed`) replayed up to `merged_at`, reviews on the final versus
+prior revisions, stale approvals, exemptions (parsed strictly from the status payload after the
+PR/base prefix), `missing` evidence, `absentGates` (gates never configured on the SHA), `postMerge`
+events, and `changedSinceMerge`. Statuses, labels, dismissals and base changes after merge never
+overwrite the at-merge view (unverifiable historical state stays unknown, and unresolved final-head
+dismissals withhold positive approval). `approvedOnFinal` requires each actor's latest verified
+decision-bearing review (`current: true`; comment-only reviews do not clear `CHANGES_REQUESTED`)
+on the final head to be non-blocking, with at least one approval; advisory, unverified, unknown-state
+and superseded-base reviews do not count. Rows carry `source` (`review` or `comment`) because their
+ids are separate id spaces. Check `latest` only for current state.
 
 `python3 scripts/review-evidence.py mv2sa/REPO --report [--limit 30]` needs no operator input.
-It resolves the central review bot from trusted repository workflow or `mv2sa/.github` variable
-configuration (never from PR comments; if central review is configured without a verifiable login,
-`centralReviewer.status: "unverified"` marks the report incomplete). It reconstructs the latest
-merged PRs and reports verified matched native/custom pairs per final head (separating unverified
-pairs), per-client attribution, final-revision coverage at merge time (later reviews do not count),
-digest discrepancies (status witness versus the digest recomputed from the current PR body; only
-the digest is emitted), invalid evidence, reconstruction gaps, unknowns and missing data by client.
+It resolves the central review bot from trusted repository workflows (`review-bot-login`),
+`mv2sa/.github` Actions variables (`CENTRAL_REVIEW_BOT_LOGIN`), or a successful `main`-branch
+`central-pr-review.yml` run log (never from PR comments; if identity still cannot be verified,
+`centralReviewer.status: "unverified"` marks the report incomplete and Spell Decomposer inline
+wrapper candidates stay excluded from independent coverage under `unresolvedWrappers`). It reconstructs
+the latest merged PRs and reports verified matched native/custom pairs per final head (separating
+unverified pairs), per-client attribution, final-revision coverage at merge time (later reviews do
+not count), digest discrepancies (status witness versus the digest recomputed from the current PR
+body; only the digest is emitted), invalid evidence, reconstruction gaps (including missing
+merge-time statuses for configured gates), unknowns and missing data by client.
 Unavailable telemetry (unknown model or effort, legacy/malformed/conflicting provenance) is
 counted apart from failed execution (failed attempts, Copilot stubs); skipped attempts are
 counted separately as neither. Native reviewers expose no identity by design (`identityNotExposed`)
