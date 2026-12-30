@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -33,8 +32,10 @@ MAX_WORKFLOW_BYTES = 512 * 1024
 
 OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+$")
+SAFE_API_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./?=&%-]*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 EXPR_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
+JOB_IF_FALSE_RE = re.compile(r"^\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.IGNORECASE)
 PATH_LEAK_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\)[^\s\"']+")
 TOKEN_LEAK_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 
@@ -93,6 +94,7 @@ class ApiResult:
     status: int | None = None
     reason: str | None = None
     detail: str | None = None
+    warnings: tuple[dict[str, Any], ...] = ()
 
 
 def sanitize_detail(text: str | None, max_len: int = 160) -> str | None:
@@ -127,7 +129,6 @@ def classify_api_error(status: int | None, message: str | None) -> tuple[str, st
 def _extract_http_status_and_message(stdout: str, stderr: str) -> tuple[int | None, str]:
     status: int | None = None
     message = ""
-    # First look for structured GitHub error JSON objects containing a "message" field.
     for raw in (stderr, stdout):
         text = (raw or "").strip()
         if not text:
@@ -146,14 +147,12 @@ def _extract_http_status_and_message(stdout: str, stderr: str) -> tuple[int | No
                         pass
                 message = payload["message"]
                 break
-    # Extract HTTP status code from stderr (or stdout as last resort).
     if status is None:
         for raw in (stderr, stdout):
             m = re.search(r"HTTP\s+(\d{3})", raw or "")
             if m:
                 status = int(m.group(1))
                 break
-    # Prefer plain-text stderr over stdout so partial paginated JSON on stdout never leaks into detail.
     if not message:
         err_text = (stderr or "").strip()
         if err_text:
@@ -161,14 +160,35 @@ def _extract_http_status_and_message(stdout: str, stderr: str) -> tuple[int | No
     return status, message
 
 
+def _validate_api_path(path: str) -> str:
+    if not isinstance(path, str) or not SAFE_API_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+        raise ValueError("Unsafe GitHub API endpoint path")
+    return path
+
+
+def _make_warning(field: str, reason: str, detail: str | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"field": field, "reason": reason}
+    if detail:
+        entry["detail"] = sanitize_detail(detail)
+    return entry
+
+
 class GhApiClient:
     """Strictly read-only GitHub REST API client backed by ``gh api``."""
 
     def __init__(self) -> None:
         self._authenticated_login: str | None = None
+        self._authenticated_login_error: ApiResult | None = None
 
-    def _run_gh(self, args: list[str]) -> ApiResult:
-        cmd = ["gh", "api", *args]
+    def _exec_gh_get(self, path: str, *, paginate: bool = False) -> ApiResult:
+        try:
+            safe_path = _validate_api_path(path)
+        except ValueError as exc:
+            return ApiResult(ok=False, reason="api_error", detail=sanitize_detail(str(exc)))
+        if paginate:
+            cmd = ["gh", "api", "--method", "GET", "--paginate", "--slurp", "--", safe_path]
+        else:
+            cmd = ["gh", "api", "--method", "GET", "--", safe_path]
         try:
             proc = subprocess.run(
                 cmd,
@@ -192,10 +212,10 @@ class GhApiClient:
             return ApiResult(ok=False, status=200, reason="parse_error", detail=sanitize_detail(str(exc)))
 
     def _get(self, path: str) -> ApiResult:
-        return self._run_gh(["--method", "GET", path])
+        return self._exec_gh_get(path, paginate=False)
 
     def _get_paginated(self, path: str) -> ApiResult:
-        res = self._run_gh(["--method", "GET", "--paginate", "--slurp", path])
+        res = self._exec_gh_get(path, paginate=True)
         if not res.ok:
             return res
         pages = res.data if isinstance(res.data, list) else []
@@ -207,32 +227,83 @@ class GhApiClient:
                 items.append(page)
         return ApiResult(ok=True, data=items, status=res.status)
 
-    def _get_authenticated_login(self) -> str | None:
-        if self._authenticated_login is not None:
-            return self._authenticated_login
+    def _get_authenticated_login(self) -> tuple[str | None, ApiResult | None]:
+        if self._authenticated_login is not None or self._authenticated_login_error is not None:
+            return self._authenticated_login, self._authenticated_login_error
         res = self._get("user")
         if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("login"), str):
             self._authenticated_login = res.data["login"]
         else:
-            self._authenticated_login = ""
-        return self._authenticated_login
+            self._authenticated_login_error = res
+        return self._authenticated_login, self._authenticated_login_error
 
     def list_owner_repos(self, owner: str) -> ApiResult:
-        login = self._get_authenticated_login()
+        if not OWNER_RE.fullmatch(owner):
+            return ApiResult(ok=False, reason="api_error", detail="invalid owner name")
+        warnings: list[dict[str, Any]] = []
+        login, auth_err = self._get_authenticated_login()
         if login and login.lower() == owner.lower():
-            res = self._get_paginated("user/repos?affiliation=owner&per_page=100")
-            if res.ok and isinstance(res.data, list):
+            auth_res = self._get_paginated("user/repos?affiliation=owner&per_page=100")
+            if auth_res.ok and isinstance(auth_res.data, list):
                 filtered = [
-                    r for r in res.data
+                    r
+                    for r in auth_res.data
                     if isinstance(r, dict)
                     and str((r.get("owner") or {}).get("login") or "").lower() == owner.lower()
                 ]
-                return ApiResult(ok=True, data=filtered, status=res.status)
-        # Try /orgs first so organizations return private repos too (/orgs returns 404 for personal accounts).
+                return ApiResult(ok=True, data=filtered, status=auth_res.status)
+            # Authenticated owner enumeration failed; preserve a discovery warning if public fallback succeeds.
+            warnings.append(
+                _make_warning(
+                    "owner_repos.private_enumeration",
+                    auth_res.reason or "api_error",
+                    auth_res.detail or "Authenticated /user/repos lookup failed; private repositories may be missing.",
+                )
+            )
+            pub_res = self._get_paginated(f"users/{quote(owner, safe='')}/repos?type=owner&per_page=100")
+            if pub_res.ok:
+                return ApiResult(ok=True, data=pub_res.data, status=pub_res.status, warnings=tuple(warnings))
+            return auth_res
+
+        if auth_err is not None:
+            warnings.append(
+                _make_warning(
+                    "owner_repos.authenticated_user",
+                    auth_err.reason or "api_error",
+                    auth_err.detail or "Could not verify authenticated login; private repositories may be missing.",
+                )
+            )
+
         org_res = self._get_paginated(f"orgs/{quote(owner, safe='')}/repos?per_page=100")
         if org_res.ok:
-            return org_res
-        return self._get_paginated(f"users/{quote(owner, safe='')}/repos?type=owner&per_page=100")
+            return ApiResult(ok=True, data=org_res.data, status=org_res.status, warnings=tuple(warnings))
+        if org_res.reason != "not_found":
+            warnings.append(
+                _make_warning(
+                    "owner_repos.org_enumeration",
+                    org_res.reason or "api_error",
+                    org_res.detail or "Organization repository enumeration failed; private repositories may be missing.",
+                )
+            )
+
+        user_res = self._get_paginated(f"users/{quote(owner, safe='')}/repos?type=owner&per_page=100")
+        if user_res.ok:
+            if not warnings and login and login.lower() != owner.lower():
+                warnings.append(
+                    _make_warning(
+                        "owner_repos.private_enumeration",
+                        "forbidden",
+                        "Public user endpoint used for non-self owner; private repositories are not enumerated.",
+                    )
+                )
+            return ApiResult(ok=True, data=user_res.data, status=user_res.status, warnings=tuple(warnings))
+        return ApiResult(
+            ok=False,
+            status=user_res.status,
+            reason=user_res.reason,
+            detail=user_res.detail,
+            warnings=tuple(warnings),
+        )
 
     def get_repo(self, slug: str) -> ApiResult:
         return self._get(f"repos/{slug}")
@@ -263,6 +334,18 @@ class GhApiClient:
 
     def get_actions_workflow_permissions(self, slug: str) -> ApiResult:
         return self._get(f"repos/{slug}/actions/permissions/workflow")
+
+    def list_actions_workflows(self, slug: str) -> ApiResult:
+        res = self._get_paginated(f"repos/{slug}/actions/workflows?per_page=100")
+        if not res.ok:
+            return res
+        merged: list[dict[str, Any]] = []
+        for entry in res.data or []:
+            if isinstance(entry, dict) and isinstance(entry.get("workflows"), list):
+                merged.extend(w for w in entry["workflows"] if isinstance(w, dict))
+            elif isinstance(entry, dict) and "path" in entry:
+                merged.append(entry)
+        return ApiResult(ok=True, data=merged, status=200)
 
     def list_actions_variables(self, slug: str) -> ApiResult:
         res = self._get_paginated(f"repos/{slug}/actions/variables?per_page=100")
@@ -396,6 +479,21 @@ class SnapshotClient:
         entry = self._repo_entry(slug)
         return self._to_result(entry.get("actions_workflow_permissions"))
 
+    def list_actions_workflows(self, slug: str) -> ApiResult:
+        entry = self._repo_entry(slug)
+        if "actions_workflows" in entry:
+            return self._to_result(entry["actions_workflows"])
+        # In fixtures that omit actions_workflows, default checked-in workflows to active.
+        files = entry.get("files") or {}
+        if isinstance(files, dict):
+            derived = [
+                {"path": p.strip("/"), "state": "active"}
+                for p in sorted(files)
+                if p.strip("/").startswith(".github/workflows/") and p.endswith((".yml", ".yaml"))
+            ]
+            return ApiResult(ok=True, data=derived, status=200)
+        return ApiResult(ok=True, data=[], status=200)
+
     def list_actions_variables(self, slug: str) -> ApiResult:
         entry = self._repo_entry(slug)
         return self._to_result(entry.get("actions_variables"))
@@ -494,6 +592,15 @@ def _resolve_workflow_input(
     return {"value": str(raw), "source": "explicit"}
 
 
+def _is_job_statically_disabled(job: dict[str, Any]) -> bool:
+    cond = job.get("if")
+    if cond is False:
+        return True
+    if isinstance(cond, str) and JOB_IF_FALSE_RE.fullmatch(cond):
+        return True
+    return False
+
+
 def _parse_reusable_uses(uses: str, owner: str, repo_slug: str) -> dict[str, Any] | None:
     if not isinstance(uses, str):
         return None
@@ -540,10 +647,7 @@ def _add_unknown(
     reason: str,
     detail: str | None = None,
 ) -> None:
-    entry: dict[str, Any] = {"field": field, "reason": reason}
-    if detail:
-        entry["detail"] = sanitize_detail(detail)
-    unknowns.append(entry)
+    unknowns.append(_make_warning(field, reason, detail))
 
 
 def _parse_benchmark_pct(raw: str | None) -> int:
@@ -722,7 +826,7 @@ def _inspect_workflows(
             continue
         try:
             doc = yaml.safe_load(text_res.data)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, ValueError, OverflowError) as exc:
             parse_errors.append(fname)
             _add_unknown(unknowns, f"workflows.{fname}", "parse_error", str(exc))
             continue
@@ -739,6 +843,7 @@ def _inspect_workflows(
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
+            job_disabled = _is_job_statically_disabled(job)
             uses = job.get("uses")
             parsed_uses = _parse_reusable_uses(uses, owner, slug) if isinstance(uses, str) else None
             if parsed_uses:
@@ -751,6 +856,7 @@ def _inspect_workflows(
                     "ref_kind": parsed_uses["ref_kind"],
                     "ref": parsed_uses["ref"],
                     "pin_status": pin_status,
+                    "job_disabled": job_disabled,
                 }
                 reusable_callers.append(caller_entry)
 
@@ -788,6 +894,7 @@ def _inspect_workflows(
                             "job": str(job_id),
                             "pin_status": pin_status,
                             "ref": parsed_uses["ref"],
+                            "job_disabled": job_disabled,
                             "inputs": resolved,
                         }
                     )
@@ -810,6 +917,7 @@ def _inspect_workflows(
                             "job": str(job_id),
                             "pin_status": pin_status,
                             "ref": parsed_uses["ref"],
+                            "job_disabled": job_disabled,
                             "inputs": resolved,
                         }
                     )
@@ -843,6 +951,67 @@ def _inspect_workflows(
         "step_actions_unpinned": step_actions_unpinned,
         "unknowns": list(unknowns),
     }
+
+
+def _collect_workflow_states(
+    client: Any,
+    slug: str,
+    unknowns: list[dict[str, Any]],
+) -> tuple[str, dict[str, str]]:
+    res = client.list_actions_workflows(slug)
+    if not res.ok or not isinstance(res.data, list):
+        _add_unknown(
+            unknowns,
+            "workflows.activation_states",
+            res.reason or "api_error",
+            res.detail,
+        )
+        return "unknown", {}
+    states: dict[str, str] = {}
+    for item in res.data:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("state"), str):
+            states[item["path"].strip("/")] = item["state"]
+    return "known", states
+
+
+def _annotate_caller_activation(
+    callers: list[dict[str, Any]],
+    actions_enabled: Any,
+    workflow_states_status: str,
+    workflow_states: dict[str, str],
+    unknowns: list[dict[str, Any]],
+) -> None:
+    for caller in callers:
+        fpath = caller["caller_file"].strip("/")
+        wf_state = workflow_states.get(fpath) if workflow_states_status == "known" else None
+        caller["workflow_state"] = wf_state if wf_state is not None else "unknown"
+
+        if actions_enabled is False:
+            caller["executable"] = False
+            caller["inactive_reason"] = "actions_disabled"
+        elif caller.get("job_disabled") is True:
+            caller["executable"] = False
+            caller["inactive_reason"] = "job_if_false"
+        elif wf_state is not None and wf_state != "active":
+            caller["executable"] = False
+            caller["inactive_reason"] = f"workflow_{wf_state}"
+        elif actions_enabled == "unknown" or workflow_states_status != "known" or wf_state is None:
+            caller["executable"] = "unknown"
+            reason = (
+                "actions_permissions_unknown"
+                if actions_enabled == "unknown"
+                else ("workflow_states_unknown" if workflow_states_status != "known" else "workflow_not_registered")
+            )
+            caller["inactive_reason"] = reason
+            _add_unknown(
+                unknowns,
+                f"workflows.activation.{fpath}",
+                reason,
+                f"Could not confirm executable activation state for {fpath}.",
+            )
+        else:
+            caller["executable"] = True
+            caller["inactive_reason"] = None
 
 
 def _collect_branch_rules_and_checks(
@@ -884,7 +1053,16 @@ def _collect_branch_rules_and_checks(
                 detail_res = client.get_ruleset(slug, rs_id)
                 if detail_res.ok and isinstance(detail_res.data, dict):
                     bypass = detail_res.data.get("bypass_actors")
-                    summary["bypass_actor_count"] = len(bypass) if isinstance(bypass, list) else 0
+                    if isinstance(bypass, list):
+                        summary["bypass_actor_count"] = len(bypass)
+                    else:
+                        summary["bypass_actor_count"] = "unknown"
+                        _add_unknown(
+                            unknowns,
+                            f"branch_rules.rulesets.{rs_id}.bypass_actors",
+                            "not_exposed_by_api",
+                            "bypass_actors omitted from ruleset response.",
+                        )
                     summary["conditions"] = detail_res.data.get("conditions")
                 else:
                     _add_unknown(
@@ -906,8 +1084,16 @@ def _collect_branch_rules_and_checks(
     classic_protection: dict[str, Any]
     classic_contexts: list[str] = []
     classic_strict: bool | None = None
+    classic_pr_configured = False
+    classic_review_count: int | None = None
+    classic_dismiss_stale: bool | None = None
+    classic_thread_resolution: bool | None = None
+    classic_deletion_blocked = False
+    classic_non_fast_forward_blocked = False
+
     if prot_res.ok and isinstance(prot_res.data, dict):
-        rsc = prot_res.data.get("required_status_checks")
+        pdata = prot_res.data
+        rsc = pdata.get("required_status_checks")
         if isinstance(rsc, dict):
             classic_strict = bool(rsc.get("strict"))
             for ctx in rsc.get("contexts") or []:
@@ -916,21 +1102,40 @@ def _collect_branch_rules_and_checks(
             for chk in rsc.get("checks") or []:
                 if isinstance(chk, dict) and isinstance(chk.get("context"), str) and chk["context"]:
                     classic_contexts.append(chk["context"])
-        pr_reviews = prot_res.data.get("required_pull_request_reviews")
+        pr_reviews = pdata.get("required_pull_request_reviews")
+        if isinstance(pr_reviews, dict):
+            classic_pr_configured = True
+            raw_cnt = pr_reviews.get("required_approving_review_count")
+            if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+                classic_review_count = raw_cnt
+            else:
+                classic_review_count = 0
+            classic_dismiss_stale = bool(pr_reviews.get("dismiss_stale_reviews"))
+        conv = pdata.get("required_conversation_resolution")
+        if isinstance(conv, dict) and conv.get("enabled") is not None:
+            classic_thread_resolution = bool(conv.get("enabled"))
+        allow_del = pdata.get("allow_deletions")
+        if isinstance(allow_del, dict):
+            classic_deletion_blocked = allow_del.get("enabled") is False
+        else:
+            # Classic branch protection blocks branch deletion unless allow_deletions.enabled is true.
+            classic_deletion_blocked = True
+        allow_fp = pdata.get("allow_force_pushes")
+        if isinstance(allow_fp, dict):
+            classic_non_fast_forward_blocked = allow_fp.get("enabled") is False
+        else:
+            classic_non_fast_forward_blocked = True
+
         classic_protection = {
             "status": "known",
             "configured": True,
-            "required_approving_review_count": (
-                pr_reviews.get("required_approving_review_count")
-                if isinstance(pr_reviews, dict)
-                else 0
-            ),
-            "dismiss_stale_reviews": (
-                bool(pr_reviews.get("dismiss_stale_reviews"))
-                if isinstance(pr_reviews, dict)
-                else False
-            ),
-            "enforce_admins": bool((prot_res.data.get("enforce_admins") or {}).get("enabled")),
+            "pull_request_reviews_configured": classic_pr_configured,
+            "required_approving_review_count": classic_review_count if classic_pr_configured else 0,
+            "dismiss_stale_reviews": classic_dismiss_stale if classic_pr_configured else False,
+            "required_conversation_resolution": bool(classic_thread_resolution),
+            "deletion_blocked": classic_deletion_blocked,
+            "non_fast_forward_blocked": classic_non_fast_forward_blocked,
+            "enforce_admins": bool((pdata.get("enforce_admins") or {}).get("enabled")),
         }
     elif prot_res.reason == "branch_not_protected":
         classic_protection = {"status": "known", "configured": False}
@@ -951,6 +1156,7 @@ def _collect_branch_rules_and_checks(
     ruleset_strict: bool | None = None
     ruleset_do_not_enforce_on_create: bool | None = None
     copilot_rule: dict[str, Any]
+    both_sources_known = rules_status == "known" and classic_protection["status"] == "known"
 
     if effective_rules_list is not None:
         rule_types = sorted({str(r.get("type")) for r in effective_rules_list if r.get("type")})
@@ -978,52 +1184,58 @@ def _collect_branch_rules_and_checks(
         if dne_vals:
             ruleset_do_not_enforce_on_create = all(dne_vals)
 
-        pr_params_list = [
-            r.get("parameters") for r in pr_rules if isinstance(r.get("parameters"), dict)
-        ]
-        review_counts = [
-            p["required_approving_review_count"]
-            for p in pr_params_list
-            if isinstance(p.get("required_approving_review_count"), int)
-            and not isinstance(p.get("required_approving_review_count"), bool)
-        ]
-        merge_method_sets = [
-            set(p["allowed_merge_methods"])
-            for p in pr_params_list
-            if isinstance(p.get("allowed_merge_methods"), list)
-        ]
-        effective_merge_methods: list[str] | None = None
-        if merge_method_sets:
-            common = set.intersection(*merge_method_sets)
-            effective_merge_methods = sorted(str(m) for m in common)
+        if both_sources_known:
+            pr_params_list = [
+                r.get("parameters") for r in pr_rules if isinstance(r.get("parameters"), dict)
+            ]
+            review_counts = [
+                p["required_approving_review_count"]
+                for p in pr_params_list
+                if isinstance(p.get("required_approving_review_count"), int)
+                and not isinstance(p.get("required_approving_review_count"), bool)
+            ]
+            if classic_pr_configured and classic_review_count is not None:
+                review_counts.append(classic_review_count)
 
-        effective_summary = {
-            "active_ruleset_ids": active_ruleset_ids,
-            "rule_types": rule_types,
-            "deletion_blocked": "deletion" in rule_types,
-            "non_fast_forward_blocked": "non_fast_forward" in rule_types,
-            "pull_request_required": bool(pr_rules),
-            "required_approving_review_count": max(review_counts) if review_counts else None,
-            "dismiss_stale_reviews_on_push": (
-                any(bool(p.get("dismiss_stale_reviews_on_push")) for p in pr_params_list)
-                if pr_params_list
-                else None
-            ),
-            "required_review_thread_resolution": (
-                any(bool(p.get("required_review_thread_resolution")) for p in pr_params_list)
-                if pr_params_list
-                else None
-            ),
-            "require_extra_approval_for_unattributed_changes": (
-                any(
-                    bool(p.get("require_extra_approval_for_unattributed_changes"))
-                    for p in pr_params_list
-                )
-                if pr_params_list
-                else None
-            ),
-            "allowed_merge_methods": effective_merge_methods,
-        }
+            dismiss_vals = [bool(p.get("dismiss_stale_reviews_on_push")) for p in pr_params_list]
+            if classic_pr_configured and classic_dismiss_stale is not None:
+                dismiss_vals.append(classic_dismiss_stale)
+
+            thread_vals = [bool(p.get("required_review_thread_resolution")) for p in pr_params_list]
+            if classic_thread_resolution is not None:
+                thread_vals.append(classic_thread_resolution)
+
+            merge_method_sets = [
+                set(p["allowed_merge_methods"])
+                for p in pr_params_list
+                if isinstance(p.get("allowed_merge_methods"), list)
+            ]
+            effective_merge_methods: list[str] | None = None
+            if merge_method_sets:
+                common = set.intersection(*merge_method_sets)
+                effective_merge_methods = sorted(str(m) for m in common)
+
+            effective_summary = {
+                "active_ruleset_ids": active_ruleset_ids,
+                "rule_types": rule_types,
+                "deletion_blocked": ("deletion" in rule_types) or classic_deletion_blocked,
+                "non_fast_forward_blocked": (
+                    ("non_fast_forward" in rule_types) or classic_non_fast_forward_blocked
+                ),
+                "pull_request_required": bool(pr_rules) or classic_pr_configured,
+                "required_approving_review_count": max(review_counts) if review_counts else None,
+                "dismiss_stale_reviews_on_push": any(dismiss_vals) if dismiss_vals else None,
+                "required_review_thread_resolution": any(thread_vals) if thread_vals else None,
+                "require_extra_approval_for_unattributed_changes": (
+                    any(
+                        bool(p.get("require_extra_approval_for_unattributed_changes"))
+                        for p in pr_params_list
+                    )
+                    if pr_params_list
+                    else None
+                ),
+                "allowed_merge_methods": effective_merge_methods,
+            }
 
         if cop_rules:
             cop_params_list = [
@@ -1054,8 +1266,7 @@ def _collect_branch_rules_and_checks(
             "review_draft_pull_requests": "unknown",
         }
 
-    checks_known = rules_status == "known" and classic_protection["status"] == "known"
-    if checks_known:
+    if both_sources_known:
         all_contexts = sorted(set(ruleset_contexts) | set(classic_contexts))
         strict_policy = bool(ruleset_strict) or bool(classic_strict)
         required_checks = {
@@ -1066,6 +1277,7 @@ def _collect_branch_rules_and_checks(
             "requires_review_gate": "mv2sa/review-gate" in all_contexts,
             "requires_pr_provenance": "mv2sa/pr-provenance" in all_contexts,
         }
+        protected: Any = bool(effective_rules_list) or bool(classic_protection.get("configured"))
     else:
         reason = rules_reason or classic_protection.get("reason") or "api_error"
         required_checks = {
@@ -1077,17 +1289,9 @@ def _collect_branch_rules_and_checks(
             "requires_review_gate": "unknown",
             "requires_pr_provenance": "unknown",
         }
-
-    if rules_status == "known" and classic_protection["status"] == "known":
-        protected: Any = bool(effective_rules_list) or bool(classic_protection.get("configured"))
-    else:
         protected = "unknown"
 
-    branch_rules_known = (
-        rules_status == "known"
-        and rulesets_status == "known"
-        and classic_protection["status"] == "known"
-    )
+    branch_rules_known = both_sources_known and rulesets_status == "known"
     branch_rules_reason = (
         None
         if branch_rules_known
@@ -1104,7 +1308,7 @@ def _collect_branch_rules_and_checks(
         "protected": protected,
         "rulesets_status": rulesets_status,
         "rulesets": ruleset_summaries if rulesets_status == "known" else "unknown",
-        "effective_rules": effective_summary if rules_status == "known" else "unknown",
+        "effective_rules": effective_summary if both_sources_known else "unknown",
         "classic_protection": classic_protection,
     }
     if branch_rules_reason is not None:
@@ -1112,13 +1316,26 @@ def _collect_branch_rules_and_checks(
     return branch_rules, required_checks, copilot_rule
 
 
-def _provenance_caller_rank(caller: dict[str, Any]) -> tuple[int, int]:
-    inp = caller["inputs"]
-    enabled = inp["enable_provenance_gate"]["value"]
-    en_rank = 2 if enabled is True else (1 if enabled == "unknown" else 0)
-    enf = inp["provenance_enforcement"]["value"]
+def _caller_provenance_effective_enabled(caller: dict[str, Any]) -> Any:
+    configured = caller["inputs"]["enable_provenance_gate"]["value"]
+    executable = caller.get("executable", True)
+    if configured is False:
+        return False
+    if executable is False:
+        return False
+    if configured == "unknown" or executable == "unknown":
+        return "unknown"
+    return True
+
+
+def _provenance_caller_rank(caller: dict[str, Any]) -> tuple[int, int, int]:
+    eff_en = _caller_provenance_effective_enabled(caller)
+    eff_rank = 2 if eff_en is True else (1 if eff_en == "unknown" else 0)
+    cfg = caller["inputs"]["enable_provenance_gate"]["value"]
+    cfg_rank = 2 if cfg is True else (1 if cfg == "unknown" else 0)
+    enf = caller["inputs"]["provenance_enforcement"]["value"]
     enf_rank = 2 if enf == "strict" else (1 if enf == "unknown" else 0)
-    return (en_rank, enf_rank)
+    return (eff_rank, cfg_rank, enf_rank)
 
 
 def _derive_provenance_section(
@@ -1135,6 +1352,7 @@ def _derive_provenance_section(
         if not workflows_complete:
             return {
                 "caller_count": 0,
+                "configured_enabled": "unknown",
                 "enabled": "unknown",
                 "enforcement": "unknown",
                 "scope": "unknown",
@@ -1150,6 +1368,7 @@ def _derive_provenance_section(
             effective = "disabled"
         return {
             "caller_count": 0,
+            "configured_enabled": False,
             "enabled": False,
             "enforcement": None,
             "scope": None,
@@ -1158,10 +1377,10 @@ def _derive_provenance_section(
             "effective_mode": effective,
         }
 
-    # Rank callers explicitly: True > unknown > False (so an earlier unknown never masks an active caller).
     primary = max(intake_callers, key=_provenance_caller_rank)
     inp = primary["inputs"]
-    enabled = inp["enable_provenance_gate"]["value"]
+    configured_enabled = inp["enable_provenance_gate"]["value"]
+    enabled = _caller_provenance_effective_enabled(primary)
     enforcement = inp["provenance_enforcement"]["value"]
     scope = inp["provenance_scope"]["value"]
     prov_only = inp["provenance_only"]["value"]
@@ -1191,19 +1410,24 @@ def _derive_provenance_section(
     else:
         effective = "unknown"
 
-    return {
+    out: dict[str, Any] = {
         "caller_count": len(intake_callers),
         "caller_file": primary["caller_file"],
+        "configured_enabled": configured_enabled,
+        "executable": primary.get("executable", True),
         "enabled": enabled,
-        "enforcement": enforcement if enabled is not False else None,
-        "scope": scope if enabled is not False else None,
+        "enforcement": enforcement if configured_enabled is not False else None,
+        "scope": scope if configured_enabled is not False else None,
         "provenance_only": prov_only,
         "status_check": check_state,
         "effective_mode": effective,
     }
+    if primary.get("inactive_reason"):
+        out["inactive_reason"] = primary["inactive_reason"]
+    return out
 
 
-def _caller_review_gate_emitted(caller: dict[str, Any]) -> Any:
+def _caller_review_gate_configured(caller: dict[str, Any]) -> Any:
     inp = caller["inputs"]
     prov_only = inp["provenance_only"]["value"]
     enable_gate = inp["enable_review_gate"]["value"]
@@ -1214,9 +1438,24 @@ def _caller_review_gate_emitted(caller: dict[str, Any]) -> Any:
     return bool(enable_gate)
 
 
-def _review_gate_caller_rank(caller: dict[str, Any]) -> int:
+def _caller_review_gate_emitted(caller: dict[str, Any]) -> Any:
+    configured = _caller_review_gate_configured(caller)
+    executable = caller.get("executable", True)
+    if configured is False:
+        return False
+    if executable is False:
+        return False
+    if configured == "unknown" or executable == "unknown":
+        return "unknown"
+    return True
+
+
+def _review_gate_caller_rank(caller: dict[str, Any]) -> tuple[int, int]:
     emitted = _caller_review_gate_emitted(caller)
-    return 2 if emitted is True else (1 if emitted == "unknown" else 0)
+    em_rank = 2 if emitted is True else (1 if emitted == "unknown" else 0)
+    cfg = _caller_review_gate_configured(caller)
+    cfg_rank = 2 if cfg is True else (1 if cfg == "unknown" else 0)
+    return (em_rank, cfg_rank)
 
 
 def _derive_review_gate_section(
@@ -1232,6 +1471,7 @@ def _derive_review_gate_section(
     if not intake_callers:
         if not workflows_complete:
             return {
+                "configured_emitted": "unknown",
                 "emitted": "unknown",
                 "status_check": check_state,
                 "effective_mode": "unknown",
@@ -1244,15 +1484,16 @@ def _derive_review_gate_section(
         else:
             effective = "disabled"
         return {
+            "configured_emitted": False,
             "emitted": False,
             "status_check": check_state,
             "effective_mode": effective,
             "review_bot_login": None,
         }
 
-    # Rank callers explicitly: emitted True > unknown > False.
     primary = max(intake_callers, key=_review_gate_caller_rank)
     inp = primary["inputs"]
+    configured_emitted = _caller_review_gate_configured(primary)
     emitted = _caller_review_gate_emitted(primary)
     bot_login = inp["review_bot_login"]["value"]
 
@@ -1277,13 +1518,18 @@ def _derive_review_gate_section(
     else:
         effective = "advisory"
 
-    return {
+    out: dict[str, Any] = {
         "caller_file": primary["caller_file"],
+        "configured_emitted": configured_emitted,
+        "executable": primary.get("executable", True),
         "emitted": emitted,
         "status_check": check_state,
         "effective_mode": effective,
         "review_bot_login": bot_login if bot_login else None,
     }
+    if primary.get("inactive_reason"):
+        out["inactive_reason"] = primary["inactive_reason"]
+    return out
 
 
 def _inspect_repo_files(
@@ -1386,6 +1632,7 @@ def _collect_actions_permissions(
         out["sha_pinning_required"] = perm_res.data.get("sha_pinning_required")
     else:
         out["status"] = "unknown"
+        out["enabled"] = "unknown"
         out["reason"] = perm_res.reason or "api_error"
         _add_unknown(
             unknowns,
@@ -1596,7 +1843,16 @@ def inventory_repository(
     )
     copilot_files, vendor_info = _inspect_repo_files(client, slug, default_branch, unknowns)
     actions_perms = _collect_actions_permissions(client, slug, unknowns)
+    wf_states_status, wf_states = _collect_workflow_states(client, slug, unknowns)
     repo_review_vars = _collect_repo_review_vars(client, slug, unknowns)
+
+    actions_enabled = actions_perms.get("enabled", "unknown")
+    _annotate_caller_activation(
+        workflow_info["intake_callers"], actions_enabled, wf_states_status, wf_states, unknowns
+    )
+    _annotate_caller_activation(
+        workflow_info["review_callers"], actions_enabled, wf_states_status, wf_states, unknowns
+    )
 
     _add_unknown(
         unknowns,
@@ -1630,22 +1886,39 @@ def inventory_repository(
                 caller["inputs"]["rotate"].get("expression"),
             )
 
-    if per_repo_callers:
-        if any(c["inputs"]["rotate"]["value"] is True for c in per_repo_callers):
+    active_review_callers = [c for c in per_repo_callers if c.get("executable") is True]
+    unknown_review_callers = [c for c in per_repo_callers if c.get("executable") == "unknown"]
+
+    if active_review_callers:
+        if any(c["inputs"]["rotate"]["value"] is True for c in active_review_callers):
             per_repo_mode = "rotation_caller"
-        elif any(c["inputs"]["rotate"]["value"] == "unknown" for c in per_repo_callers) or not workflows_complete:
+        elif any(c["inputs"]["rotate"]["value"] == "unknown" for c in active_review_callers) or not workflows_complete:
             per_repo_mode = "unknown"
         else:
             per_repo_mode = "manual_caller"
-    elif not workflows_complete:
+    elif unknown_review_callers or not workflows_complete:
         per_repo_mode = "unknown"
     else:
         per_repo_mode = "disabled"
 
-    if workflow_info["watcher_workflows"]:
+    active_watchers: list[str] = []
+    watcher_unknown = False
+    for wname in workflow_info["watcher_workflows"]:
+        wpath = f".github/workflows/{wname}"
+        wstate = wf_states.get(wpath) if wf_states_status == "known" else None
+        if actions_enabled is False or (wstate is not None and wstate != "active"):
+            continue
+        if actions_enabled == "unknown" or wf_states_status != "known" or wstate is None:
+            watcher_unknown = True
+        else:
+            active_watchers.append(wname)
+
+    if active_watchers:
         per_repo_mode = (
             f"{per_repo_mode}+copilot_watcher" if per_repo_mode != "disabled" else "copilot_watcher"
         )
+    elif watcher_unknown and per_repo_mode == "disabled":
+        per_repo_mode = "unknown"
 
     pin_statuses = [c["pin_status"] for c in workflow_info["reusable_callers"]]
     if "unpinned" in pin_statuses:
@@ -1684,6 +1957,7 @@ def inventory_repository(
         "workflows": {
             "files_status": workflow_info["files_status"],
             "complete": workflows_complete,
+            "activation_states_status": wf_states_status,
             "workflow_files": workflow_info["workflow_files"],
             "parse_errors": workflow_info["parse_errors"],
             "pin_summary": overall_pin_status,
@@ -1699,6 +1973,7 @@ def inventory_repository(
                 "mode": per_repo_mode,
                 "callers": per_repo_callers,
                 "watcher_workflows": workflow_info["watcher_workflows"],
+                "active_watcher_workflows": active_watchers,
                 "variables": repo_review_vars,
             },
             "central_review": central_rel,
@@ -1712,8 +1987,8 @@ def _redact_non_public_central_filters(
     central_config: dict[str, Any],
     public_slugs: set[str],
 ) -> None:
-    """Prevent private repo names in CENTRAL_REVIEW_REPOS / EXCLUDE_REPOS from leaking
-    into --scope public-participating output."""
+    """Prevent private or unconfirmed repo names in CENTRAL_REVIEW_REPOS / EXCLUDE_REPOS
+    from leaking into --scope public-participating output."""
     redacted_count = 0
     for key in ("allow_repos", "exclude_repos"):
         entries = central_config.get(key)
@@ -1742,18 +2017,30 @@ def collect_inventory(
         "workflow_inspection_unknown": 0,
     }
     discovery_unknowns: list[dict[str, Any]] = []
+    public_slugs: set[str] = set()
 
     if repos:
         for slug in repos:
             meta_res = client.get_repo(slug)
             if not meta_res.ok or not isinstance(meta_res.data, dict):
-                _add_unknown(discovery_unknowns, f"repo.{slug}", meta_res.reason or "api_error", meta_res.detail)
+                field = "repo.explicit_lookup" if scope == "public-participating" else f"repo.{slug}"
+                _add_unknown(discovery_unknowns, field, meta_res.reason or "api_error", meta_res.detail)
                 continue
+            meta = meta_res.data
+            if scope == "public-participating" and meta.get("private"):
+                skipped_counts["private_filtered"] += 1
+                continue
+            if not meta.get("private"):
+                public_slugs.add(str(meta.get("full_name") or slug).lower())
             records.append(
-                inventory_repository(client, meta_res.data, owner, source_head_sha, central_config)
+                inventory_repository(client, meta, owner, source_head_sha, central_config)
             )
     else:
         list_res = client.list_owner_repos(owner)
+        for w in list_res.warnings:
+            if scope == "public-participating" and w.get("field") == "owner_repos.private_enumeration":
+                continue
+            discovery_unknowns.append(w)
         if not list_res.ok or not isinstance(list_res.data, list):
             _add_unknown(discovery_unknowns, "owner_repos", list_res.reason or "api_error", list_res.detail)
             candidates: list[dict[str, Any]] = []
@@ -1823,8 +2110,8 @@ def collect_inventory(
                 )
             )
 
-        if scope == "public-participating":
-            _redact_non_public_central_filters(central_config, public_slugs)
+    if scope == "public-participating":
+        _redact_non_public_central_filters(central_config, public_slugs)
 
     records.sort(key=lambda r: r["repo"].lower())
     summary = {
@@ -1848,7 +2135,8 @@ def collect_inventory(
         "generated_at": generated_at
         or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "owner": owner,
-        "scope": scope if not repos else "explicit",
+        "scope": scope,
+        "selection": "explicit" if repos else "discovery",
         "central_review": central_config,
         "summary": summary,
         "repositories": records,
@@ -1891,12 +2179,13 @@ def _fmt_rules(repo: dict[str, Any]) -> str:
     parts: list[str] = []
     eff = br.get("effective_rules")
     active_ids = set(eff.get("active_ruleset_ids") or []) if isinstance(eff, dict) else set()
-    if isinstance(br["rulesets"], list):
+    rule_types = list(eff.get("rule_types") or []) if isinstance(eff, dict) else []
+    if active_ids and isinstance(br["rulesets"], list):
         for rs in br["rulesets"]:
-            if not isinstance(rs, dict) or not rs.get("name"):
-                continue
-            if not active_ids or rs.get("id") in active_ids:
+            if isinstance(rs, dict) and rs.get("id") in active_ids and rs.get("name"):
                 parts.append(str(rs["name"]))
+    elif rule_types:
+        parts.append("ruleset(id=unknown)")
     if br["classic_protection"].get("configured") is True:
         parts.append("classic")
     return ", ".join(parts) if parts else "active"
@@ -2011,7 +2300,7 @@ def main(argv: list[str] | None = None) -> int:
         "--scope",
         choices=("participating", "public-participating", "all"),
         default="participating",
-        help="Discovery scope when --repo is omitted (default: participating)",
+        help="Visibility/participation scope (default: participating)",
     )
     parser.add_argument(
         "--format",
@@ -2019,17 +2308,16 @@ def main(argv: list[str] | None = None) -> int:
         default="json",
         help="Output format (default: json)",
     )
-    parser.add_argument("--out", default="", help="Optional output file path")
     parser.add_argument(
-        "--from-snapshot",
-        default="",
-        help="Read offline raw API snapshot JSON instead of calling gh api",
+        "--stdin-snapshot",
+        action="store_true",
+        help="Read offline raw API snapshot JSON from stdin instead of calling gh api",
     )
     args = parser.parse_args(argv)
     _validate_args(args, parser)
 
-    if args.from_snapshot:
-        snapshot = json.loads(Path(args.from_snapshot).read_text(encoding="utf-8"))
+    if args.stdin_snapshot:
+        snapshot = json.loads(sys.stdin.read())
         client: Any = SnapshotClient(snapshot)
     else:
         client = GhApiClient()
@@ -2045,10 +2333,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.format == "markdown"
         else json.dumps(inventory, indent=2, sort_keys=True) + "\n"
     )
-    if args.out:
-        Path(args.out).write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
+    sys.stdout.write(rendered)
     return 0
 
 

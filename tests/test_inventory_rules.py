@@ -8,7 +8,6 @@ import io
 import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -394,12 +393,10 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(result["summary"]["skipped"]["archived"], 1)
         self.assertEqual(result["summary"]["skipped"]["fork"], 1)
         self.assertEqual(result["summary"]["skipped"]["non_participating"], 1)
-        # Central-app-only discovery gap is explicitly surfaced when allow_repos is blank.
         self.assertTrue(
             any(u["field"] == "participation.central_app_only_repos" for u in result["discovery_unknowns"])
         )
 
-        # 1. Self-intake repo: local provenance-only disables review-gate; stale review-pilot detected.
         dot_gh = by_repo["acme/.github"]
         self.assertEqual(dot_gh["provenance"]["effective_mode"], "advisory")
         self.assertTrue(dot_gh["provenance"]["provenance_only"])
@@ -409,14 +406,12 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(dot_gh["workflows"]["pin_summary"], "stale")
         self.assertEqual(dot_gh["copilot"]["ruleset_rule"]["enabled"], True)
 
-        # 2. Strict public repo: required checks, Copilot instructions, vendor configs, current pins, unpinned step action.
         strict = by_repo["acme/app-strict"]
         self.assertTrue(strict["branch_rules"]["protected"])
         self.assertEqual(strict["provenance"]["effective_mode"], "required")
         self.assertEqual(strict["reviewers"]["review_gate"]["effective_mode"], "required")
         self.assertEqual(strict["reviewers"]["review_gate"]["review_bot_login"], "acme-reviewer[bot]")
         self.assertEqual(strict["reviewers"]["per_repo_review"]["mode"], "manual_caller+copilot_watcher")
-        # Boolean weight ("badbool": True) must NOT be counted as numeric weight.
         self.assertEqual(
             strict["reviewers"]["per_repo_review"]["variables"]["review_policy"]["weighted_reviewers"],
             ["coderabbit", "custom"],
@@ -433,7 +428,6 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(strict["reviewers"]["central_review"]["app_installed"], "unknown")
         self.assertEqual(strict["reviewers"]["central_review"]["effective_mode"], "unknown")
 
-        # 3. Unprotected public repo: known unprotected (NOT unknown), unpinned @main, dynamic expression unknown.
         unprot = by_repo["acme/unprotected-ext"]
         self.assertEqual(unprot["branch_rules"]["status"], "known")
         self.assertIs(unprot["branch_rules"]["protected"], False)
@@ -446,7 +440,6 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(unprot["provenance"]["effective_mode"], "unknown")
         self.assertEqual(unprot["reviewers"]["review_gate"]["effective_mode"], "advisory")
 
-        # 4. Excluded public repo: central review disabled by excludelist; stale workflow pin.
         excl = by_repo["acme/excluded-pub"]
         self.assertEqual(excl["reviewers"]["central_review"]["policy_eligible"], False)
         self.assertEqual(excl["reviewers"]["central_review"]["ineligible_reason"], "in_excludelist")
@@ -454,7 +447,6 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(excl["provenance"]["effective_mode"], "advisory")
         self.assertEqual(excl["workflows"]["pin_summary"], "stale")
 
-        # 5. Private repo on free plan: 403 -> plan_restricted unknown, while workflow pins still parse.
         priv = by_repo["acme/private-research"]
         self.assertEqual(priv["branch_rules"]["status"], "unknown")
         self.assertEqual(priv["branch_rules"]["reason"], "plan_restricted")
@@ -471,23 +463,270 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(priv["reviewers"]["central_review"]["ineligible_reason"], "private_repo_excluded")
         self.assertEqual(priv["workflows"]["pin_summary"], "stale")
 
-    def test_public_participating_scope_excludes_private_repos_and_redacts_central_filters(self):
-        client = inv.SnapshotClient(_sanitized_snapshot())
-        result = inv.collect_inventory(
+    def test_public_participating_enforced_for_both_discovery_and_explicit_repo(self):
+        snap = _sanitized_snapshot()
+        snap["repos"]["acme/.github"]["actions_variables"].append(
+            {"name": "CENTRAL_REVIEW_REPOS", "value": "app-strict,private-research"}
+        )
+        client = inv.SnapshotClient(snap)
+
+        # Discovery mode
+        disc = inv.collect_inventory(
             client,
             owner="acme",
             scope="public-participating",
             generated_at="2026-12-30T00:00:00Z",
         )
-        serialized = json.dumps(result)
-        self.assertNotIn("private-research", serialized)
-        self.assertNotIn("non-participating", serialized)
-        self.assertEqual(result["central_review"]["exclude_repos"], ["acme/excluded-pub"])
-        self.assertEqual(result["central_review"]["non_public_filter_entries_redacted"], 1)
-        self.assertEqual(result["summary"]["private_count"], 0)
-        self.assertEqual(result["summary"]["skipped"]["private_filtered"], 2)
+        self.assertNotIn("private-research", json.dumps(disc))
+        self.assertNotIn("non-participating", json.dumps(disc))
+        self.assertEqual(disc["central_review"]["allow_repos"], ["acme/app-strict"])
+        self.assertEqual(disc["central_review"]["exclude_repos"], ["acme/excluded-pub"])
+        self.assertEqual(disc["central_review"]["non_public_filter_entries_redacted"], 2)
 
-    def test_incomplete_workflow_inspection_marks_unknown_not_disabled(self):
+        # Explicit --repo mode with --scope public-participating must also filter private repos and redact filters.
+        stdout = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(snap))), mock.patch("sys.stdout", stdout):
+            rc = inv.main(
+                [
+                    "--owner",
+                    "acme",
+                    "--scope",
+                    "public-participating",
+                    "--repo",
+                    "acme/app-strict",
+                    "--repo",
+                    "acme/private-research",
+                    "--stdin-snapshot",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        raw_out = stdout.getvalue()
+        self.assertNotIn("private-research", raw_out)
+        parsed = json.loads(raw_out)
+        self.assertEqual(parsed["scope"], "public-participating")
+        self.assertEqual(parsed["selection"], "explicit")
+        self.assertEqual([r["repo"] for r in parsed["repositories"]], ["acme/app-strict"])
+        self.assertEqual(parsed["summary"]["skipped"]["private_filtered"], 1)
+        self.assertEqual(parsed["central_review"]["allow_repos"], ["acme/app-strict"])
+        self.assertEqual(parsed["central_review"]["exclude_repos"], [])
+
+    def test_classic_only_and_stricter_classic_protection_merge_into_effective_rules(self):
+        snap = _sanitized_snapshot()
+        # 1. Classic-only repo with disabled and tag rulesets present.
+        snap["repos"]["acme/classic-only"] = {
+            "meta": _make_repo_meta("classic-only"),
+            "branch_rules": [],
+            "rulesets": [
+                {"id": 301, "name": "Disabled rule", "target": "branch", "enforcement": "disabled", "source_type": "Repository"},
+                {"id": 302, "name": "Protect tags", "target": "tag", "enforcement": "active", "source_type": "Repository"},
+            ],
+            "ruleset_details": {
+                "301": {"id": 301, "bypass_actors": [], "conditions": {}},
+                "302": {"id": 302, "conditions": {}},  # omitted bypass_actors -> unknown!
+            },
+            "branch_protection": {
+                "required_status_checks": {"strict": True, "contexts": ["classic-ci"]},
+                "required_pull_request_reviews": {
+                    "required_approving_review_count": 2,
+                    "dismiss_stale_reviews": True,
+                },
+                "required_conversation_resolution": {"enabled": True},
+                "allow_deletions": {"enabled": False},
+                "allow_force_pushes": {"enabled": False},
+                "enforce_admins": {"enabled": True},
+            },
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_variables": [],
+            "files": {},
+        }
+        # 2. Stricter classic alongside weaker ruleset.
+        snap["repos"]["acme/stricter-classic"] = {
+            "meta": _make_repo_meta("stricter-classic"),
+            "branch_rules": [
+                {
+                    "type": "pull_request",
+                    "ruleset_id": 401,
+                    "parameters": {
+                        "required_approving_review_count": 1,
+                        "dismiss_stale_reviews_on_push": False,
+                        "required_review_thread_resolution": False,
+                        "allowed_merge_methods": ["squash"],
+                    },
+                }
+            ],
+            "rulesets": [
+                {"id": 401, "name": "Weak ruleset", "target": "branch", "enforcement": "active", "source_type": "Repository"}
+            ],
+            "ruleset_details": {"401": {"id": 401, "bypass_actors": [], "conditions": {}}},
+            "branch_protection": {
+                "required_pull_request_reviews": {
+                    "required_approving_review_count": 3,
+                    "dismiss_stale_reviews": True,
+                },
+                "required_conversation_resolution": {"enabled": True},
+                "allow_deletions": {"enabled": False},
+                "allow_force_pushes": {"enabled": False},
+            },
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_variables": [],
+            "files": {},
+        }
+
+        res = inv.collect_inventory(
+            inv.SnapshotClient(snap),
+            owner="acme",
+            repos=["acme/classic-only", "acme/stricter-classic"],
+        )
+        by_repo = {r["repo"]: r for r in res["repositories"]}
+
+        co = by_repo["acme/classic-only"]
+        eff_co = co["branch_rules"]["effective_rules"]
+        self.assertTrue(co["branch_rules"]["protected"])
+        self.assertTrue(eff_co["pull_request_required"])
+        self.assertEqual(eff_co["required_approving_review_count"], 2)
+        self.assertTrue(eff_co["dismiss_stale_reviews_on_push"])
+        self.assertTrue(eff_co["required_review_thread_resolution"])
+        self.assertTrue(eff_co["deletion_blocked"])
+        self.assertTrue(eff_co["non_fast_forward_blocked"])
+        # Omitted bypass_actors must stay unknown (while explicit [] is 0).
+        rs_by_id = {rs["id"]: rs for rs in co["branch_rules"]["rulesets"]}
+        self.assertEqual(rs_by_id[301]["bypass_actor_count"], 0)
+        self.assertEqual(rs_by_id[302]["bypass_actor_count"], "unknown")
+        self.assertTrue(
+            any(u["field"] == "branch_rules.rulesets.302.bypass_actors" for u in co["unknowns"])
+        )
+        # Markdown must show ONLY "classic", never "Disabled rule" or "Protect tags".
+        self.assertEqual(inv._fmt_rules(co), "classic")
+
+        sc = by_repo["acme/stricter-classic"]
+        eff_sc = sc["branch_rules"]["effective_rules"]
+        self.assertEqual(eff_sc["required_approving_review_count"], 3)
+        self.assertTrue(eff_sc["dismiss_stale_reviews_on_push"])
+        self.assertTrue(eff_sc["required_review_thread_resolution"])
+        self.assertTrue(eff_sc["deletion_blocked"])
+        self.assertTrue(eff_sc["non_fast_forward_blocked"])
+        self.assertEqual(inv._fmt_rules(sc), "Weak ruleset, classic")
+
+    def test_disabled_actions_workflow_or_job_not_classified_as_active_emitter(self):
+        snap = _sanitized_snapshot()
+        # Case A: Actions disabled on repo while mv2sa/review-gate is required -> required_without_emitter.
+        snap["repos"]["acme/actions-off"] = {
+            "meta": _make_repo_meta("actions-off"),
+            "branch_rules": [
+                {
+                    "type": "required_status_checks",
+                    "ruleset_id": 50,
+                    "parameters": {
+                        "required_status_checks": [
+                            {"context": "mv2sa/review-gate"},
+                            {"context": "mv2sa/pr-provenance"},
+                        ]
+                    },
+                }
+            ],
+            "rulesets": [{"id": 50, "name": "Protect main", "target": "branch", "enforcement": "active", "source_type": "Repository"}],
+            "ruleset_details": {"50": {"id": 50, "bypass_actors": [], "conditions": {}}},
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": False, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/pr-intake.yml": (
+                    "name: PR intake\n"
+                    "on: pull_request_target\n"
+                    "jobs:\n"
+                    "  intake:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      enable-review-gate: true\n"
+                    "      enable-provenance-gate: true\n"
+                    "      provenance-enforcement: strict\n"
+                ),
+                ".github/workflows/pr-review.yml": (
+                    "name: PR review\n"
+                    "on: issue_comment\n"
+                    "jobs:\n"
+                    "  review:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-review.yml@{HEAD_SHA}\n"
+                ),
+            },
+        }
+        # Case B: Individually disabled workflow + statically disabled job (if: false).
+        snap["repos"]["acme/wf-disabled"] = {
+            "meta": _make_repo_meta("wf-disabled"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_workflows": [
+                {"path": ".github/workflows/pr-intake.yml", "state": "disabled_manually"},
+                {"path": ".github/workflows/pr-review.yml", "state": "active"},
+            ],
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/pr-intake.yml": (
+                    "name: PR intake\n"
+                    "on: pull_request_target\n"
+                    "jobs:\n"
+                    "  intake:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      enable-review-gate: true\n"
+                    "      enable-provenance-gate: true\n"
+                ),
+                ".github/workflows/pr-review.yml": (
+                    "name: PR review\n"
+                    "on: issue_comment\n"
+                    "jobs:\n"
+                    "  review:\n"
+                    "    if: false\n"
+                    f"    uses: acme/.github/.github/workflows/pr-review.yml@{HEAD_SHA}\n"
+                ),
+            },
+        }
+
+        res = inv.collect_inventory(
+            inv.SnapshotClient(snap),
+            owner="acme",
+            repos=["acme/actions-off", "acme/wf-disabled"],
+        )
+        by_repo = {r["repo"]: r for r in res["repositories"]}
+
+        off = by_repo["acme/actions-off"]
+        self.assertIs(off["reviewers"]["review_gate"]["configured_emitted"], True)
+        self.assertIs(off["reviewers"]["review_gate"]["emitted"], False)
+        self.assertEqual(off["reviewers"]["review_gate"]["inactive_reason"], "actions_disabled")
+        self.assertEqual(off["reviewers"]["review_gate"]["effective_mode"], "required_without_emitter")
+        self.assertIs(off["provenance"]["configured_enabled"], True)
+        self.assertIs(off["provenance"]["enabled"], False)
+        self.assertEqual(off["provenance"]["effective_mode"], "required_without_emitter")
+        self.assertEqual(off["reviewers"]["per_repo_review"]["mode"], "disabled")
+
+        wfd = by_repo["acme/wf-disabled"]
+        self.assertIs(wfd["reviewers"]["review_gate"]["emitted"], False)
+        self.assertEqual(wfd["reviewers"]["review_gate"]["inactive_reason"], "workflow_disabled_manually")
+        self.assertEqual(wfd["reviewers"]["review_gate"]["effective_mode"], "disabled")
+        self.assertIs(wfd["provenance"]["enabled"], False)
+        self.assertEqual(wfd["provenance"]["effective_mode"], "disabled")
+        self.assertEqual(wfd["reviewers"]["per_repo_review"]["mode"], "disabled")
+        self.assertEqual(wfd["reviewers"]["per_repo_review"]["callers"][0]["inactive_reason"], "job_if_false")
+
+    def test_incomplete_workflow_and_invalid_yaml_date_do_not_abort_inventory(self):
         snap = _sanitized_snapshot()
         snap["repos"]["acme/broken-wf"] = {
             "meta": _make_repo_meta("broken-wf"),
@@ -502,23 +741,25 @@ class InventoryRulesTests(unittest.TestCase):
             "actions_variables": [],
             "files": {
                 ".github/workflows/pr-intake.yml": "name: [unclosed yaml\n",
+                ".github/workflows/bad-date.yml": "name: BadDate\nenv:\n  DAY: 2026-02-30\njobs: {}\n",
             },
         }
         client = inv.SnapshotClient(snap)
 
-        # In discovery mode, incomplete workflow inspection is recorded in discovery_unknowns.
+        # Discovery must continue across other repos despite invalid-date ValueError and syntax error.
         disc = inv.collect_inventory(client, owner="acme", scope="participating")
         self.assertEqual(disc["summary"]["skipped"]["workflow_inspection_unknown"], 1)
+        self.assertIn("acme/app-strict", [r["repo"] for r in disc["repositories"]])
         self.assertTrue(
-            any("discovery.acme/broken-wf.workflows.pr-intake.yml" == u["field"] for u in disc["discovery_unknowns"])
+            any(u["field"] == "discovery.acme/broken-wf.workflows.bad-date.yml" for u in disc["discovery_unknowns"])
         )
 
-        # When inventoried explicitly, missing callers under parse errors stay unknown (not disabled/none).
+        # Explicit inventory records parse errors without coercing to disabled/none.
         explicit = inv.collect_inventory(client, owner="acme", repos=["acme/broken-wf"])
         rec = explicit["repositories"][0]
         self.assertEqual(rec["participation"]["participating"], "unknown")
         self.assertFalse(rec["workflows"]["complete"])
-        self.assertEqual(rec["workflows"]["parse_errors"], ["pr-intake.yml"])
+        self.assertEqual(rec["workflows"]["parse_errors"], ["bad-date.yml", "pr-intake.yml"])
         self.assertEqual(rec["workflows"]["pin_summary"], "unknown")
         self.assertEqual(rec["provenance"]["enabled"], "unknown")
         self.assertEqual(rec["provenance"]["effective_mode"], "unknown")
@@ -526,7 +767,32 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(rec["reviewers"]["review_gate"]["effective_mode"], "unknown")
         self.assertEqual(rec["reviewers"]["per_repo_review"]["mode"], "unknown")
 
-    def test_multiple_rulesets_and_classic_protection_aggregate_and_generic_404_is_unknown(self):
+    def test_gh_api_client_preserves_discovery_warning_on_public_fallback(self):
+        client = inv.GhApiClient()
+        responses = {
+            "user": inv.ApiResult(ok=True, data={"login": "acme"}, status=200),
+            "user/repos?affiliation=owner&per_page=100": inv.ApiResult(
+                ok=False, status=500, reason="api_error", detail="Internal Server Error"
+            ),
+            "users/acme/repos?type=owner&per_page=100": inv.ApiResult(
+                ok=True, data=[_make_repo_meta("app-strict")], status=200
+            ),
+        }
+
+        def fake_exec(path, *, paginate=False):
+            res = responses[path]
+            if paginate and res.ok and isinstance(res.data, list):
+                return inv.ApiResult(ok=True, data=[res.data], status=res.status)
+            return res
+
+        with mock.patch.object(client, "_exec_gh_get", side_effect=fake_exec):
+            res = client.list_owner_repos("acme")
+
+        self.assertTrue(res.ok)
+        self.assertEqual(len(res.data), 1)
+        self.assertTrue(any(w["field"] == "owner_repos.private_enumeration" for w in res.warnings))
+
+    def test_multiple_rulesets_and_generic_404_is_unknown(self):
         snap = _sanitized_snapshot()
         snap["repos"]["acme/multi-rules"] = {
             "meta": _make_repo_meta("multi-rules"),
@@ -603,7 +869,6 @@ class InventoryRulesTests(unittest.TestCase):
             "actions_variables": [],
             "files": {},
         }
-        # Generic 404 (not "Branch not protected") on classic protection must be unknown.
         snap["repos"]["acme/generic-404"] = {
             "meta": _make_repo_meta("generic-404"),
             "branch_rules": [],
@@ -632,13 +897,13 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertFalse(multi["required_checks"]["do_not_enforce_on_create"])
         self.assertEqual(multi["required_checks"]["contexts"], ["check-a", "check-b", "classic-ci"])
         self.assertTrue(multi["copilot"]["ruleset_rule"]["review_on_push"])
-        # Active ruleset formatting excludes "Disabled rule" and includes "classic".
         md = inv.format_markdown(res)
         self.assertIn("Org rule, Repo rule, classic", md)
         self.assertNotIn("Disabled rule", md)
 
         g404 = by_repo["acme/generic-404"]
         self.assertEqual(g404["branch_rules"]["classic_protection"]["status"], "unknown")
+        self.assertEqual(g404["branch_rules"]["effective_rules"], "unknown")
         self.assertEqual(g404["branch_rules"]["status"], "unknown")
         self.assertEqual(g404["required_checks"]["status"], "unknown")
 
@@ -729,7 +994,6 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(res["central_review"]["high_models"], "unknown")
         self.assertEqual(res["repositories"][0]["reviewers"]["central_review"]["policy_eligible"], "unknown")
 
-        # Non-finite benchmark pct does not crash.
         self.assertEqual(inv._parse_benchmark_pct("inf"), 0)
         self.assertEqual(inv._parse_benchmark_pct("nan"), 0)
         self.assertEqual(inv._parse_benchmark_pct("25.9"), 25)
@@ -742,6 +1006,12 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertNotIn("sensitive", msg)
         self.assertIn("API rate limit exceeded", msg)
+
+    def test_api_path_validator_blocks_flag_and_traversal_injection(self):
+        self.assertEqual(inv._validate_api_path("repos/acme/app/rulesets?per_page=100"), "repos/acme/app/rulesets?per_page=100")
+        for bad in ("--field=x", "-X", "repos/../admin", "repos/a b"):
+            with self.assertRaises(ValueError):
+                inv._validate_api_path(bad)
 
     def test_privacy_redaction_and_markdown_rendering(self):
         leaked = "Token ghp_abcdefghijklmnopqrstuvwxyz123456 failed at /home/alice/secret/file.txt"
@@ -767,7 +1037,6 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertIn("## Unknown / inaccessible settings", md)
         self.assertIn("`participation.central_app_only_repos`: `requires_github_app_auth` (1)", md)
 
-        # Deterministic JSON serialization.
         j1 = json.dumps(result, indent=2, sort_keys=True)
         result2 = inv.collect_inventory(
             client,
@@ -778,28 +1047,25 @@ class InventoryRulesTests(unittest.TestCase):
         j2 = json.dumps(result2, indent=2, sort_keys=True)
         self.assertEqual(j1, j2)
 
-    def test_cli_from_snapshot_writes_json_and_markdown(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            snap_path = Path(tmpdir) / "snap.json"
-            out_path = Path(tmpdir) / "out.md"
-            snap_path.write_text(json.dumps(_sanitized_snapshot()), encoding="utf-8")
+    def test_cli_stdin_snapshot_writes_json_and_markdown(self):
+        snap_text = json.dumps(_sanitized_snapshot())
+        stdout_json = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(snap_text)), mock.patch("sys.stdout", stdout_json):
+            rc = inv.main(
+                [
+                    "--owner",
+                    "acme",
+                    "--scope",
+                    "public-participating",
+                    "--stdin-snapshot",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(stdout_json.getvalue())
+        self.assertEqual(parsed["summary"]["public_count"], 4)
 
-            stdout = io.StringIO()
-            with mock.patch("sys.stdout", stdout):
-                rc = inv.main(
-                    [
-                        "--owner",
-                        "acme",
-                        "--scope",
-                        "public-participating",
-                        "--from-snapshot",
-                        str(snap_path),
-                    ]
-                )
-            self.assertEqual(rc, 0)
-            parsed = json.loads(stdout.getvalue())
-            self.assertEqual(parsed["summary"]["public_count"], 4)
-
+        stdout_md = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(snap_text)), mock.patch("sys.stdout", stdout_md):
             rc2 = inv.main(
                 [
                     "--owner",
@@ -808,14 +1074,11 @@ class InventoryRulesTests(unittest.TestCase):
                     "participating",
                     "--format",
                     "markdown",
-                    "--from-snapshot",
-                    str(snap_path),
-                    "--out",
-                    str(out_path),
+                    "--stdin-snapshot",
                 ]
             )
-            self.assertEqual(rc2, 0)
-            self.assertIn("| `acme/app-strict` |", out_path.read_text(encoding="utf-8"))
+        self.assertEqual(rc2, 0)
+        self.assertIn("| `acme/app-strict` |", stdout_md.getvalue())
 
     def test_cli_rejects_invalid_repo_slug(self):
         with contextlib.redirect_stderr(io.StringIO()):
