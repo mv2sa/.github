@@ -23,6 +23,18 @@ node scripts/sync-labels.mjs --repo mv2sa/<repo>          # dry-run
 node scripts/sync-labels.mjs --repo mv2sa/<repo> --apply  # apply
 ```
 
+## Repository rules inventory
+
+Inspect effective branch rules, required status checks, native Copilot code-review rules, pinned workflow versions, provenance settings, and reviewer modes across participating repositories without mutating any repository settings:
+
+```sh
+python3 scripts/inventory-rules.py --scope public-participating --format markdown
+python3 scripts/inventory-rules.py --scope participating --format json
+python3 scripts/inventory-rules.py --repo mv2sa/agent-toolkit --format markdown
+```
+
+Inaccessible settings are recorded explicitly as `unknown` with a reason code (for example, `plan_restricted` for private repository rulesets on free plans, `requires_github_app_auth` for GitHub App repository installations under a user token, `not_exposed_by_api` for per-workflow `pull_request_target` event policies and Copilot quota, and `dynamic_expression` for non-literal workflow inputs). Use `--scope public-participating` whenever sharing output publicly so private repository metadata stays local.
+
 ## Reusable workflows
 
 ### `pr-intake.yml`
