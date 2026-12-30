@@ -181,6 +181,9 @@ counted separately as neither. Native reviewers expose no identity by design (`i
 and do not make a report incomplete. Run-level `pr-review-attempt` comments are not collected.
 `incomplete: true` stays set while any coverage, base verification, digest, telemetry, invalid-marker,
 reconstruction or central-identity gap remains. The report is read-only and does not schedule itself.
+For versioned per-PR delivery baseline records joining review evidence with revisions, inventory policy,
+authorship provenance, verification checks, timing separation, owner interruptions and per-review overhead,
+use `python3 scripts/delivery-baseline.py` (see [`BASELINE.md`](BASELINE.md)).
 For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns
