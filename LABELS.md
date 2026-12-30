@@ -79,8 +79,10 @@ assume removing a label cancels an accepted request.
 `no-ants-allowed` is the CodeAnt exclusion label. It requires a matching
 exclusion rule in CodeAnt. Creating the label does not enable that rule or
 assign a reviewer. Applying it after a review starts may be too late.
-Keep `reviewer:codeant` as the record of who was assigned. To confirm a review
-ran, check the CodeAnt result for the commit under review.
+
+Keep `reviewer:codeant` as the assignment record. To confirm the workflow
+triggered the review, check that CodeAnt started after the workflow command
+and reviewed the expected commit.
 
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
