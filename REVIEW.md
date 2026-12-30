@@ -135,34 +135,43 @@ checks or bot comments. For custom reports `current: null` means missing base ev
 Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
 
 Custom rows also carry the normalized hosted route (`route`: configured models, ordered
-`attempts` with failure category, HTTP status and exit code, the succeeded route, and whether
-it was a fallback), plus `round`, `mode`, `trigger`, `benchmark` and the revision list.
-Requested effort, trigger and handled-comment id are copied only from a `pr-review-provenance:v1`
-block bound to that review's head (`provenance: present`); anything missing, malformed, unbound,
-conflicting or bound to another head stays `unknown`/unset and the row's `provenance` says why. Native
-reviewers expose no model identity, so none is attributed. Copilot "unable to review" stubs are
-listed under `failures`, not as reviews. An unparseable review marker is listed under `invalid`.
+`attempts` with failure category, HTTP status and exit code, the succeeded route, `declaredModel`
+from meta, and `fallback` as `true`/`false`/`null` when unknown), plus `round`, `mode`, `trigger`,
+`benchmark` and the revision list. Requested effort, trigger and handled-comment id are copied
+only from a structurally valid, non-conflicting `pr-review-provenance:v1` block bound to that
+review's head (`provenance: present`); anything missing, malformed, unbound, conflicting or bound
+to another head stays `unknown`/unset and the row's `provenance` says why. Native reviewers expose
+no model identity, so none is attributed. Spell Decomposer inline annotation wrappers from trusted
+hosted publishers are excluded from independent reviews (`hostedWrappers`). Copilot "unable to
+review" stubs are listed under `failures`, not as reviews. Unparseable markers go under `invalid`.
 
 `--at-merge` adds a `reconstruction` of the final head's state at merge time, kept apart from
-the latest state: `mv2sa/review-gate` and `mv2sa/pr-provenance` statuses and `review:*` /
-`human:*` labels replayed up to `merged_at`, reviews on the final versus prior revisions, stale
-approvals, exemptions, `missing` evidence, `postMerge` events, and `changedSinceMerge`. Statuses
-and labels after merge never alter the at-merge view. `approvedOnFinal` requires each counting
-reviewer's latest review on the final head to be non-blocking, with one approval; advisory
-reviews and reviews against a superseded base do not count. Rows carry `source` (`review` or
-`comment`) because their ids are separate id spaces. `missing` flags absent gate or provenance
-statuses, which is expected for repositories that never enabled those gates. Check `latest` only for current state.
+the latest state: authenticated `github-actions[bot]` `mv2sa/review-gate` (PR/base-bound) and
+`mv2sa/pr-provenance` (effective SHA status plus PR-bound `witness`) statuses, `review:*` /
+`human:*` labels, post-merge review dismissals (`review_dismissed`) and base changes
+(`base_ref_changed`) replayed up to `merged_at`, reviews on the final versus prior revisions, stale
+approvals, exemptions, `missing` evidence, `absentGates` (gates never configured on the SHA),
+`postMerge` events, and `changedSinceMerge`. Statuses, labels, dismissals and base changes after
+merge never overwrite the at-merge view (unverifiable historical state stays unknown).
+`approvedOnFinal` requires each actor's latest verified decision-bearing review (`current: true`;
+comment-only reviews do not clear `CHANGES_REQUESTED`) on the final head to be non-blocking, with
+at least one approval; advisory, unverified and superseded-base reviews do not count. Rows carry
+`source` (`review` or `comment`) because their ids are separate id spaces. Check `latest` only for current state.
 
 `python3 scripts/review-evidence.py mv2sa/REPO --report [--limit 30]` needs no operator input.
-It reconstructs the latest merged PRs and reports matched native/custom pairs per final head,
-per-client attribution, final-revision coverage at merge time (later reviews do not count), digest discrepancies (status witness versus the
-digest recomputed from the current PR body; only the digest is emitted), unknowns and missing
-data by client. Unavailable telemetry (unknown model or effort, legacy or malformed provenance) is
+It resolves the central review bot from trusted repository workflow or `mv2sa/.github` variable
+configuration (never from PR comments; if central review is configured without a verifiable login,
+`centralReviewer.status: "unverified"` marks the report incomplete). It reconstructs the latest
+merged PRs and reports verified matched native/custom pairs per final head (separating unverified
+pairs), per-client attribution, final-revision coverage at merge time (later reviews do not count),
+digest discrepancies (status witness versus the digest recomputed from the current PR body; only
+the digest is emitted), invalid evidence, reconstruction gaps, unknowns and missing data by client.
+Unavailable telemetry (unknown model or effort, legacy/malformed/conflicting provenance) is
 counted apart from failed execution (failed attempts, Copilot stubs); skipped attempts are
 counted separately as neither. Native reviewers expose no identity by design (`identityNotExposed`)
-and do not make a report incomplete. Run-level `pr-review-attempt` comments are not collected. `incomplete: true` stays
-set while any coverage, base verification, digest or telemetry gap remains. The report is
-read-only and does not schedule itself.
+and do not make a report incomplete. Run-level `pr-review-attempt` comments are not collected.
+`incomplete: true` stays set while any coverage, base verification, digest, telemetry, invalid-marker,
+reconstruction or central-identity gap remains. The report is read-only and does not schedule itself.
 For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns

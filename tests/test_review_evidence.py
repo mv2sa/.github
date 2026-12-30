@@ -1,11 +1,13 @@
+import base64
 import json
 import runpy
+import subprocess
 import unittest
 from unittest.mock import patch
 
 MOD = runpy.run_path("scripts/review-evidence.py")
 collect, reconstruct, report, route = MOD["collect"], MOD["reconstruct"], MOD["report"], MOD["route"]
-body_provenance, digest12 = MOD["body_provenance"], MOD["digest12"]
+body_provenance, digest12, resolve_review_bot = MOD["body_provenance"], MOD["digest12"], MOD["resolve_review_bot"]
 
 H1, H2, BASE = "1" * 40, "2" * 40, "b" * 40
 MERGED = "2026-01-02T00:00:00Z"
@@ -43,12 +45,24 @@ def native(rid, head, state="APPROVED", at=BEFORE, body="", login="copilot-pull-
     return dict(id=rid, commit_id=head, state=state, submitted_at=at, body=body, user=dict(login=login, type="Bot"))
 
 
-def run_collect(comments, reviews=(), pr_extra=None):
+def run_collect(comments, reviews=(), pr_extra=None, review_bot=None):
     pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
               merged_at=MERGED, merge_commit_sha="c" * 40, user=dict(type="User"), body="")
     pr.update(pr_extra or {})
     with patch("subprocess.check_output", side_effect=[json.dumps(pr), json.dumps([list(reviews)]), json.dumps([comments])]):
-        return collect("mv2sa/example", 7)
+        return collect("mv2sa/example", 7, review_bot=review_bot)
+
+
+def status(context, state, at, number=7, text="", sid=0, base="main", creator="github-actions[bot]", description=None):
+    desc = description if description is not None else (f"#{number}@{base} | {text}" if base else f"#{number} | {text}")
+    out = dict(id=sid, context=context, state=state, created_at=at, description=desc)
+    if creator is not None:
+        out["creator"] = dict(login=creator)
+    return out
+
+
+def label(event, name, at):
+    return dict(event=event, label=dict(name=name), created_at=at)
 
 
 class RouteEvidence(unittest.TestCase):
@@ -83,23 +97,41 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(path["configured"], [dict(provider="unknown", model="x", effort="unknown")])
         self.assertEqual(path["attempts"][0]["outcome"], "unknown")
         self.assertEqual(path["attempts"][0]["model"], "unknown")
-        self.assertFalse(path["fallback"])
+        self.assertIsNone(path["fallback"])
 
     def test_legacy_absent_malformed_and_wrong_head_provenance(self):
         cases = [(None, "absent"), ("{not json}", "malformed"), (prov(head_sha=H1), "head_mismatch")]
-        for provenance, status in cases:
+        for provenance, st in cases:
             row = run_collect([comment(1, meta(), provenance)])["evidence"][0]
-            self.assertEqual(row["provenance"], status)
+            self.assertEqual(row["provenance"], st)
             path = row["route"]
-            self.assertEqual((path["configured"], path["attempts"], path["source"]), ([], [], "meta"))
-            self.assertEqual(path["succeeded"], dict(provider="openai", model="astra", effort="unknown"))
+            self.assertEqual((path["configured"], path["attempts"], path["source"], path["succeeded"]), ([], [], None, None))
+            self.assertEqual(path["declaredModel"], "openai/astra")
+            self.assertIsNone(path["fallback"])
         row = run_collect([comment(1, {k: v for k, v in meta().items() if k != "succeededModel"}, None)])["evidence"][0]
         self.assertIsNone(row["route"]["succeeded"])
+        self.assertIsNone(row["route"]["declaredModel"])
 
-    def test_identity_conflict_between_provenance_and_meta_is_flagged(self):
-        path = run_collect([comment(1, meta(succeededModel="azure/sol"), prov())])["evidence"][0]["route"]
+    def test_identity_conflict_rejects_provenance_credit_and_retains_declared_model(self):
+        row = run_collect([comment(1, meta(succeededModel="azure/sol"),
+                                   prov(trigger="benchmark", handled_comment_id=5))])["evidence"][0]
+        path = row["route"]
+        self.assertEqual(row["provenance"], "conflict")
+        self.assertEqual(path["status"], "conflict")
         self.assertEqual(path["conflicts"], ["succeeded_model_differs_from_meta"])
-        self.assertEqual(path["succeeded"]["provider"], "openai")
+        self.assertIsNone(path["succeeded"])
+        self.assertIsNone(path["source"])
+        self.assertEqual(path["declaredModel"], "azure/sol")
+        self.assertNotIn("trigger", row)
+        self.assertNotIn("handledCommentId", row)
+        self.assertIsNot(row["benchmark"], True)
+
+    def test_malformed_route_types_mark_provenance_malformed(self):
+        for bad in (prov(attempts=3), prov(configured="x"), prov(attempts=["bad"]), prov(succeeded="openai/astra")):
+            row = run_collect([comment(1, meta(), bad)])["evidence"][0]
+            self.assertEqual(row["provenance"], "malformed")
+            self.assertIsNone(row["route"]["succeeded"])
+            self.assertIsNone(row["route"]["fallback"])
 
     def test_malformed_meta_is_recorded_not_fatal(self):
         result = run_collect([comment(5, "{bad}", None), comment(6, meta(), prov())])
@@ -126,14 +158,6 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(body_provenance("x")["status"], "absent")
         self.assertEqual(body_provenance("<!-- pr-provenance:v1 {} -->\n<!-- pr-provenance:v1 {} -->")["status"], "multiple")
         self.assertEqual(body_provenance("<!-- pr-provenance:v1 {x -->")["status"], "invalid")
-
-
-def status(context, state, at, number=7, text="", sid=0):
-    return dict(id=sid, context=context, state=state, created_at=at, description=f"#{number}@main | {text}")
-
-
-def label(event, name, at):
-    return dict(event=event, label=dict(name=name), created_at=at)
 
 
 class MergeReconstruction(unittest.TestCase):
@@ -166,7 +190,6 @@ class MergeReconstruction(unittest.TestCase):
         self.assertEqual(latest["labels"], ["review:needed"])
         self.assertEqual(rec["changedSinceMerge"], ["labels", "gate", "approvedOnFinal"])
         self.assertFalse(latest["approvedOnFinal"])
-        # prior revision approval is stale and kept apart from the final revision
         self.assertEqual(merged["staleApprovals"], [dict(source="comment", id=1)])
         self.assertEqual([(r["source"], r["id"]) for r in merged["finalRevision"]], [("comment", 2), ("review", 4)])
         self.assertEqual([p["head"] for p in merged["priorRevisions"]], [H1])
@@ -174,6 +197,7 @@ class MergeReconstruction(unittest.TestCase):
         self.assertEqual({(e["kind"], e.get("context") or e.get("label") or e.get("id")) for e in rec["postMerge"]},
                          {("review", 3), ("status", MOD["GATE_CONTEXT"]), ("label", "review:approved"), ("label", "review:needed")})
         self.assertEqual(rec["missing"], [])
+        self.assertEqual(rec["absentGates"], [])
 
     def test_unapproved_final_revision_with_stale_prior_approval(self):
         ev = self.evidence([comment(1, meta(head=H1), prov(head_sha=H1)),
@@ -185,11 +209,15 @@ class MergeReconstruction(unittest.TestCase):
         self.assertEqual(rec["atMerge"]["staleApprovals"], [dict(source="comment", id=1)])
         self.assertEqual(rec["changedSinceMerge"], ["approvedOnFinal"])
 
-    def test_missing_evidence_and_base_unverified_are_explicit(self):
+    def test_missing_evidence_vs_absent_gates_are_separated(self):
         row = comment(1, {k: v for k, v in meta().items() if k != "baseSha"}, prov())
         rec = reconstruct(self.evidence([row, comment(9, "{bad}", None)]), [], [])
-        self.assertEqual(rec["missing"], ["review_gate_status_at_merge", "provenance_status_at_merge",
-                                          "custom_review_base_unverified", "unparsed_review_9"])
+        self.assertEqual(rec["missing"], ["custom_review_base_unverified", "unparsed_review_9"])
+        self.assertEqual(rec["absentGates"], ["review_gate_status_at_merge", "provenance_status_at_merge"])
+        # When a gate status exists post-merge, the gate WAS configured, so its absence at merge is in missing
+        rec_late = reconstruct(self.evidence([row]), [status(MOD["GATE_CONTEXT"], "success", AFTER)], [])
+        self.assertIn("review_gate_status_at_merge", rec_late["missing"])
+        self.assertEqual(rec_late["absentGates"], ["provenance_status_at_merge"])
         empty = reconstruct(self.evidence([]), [], [])
         self.assertIn("no_review_on_final_revision", empty["missing"])
         self.assertFalse(empty["atMerge"]["approvedOnFinal"])
@@ -209,6 +237,188 @@ class MergeReconstruction(unittest.TestCase):
                             comment(2, meta(baseSha="a" * 40), prov())])
         self.assertFalse(reconstruct(ev, [], [])["atMerge"]["approvedOnFinal"])
         self.assertEqual(reconstruct(ev, [], [])["atMerge"]["staleApprovals"], [dict(source="comment", id=2)])
+
+
+class BlockerRegressions(unittest.TestCase):
+    def test_blocker1_wrong_publisher_and_prefixless_statuses_are_ignored(self):
+        ev = run_collect([comment(1, meta(), prov())])
+        statuses = [
+            status(MOD["GATE_CONTEXT"], "success", "2026-01-01T08:00:00Z", sid=1),
+            status(MOD["GATE_CONTEXT"], "failure", "2026-01-01T09:00:00Z", sid=2, creator="spoofed-bot[bot]"),
+            status(MOD["GATE_CONTEXT"], "failure", "2026-01-01T09:30:00Z", sid=3, description="no prefix at all"),
+            status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T08:00:00Z", text="OK v1 sha256:abcdef012345", sid=4),
+            status(MOD["PROVENANCE_CONTEXT"], "failure", "2026-01-01T09:00:00Z", text="spoof", sid=5, creator="other[bot]"),
+            status(MOD["GATE_CONTEXT"], "pending", AFTER, sid=6, creator="spoofed-bot[bot]"),
+        ]
+        rec = reconstruct(ev, statuses, [])
+        self.assertEqual(rec["atMerge"]["gate"]["state"], "success")
+        self.assertEqual(rec["atMerge"]["provenance"]["state"], "success")
+        self.assertEqual(rec["atMerge"]["provenance"]["digest"], "abcdef012345")
+        self.assertEqual(rec["postMerge"], [])
+
+    def test_blocker1_shared_head_invalidation_supersedes_earlier_peer_success(self):
+        ev = run_collect([comment(1, meta(), prov())])
+        statuses = [
+            status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T08:00:00Z", number=7,
+                   text="OK v1 sha256:abcdef012345", sid=1),
+            status(MOD["PROVENANCE_CONTEXT"], "pending", "2026-01-01T09:00:00Z", number=99, base="",
+                   text="Evaluating PR provenance...", sid=2),
+        ]
+        rec = reconstruct(ev, statuses, [])
+        p = rec["atMerge"]["provenance"]
+        self.assertEqual(p["state"], "pending")
+        self.assertIsNone(p["digest"])
+        self.assertTrue(p["supersededByOtherPr"])
+        self.assertEqual(p["witness"]["digest"], "abcdef012345")
+
+    def test_blocker1_shared_head_peer_witness_uses_own_digest_when_primary_succeeds(self):
+        ev = run_collect([comment(1, meta(), prov())])
+        statuses = [
+            status(MOD["PROVENANCE_CONTEXT"], "pending", "2026-01-01T08:00:00Z", number=7,
+                   text="OK v1 sha256:111111111111", sid=1),
+            status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T08:01:00Z", number=8,
+                   text="OK v1 sha256:222222222222", sid=2),
+        ]
+        rec = reconstruct(ev, statuses, [])
+        p = rec["atMerge"]["provenance"]
+        self.assertEqual(p["state"], "success")
+        self.assertEqual(p["digest"], "111111111111")
+        # Another PR's exemption must never be credited to this PR
+        exempt_other = [
+            status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T08:01:00Z", number=8,
+                   text="Exempt: automated bot PR", sid=2),
+        ]
+        self.assertEqual(reconstruct(ev, exempt_other, [])["exemptions"], [])
+
+    def test_blocker2_post_merge_dismissal_restores_merge_time_approval(self):
+        ev = run_collect([], reviews=[native(10, H2, state="DISMISSED", at="2026-01-01T08:00:00Z")])
+        events = [dict(event="review_dismissed", created_at=AFTER,
+                       dismissed_review=dict(review_id=10, state="approved"))]
+        rec = reconstruct(ev, [], events)
+        self.assertTrue(rec["atMerge"]["approvedOnFinal"])
+        self.assertFalse(rec["latest"]["approvedOnFinal"])
+        self.assertEqual(rec["changedSinceMerge"], ["approvedOnFinal"])
+        self.assertEqual(rec["postMerge"][0]["kind"], "review_dismissed")
+
+    def test_blocker2_undated_dismissal_and_base_change_mark_unknown_and_incomplete(self):
+        # Undated dismissal
+        ev_d = run_collect([], reviews=[native(10, H2, state="DISMISSED", at=BEFORE)])
+        ev_d["number"] = 7
+        rec_d = reconstruct(ev_d, [], [])
+        self.assertIn("undated_dismissed_review_10", rec_d["missing"])
+        rep_d = report([(ev_d, rec_d)])
+        self.assertTrue(rep_d["incomplete"])
+        self.assertEqual(rep_d["reconstructionGaps"], [dict(pr=f"mv2sa/example#7@{H2[:7]}", gap="undated_dismissed_review_10")])
+
+        # Post-merge base_ref_changed makes merge-time custom base binding unknown
+        ev_b = run_collect([comment(1, meta(), prov(), created=BEFORE)])
+        ev_b["number"] = 7
+        rec_b = reconstruct(ev_b, [], [dict(event="base_ref_changed", created_at=AFTER)])
+        self.assertIsNone(rec_b["atMerge"]["finalRevision"][0]["current"])
+        self.assertFalse(rec_b["atMerge"]["approvedOnFinal"])
+        self.assertIn("merge_base_unverified", rec_b["missing"])
+        self.assertEqual(rec_b["postMerge"][0]["kind"], "base_ref_changed")
+
+        # Pre-merge base_ref_changed after review makes that review stale at merge
+        rec_pre = reconstruct(ev_b, [], [dict(event="base_ref_changed", created_at="2026-01-01T18:00:00Z")])
+        self.assertIs(rec_pre["atMerge"]["finalRevision"][0]["current"], False)
+        self.assertFalse(rec_pre["atMerge"]["approvedOnFinal"])
+
+    def test_blocker3_unverified_custom_and_comment_only_reviews_do_not_grant_or_clear_decisions(self):
+        # Unverified custom review (missing baseSha -> current is None) cannot approve
+        ev_unv = run_collect([comment(1, {k: v for k, v in meta().items() if k != "baseSha"}, prov())])
+        self.assertFalse(reconstruct(ev_unv, [], [])["atMerge"]["approvedOnFinal"])
+
+        # COMMENTED follow-up by same bot must not erase its earlier CHANGES_REQUESTED
+        ev_comm = run_collect(
+            [comment(1, meta(), prov(), created="2026-01-01T05:00:00Z")],
+            reviews=[
+                native(10, H2, state="CHANGES_REQUESTED", at="2026-01-01T06:00:00Z", login="coderabbitai[bot]"),
+                native(11, H2, state="COMMENTED", at="2026-01-01T07:00:00Z", login="coderabbitai[bot]"),
+            ],
+        )
+        rec = reconstruct(ev_comm, [], [])
+        self.assertFalse(rec["atMerge"]["approvedOnFinal"])
+        self.assertEqual(len(rec["atMerge"]["finalRevision"]), 3)
+
+    def test_blocker4_spell_decomposer_inline_wrapper_is_not_native_review(self):
+        wrapper = native(
+            50, H2, state="COMMENTED", at=BEFORE, login="spell-decomposer[bot]",
+            body=f"Spell Decomposer attached 2 inline blocker annotation(s) for HEAD `{H2[:7]}`.",
+        )
+        ev = run_collect([comment(1, meta(), prov(), user="spell-decomposer[bot]")],
+                         reviews=[wrapper], review_bot="spell-decomposer[bot]")
+        ev["number"] = 7
+        self.assertEqual(len(ev["evidence"]), 1)
+        self.assertEqual(len(ev["hostedWrappers"]), 1)
+        out = report([(ev, reconstruct(ev, [], []))])
+        self.assertEqual(out["pairs"]["matched"], [])
+        self.assertEqual(out["pairs"]["customOnly"], [f"mv2sa/example#7@{H2[:7]}"])
+
+        # Wrapper alone (no summary) must not count as coverage
+        ev_only = run_collect([], reviews=[wrapper], review_bot="spell-decomposer[bot]")
+        ev_only["number"] = 8
+        out_only = report([(ev_only, reconstruct(ev_only, [], []))])
+        self.assertEqual(out_only["finalCoverage"]["uncovered"], [f"mv2sa/example#8@{H2[:7]}"])
+
+    def test_blocker5_central_reviewer_resolution_and_unverified_gap(self):
+        self.assertEqual(resolve_review_bot("mv2sa/a", "spell-decomposer[bot]"),
+                         dict(status="configured", login="spell-decomposer[bot]", source="cli"))
+        wf_yml = base64.b64encode(b"uses: mv2sa/.github/.github/workflows/pr-intake.yml@sha\nwith:\n  review-bot-login: spell-decomposer[bot]\n").decode()
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps([dict(name="pr-intake.yml")]),
+            json.dumps(dict(content=wf_yml)),
+        ]):
+            self.assertEqual(resolve_review_bot("mv2sa/a")["login"], "spell-decomposer[bot]")
+        # Client ID set without verified login -> unverified attribution gap
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps([]),
+            json.dumps(dict(variables=[dict(name="CENTRAL_REVIEW_APP_CLIENT_ID", value="Iv23abc")])),
+        ]):
+            central = resolve_review_bot("mv2sa/a")
+        self.assertEqual(central["status"], "unverified")
+        self.assertIsNone(central["login"])
+        ev = run_collect([comment(1, meta(), prov())])
+        ev["number"] = 7
+        rep = report([(ev, reconstruct(ev, [], []))], central_reviewer=central)
+        self.assertTrue(rep["incomplete"])
+        self.assertEqual(rep["centralReviewer"]["reason"], "central_app_client_id_without_verified_login")
+        # Config lookup error -> unverified
+        with patch("subprocess.check_output", side_effect=[json.dumps([]), subprocess.CalledProcessError(1, "gh")]):
+            self.assertEqual(resolve_review_bot("mv2sa/a")["status"], "unverified")
+
+    def test_blocker6_and_7_invalid_unverified_and_stale_gaps_propagate_to_report(self):
+        # Conflict in route evidence is not credited as modelKnown
+        ev_c = run_collect([comment(1, meta(succeededModel="azure/sol"), prov())])
+        ev_c["number"] = 1
+        rep_c = report([(ev_c, reconstruct(ev_c, [], []))])
+        self.assertEqual(rep_c["clients"]["custom"]["modelKnown"], 0)
+        self.assertEqual(rep_c["clients"]["custom"]["effortKnown"], 0)
+        self.assertTrue(rep_c["incomplete"])
+
+        # Native review + unreadable custom marker -> incomplete: True
+        ev_bad = run_collect([comment(9, "{bad}", None)], reviews=[native(2, H2)])
+        ev_bad["number"] = 2
+        rep_bad = report([(ev_bad, reconstruct(ev_bad, [], []))])
+        self.assertEqual(rep_bad["invalidEvidence"], [dict(pr=f"mv2sa/example#2@{H2[:7]}", id=9, reason="malformed_review_meta")])
+        self.assertTrue(rep_bad["incomplete"])
+
+        # Native review + base-unverified custom review -> NOT matched, flagged in baseUnverified + incomplete
+        ev_unv = run_collect([comment(1, {k: v for k, v in meta().items() if k != "baseSha"}, prov())],
+                             reviews=[native(2, H2)])
+        ev_unv["number"] = 3
+        rep_unv = report([(ev_unv, reconstruct(ev_unv, [], []))])
+        self.assertEqual(rep_unv["pairs"]["matched"], [])
+        self.assertEqual(rep_unv["pairs"]["unverified"], [f"mv2sa/example#3@{H2[:7]}"])
+        self.assertEqual(rep_unv["finalCoverage"]["baseUnverified"], [f"mv2sa/example#3@{H2[:7]}"])
+        self.assertTrue(rep_unv["incomplete"])
+
+        # Native review + stale custom review -> nativeOnly (not matched)
+        ev_stale = run_collect([comment(1, meta(baseSha="a" * 40), prov())], reviews=[native(2, H2)])
+        ev_stale["number"] = 4
+        rep_stale = report([(ev_stale, reconstruct(ev_stale, [], []))])
+        self.assertEqual(rep_stale["pairs"]["matched"], [])
+        self.assertEqual(rep_stale["pairs"]["nativeOnly"], [f"mv2sa/example#4@{H2[:7]}"])
 
 
 class Completeness(unittest.TestCase):
@@ -238,14 +448,14 @@ class Completeness(unittest.TestCase):
         self.assertEqual(out["prs"], 4)
         self.assertEqual(out["pairs"], dict(matched=[f"mv2sa/example#1@{H2[:7]}"],
                                             nativeOnly=[f"mv2sa/example#2@{H2[:7]}"],
-                                            customOnly=[f"mv2sa/example#4@{H2[:7]}"]))
+                                            customOnly=[f"mv2sa/example#4@{H2[:7]}"],
+                                            unverified=[]))
         self.assertEqual(out["finalCoverage"]["uncovered"], [f"mv2sa/example#3@{H2[:7]}"])
         self.assertEqual(out["finalCoverage"]["covered"], 3)
         self.assertEqual(out["digestDiscrepancies"], [dict(pr=f"mv2sa/example#2@{H2[:7]}", kind="body_digest_mismatch",
                                                            statusDigest="f" * 12, bodyDigest=good)])
         custom, copilot = out["clients"]["custom"], out["clients"]["copilot-pull-request-reviewer[bot]"]
-        self.assertEqual((custom["rows"], custom["modelKnown"], custom["effortKnown"], custom["provenanceMissing"]), (4, 4, 2, 1))
-        # unavailable telemetry (legacy/unknown effort/native identity) is separate from failed execution
+        self.assertEqual((custom["rows"], custom["modelKnown"], custom["effortKnown"], custom["provenanceMissing"]), (4, 3, 2, 1))
         self.assertEqual(custom["failedExecution"], 2)
         self.assertEqual(custom["failureCategories"], {"rate_limited": 2})
         self.assertEqual(copilot["failedExecution"], 1)
@@ -267,10 +477,6 @@ class Completeness(unittest.TestCase):
         self.assertEqual(out["digestDiscrepancies"][0]["kind"], "body_block_absent")
 
 
-def api_comments(*items):
-    return list(items)
-
-
 class ReviewFixes(unittest.TestCase):
     def test_untrusted_provenance_never_supplies_trigger_or_binding(self):
         for bad in (prov(head_sha=H1, trigger="benchmark", handled_comment_id=3),
@@ -280,7 +486,6 @@ class ReviewFixes(unittest.TestCase):
             self.assertNotIn("handledCommentId", row)
             self.assertIsNot(row["benchmark"], True)
             self.assertIn(row["provenance"], ("head_mismatch", "unbound"))
-        self.assertEqual(run_collect([comment(1, meta(), prov(attempts=3, configured="x"))])["evidence"][0]["route"]["attempts"], [])
 
     def test_later_blocking_review_overrides_earlier_approval(self):
         ev = run_collect([comment(1, meta(), prov(), created="2026-01-01T01:00:00Z"),
@@ -290,20 +495,21 @@ class ReviewFixes(unittest.TestCase):
 
     def test_exemption_reason_ignores_base_branch_name(self):
         ev = run_collect([comment(1, meta(), prov())])
-        st = dict(id=1, context=MOD["PROVENANCE_CONTEXT"], state="success", created_at=BEFORE,
-                  description="#7@robot-x | Exempt: external contributor (provenance optional)")
+        st = status(MOD["PROVENANCE_CONTEXT"], "success", BEFORE, base="robot-x",
+                    text="Exempt: external contributor (provenance optional)")
+        ev["baseRef"] = "robot-x"
         self.assertEqual(reconstruct(ev, [st], [])["exemptions"][0]["reason"], "external")
 
     def test_post_merge_context_noise_is_not_reported_and_status_ties_resolve_by_id(self):
         ev = run_collect([comment(1, meta(), prov())])
         statuses = [status("ci/other", "failure", AFTER), status(MOD["GATE_CONTEXT"], "success", MERGED, sid=9),
-                    status(MOD["GATE_CONTEXT"], "failure", MERGED, sid=3)]  # API lists newest first
+                    status(MOD["GATE_CONTEXT"], "failure", MERGED, sid=3)]
         rec = reconstruct(ev, statuses, [])
         self.assertEqual(rec["atMerge"]["gate"]["state"], "success")
         self.assertEqual(rec["postMerge"], [])
 
     def test_report_ignores_post_merge_reviews_and_separates_skipped_from_failed(self):
-        late = comment(1, meta(), prov(attempts=[dict(provider="a", model="m", effort="low", outcome="skipped",
+        late = comment(1, meta(succeededModel="o/n"), prov(attempts=[dict(provider="a", model="m", effort="low", outcome="skipped",
                                                       failure_category="missing-credentials"),
                                                  dict(provider="o", model="n", effort="low", outcome="succeeded")],
                                        succeeded=dict(provider="o", model="n", effort="low")), created=AFTER)
@@ -353,10 +559,10 @@ class DigestParity(unittest.TestCase):
             "not at start of comment": ("<!-- note pr-provenance:v1 {\"a\":1} -->", "absent"),
             "lone surrogate": ('<!-- pr-provenance:v1 {"a":"\\ud800"} -->', "invalid"),
         }
-        for name, (body, status) in cases.items():
+        for name, (body, st) in cases.items():
             got = body_provenance(body)
-            self.assertEqual(got["status"], status, name)
-            if status == "present":
+            self.assertEqual(got["status"], st, name)
+            if st == "present":
                 self.assertEqual(got["digest"], expected, name)
 
 
@@ -377,8 +583,11 @@ class Listing(unittest.TestCase):
 
 
 class RouteUnit(unittest.TestCase):
-    def test_no_attempts_is_not_fallback(self):
-        self.assertFalse(route(prov(attempts=[]), dict(head=H2))["fallback"])
+    def test_fallback_distinguishes_unknown_false_and_true(self):
+        self.assertIsNone(route(prov(attempts=[]), dict(head=H2))["fallback"])
+        self.assertIs(route(prov(attempts=[dict(provider="o", model="m", effort="low", outcome="succeeded")]),
+                            dict(head=H2))["fallback"], False)
+        self.assertIs(route(prov(), dict(head=H2))["fallback"], True)
 
 
 if __name__ == "__main__":
