@@ -318,6 +318,7 @@ def collect(repo, number, review_bot=None):
             row["current"] = (row["base"] == base_ref and row["baseSha"] == base_sha
                               if row["base"] and row["baseSha"] and base_ref and base_sha else None)
     return dict(repo=repo, number=number, head=pr["head"]["sha"], baseRef=base_ref, baseSha=base_sha,
+                commits=pr.get("commits"),
                 labels=[l["name"] for l in pr["labels"] if l["name"].startswith("reviewer:")],
                 state=pr.get("state"), merged=bool(pr.get("merged_at")), mergedAt=pr.get("merged_at"),
                 mergeCommit=pr.get("merge_commit_sha"), authorType=(pr.get("user") or {}).get("type"),
@@ -393,10 +394,10 @@ def _prov_status_at(statuses, number, base_ref, until=None):
     witness = trusted[witness_idx] if witness_idx is not None else None
     eff_view = _status_view(effective)
     wit_view = _status_view(witness)
-    digest = None
+    digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
-            digest = wit_view["digest"]
+            digest, finalized = wit_view["digest"], True
         elif witness["state"] == "pending" and wit_view["digest"]:
             # Bind a pending peer witness strictly to the evaluation that finalized `effective`:
             # matching target_url when present, and no intervening invalidation/failure/error/success.
@@ -408,13 +409,14 @@ def _prov_status_at(statuses, number, base_ref, until=None):
                 for s in between
             )
             if same_run and clean_chain:
-                digest = wit_view["digest"]
+                digest, finalized = wit_view["digest"], True
     return dict(
         state=eff_view["state"],
         description=eff_view["description"],
         at=eff_view["at"],
         digest=digest,
         witness=wit_view,
+        witnessFinalized=finalized,
         supersededByOtherPr=bool(witness and effective["id"] != witness["id"]
                                  and not _prov_prefix_ok(effective.get("description"), number, base_ref)),
     )
@@ -561,6 +563,8 @@ def reconstruct(evidence, statuses, label_events):
         (missing if any_trusted_gate else absent_gates).append("review_gate_status_at_merge")
     if not merge_view["provenance"]:
         (missing if any_trusted_prov else absent_gates).append("provenance_status_at_merge")
+    elif not merge_view["provenance"].get("witnessFinalized"):
+        missing.append("provenance_witness_unfinalized")
     if not merge_view["finalRevision"]:
         missing.append("no_review_on_final_revision")
     if post_merge_base_changed or (
@@ -588,7 +592,8 @@ def reconstruct(evidence, statuses, label_events):
                                    if merge_view[k] != latest[k]])
 
 
-def _merge_base_sha(repo, merge_commit, head):
+def _merge_base_sha(repo, merge_commit, head, pr_commits=None, pr_base_sha=None):
+    """Verify historical merge-time base SHA from the merge commit without guessing on multi-commit rebases."""
     if not merge_commit:
         return None
     try:
@@ -598,25 +603,37 @@ def _merge_base_sha(repo, merge_commit, head):
     parents = commit.get("parents")
     if not isinstance(parents, list) or not parents or not isinstance(parents[0], dict):
         return None
+    parent0 = parents[0].get("sha")
+    if not isinstance(parent0, str) or not parent0:
+        return None
     if len(parents) >= 2 and isinstance(parents[1], dict) and parents[1].get("sha") == head:
-        return parents[0].get("sha")
+        return parent0
     if len(parents) == 1:
-        return parents[0].get("sha")
+        if pr_commits == 1:
+            return parent0
+        if isinstance(pr_commits, int) and pr_commits > 1 and pr_base_sha and parent0 == pr_base_sha:
+            return parent0
     return None
 
 
 def at_merge(repo, number, review_bot=None):
     evidence = collect(repo, number, review_bot)
     if evidence.get("merged"):
-        evidence["mergeBaseSha"] = _merge_base_sha(repo, evidence.get("mergeCommit"), evidence["head"])
+        evidence["mergeBaseSha"] = _merge_base_sha(
+            repo,
+            evidence.get("mergeCommit"),
+            evidence["head"],
+            pr_commits=evidence.get("commits"),
+            pr_base_sha=evidence.get("baseSha"),
+        )
     url = f"repos/{repo}"
     statuses = pages(f"{url}/commits/{evidence['head']}/statuses?per_page=100")
     events = pages(f"{url}/issues/{number}/events?per_page=100")
     return dict(evidence, reconstruction=reconstruct(evidence, statuses, events))
 
 
-def _resolve_central_bot_from_runs():
-    """Read the verified REVIEW_BOT_LOGIN emitted by a successful main-branch central-pr-review run."""
+def _resolve_central_bot_from_runs(client_id):
+    """Read REVIEW_BOT_LOGIN from a successful main-branch central-pr-review run bound to `client_id`."""
     try:
         runs = json.loads(subprocess.check_output([
             "gh", "api",
@@ -637,7 +654,10 @@ def _resolve_central_bot_from_runs():
                  "--job", str(discover["id"]), "--log"],
                 text=True,
             )
-            m = re.search(r"REVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
+            cid = re.search(r"Mint read-only GitHub App token[^\n]*?\bclient-id:\s*(\S+)", log)
+            if not cid or cid[1] != client_id:
+                continue
+            m = re.search(r"Scan installed repositories[^\n]*?\bREVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
             if m:
                 return dict(status="configured", login=m[1], source=f"central_workflow_run:{run['id']}")
     except (subprocess.CalledProcessError, ValueError, KeyError):
@@ -675,7 +695,7 @@ def resolve_review_bot(repo, review_bot=None):
     if vars_map.get("CENTRAL_REVIEW_BOT_LOGIN"):
         return dict(status="configured", login=vars_map["CENTRAL_REVIEW_BOT_LOGIN"], source="central_variable")
     if vars_map.get("CENTRAL_REVIEW_APP_CLIENT_ID"):
-        resolved = _resolve_central_bot_from_runs()
+        resolved = _resolve_central_bot_from_runs(vars_map["CENTRAL_REVIEW_APP_CLIENT_ID"])
         if resolved:
             return resolved
         return dict(status="unverified", login=None, source="central_variable",
@@ -743,7 +763,7 @@ def report(entries, central_reviewer=None):
         view = (rec.get("atMerge") if rec.get("merged") else None) or rec["latest"]
         final = view.get("finalRevision") or []
         for gap in rec.get("missing") or []:
-            if gap in ("review_gate_status_at_merge", "provenance_status_at_merge") or gap.startswith(
+            if gap in ("review_gate_status_at_merge", "provenance_status_at_merge", "provenance_witness_unfinalized") or gap.startswith(
                 ("undated_dismissed_review_", "dismissed_review_state_unknown_", "merge_base_unverified")
             ):
                 recon_gaps.append(dict(pr=key, gap=gap))

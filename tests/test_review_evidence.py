@@ -457,10 +457,17 @@ class Round2Regressions(unittest.TestCase):
             status(MOD["PROVENANCE_CONTEXT"], "success", "2026-01-01T09:01:00Z", number=8,
                    text="Advisory (would fail): missing", sid=3, target_url="https://github.com/mv2sa/example/actions/runs/2"),
         ]
-        p = reconstruct(ev, statuses, [])["atMerge"]["provenance"]
+        rec = reconstruct(ev, statuses, [])
+        p = rec["atMerge"]["provenance"]
         self.assertEqual(p["state"], "success")
         self.assertIsNone(p["digest"])
+        self.assertFalse(p["witnessFinalized"])
         self.assertEqual(p["witness"]["digest"], "111111111111")
+        self.assertIn("provenance_witness_unfinalized", rec["missing"])
+        rep = report([(ev, rec)])
+        self.assertTrue(rep["incomplete"])
+        self.assertEqual(rep["reconstructionGaps"],
+                         [dict(pr=f"mv2sa/example#7@{H2[:7]}", gap="provenance_witness_unfinalized")])
 
         # Base branch containing "Exempt" must not trigger exemption
         ev_ex = run_collect([comment(1, meta(), prov())], pr_extra=dict(base=dict(ref="release/Exempt", sha=BASE)))
@@ -520,17 +527,41 @@ class Round2Regressions(unittest.TestCase):
         self.assertTrue(rep_only_unk["incomplete"])
 
     def test_r2_blocker5_central_only_run_resolution_and_unresolved_wrapper_excluded(self):
-        # Central-only deployment: no repo caller, no CENTRAL_REVIEW_BOT_LOGIN, only CLIENT_ID -> resolves from main run log
+        # Central-only deployment: resolves from main run log ONLY when client-id matches current App
+        matching_log = (
+            "Discover PRs needing custom review\tMint read-only GitHub App token across installed repositories\t"
+            "2026-12-30T05:56:24Z   client-id: Iv23abc\n"
+            "Discover PRs needing custom review\tScan installed repositories for /review requests\t"
+            "2026-12-30T05:56:25Z   REVIEW_BOT_LOGIN: spell-decomposer[bot]\n"
+        )
         with patch("subprocess.check_output", side_effect=[
             json.dumps([]),
             json.dumps(dict(variables=[dict(name="CENTRAL_REVIEW_APP_CLIENT_ID", value="Iv23abc")])),
             json.dumps(dict(workflow_runs=[dict(id=555, conclusion="success")])),
             json.dumps(dict(jobs=[dict(id=777, name="Discover PRs needing custom review")])),
-            "2026-12-30T05:56:25Z   REVIEW_BOT_LOGIN: spell-decomposer[bot]\n",
+            matching_log,
         ]):
             central = resolve_review_bot("mv2sa/example")
         self.assertEqual(central, dict(status="configured", login="spell-decomposer[bot]",
                                        source="central_workflow_run:555"))
+
+        # Previous App's run must NOT be trusted after CENTRAL_REVIEW_APP_CLIENT_ID rotates
+        stale_log = (
+            "Discover PRs needing custom review\tMint read-only GitHub App token across installed repositories\t"
+            "2026-12-30T05:56:24Z   client-id: Iv23OLD\n"
+            "Discover PRs needing custom review\tScan installed repositories for /review requests\t"
+            "2026-12-30T05:56:25Z   REVIEW_BOT_LOGIN: old-bot[bot]\n"
+        )
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps([]),
+            json.dumps(dict(variables=[dict(name="CENTRAL_REVIEW_APP_CLIENT_ID", value="Iv23NEW")])),
+            json.dumps(dict(workflow_runs=[dict(id=554, conclusion="success")])),
+            json.dumps(dict(jobs=[dict(id=776, name="Discover PRs needing custom review")])),
+            stale_log,
+        ]):
+            stale_central = resolve_review_bot("mv2sa/example")
+        self.assertEqual(stale_central["status"], "unverified")
+        self.assertIsNone(stale_central["login"])
 
         # Even if identity is unavailable (review_bot=None), Spell Decomposer wrapper is kept out of native coverage
         wrapper = native(
@@ -558,6 +589,53 @@ class Round2Regressions(unittest.TestCase):
         self.assertTrue(rep_late["incomplete"])
         self.assertEqual(rep_late["reconstructionGaps"],
                          [dict(pr=f"mv2sa/example#7@{H2[:7]}", gap="review_gate_status_at_merge")])
+
+    def test_r3_blocker3_at_merge_distinguishes_squash_vs_multicommit_rebase(self):
+        at_merge_fn = MOD["at_merge"]
+        pr_base = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
+                       merged_at=MERGED, merge_commit_sha="m" * 40, user=dict(type="User"), body="", commits=3)
+        custom_c = comment(1, meta(baseSha=BASE), prov())
+
+        # 1. Multi-commit squash merge: 1 parent == pr.base.sha -> verified
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr_base), "[]", json.dumps([[custom_c]]),
+            json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
+        ]):
+            sq = at_merge_fn("mv2sa/example", 7)
+        self.assertEqual(sq["mergeBaseSha"], BASE)
+        self.assertIs(sq["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
+        self.assertTrue(sq["reconstruction"]["atMerge"]["approvedOnFinal"])
+
+        # 2. Multi-commit rebase merge: 1 parent is previous rebased PR commit != pr.base.sha -> unknown (not stale!)
+        rebased_parent = "e" * 40
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr_base), "[]", json.dumps([[custom_c]]),
+            json.dumps(dict(parents=[dict(sha=rebased_parent)])), "[]", "[]",
+        ]):
+            rb = at_merge_fn("mv2sa/example", 7)
+        self.assertIsNone(rb["mergeBaseSha"])
+        self.assertIsNone(rb["reconstruction"]["atMerge"]["finalRevision"][0]["current"])
+        self.assertFalse(rb["reconstruction"]["atMerge"]["approvedOnFinal"])
+        self.assertIn("merge_base_unverified", rb["reconstruction"]["missing"])
+
+        # 3. Single-commit PR (commits=1) with 1 parent -> verified even if pr.base.sha drifted
+        pr_one = dict(pr_base, commits=1, base=dict(sha="d" * 40, ref="main"))
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr_one), "[]", json.dumps([[custom_c]]),
+            json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
+        ]):
+            one = at_merge_fn("mv2sa/example", 7)
+        self.assertEqual(one["mergeBaseSha"], BASE)
+        self.assertIs(one["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
+
+        # 4. Standard 2-parent merge commit [BASE, H2] -> verified
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr_base), "[]", json.dumps([[custom_c]]),
+            json.dumps(dict(parents=[dict(sha=BASE), dict(sha=H2)])), "[]", "[]",
+        ]):
+            mc = at_merge_fn("mv2sa/example", 7)
+        self.assertEqual(mc["mergeBaseSha"], BASE)
+        self.assertIs(mc["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
 
 
 class Completeness(unittest.TestCase):

@@ -148,14 +148,16 @@ review" stubs are listed under `failures`, not as reviews. Unparseable markers g
 `--at-merge` adds a `reconstruction` of the final head's state at merge time, kept apart from
 the latest state: authenticated `github-actions[bot]` `mv2sa/review-gate` (exact PR/base-bound)
 and `mv2sa/pr-provenance` (effective SHA status plus PR-bound `witness`, activating a pending peer
-digest only for the same evaluation that finalized `success`) statuses, `review:*` / `human:*`
-labels, merge-commit base SHA (`mergeBaseSha`), post-merge review dismissals (`review_dismissed`)
-and base changes (`base_ref_changed`) replayed up to `merged_at`, reviews on the final versus
-prior revisions, stale approvals, exemptions (parsed strictly from the status payload after the
-PR/base prefix), `missing` evidence, `absentGates` (gates never configured on the SHA), `postMerge`
-events, and `changedSinceMerge`. Statuses, labels, dismissals and base changes after merge never
-overwrite the at-merge view (unverifiable historical state stays unknown, and unresolved final-head
-dismissals withhold positive approval). `approvedOnFinal` requires each actor's latest verified
+digest only for the same evaluation that finalized `success` and flagging unfinalized witnesses as
+`provenance_witness_unfinalized`) statuses, `review:*` / `human:*` labels, verified merge-commit
+base SHA (`mergeBaseSha`; multi-commit rebase parents are left unknown rather than assumed to be
+squash merges), post-merge review dismissals (`review_dismissed`) and base changes
+(`base_ref_changed`) replayed up to `merged_at`, reviews on the final versus prior revisions, stale
+approvals, exemptions (parsed strictly from the status payload after the PR/base prefix), `missing`
+evidence, `absentGates` (gates never configured on the SHA), `postMerge` events, and
+`changedSinceMerge`. Statuses, labels, dismissals and base changes after merge never overwrite the
+at-merge view (unverifiable historical state stays unknown, and unresolved final-head dismissals
+withhold positive approval). `approvedOnFinal` requires each actor's latest verified
 decision-bearing review (`current: true`; comment-only reviews do not clear `CHANGES_REQUESTED`)
 on the final head to be non-blocking, with at least one approval; advisory, unverified, unknown-state
 and superseded-base reviews do not count. Rows carry `source` (`review` or `comment`) because their
@@ -164,7 +166,8 @@ ids are separate id spaces. Check `latest` only for current state.
 `python3 scripts/review-evidence.py mv2sa/REPO --report [--limit 30]` needs no operator input.
 It resolves the central review bot from trusted repository workflows (`review-bot-login`),
 `mv2sa/.github` Actions variables (`CENTRAL_REVIEW_BOT_LOGIN`), or a successful `main`-branch
-`central-pr-review.yml` run log (never from PR comments; if identity still cannot be verified,
+`central-pr-review.yml` run log whose `client-id` matches the currently configured
+`CENTRAL_REVIEW_APP_CLIENT_ID` (never from PR comments; if identity still cannot be verified,
 `centralReviewer.status: "unverified"` marks the report incomplete and Spell Decomposer inline
 wrapper candidates stay excluded from independent coverage under `unresolvedWrappers`). It reconstructs
 the latest merged PRs and reports verified matched native/custom pairs per final head (separating
