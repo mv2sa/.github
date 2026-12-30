@@ -156,9 +156,8 @@ def _require_mapping(value: Any, path: str) -> dict[str, Any]:
 
 
 def _reject_unknown_keys(mapping: dict[str, Any], allowed: set[str] | frozenset[str], path: str) -> None:
-    unknown = sorted(str(key) for key in mapping if key not in allowed)
-    if unknown:
-        raise PolicyError(f"{path} contains unsupported key(s): {', '.join(unknown)}")
+    if any(key not in allowed for key in mapping):
+        raise PolicyError(f"{path} contains unsupported key(s)")
 
 
 def _require_bool(value: Any, path: str) -> bool:
@@ -588,8 +587,18 @@ def _eval_pins(
     else:
         incomplete_reason = "missing_observation"
     raw_callers = workflows.get("reusable_callers", MISSING)
-    callers_known = isinstance(raw_callers, list) and all(isinstance(c, dict) for c in raw_callers)
-    callers = list(raw_callers) if callers_known else []
+    callers_known = isinstance(raw_callers, list)
+    caller_entries = raw_callers if callers_known else []
+    callers: list[dict[str, Any]] = [c for c in caller_entries if isinstance(c, dict)]
+    invalid_caller_count = len(caller_entries) - len(callers)
+    missing_identity_count = sum(
+        1
+        for c in callers
+        if not isinstance(c.get("target_workflow"), str) or not c.get("target_workflow")
+    )
+    caller_identities_complete = (
+        callers_known and invalid_caller_count == 0 and missing_identity_count == 0
+    )
     callers.sort(
         key=lambda c: (
             str(c.get("caller_file") or ""),
@@ -608,12 +617,19 @@ def _eval_pins(
         else:
             missing = sorted(set(expected) - set(actual_workflows))
             if missing:
-                if complete:
+                if complete and caller_identities_complete:
                     out.drift(
                         "pins",
                         "pins.required_workflows",
                         expected,
                         actual_workflows,
+                        {"missing": missing},
+                    )
+                elif complete:
+                    out.unknown(
+                        "pins",
+                        "pins.required_workflows",
+                        "missing_observation",
                         {"missing": missing},
                     )
                 else:
@@ -624,15 +640,27 @@ def _eval_pins(
                         {"missing": missing},
                     )
 
-    if not complete or not callers_known:
+    if not complete or not callers_known or not caller_identities_complete:
         parse_errors = workflows.get("parse_errors")
-        coverage_details = None
+        coverage_details: dict[str, Any] = {}
         if isinstance(parse_errors, list):
             cleaned_errors = [str(name) for name in parse_errors if isinstance(name, str)]
             if cleaned_errors:
-                coverage_details = {"parse_errors": cleaned_errors}
-        coverage_reason = incomplete_reason if not complete else "missing_observation"
-        out.unknown("pins", "pins.reusable_callers", coverage_reason, coverage_details)
+                coverage_details["parse_errors"] = cleaned_errors
+        if invalid_caller_count:
+            coverage_details["invalid_callers"] = invalid_caller_count
+        if missing_identity_count:
+            coverage_details["missing_identity"] = missing_identity_count
+        if not complete:
+            coverage_reason = incomplete_reason
+        else:
+            coverage_reason = "missing_observation"
+        out.unknown(
+            "pins",
+            "pins.reusable_callers",
+            coverage_reason,
+            coverage_details or None,
+        )
 
     allow_local = pins_policy.get("allow_local") is True
     approved_revisions = pins_policy.get("approved_workflow_revisions")
@@ -1050,10 +1078,10 @@ def _read_input_text(raw_path: str) -> str:
 
 def _validate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if not INV.OWNER_RE.fullmatch(args.owner):
-        parser.error(f"Invalid --owner '{args.owner}'")
+        parser.error("Invalid --owner value")
     for slug in args.repo:
         if not INV.REPO_SLUG_RE.fullmatch(slug) or slug.endswith(("/.", "/..")):
-            parser.error(f"Invalid --repo '{slug}': expected <owner>/<repo>")
+            parser.error("Invalid --repo value: expected <owner>/<repo>")
     if args.inventory and args.stdin_snapshot:
         parser.error("--inventory and --stdin-snapshot are mutually exclusive")
 

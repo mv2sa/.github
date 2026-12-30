@@ -124,8 +124,11 @@ counts by area, per-repository `drift` and `indeterminate` entries, plus
   coverage, even when every caller observed so far is current or step-action
   pin checks are disabled; independently confirmed drift is still retained,
   including positive unpinned step-action counts from successfully parsed
-  files. Compound review modes with an unknown component (such as
-  `unknown+copilot_watcher`) are also indeterminate rather than drift.
+  files and stale or unpinned valid caller siblings. Caller entries with
+  missing identity or invalid types keep required-workflow absence
+  indeterminate instead of confirmed missing. Compound review modes with an
+  unknown component (such as `unknown+copilot_watcher`) are also indeterminate
+  rather than drift.
   Protection fields are evaluated independently from aggregate ruleset-listing
   availability, so known effective-rule drift is preserved when only the
   ruleset listing request fails.
@@ -149,9 +152,9 @@ Focused tests use sanitized fixtures to demonstrate detection of drift in all
 four areas, unknown/incomplete handling and partial-scan coverage, partial
 inventory records with explicit-null preservation, confirmed protection drift
 despite failed ruleset listing, compound unknown review modes, central-review
-exclusion, public-scope visibility enforcement and diagnostic redaction,
-duplicate-key rejection, policy validation, offline file and stdin-snapshot
-modes, and the absence of mutation or alerting behavior.
+exclusion, public-scope visibility enforcement and diagnostic redaction, incomplete caller
+entries, duplicate-key rejection, policy validation, offline file and
+stdin-snapshot modes, and the absence of mutation or alerting behavior.
 
 ## Known Limits
 

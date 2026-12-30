@@ -886,6 +886,11 @@ class ReportDriftTests(unittest.TestCase):
             '"acme/secret-duplicate-repo":{"checks":{"strict_policy":true}},'
             '"acme/secret-duplicate-repo":{"checks":{"strict_policy":false}}}}'
         )
+        misplaced_policy = {
+            "schema_version": 1,
+            "repositories": {},
+            "acme/secret-misplaced-repo": {"checks": {"strict_policy": True}},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             valid_policy_path = tmp_path / "valid-policy.json"
@@ -894,12 +899,14 @@ class ReportDriftTests(unittest.TestCase):
             nested_path = tmp_path / "nested-policy.json"
             case_path = tmp_path / "case-policy.json"
             raw_path = tmp_path / "raw-policy.json"
+            misplaced_path = tmp_path / "misplaced-policy.json"
             valid_policy_path.write_text(json.dumps(valid_policy), encoding="utf-8")
             inconsistent_path.write_text(json.dumps(inconsistent), encoding="utf-8")
             public_path.write_text(json.dumps(public_inventory), encoding="utf-8")
             nested_path.write_text(json.dumps(bad_nested_policy), encoding="utf-8")
             case_path.write_text(json.dumps(duplicate_case_policy), encoding="utf-8")
             raw_path.write_text(duplicate_raw_policy, encoding="utf-8")
+            misplaced_path.write_text(json.dumps(misplaced_policy), encoding="utf-8")
 
             for fmt in ("json", "markdown"):
                 stdout = io.StringIO()
@@ -926,6 +933,7 @@ class ReportDriftTests(unittest.TestCase):
                 (nested_path, "invalid policy"),
                 (case_path, "invalid policy"),
                 (raw_path, "invalid policy"),
+                (misplaced_path, "invalid policy"),
             ):
                 for fmt in ("json", "markdown"):
                     stdout = io.StringIO()
@@ -951,6 +959,7 @@ class ReportDriftTests(unittest.TestCase):
                         "secret-case-repo",
                         "SECRET-CASE-REPO",
                         "secret-duplicate-repo",
+                        "secret-misplaced-repo",
                     ):
                         self.assertNotIn(secret, stderr.getvalue())
 
@@ -1139,6 +1148,99 @@ class ReportDriftTests(unittest.TestCase):
             },
         )
         self.assertEqual(null_item["indeterminate"], [])
+
+    def test_incomplete_caller_entries_preserve_drift_and_indeterminate_identity(self):
+        # complete=True with an unidentified current caller must not confirm a missing required workflow.
+        unknown_identity_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/callers-unknown-identity",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [{"pin_status": "current"}],
+                    },
+                }
+            ],
+        }
+        unknown_identity_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/callers-unknown-identity": {
+                    "pins": {"required_workflows": ["pr-intake.yml"]}
+                }
+            },
+        }
+        report = dr.evaluate_drift(
+            unknown_identity_inventory, unknown_identity_policy, evaluated_at="2026-12-30T00:00:00Z"
+        )
+        item = report["repositories"][0]
+        self.assertEqual(item["drift"], [])
+        self.assertEqual(item["status"], "indeterminate")
+        self.assertEqual(
+            {(entry["field"], entry["reason"]) for entry in item["indeterminate"]},
+            {
+                ("pins.required_workflows", "missing_observation"),
+                ("pins.reusable_callers", "missing_observation"),
+            },
+        )
+        coverage = next(
+            entry for entry in item["indeterminate"] if entry["field"] == "pins.reusable_callers"
+        )
+        self.assertEqual(coverage.get("details"), {"missing_identity": 1})
+
+        # A non-dict caller entry must not suppress confirmed stale drift from a valid sibling.
+        mixed_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/callers-mixed",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [
+                            "not-a-caller-object",
+                            {
+                                "caller_file": ".github/workflows/pr-intake.yml",
+                                "job": "intake",
+                                "target_workflow": "pr-intake.yml",
+                                "ref_kind": "sha",
+                                "ref": STALE_SHA,
+                                "pin_status": "stale",
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+        mixed_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/callers-mixed": {"pins": {"allow_local": False}}
+            },
+        }
+        mixed_report = dr.evaluate_drift(
+            mixed_inventory, mixed_policy, evaluated_at="2026-12-30T00:00:00Z"
+        )
+        mixed_item = mixed_report["repositories"][0]
+        self.assertEqual(mixed_item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in mixed_item["drift"]],
+            [("pins.reusable_callers", "stale")],
+        )
+        self.assertEqual(
+            mixed_item["drift"][0]["details"]["target_workflow"], "pr-intake.yml"
+        )
+        self.assertEqual(
+            {(entry["field"], entry["reason"]) for entry in mixed_item["indeterminate"]},
+            {("pins.reusable_callers", "missing_observation")},
+        )
+        self.assertEqual(
+            mixed_item["indeterminate"][0].get("details"), {"invalid_callers": 1}
+        )
 
     def test_missing_effective_protection_field_is_indeterminate_not_false_drift(self):
         inventory = {
