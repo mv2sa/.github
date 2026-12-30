@@ -15,8 +15,9 @@ python3 scripts/delivery-baseline.py mv2sa/.github 50 --inventory inventory.json
 python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory inventory.json \
   --merge-ledger baseline.jsonl --format jsonl
 
-# Include automatic agent session activity spans (no manual timers)
+# Include automatic agent session activity spans (array for single PR; PR-keyed map for --limit)
 python3 scripts/delivery-baseline.py mv2sa/.github 50 --agent-spans spans.json --format json
+python3 scripts/delivery-baseline.py mv2sa/.github --limit 10 --agent-spans spans-by-pr.json --format jsonl
 
 # Offline snapshot replay & ledger deduplication
 python3 scripts/delivery-baseline.py --stdin-snapshot < snapshot.json
@@ -46,7 +47,7 @@ Each `delivery_baseline` record has a canonical `record_id` (`delivery:v1:<owner
 ## Deduplication Rules
 
 - **Intra-record:** Reviews, comments, statuses, check runs, commits, and merged `/events` + `/timeline` entries (including `id: null` `committed` and `cross-referenced` events) are deduplicated before joining.
-- **Cross-record (`merge_records` / `--merge-ledger` / `--dedupe`):** Keyed by `record_id`. Identical `record_digest` updates `last_observed_at` without duplicating. Updates follow monotonic precedence (`merged > closed > open`, then latest watermark) while preserving historical revision and follow-up references. Stale replays are skipped (`skipped_stale`); divergent payloads at identical watermarks are reported under `conflicts` rather than silently overwritten.
+- **Cross-record (`merge_records` / `--merge-ledger` / `--dedupe`):** Keyed by `record_id`. Identical `record_digest` updates `last_observed_at` without duplicating. Updates follow monotonic precedence (`merged > closed > open`, then latest watermark) while preserving historical revisions, per-SHA `review_refs`/`verification_refs`, and follow-up references. Stale replays are skipped (`skipped_stale`); divergent payloads at identical watermarks are reported under `conflicts` in JSON mode and emit sanitized diagnostics to `stderr` with exit status `2` in `jsonl`/`markdown` modes rather than silently dropping evidence.
 
 ## Timing & Overhead Semantics (`4.2`)
 
