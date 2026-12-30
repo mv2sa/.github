@@ -1307,6 +1307,243 @@ class ReportDriftTests(unittest.TestCase):
         self.assertEqual(ambiguous[0]["details"]["ref"], STALE_SHA)
         self.assertIsNone(ambiguous[0]["details"]["target_workflow"])
 
+    def test_caller_decision_matrix_against_approval_maps(self):
+        def caller(**overrides):
+            base = {
+                "caller_file": ".github/workflows/pr-intake.yml",
+                "job": "intake",
+                "target_workflow": "pr-intake.yml",
+                "pin_status": "current",
+                "ref_kind": "sha",
+                "ref": STALE_SHA,
+            }
+            base.update(overrides)
+            return {key: value for key, value in base.items() if value is not dr.MISSING}
+
+        def outcome(entry, *, approved=None, allow_local=False):
+            return dr._classify_caller(
+                entry,
+                approved_revisions=approved,
+                allow_local=allow_local,
+                complete=True,
+                incomplete_reason="workflows_incomplete",
+                source_head_unknown=False,
+            )["outcome"]
+
+        approval_maps = {
+            "absent": None,
+            "empty": {},
+            "exact": {"pr-intake.yml": [STALE_SHA]},
+            "different": {"pr-intake.yml": [OTHER_SHA]},
+            "other_workflow": {"issue-triage.yml": [STALE_SHA]},
+        }
+        for map_name, approved in approval_maps.items():
+            self.assertEqual(outcome(caller(), approved=approved), "clean", map_name)
+
+        stale = caller(pin_status="stale")
+        self.assertEqual(outcome(stale, approved=approval_maps["exact"]), "clean")
+        for map_name in ("absent", "empty", "different", "other_workflow"):
+            self.assertEqual(
+                outcome(stale, approved=approval_maps[map_name]),
+                "drift",
+                map_name,
+            )
+
+        unknown = caller(pin_status="unknown")
+        self.assertEqual(outcome(unknown, approved=approval_maps["exact"]), "clean")
+        for map_name in ("absent", "empty", "different", "other_workflow"):
+            self.assertEqual(
+                outcome(unknown, approved=approval_maps[map_name]),
+                "indeterminate",
+                map_name,
+            )
+
+        local = caller(pin_status="local", ref_kind="local", ref=None)
+        self.assertEqual(outcome(local, allow_local=True), "clean")
+        self.assertEqual(outcome(local, allow_local=False), "drift")
+        self.assertEqual(outcome(caller(pin_status="local", ref_kind="local", ref="x")), "indeterminate")
+
+        unpinned = caller(pin_status="unpinned", ref_kind="tag_or_branch", ref="v1")
+        for approved in approval_maps.values():
+            self.assertEqual(outcome(unpinned, approved=approved), "drift")
+        self.assertEqual(
+            outcome(caller(pin_status="unpinned", ref_kind="sha", ref=STALE_SHA)),
+            "indeterminate",
+        )
+        self.assertEqual(
+            outcome(caller(pin_status="unpinned", ref_kind="tag_or_branch", ref=STALE_SHA)),
+            "indeterminate",
+        )
+
+        missing_identity = caller(target_workflow=dr.MISSING)
+        self.assertEqual(
+            outcome(missing_identity, approved=approval_maps["exact"]),
+            "indeterminate",
+        )
+        invalid_identity = caller(target_workflow="not-a-workflow")
+        self.assertEqual(outcome(invalid_identity, approved=approval_maps["exact"]), "indeterminate")
+
+        for field, value in (
+            ("pin_status", dr.MISSING),
+            ("pin_status", "unexpected"),
+            ("pin_status", []),
+            ("pin_status", None),
+            ("ref_kind", dr.MISSING),
+            ("ref_kind", []),
+            ("ref_kind", None),
+            ("ref", dr.MISSING),
+            ("ref", []),
+            ("ref", {}),
+            ("ref", True),
+            ("ref", ""),
+            ("ref", "invalid-token"),
+        ):
+            with self.subTest(field=field, value=value):
+                entry = caller(**{field: value})
+                self.assertEqual(outcome(entry, approved=approval_maps["exact"]), "indeterminate")
+
+        self.assertEqual(
+            outcome(caller(target_workflow=dr.MISSING), approved=None),
+            "indeterminate",
+        )
+        self.assertEqual(
+            outcome(caller(pin_status="stale", target_workflow=dr.MISSING), approved=approval_maps["exact"]),
+            "indeterminate",
+        )
+
+    def test_adversarial_caller_evidence_mutations_with_sibling_in_both_orders(self):
+        sibling = {
+            "caller_file": ".github/workflows/sibling.yml",
+            "job": "sibling",
+            "target_workflow": "sibling.yml",
+            "pin_status": "stale",
+            "ref_kind": "sha",
+            "ref": OTHER_SHA,
+        }
+        base_mutated = {
+            "caller_file": ".github/workflows/mutated.yml",
+            "job": "mutated",
+            "target_workflow": "pr-intake.yml",
+            "pin_status": "stale",
+            "ref_kind": "sha",
+            "ref": STALE_SHA,
+        }
+        mutations = [
+            ("target_workflow", dr.MISSING),
+            ("target_workflow", None),
+            ("target_workflow", []),
+            ("target_workflow", {}),
+            ("target_workflow", True),
+            ("target_workflow", ""),
+            ("target_workflow", "invalid-token"),
+            ("pin_status", dr.MISSING),
+            ("pin_status", None),
+            ("pin_status", []),
+            ("pin_status", {}),
+            ("pin_status", True),
+            ("pin_status", ""),
+            ("pin_status", "invalid-token"),
+            ("ref_kind", dr.MISSING),
+            ("ref_kind", None),
+            ("ref_kind", []),
+            ("ref_kind", {}),
+            ("ref_kind", True),
+            ("ref_kind", ""),
+            ("ref_kind", "invalid-token"),
+            ("ref", dr.MISSING),
+            ("ref", None),
+            ("ref", []),
+            ("ref", {}),
+            ("ref", True),
+            ("ref", ""),
+            ("ref", "invalid-token"),
+        ]
+        approval_maps = [
+            None,
+            {},
+            {"pr-intake.yml": [STALE_SHA]},
+            {"issue-triage.yml": [STALE_SHA]},
+        ]
+        checked = 0
+        for field, value in mutations:
+            mutated = dict(base_mutated)
+            if value is dr.MISSING:
+                mutated.pop(field, None)
+            else:
+                mutated[field] = value
+            for approved in approval_maps:
+                for complete in (True, False):
+                    for caller_order in ((mutated, sibling), (sibling, mutated)):
+                        with self.subTest(
+                            field=field,
+                            value=value,
+                            approved=approved,
+                            complete=complete,
+                            order=[c["caller_file"] for c in caller_order],
+                        ):
+                            inventory = {
+                                "schema_version": 1,
+                                "scope": "participating",
+                                "repositories": [
+                                    {
+                                        "repo": "acme/caller-stress",
+                                        "visibility": "public",
+                                        "workflows": {
+                                            "complete": complete,
+                                            "reusable_callers": list(caller_order),
+                                        },
+                                    }
+                                ],
+                            }
+                            policy = {
+                                "schema_version": 1,
+                                "repositories": {
+                                    "acme/caller-stress": {
+                                        "pins": {
+                                            "required_workflows": [
+                                                "pr-intake.yml",
+                                                "sibling.yml",
+                                            ],
+                                        }
+                                    }
+                                },
+                            }
+                            if approved is not None:
+                                policy["repositories"]["acme/caller-stress"]["pins"][
+                                    "approved_workflow_revisions"
+                                ] = approved
+                            report = dr.evaluate_drift(inventory, policy)
+                            item = report["repositories"][0]
+                            self.assertEqual(item["status"], "drift")
+                            self.assertEqual(len(item["drift"]), 1)
+                            self.assertEqual(item["drift"][0]["actual"], "stale")
+                            self.assertEqual(
+                                item["drift"][0]["details"]["target_workflow"], "sibling.yml"
+                            )
+                            self.assertTrue(
+                                any(
+                                    entry["field"] == "pins.reusable_callers"
+                                    and isinstance(entry.get("details"), dict)
+                                    and entry["details"].get("caller_file")
+                                    == ".github/workflows/mutated.yml"
+                                    for entry in item["indeterminate"]
+                                )
+                            )
+                            required_unknown = [
+                                entry
+                                for entry in item["indeterminate"]
+                                if entry["field"] == "pins.required_workflows"
+                            ]
+                            if field == "target_workflow":
+                                self.assertTrue(required_unknown)
+                            else:
+                                self.assertEqual(required_unknown, [])
+                            json.dumps(report, sort_keys=True)
+                            markdown = dr.format_markdown(report)
+                            self.assertIn("acme/caller-stress", markdown)
+                            checked += 1
+        self.assertEqual(checked, len(mutations) * len(approval_maps) * 2 * 2)
+
     def test_missing_effective_protection_field_is_indeterminate_not_false_drift(self):
         inventory = {
             "schema_version": 1,

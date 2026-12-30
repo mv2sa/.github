@@ -40,6 +40,9 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\[\]-]{0,79}$")
 CONTEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,120}$")
 
+CALLER_PIN_STATUSES = frozenset({"current", "local", "stale", "unpinned", "unknown"})
+CALLER_REF_KINDS = frozenset({"sha", "local", "tag_or_branch"})
+
 REVIEW_GATE_MODES = frozenset({"required", "advisory", "disabled", "required_without_emitter"})
 PROVENANCE_MODES = frozenset(
     {
@@ -567,6 +570,102 @@ def _mode_value_is_unknown(value: Any) -> bool:
     return any(part == "unknown" for part in value.split("+"))
 
 
+def _approved_sha_present(approved_revisions: Any, ref: Any) -> bool:
+    if not isinstance(approved_revisions, dict) or not isinstance(ref, str):
+        return False
+    return any(
+        isinstance(shas, list) and ref in shas
+        for shas in approved_revisions.values()
+    )
+
+
+def _classify_caller(
+    caller: dict[str, Any],
+    *,
+    approved_revisions: Any,
+    allow_local: bool,
+    complete: bool,
+    incomplete_reason: str | None,
+    source_head_unknown: bool,
+) -> dict[str, Any]:
+    details = _caller_details(caller)
+    target = caller.get("target_workflow")
+    identity_valid = isinstance(target, str) and WORKFLOW_NAME_RE.fullmatch(target) is not None
+    if not identity_valid:
+        reason = (
+            "missing_observation"
+            if "target_workflow" not in caller or target is None or target == ""
+            else "malformed_observation"
+        )
+        if _approved_sha_present(approved_revisions, caller.get("ref")):
+            details = {**details, "approval_ambiguous": True}
+        return {"outcome": "indeterminate", "reason": reason, "details": details}
+
+    def indeterminate(reason: str) -> dict[str, Any]:
+        return {"outcome": "indeterminate", "reason": reason, "details": details}
+
+    def clean() -> dict[str, Any]:
+        return {"outcome": "clean", "details": details}
+
+    def drift(status: str) -> dict[str, Any]:
+        return {
+            "outcome": "drift",
+            "expected": "current",
+            "actual": status,
+            "details": details,
+        }
+
+    status = caller.get("pin_status", MISSING)
+    if status is MISSING or status is None:
+        return indeterminate("missing_observation")
+    if not isinstance(status, str) or status not in CALLER_PIN_STATUSES:
+        return indeterminate("malformed_observation")
+
+    kind = caller.get("ref_kind", MISSING)
+    if kind is MISSING or kind is None:
+        return indeterminate("missing_observation")
+    if not isinstance(kind, str) or kind not in CALLER_REF_KINDS:
+        return indeterminate("malformed_observation")
+
+    if "ref" not in caller:
+        return indeterminate("missing_observation")
+    ref = caller.get("ref")
+
+    if status == "local":
+        if kind != "local" or ref is not None:
+            return indeterminate("malformed_observation")
+        return clean() if allow_local else drift("local")
+
+    if status == "unpinned":
+        if (
+            kind != "tag_or_branch"
+            or not isinstance(ref, str)
+            or not ref
+            or INV.SHA_RE.fullmatch(ref) is not None
+        ):
+            return indeterminate("malformed_observation")
+        return drift("unpinned")
+
+    # current, stale, and unknown pins come only from SHA references.
+    if kind != "sha" or not isinstance(ref, str) or INV.SHA_RE.fullmatch(ref) is None:
+        return indeterminate("malformed_observation")
+
+    approved_shas = (
+        approved_revisions.get(target) if isinstance(approved_revisions, dict) else None
+    )
+    if isinstance(approved_shas, list) and ref in approved_shas:
+        return clean()
+    if status == "current":
+        return clean()
+    if status == "stale":
+        return drift("stale")
+    if source_head_unknown:
+        return indeterminate("source_head_unknown")
+    if not complete:
+        return indeterminate(incomplete_reason or "workflows_incomplete")
+    return indeterminate("unknown_pin_status")
+
+
 def _eval_pins(
     record: dict[str, Any],
     policy: dict[str, Any],
@@ -589,13 +688,20 @@ def _eval_pins(
     raw_callers = workflows.get("reusable_callers", MISSING)
     callers_known = isinstance(raw_callers, list)
     caller_entries = raw_callers if callers_known else []
-    callers: list[dict[str, Any]] = [c for c in caller_entries if isinstance(c, dict)]
-    invalid_caller_count = len(caller_entries) - len(callers)
-    missing_identity_count = sum(
-        1
-        for c in callers
-        if not isinstance(c.get("target_workflow"), str) or not c.get("target_workflow")
-    )
+    callers: list[dict[str, Any]] = []
+    invalid_caller_count = 0
+    missing_identity_count = 0
+    valid_identities: set[str] = set()
+    for entry in caller_entries:
+        if not isinstance(entry, dict):
+            invalid_caller_count += 1
+            continue
+        callers.append(entry)
+        target = entry.get("target_workflow")
+        if isinstance(target, str) and WORKFLOW_NAME_RE.fullmatch(target) is not None:
+            valid_identities.add(target)
+        else:
+            missing_identity_count += 1
     caller_identities_complete = (
         callers_known and invalid_caller_count == 0 and missing_identity_count == 0
     )
@@ -606,9 +712,7 @@ def _eval_pins(
             str(c.get("target_workflow") or ""),
         )
     )
-    actual_workflows = sorted(
-        {c["target_workflow"] for c in callers if isinstance(c.get("target_workflow"), str)}
-    )
+    actual_workflows = sorted(valid_identities)
 
     if "required_workflows" in pins_policy:
         expected = pins_policy["required_workflows"]
@@ -664,64 +768,35 @@ def _eval_pins(
 
     allow_local = pins_policy.get("allow_local") is True
     approved_revisions = pins_policy.get("approved_workflow_revisions")
-    approved_sha_union: set[str] = set()
-    if isinstance(approved_revisions, dict):
-        for approved_shas in approved_revisions.values():
-            if isinstance(approved_shas, list):
-                approved_sha_union.update(
-                    sha for sha in approved_shas if isinstance(sha, str)
-                )
     central = inventory.get("central_review") if isinstance(inventory.get("central_review"), dict) else {}
     source_head_unknown = central.get("head_sha") in (None, "", "unknown")
     for caller in callers:
-        status = caller.get("pin_status", MISSING)
-        details = _caller_details(caller)
-        target_workflow = caller.get("target_workflow")
-        identity_missing = not isinstance(target_workflow, str) or not target_workflow
-        approved_shas = (
-            approved_revisions.get(target_workflow)
-            if isinstance(approved_revisions, dict) and isinstance(target_workflow, str)
-            else None
+        result = _classify_caller(
+            caller,
+            approved_revisions=approved_revisions,
+            allow_local=allow_local,
+            complete=complete,
+            incomplete_reason=incomplete_reason,
+            source_head_unknown=source_head_unknown,
         )
-        if (
-            isinstance(approved_shas, list)
-            and caller.get("ref_kind") == "sha"
-            and caller.get("ref") in approved_shas
-        ):
+        outcome = result["outcome"]
+        if outcome == "clean":
             continue
-        if status == "current":
-            continue
-        if status == "local":
-            if not allow_local:
-                out.drift("pins", "pins.reusable_callers", "current", "local", details)
-            continue
-        if status in ("stale", "unpinned"):
-            ambiguous_approval = (
-                identity_missing
-                and bool(approved_sha_union)
-                and caller.get("ref_kind") == "sha"
-                and caller.get("ref") in approved_sha_union
+        if outcome == "drift":
+            out.drift(
+                "pins",
+                "pins.reusable_callers",
+                result["expected"],
+                result["actual"],
+                result["details"],
             )
-            if ambiguous_approval:
-                ambiguous_details = {**details, "approval_ambiguous": True}
-                out.unknown(
-                    "pins",
-                    "pins.reusable_callers",
-                    "missing_observation",
-                    ambiguous_details,
-                )
-            else:
-                out.drift("pins", "pins.reusable_callers", "current", status, details)
             continue
-        if status is MISSING:
-            reason = "missing_observation"
-        elif source_head_unknown:
-            reason = "source_head_unknown"
-        elif not complete:
-            reason = incomplete_reason
-        else:
-            reason = "unknown_pin_status"
-        out.unknown("pins", "pins.reusable_callers", reason, details)
+        out.unknown(
+            "pins",
+            "pins.reusable_callers",
+            result["reason"],
+            result["details"],
+        )
 
     if pins_policy.get("require_step_action_pins") is True:
         actual = workflows.get("step_actions_unpinned", MISSING) if workflows else MISSING

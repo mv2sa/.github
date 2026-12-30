@@ -100,7 +100,15 @@ leak through stderr.
   `approved_workflow_revisions` maps a workflow filename to a non-empty list of
   40-character commit SHAs so a policy can deliberately accept a tested
   immutable pin instead of tracking every central HEAD commit; unapproved stale
-  or unpinned callers still drift.
+  or unpinned callers still drift. Caller observations are validated against
+  collector combinations: `current`, `stale`, and `unknown` require a `sha`
+  reference kind and 40-character SHA; `local` requires `local` with explicit
+  `null`; `unpinned` requires `tag_or_branch` with a non-empty non-SHA ref.
+  Missing or malformed identity, status, reference kind, reference, or
+  contradictory combinations are reported individually as indeterminate
+  (`missing_observation` or `malformed_observation`) without invalidating the
+  inventory or sibling findings, and malformed values never satisfy an
+  approval.
 - `reviewers` compares Copilot rules, review-gate and provenance effective
   modes, per-repository review mode, and central-review policy eligibility.
 - `central_review.policy_eligible: false` may include an expected
@@ -154,9 +162,11 @@ Focused tests use sanitized fixtures to demonstrate detection of drift in all
 four areas, unknown/incomplete handling and partial-scan coverage, partial
 inventory records with explicit-null preservation, confirmed protection drift
 despite failed ruleset listing, compound unknown review modes, central-review
-exclusion, public-scope visibility enforcement and diagnostic redaction, incomplete caller
-entries, duplicate-key rejection, policy validation, offline file and
-stdin-snapshot modes, and the absence of mutation or alerting behavior.
+exclusion, public-scope visibility enforcement and diagnostic redaction,
+caller decision matrix across approval maps, adversarial caller evidence
+mutations with sibling drift in both orders and complete/incomplete scans,
+duplicate-key rejection, policy validation, offline file and stdin-snapshot
+modes, and the absence of mutation or alerting behavior.
 
 ## Known Limits
 
