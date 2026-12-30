@@ -539,7 +539,7 @@ class CentralReviewTests(unittest.TestCase):
             created_at="now",
             user=dict(login="mv2sa-pr-reviewer[bot]"),
             body="<h3>Code Review Summary</h3>\n"
-                 '<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\n'
+                 '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
         with patch("subprocess.check_output", side_effect=[json.dumps(pr), "[]", json.dumps([[comment]])]):
