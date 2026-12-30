@@ -582,15 +582,14 @@ def _eval_pins(
         out.unknown("pins", "pins.reusable_callers", reason, details)
 
     if pins_policy.get("require_step_action_pins") is True:
+        actual = workflows.get("step_actions_unpinned")
+        actual_count = actual if isinstance(actual, int) and not isinstance(actual, bool) else None
+        if actual_count is not None and actual_count > 0:
+            out.drift("pins", "pins.step_actions_unpinned", 0, actual_count)
         if not complete:
             out.unknown("pins", "pins.step_actions_unpinned", "workflows_incomplete")
-        else:
-            actual = workflows.get("step_actions_unpinned")
-            if isinstance(actual, int) and not isinstance(actual, bool):
-                if actual != 0:
-                    out.drift("pins", "pins.step_actions_unpinned", 0, actual)
-            else:
-                out.unknown("pins", "pins.step_actions_unpinned", "unknown_observation")
+        elif actual_count is None:
+            out.unknown("pins", "pins.step_actions_unpinned", "unknown_observation")
 
     if "sha_pinning_required" in pins_policy:
         expected = pins_policy["sha_pinning_required"]
@@ -929,6 +928,11 @@ def _validate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
         parser.error("--inventory and --stdin-snapshot are mutually exclusive")
 
 
+def _validate_inventory_scope(inventory: dict[str, Any], requested_scope: str) -> None:
+    if requested_scope == "public-participating" and inventory.get("scope") != "public-participating":
+        raise ValueError("inventory scope is incompatible with requested --scope public-participating")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", required=True, help="Path to the intended per-repository policy JSON")
@@ -1002,6 +1006,9 @@ def main(argv: list[str] | None = None) -> int:
                 repos=args.repo or None,
                 scope=args.scope,
             )
+        if not isinstance(inventory, dict):
+            raise ValueError("inventory must be a JSON object")
+        _validate_inventory_scope(inventory, args.scope)
         report = evaluate_drift(inventory, policy)
     except DuplicateKeyError as exc:
         detail = INV.sanitize_detail(str(exc)) or "duplicate JSON key"

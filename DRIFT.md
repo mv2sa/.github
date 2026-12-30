@@ -31,7 +31,10 @@ Input files must reside inside the working directory or system temporary
 directory and are bounded to 50 MiB. Policy keys are validated against a strict
 allowlist so typos fail closed instead of silently skipping checks. JSON inputs
 reject duplicate object keys at every nesting level instead of silently letting
-a later key overwrite an earlier enrollment or expectation.
+a later key overwrite an earlier enrollment or expectation. `--inventory`
+rejects a snapshot whose recorded scope cannot satisfy an explicit
+`--scope public-participating` request instead of exposing private repository
+identifiers from a broader snapshot.
 
 ## Policy Contract (`schema_version: 1`)
 
@@ -109,7 +112,9 @@ counts by area, per-repository `drift` and `indeterminate` entries, plus
   `source_head_unknown`). Unknowns are never coerced into drift or clean. An
   incomplete workflow scan always reports indeterminate reusable-caller
   coverage, even when every caller observed so far is current or step-action
-  pin checks are disabled; independently confirmed drift is still retained.
+  pin checks are disabled; independently confirmed drift is still retained,
+  including positive unpinned step-action counts from successfully parsed
+  files.
   Compound review modes with an unknown component (such as
   `unknown+copilot_watcher`) are also indeterminate rather than drift.
 - **Unmanaged** repositories appear in the inventory but are absent from the

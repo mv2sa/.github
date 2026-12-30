@@ -681,6 +681,39 @@ class ReportDriftTests(unittest.TestCase):
             {(entry["field"], entry["reason"]) for entry in partial["indeterminate"]},
         )
 
+    def test_incomplete_scan_retains_confirmed_unpinned_step_action_drift(self):
+        snapshot = _snapshot()
+        snapshot["repos"]["acme/incomplete-pins"]["files"][".github/workflows/pr-intake.yml"] = (
+            _pr_intake_workflow(extra_unpinned_step=True)
+        )
+        inventory = _collect(snapshot)
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/incomplete-pins": {
+                    "pins": {
+                        "required_workflows": ["pr-intake.yml"],
+                        "require_step_action_pins": True,
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["expected"], entry["actual"]) for entry in item["drift"]],
+            [("pins.step_actions_unpinned", 0, 1)],
+        )
+        self.assertIn(
+            ("pins.step_actions_unpinned", "workflows_incomplete"),
+            {(entry["field"], entry["reason"]) for entry in item["indeterminate"]},
+        )
+        self.assertIn(
+            ("pins.reusable_callers", "workflows_incomplete"),
+            {(entry["field"], entry["reason"]) for entry in item["indeterminate"]},
+        )
+
     def test_compound_unknown_review_mode_is_indeterminate_not_drift(self):
         snapshot = _snapshot()
         snapshot["repos"]["acme/unknown-watcher"] = _repo_entry(
@@ -1039,6 +1072,90 @@ class ReportDriftTests(unittest.TestCase):
                 )
             self.assertEqual(rc_clean, 0)
             self.assertEqual(json.loads(stdout_clean.getvalue())["status"], "clean")
+
+    def test_cli_inventory_scope_mismatch_rejected_and_public_scope_accepted(self):
+        snapshot = _snapshot()
+        participating_inventory = _collect(snapshot)
+        public_inventory = INV.collect_inventory(
+            INV.SnapshotClient(snapshot),
+            owner="acme",
+            repos=sorted(snapshot["repos"]),
+            scope="public-participating",
+            generated_at="2026-12-30T00:00:00Z",
+        )
+        private_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/unknown-private": {"checks": {"strict_policy": True}},
+            },
+        }
+        public_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/app-clean": _clean_repo_policy(),
+                "acme/hidden-private-repo": {
+                    "checks": {"required_contexts": ["validate"], "strict_policy": True}
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            participating_path = tmp_path / "participating.json"
+            public_path = tmp_path / "public.json"
+            private_policy_path = tmp_path / "private-policy.json"
+            public_policy_path = tmp_path / "public-policy.json"
+            participating_path.write_text(json.dumps(participating_inventory), encoding="utf-8")
+            public_path.write_text(json.dumps(public_inventory), encoding="utf-8")
+            private_policy_path.write_text(json.dumps(private_policy), encoding="utf-8")
+            public_policy_path.write_text(json.dumps(public_policy), encoding="utf-8")
+
+            for fmt in ("json", "markdown"):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch("sys.stdout", stdout), contextlib.redirect_stderr(stderr):
+                    rc = dr.main(
+                        [
+                            "--policy",
+                            str(private_policy_path),
+                            "--inventory",
+                            str(participating_path),
+                            "--scope",
+                            "public-participating",
+                            "--format",
+                            fmt,
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("incompatible", stderr.getvalue())
+                self.assertNotIn("unknown-private", stderr.getvalue())
+
+            for fmt in ("json", "markdown"):
+                stdout = io.StringIO()
+                with mock.patch("sys.stdout", stdout):
+                    rc = dr.main(
+                        [
+                            "--policy",
+                            str(public_policy_path),
+                            "--inventory",
+                            str(public_path),
+                            "--scope",
+                            "public-participating",
+                            "--format",
+                            fmt,
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                rendered = stdout.getvalue()
+                self.assertNotIn("hidden-private-repo", rendered)
+                self.assertNotIn("unknown-private", rendered)
+                if fmt == "json":
+                    parsed = json.loads(rendered)
+                    self.assertEqual(parsed["inventory_scope"], "public-participating")
+                    self.assertEqual(parsed["summary"]["missing_from_inventory_count"], 1)
+                    self.assertEqual(parsed["missing_repositories"][0]["repo"], "<redacted>")
+                else:
+                    self.assertIn("identifier redacted in public scope", rendered)
 
     def test_cli_stdin_snapshot_is_offline_and_does_not_mutate(self):
         snapshot = _snapshot()
