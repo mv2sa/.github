@@ -219,11 +219,11 @@ def parse_ts(value: Any) -> datetime | None:
         raw = raw[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(raw)
-    except ValueError:
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return None
-    return dt.astimezone(timezone.utc)
 
 
 def fmt_ts(dt: datetime | None) -> str | None:
@@ -704,7 +704,15 @@ def extract_authorship(
         })
 
     base_out["change_kind"] = _allowed_str(current.get("change_kind"), ALLOWED_CHANGE_KINDS, "current.change_kind", UNKNOWN)
-    rec_dt = parse_ts(current.get("recorded_at"))
+    raw_cur_rec = current.get("recorded_at")
+    rec_dt = parse_ts(raw_cur_rec)
+    if raw_cur_rec is not None and rec_dt is None:
+        missing_data.append({
+            "section": "authorship",
+            "field": "current.recorded_at",
+            "reason": "malformed_provenance_timestamp",
+            "detail": None,
+        })
     base_out["recorded_at"] = fmt_ts(rec_dt)
 
     raw_dev = current.get("development")
@@ -831,11 +839,20 @@ def extract_authorship(
         mb = rev.get("merge_base_sha")
         rck = rev.get("change_kind")
         rmode = rev.get("internal_review_mode")
+        raw_rev_rec = rev.get("recorded_at")
+        rev_rec_dt = parse_ts(raw_rev_rec)
+        if raw_rev_rec is not None and rev_rec_dt is None:
+            missing_data.append({
+                "section": "authorship",
+                "field": f"revisions[{h[:7]}].recorded_at",
+                "reason": "malformed_provenance_timestamp",
+                "detail": None,
+            })
         claimed_revisions.append({
             "head_sha": h,
             "merge_base_sha": mb if isinstance(mb, str) and SHA_RE.fullmatch(mb) else None,
             "change_kind": rck if isinstance(rck, str) and rck in ALLOWED_CHANGE_KINDS else UNKNOWN,
-            "recorded_at": fmt_ts(parse_ts(rev.get("recorded_at"))),
+            "recorded_at": fmt_ts(rev_rec_dt),
             "internal_review_mode": rmode if isinstance(rmode, str) and rmode in ALLOWED_INTERNAL_REVIEW_MODES else UNKNOWN,
         })
     if base_out["head_sha_claimed"]:
@@ -1360,7 +1377,7 @@ def build_verification(
     refs: list[dict[str, Any]] = []
     counts = dict(total=0, passed=0, failed=0, skipped_or_neutral=0, pending=0, unknown=0)
     # Track the latest effective pre-cutoff result per check-run name and per commit-status context.
-    effective_check_runs: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
+    effective_check_runs: dict[str, tuple[tuple[str, str, int], dict[str, Any]]] = {}
     effective_statuses: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
 
     for cr in check_runs:
@@ -1373,10 +1390,29 @@ def build_verification(
         started = parse_ts(cr.get("started_at"))
         completed = parse_ts(cr.get("completed_at"))
         cat = classify_check_run(cr, review_bot=review_bot)
+
+        # Reconstruct at-merge state accurately:
+        # - Started after merge -> post-merge (at_merge=False, excluded from at-merge effective state).
+        # - Started at/before merge & completed after merge (or still running) -> pending/in_progress at merge
+        #   (at_merge=True, post-merge conclusion withheld from at-merge evaluation!).
+        # - Completed at/before merge -> completed at merge with observed status & conclusion.
         at_merge = None
+        eff_status = status
+        eff_conclusion = conclusion
         if merged_at is not None:
-            ts_ref = completed or started
-            at_merge = bool(ts_ref is not None and ts_ref <= merged_at)
+            if started is not None and started > merged_at:
+                at_merge = False
+            elif started is None and completed is not None and completed > merged_at:
+                at_merge = False
+            elif started is None and completed is None:
+                at_merge = False
+            elif completed is not None and completed <= merged_at:
+                at_merge = True
+            else:
+                # Started <= merged_at, completed is None or completed > merged_at: in flight at merge cutoff.
+                at_merge = True
+                eff_status = "in_progress"
+                eff_conclusion = None
 
         ref_entry = {
             "source": "check_run",
@@ -1391,13 +1427,24 @@ def build_verification(
             "completed_at": fmt_ts(completed),
             "at_merge": at_merge,
         }
+        if merged_at is not None and at_merge is True and eff_status != status:
+            ref_entry["at_merge_status"] = eff_status
+            ref_entry["at_merge_conclusion"] = eff_conclusion
         refs.append(ref_entry)
 
-        if head == pr_head_sha and (merged_at is None or at_merge is not False):
-            order_key = (fmt_ts(completed or started) or "", cid if _is_int(cid) else 0)
+        if head == pr_head_sha and (merged_at is None or at_merge is True):
+            # Order by attempt start time (then completion time at cutoff, then ID) so a rerun started
+            # before merge supersedes an earlier completed run even if it finishes after merge.
+            cutoff_comp = completed if (completed is not None and (merged_at is None or completed <= merged_at)) else None
+            order_key = (
+                fmt_ts(started or cutoff_comp) or "",
+                fmt_ts(cutoff_comp or started) or "",
+                cid if _is_int(cid) else 0,
+            )
+            eff_view = dict(ref_entry, status=eff_status, conclusion=eff_conclusion)
             prev = effective_check_runs.get(name)
             if prev is None or order_key >= prev[0]:
-                effective_check_runs[name] = (order_key, ref_entry)
+                effective_check_runs[name] = (order_key, eff_view)
 
     for _name, (_k, entry) in effective_check_runs.items():
         conclusion = entry["conclusion"]
@@ -1433,7 +1480,7 @@ def build_verification(
             "at_merge": at_merge,
         }
         refs.append(st_entry)
-        if merged_at is None or at_merge is not False:
+        if merged_at is None or at_merge is True:
             order_key = (fmt_ts(created) or "", sid if _is_int(sid) else 0)
             prev = effective_statuses.get(ctx)
             if prev is None or order_key >= prev[0]:
@@ -1468,7 +1515,12 @@ def build_verification(
                 if not applicable_states or any(s != "success" for s in applicable_states):
                     unsatisfied = True
                     break
-            req_coverage = "partial" if unsatisfied else "verified"
+            # Require both verification sources (check runs & commit statuses) to be available before
+            # certifying "verified", so an unavailable endpoint cannot mask a failing same-name source.
+            if unsatisfied or not (check_runs_available and statuses_available):
+                req_coverage = "partial"
+            else:
+                req_coverage = "verified"
     elif isinstance(req_checks, list) and not req_checks:
         req_coverage = "none_required"
     else:
@@ -2091,6 +2143,7 @@ def _analyze_reviews_and_corrections(
     ci_by_head: dict[str, list[tuple[datetime, datetime]]],
     failed_ci_runs: list[tuple[str, str, datetime]],
     passed_ci_by_key: dict[tuple[str, str], list[datetime]],
+    policy: dict[str, Any],
     draft_intervals: list[tuple[datetime, datetime]],
     window_start: datetime,
     window_end: datetime,
@@ -2305,7 +2358,8 @@ def _analyze_reviews_and_corrections(
         re_ci_us: int | None = None
         next_head: str | None = None
         if is_blocking:
-            # Check for a superseding non-blocking decision by the same reviewer on the same head.
+            # Only a genuine non-advisory approval decision by the same reviewer on the same HEAD
+            # supersedes a blocking review (COMMENTED or advisory approvals never clear blockers).
             same_head_supersede = [
                 other["submitted_dt"]
                 for other in combined_items
@@ -2313,7 +2367,8 @@ def _analyze_reviews_and_corrections(
                 and other["submitted_dt"] > submitted
                 and str(other["row"].get("actor") or UNKNOWN) == actor
                 and str(other["row"].get("head") or "") == head
-                and str(other["row"].get("state") or "").lower() not in REV.BLOCKING_STATES
+                and not other["row"].get("advisory")
+                and str(other["row"].get("state") or "").lower() == "approved"
             ]
             supersede_at = same_head_supersede[0] if same_head_supersede else None
 
@@ -2412,7 +2467,13 @@ def _analyze_reviews_and_corrections(
         next_b = [b[0] for b in bounds if b[0] > needs_changes_start]
         correction_intervals.append((needs_changes_start, next_b[0] if next_b else window_end))
 
+    req_checks = policy.get("required_checks")
+    known_req_policy = isinstance(req_checks, list)
+    req_set = set(req_checks) if known_req_policy else set()
     for cname, chead, fail_ts in failed_ci_runs:
+        # When required-check policy is known, optional/advisory CI failures must not block merge_wait with correction_wait.
+        if known_req_policy and cname not in req_set:
+            continue
         end_candidates = [window_end]
         next_b = [b[0] for b in bounds if b[0] > fail_ts]
         if next_b:
@@ -2515,12 +2576,18 @@ def _extract_merge_wait_with_reviews(
         return []
 
     # Check effective verification outcomes on the final head before crediting merge_wait.
+    # When policy.required_checks is known, evaluate readiness against required checks (ignoring optional failures);
+    # only fall back to rejecting on any observed failure when required_checks policy is unknown.
     req_checks = policy.get("required_checks")
-    if isinstance(req_checks, list) and req_checks and verification.get("required_checks_coverage") != "verified":
-        return []
-    summary = verification.get("final_head_summary") or {}
-    if summary.get("failed", 0) > 0:
-        return []
+    known_req_policy = isinstance(req_checks, list)
+    req_set = set(req_checks) if known_req_policy else set()
+    if known_req_policy:
+        if req_checks and verification.get("required_checks_coverage") != "verified":
+            return []
+    else:
+        summary = verification.get("final_head_summary") or {}
+        if summary.get("failed", 0) > 0:
+            return []
 
     head = str((pr.get("head") or {}).get("sha") or "")
     submitted_lookup = {
@@ -2550,10 +2617,17 @@ def _extract_merge_wait_with_reviews(
         if gts is not None and window_start <= gts <= window_end:
             candidates.append(gts)
 
-    # Use effective passing final-head CI/governance verification completions only.
+    # Use effective passing final-head CI/governance verification completions only
+    # (scoped to required checks + governance when required-check policy is known).
     latest_verif_by_key: dict[tuple[str, str], tuple[datetime, str]] = {}
     for ref in verification.get("refs") or []:
         if ref.get("head_sha") != head or ref.get("category") not in ("ci", "governance"):
+            continue
+        if known_req_policy and ref.get("category") == "ci" and ref.get("name") not in req_set:
+            continue
+        if ref.get("at_merge") is False:
+            continue
+        if ref.get("at_merge_status") == "in_progress":
             continue
         comp = parse_ts(ref.get("completed_at")) or parse_ts(ref.get("started_at"))
         if comp is None or comp < window_start or comp > window_end:
@@ -2692,6 +2766,7 @@ def compute_timing(
         ci_by_head,
         failed_ci_runs,
         passed_ci_by_key,
+        policy,
         draft_intervals,
         window_start,
         window_end,
@@ -2703,10 +2778,41 @@ def compute_timing(
         pr, evidence, reconstruction, verification, policy, owner_intervals, window_start, window_end
     )
 
+    # Determine aggregate CI completeness independently from final-head availability so we retain
+    # observed intervals on partial coverage and reserve `unknown` for wholly unavailable observations.
+    expected_shas = {r["head_sha"] for r in revisions if isinstance(r.get("head_sha"), str) and r["head_sha"]}
+    if checked_revisions is not None:
+        any_ci_observed = bool(checked_revisions) or bool(ci_intervals)
+        all_shas_checked = check_runs_available and (not expected_shas or expected_shas.issubset(checked_revisions))
+    else:
+        any_ci_observed = check_runs_available or bool(ci_intervals)
+        all_shas_checked = check_runs_available
+    has_prior_ci_gap = any(
+        m.get("section") == "verification"
+        and (
+            m.get("reason") in ("prior_revisions_truncated", "disabled_by_flag")
+            or str(m.get("field") or "").startswith("check_runs:")
+        )
+        for m in missing_data
+    )
+    if not any_ci_observed:
+        ci_status = UNKNOWN
+        ci_reason: str | None = "check_runs_unavailable"
+    elif all_shas_checked and not has_prior_ci_gap:
+        ci_status = "measured"
+        ci_reason = None
+    else:
+        ci_status = "partial"
+        ci_reason = (
+            "final_head_check_runs_unavailable"
+            if not check_runs_available
+            else "prior_revision_check_runs_incomplete"
+        )
+
     bucket_intervals: dict[str, list[tuple[datetime, datetime]]] = {
         "active_agent_work": active_intervals,
         "owner_wait": owner_intervals,
-        "ci_wait": ci_intervals if check_runs_available else [],
+        "ci_wait": ci_intervals if ci_status != UNKNOWN else [],
         "review_wait": review_intervals,
         "correction_wait": correction_intervals,
         "merge_wait": merge_intervals_list,
@@ -2783,17 +2889,27 @@ def compute_timing(
                 "status": "partial",
                 "reason": spans_reason,
             }
-        elif b == "ci_wait" and not check_runs_available:
+        elif b == "ci_wait" and ci_status == UNKNOWN:
             timeline_partition[b] = {
                 "seconds": None,
                 "status": UNKNOWN,
-                "reason": "check_runs_unavailable",
+                "reason": ci_reason or "check_runs_unavailable",
             }
-        elif b == "correction_wait" and not spans_provided and partition_us[b] > 0:
+        elif b == "ci_wait" and ci_status == "partial":
             timeline_partition[b] = {
                 "seconds": _us_to_seconds(partition_us[b]),
                 "status": "partial",
-                "reason": "includes_unmeasured_active_agent_work",
+                "reason": ci_reason,
+            }
+        elif b == "correction_wait" and spans_status != "measured" and partition_us[b] > 0:
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "partial",
+                "reason": (
+                    "includes_potentially_unmeasured_active_agent_work"
+                    if spans_status == "partial"
+                    else "includes_unmeasured_active_agent_work"
+                ),
             }
         elif b == "unknown":
             timeline_partition[b] = {
@@ -2814,7 +2930,7 @@ def compute_timing(
         if b == "active_agent_work" and not spans_provided:
             category_totals[b] = None
             continue
-        if b == "ci_wait" and not check_runs_available:
+        if b == "ci_wait" and ci_status == UNKNOWN:
             category_totals[b] = None
             continue
         raw_us = sum_intervals_us(bucket_intervals[b])
@@ -2831,7 +2947,17 @@ def compute_timing(
         }
         if spans_reason:
             pre_pr_out["reason"] = spans_reason
-        unseparated_us = 0
+        if spans_status == "partial":
+            # Partially rejected spans leave remaining correction_wait potentially unseparated and record incomplete.
+            unseparated_us = partition_us["correction_wait"]
+            missing_data.append({
+                "section": "timing",
+                "field": "active_agent_work",
+                "reason": spans_reason or "some_agent_spans_invalid",
+                "detail": "One or more agent activity spans were rejected; active work and correction separation are partial.",
+            })
+        else:
+            unseparated_us = 0
     else:
         pre_pr_out = {
             "seconds": None,
@@ -2852,7 +2978,7 @@ def compute_timing(
         and issue_events_available
         and comments_available
         and reviews_available
-        and check_runs_available
+        and ci_status == "measured"
         and not censored
     )
     return {

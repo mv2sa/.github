@@ -915,15 +915,31 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         self.assertEqual(rev_h2["claimed_recorded_at"], "2026-01-01T10:01:00Z")
 
     def test_partition_invariant_holds_when_check_runs_unavailable_with_prior_checks(self):
+        # 1. Final-head check fetch failed while prior-head checks succeeded -> retain observed CI as "partial".
         snap = _full_snapshot(with_agent_spans=True)
         snap["check_runs_available"] = False
-        # Leave prior check_runs populated to simulate final-head fetch failure after prior head succeeded.
+        snap["check_runs"] = [c for c in snap["check_runs"] if c["head_sha"] == H1]
+        snap["checked_revisions"] = [H1]
         rec = db.build_from_snapshot(snap)
         part = rec["timing"]["timeline_partition"]
-        self.assertIsNone(part["ci_wait"]["seconds"])
-        self.assertEqual(part["ci_wait"]["status"], "unknown")
+        self.assertEqual(part["ci_wait"]["status"], "partial")
+        self.assertEqual(part["ci_wait"]["reason"], "final_head_check_runs_unavailable")
+        self.assertEqual(part["ci_wait"]["seconds"], 120)
+        self.assertEqual(rec["timing"]["status"], "partial")
         non_null_sum = sum(v["seconds"] for v in part.values() if v["seconds"] is not None)
         self.assertEqual(non_null_sum, rec["timing"]["window"]["total_pr_elapsed_seconds"])
+
+        # 2. Wholly unavailable check runs -> ci_wait is "unknown" (seconds=None), partition still sums cleanly.
+        snap_none = _full_snapshot(with_agent_spans=True)
+        snap_none["check_runs_available"] = False
+        snap_none["check_runs"] = []
+        snap_none["checked_revisions"] = []
+        rec_none = db.build_from_snapshot(snap_none)
+        part_none = rec_none["timing"]["timeline_partition"]
+        self.assertIsNone(part_none["ci_wait"]["seconds"])
+        self.assertEqual(part_none["ci_wait"]["status"], "unknown")
+        non_null_sum_none = sum(v["seconds"] for v in part_none.values() if v["seconds"] is not None)
+        self.assertEqual(non_null_sum_none, rec_none["timing"]["window"]["total_pr_elapsed_seconds"])
 
     def test_force_pushed_revision_and_opened_ready_then_draft_preserve_review_wait(self):
         # 1. Force-pushed away H1 (absent from commits/timeline) must not produce false-zero review_wait.
@@ -1223,6 +1239,8 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
                 central_reviewer={"status": "inactive", "login": None, "source": "cli"},
             )
         self.assertTrue(any(m["reason"] == "prior_revisions_truncated" for m in live_rec["missing_data"]))
+        self.assertEqual(live_rec["timing"]["timeline_partition"]["ci_wait"]["status"], "partial")
+        self.assertEqual(live_rec["timing"]["status"], "partial")
 
     def test_agent_spans_scoping_empty_vs_all_invalid(self):
         # Valid empty telemetry -> measured 0s.
@@ -1399,6 +1417,159 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
                 sys.stdin = orig_stdin
             self.assertEqual(rc2, 2)
             self.assertIn("merge conflict(s)", err_buf2.getvalue())
+
+    def test_overflowing_provenance_timestamp_does_not_crash_and_records_missing(self):
+        snap = _full_snapshot(with_agent_spans=True)
+        bad_block, _ = _make_provenance_block(
+            head=H2,
+            recorded_at="0001-01-01T00:00:00+01:00",
+            revisions=[
+                {
+                    "head_sha": H1,
+                    "merge_base_sha": BASE,
+                    "change_kind": "initial",
+                    "recorded_at": "0001-01-01T00:00:00+01:00",
+                    "dev_succeeded": [],
+                    "internal_review_mode": "none",
+                    "internal_review_succeeded": [],
+                    "coarse_tokens": None,
+                }
+            ],
+        )
+        snap["pr"]["body"] = f"## Provenance\n\n{bad_block}\n"
+        rec = db.build_from_snapshot(snap)
+        self.assertIsNone(rec["authorship"]["recorded_at"])
+        self.assertTrue(rec["incomplete"])
+        ts_missing = [m for m in rec["missing_data"] if m["reason"] == "malformed_provenance_timestamp"]
+        self.assertEqual(len(ts_missing), 2)
+
+    def test_merge_cutoff_spanning_rerun_unavailable_source_and_optional_failure_readiness(self):
+        # 1. Rerun started BEFORE merge (10:59) and completed AFTER merge (11:02) is pending at merge -> "partial", no merge_wait.
+        snap_span = _full_snapshot(with_agent_spans=True)
+        snap_span["check_runs"].append({
+            "id": 8995,
+            "head_sha": H2,
+            "name": "Validate",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-01-01T10:59:00Z",
+            "completed_at": "2026-01-01T11:02:00Z",
+            "app": {"slug": "github-actions"},
+        })
+        rec_span = db.build_from_snapshot(snap_span)
+        self.assertEqual(rec_span["verification"]["required_checks_coverage"], "partial")
+        self.assertEqual(rec_span["verification"]["final_head_summary"]["pending"], 1)
+        self.assertEqual(rec_span["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+
+        # 2. Check runs unavailable with passing Validate status -> cannot certify "verified" (must be "partial").
+        snap_no_cr = _full_snapshot(with_agent_spans=True)
+        snap_no_cr["check_runs_available"] = False
+        snap_no_cr["check_runs"] = []
+        snap_no_cr["statuses"].append({
+            "id": 7995,
+            "context": "Validate",
+            "state": "success",
+            "created_at": "2026-01-01T10:32:00Z",
+            "description": "passing status",
+            "creator": {"login": "github-actions[bot]"},
+        })
+        rec_no_cr = db.build_from_snapshot(snap_no_cr)
+        self.assertEqual(rec_no_cr["verification"]["required_checks_coverage"], "partial")
+        self.assertEqual(rec_no_cr["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+
+        # 3. Statuses unavailable with passing Validate check run -> cannot certify "verified" (must be "partial").
+        snap_no_st = _full_snapshot(with_agent_spans=True)
+        snap_no_st["statuses_available"] = False
+        snap_no_st["statuses"] = []
+        snap_no_st["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        rec_no_st = db.build_from_snapshot(snap_no_st)
+        self.assertEqual(rec_no_st["verification"]["required_checks_coverage"], "partial")
+
+        # 4. Failing optional (non-required) check does NOT suppress merge_wait when policy required checks all pass.
+        snap_opt = _full_snapshot(with_agent_spans=True)
+        snap_opt["check_runs"].append({
+            "id": 8996,
+            "head_sha": H2,
+            "name": "Optional Advisory Lint",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-01-01T10:31:00Z",
+            "completed_at": "2026-01-01T10:32:00Z",
+            "app": {"slug": "github-actions"},
+        })
+        rec_opt = db.build_from_snapshot(snap_opt)
+        self.assertEqual(rec_opt["verification"]["required_checks_coverage"], "verified")
+        self.assertEqual(rec_opt["timing"]["timeline_partition"]["merge_wait"]["seconds"], 900)
+
+    def test_commented_and_advisory_reviews_do_not_close_blocking_correction_window(self):
+        # 1. CHANGES_REQUESTED (10:31) -> COMMENTED (10:33) -> APPROVED (10:35) on H2:
+        #    correction stays open through COMMENTED and closes at APPROVED (240s, not 120s).
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["issue_events"] = [e for e in snap["issue_events"] if e.get("event") == "merged"]
+        snap["statuses"] = [snap["statuses"][0]]
+        snap["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap["reviews"] = [
+            {
+                "id": 9501,
+                "commit_id": H2,
+                "state": "CHANGES_REQUESTED",
+                "submitted_at": "2026-01-01T10:31:00Z",
+                "body": "Fix bug.",
+                "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
+            },
+            {
+                "id": 9502,
+                "commit_id": H2,
+                "state": "COMMENTED",
+                "submitted_at": "2026-01-01T10:33:00Z",
+                "body": "Clarifying note.",
+                "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
+            },
+            {
+                "id": 9503,
+                "commit_id": H2,
+                "state": "APPROVED",
+                "submitted_at": "2026-01-01T10:35:00Z",
+                "body": "Approved now.",
+                "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
+            },
+        ]
+        rec = db.build_from_snapshot(snap)
+        by_id = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec["timing"]["per_review_overhead"]["reviews"]}
+        self.assertEqual(by_id[("review", 9501)]["follow_up_correction_seconds"], 240)
+
+        # 2. Advisory approval after blocking custom review on same HEAD must NOT close correction prematurely.
+        snap_adv = _full_snapshot(with_agent_spans=True)
+        snap_adv["issue_events"] = [e for e in snap_adv["issue_events"] if e.get("event") == "merged"]
+        snap_adv["statuses"] = [snap_adv["statuses"][0]]
+        snap_adv["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        adv_comment = _custom_review_comment(
+            5099, head=H2, verdict="approved", round_num=3, created_at="2026-01-01T10:34:00Z", mode="delta"
+        )
+        adv_comment["body"] = adv_comment["body"].replace("<!-- pr-review-meta ", "<!-- pr-review-advisory ")
+        snap_adv["comments"] = [
+            snap_adv["comments"][0],
+            _custom_review_comment(5098, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:32:00Z", mode="delta"),
+            adv_comment,
+        ]
+        rec_adv = db.build_from_snapshot(snap_adv)
+        by_id_adv = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec_adv["timing"]["per_review_overhead"]["reviews"]}
+        # Unresolved through merge (10:32 -> 11:00 = 1680s), NOT closed at advisory 10:34 (120s).
+        self.assertEqual(by_id_adv[("comment", 5098)]["follow_up_correction_seconds"], 1680)
+
+    def test_partially_rejected_agent_spans_mark_record_incomplete_and_preserve_unseparated_uncertainty(self):
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["agent_spans"].append({"start": "2026-01-01T10:25:00Z", "end": "2026-01-01T10:20:00Z"})
+        rec = db.build_from_snapshot(snap)
+        self.assertTrue(rec["incomplete"])
+        self.assertTrue(any(m["reason"] == "some_agent_spans_invalid" for m in rec["missing_data"]))
+        part = rec["timing"]["timeline_partition"]
+        self.assertEqual(part["active_agent_work"]["status"], "partial")
+        self.assertEqual(part["correction_wait"]["status"], "partial")
+        self.assertEqual(
+            rec["timing"]["unknown_accounting"]["unseparated_active_vs_wait_seconds"],
+            part["correction_wait"]["seconds"],
+        )
 
 
 if __name__ == "__main__":
