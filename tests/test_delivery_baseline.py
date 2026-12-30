@@ -2185,6 +2185,15 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
                 f'<!-- pr-review-meta {{"schemaVersion":2,"head":"{fake_sha}","verdict":"approved"}} -->'
             ),
         }
+        bot_missing_verdict = {
+            "id": 99003,
+            "created_at": "2026-01-01T10:22:00Z",
+            "user": {"login": "spell-decomposer[bot]", "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\nMalformed marker missing verdict:\n"
+                f'<!-- pr-review-meta {{"schemaVersion":2,"head":"{fake_sha}"}} -->'
+            ),
+        }
 
         def fake_gh(path, *, paginate=False):
             if path.endswith("/pulls/42"):
@@ -2194,7 +2203,7 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
             if "/reviews" in path:
                 return snap["reviews"], None
             if "/comments" in path:
-                return list(snap["comments"]) + [untrusted_copied_comment, bot_without_prefix], None
+                return list(snap["comments"]) + [untrusted_copied_comment, bot_without_prefix, bot_missing_verdict], None
             if "/commits?per_page=100" in path:
                 return snap["commits"], None
             if "/statuses" in path:
@@ -2477,6 +2486,61 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         rec_bot = db.build_from_snapshot(snap_bot)
         self.assertEqual(rec_bot["timing"]["timeline_partition"]["owner_wait"]["seconds"], 600)
         self.assertEqual(rec_bot["timing"]["timeline_partition"]["owner_wait"]["status"], "measured")
+
+        # 3. Association-free human label removal (typical of GitHub /issues/{n}/events when another admin acts)
+        #    cannot establish permission offline -> preserves uncertainty across owner_wait, merge_wait, timing, and missing_data!
+        snap_no_assoc = _full_snapshot(with_agent_spans=True)
+        snap_no_assoc["inventory"]["repositories"][0]["required_checks"]["checks"] = [
+            {"context": "Validate", "app": "github-actions"},
+            {"context": "mv2sa/review-gate", "app": "github-actions"},
+        ]
+        snap_no_assoc["issue_events"] = [
+            {
+                "id": 6991,
+                "event": "labeled",
+                "created_at": "2026-01-01T10:35:00Z",
+                "actor": {"login": "github-actions[bot]", "type": "Bot"},
+                "label": {"name": "human:tradeoff-review"},
+            },
+            {
+                "id": 6992,
+                "event": "unlabeled",
+                "created_at": "2026-01-01T10:42:00Z",
+                "actor": {"login": "other-admin", "type": "User"},
+                "label": {"name": "human:tradeoff-review"},
+            },
+            {
+                "id": 6993,
+                "event": "merged",
+                "created_at": "2026-01-01T11:00:00Z",
+                "actor": {"login": "mv2sa", "type": "User"},
+                "commit_id": MERGE_COMMIT,
+            },
+        ]
+        rec_na = db.build_from_snapshot(snap_no_assoc)
+        self.assertEqual(rec_na["timing"]["timeline_partition"]["owner_wait"]["status"], "partial")
+        self.assertEqual(
+            rec_na["timing"]["timeline_partition"]["owner_wait"]["reason"],
+            "owner_hold_resolver_permission_unverified",
+        )
+        self.assertEqual(rec_na["timing"]["timeline_partition"]["merge_wait"]["status"], "partial")
+        self.assertEqual(
+            rec_na["timing"]["timeline_partition"]["merge_wait"]["reason"],
+            "owner_hold_resolver_permission_unverified",
+        )
+        self.assertEqual(rec_na["timing"]["status"], "partial")
+        self.assertTrue(any(m["reason"] == "owner_hold_resolver_permission_unverified" for m in rec_na["missing_data"]))
+        self.assertTrue(rec_na["incomplete"])
+
+        # 4. Empty required_checks list keeps policy.required_checks_source_bound == verification.required_checks_source_attested == False.
+        snap_empty_req = _full_snapshot(with_agent_spans=True)
+        snap_empty_req["inventory"]["repositories"][0]["required_checks"] = {"status": "known", "contexts": []}
+        rec_er = db.build_from_snapshot(snap_empty_req)
+        self.assertEqual(
+            rec_er["policy"]["required_checks_source_bound"],
+            rec_er["verification"]["required_checks_source_attested"],
+        )
+        self.assertFalse(rec_er["policy"]["required_checks_source_bound"])
 
     def test_r5_codeant_9_unavailable_reviews_emit_none_total_overhead_not_zero(self):
         # Both unavailable -> total_known_overhead_seconds is None, status == "unknown".

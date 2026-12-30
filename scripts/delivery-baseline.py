@@ -951,18 +951,39 @@ def _verify_merge_base_from_commit(
     return None
 
 
-def _extract_trusted_review_comment_meta(
+def _resolve_bot_login(review_bot: str | None, central_reviewer: dict[str, Any] | None) -> str | None:
+    if isinstance(review_bot, str) and review_bot:
+        return review_bot
+    if isinstance(central_reviewer, dict) and central_reviewer.get("status") != "inactive":
+        login = central_reviewer.get("login")
+        if isinstance(login, str) and login:
+            return login
+    return None
+
+
+def _parse_trusted_review_comment_meta(
     comment: dict[str, Any],
     trusted_bots: set[str],
-) -> tuple[re.Match[str] | None, str]:
-    """Match a canonical hosted review comment marker only from trusted bots with the summary prefix."""
+) -> tuple[str, str | None, dict[str, Any] | None, str]:
+    """Validate a hosted review comment marker identically for evidence collection and live SHA discovery."""
     if (comment.get("user") or {}).get("login") not in trusted_bots:
-        return None, ""
+        return "none", None, None, ""
     body = (comment.get("body") or "").replace("\r\n", "\n")
     if not body.startswith("<h3>Code Review Summary</h3>"):
-        return None, body
+        return "none", None, None, body
     match = re.search(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$", body)
-    return match, body
+    if not match:
+        return "none", None, None, body
+    try:
+        meta = json.loads(match[2])
+        if not isinstance(meta, dict):
+            return "invalid", match[1], None, body
+        head, verdict = meta["head"], meta["verdict"]
+        if not isinstance(head, str) or not head or not isinstance(verdict, str) or not verdict:
+            return "invalid", match[1], None, body
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return "invalid", match[1], None, body
+    return "ok", match[1], meta, body
 
 
 def collect_review_evidence_from_payloads(
@@ -1034,15 +1055,13 @@ def collect_review_evidence_from_payloads(
         ))
 
     for comment in comments:
-        match, body = _extract_trusted_review_comment_meta(comment, trusted_bots)
-        if not match:
+        status, marker_kind, meta, body = _parse_trusted_review_comment_meta(comment, trusted_bots)
+        if status == "none":
             continue
-        try:
-            meta = json.loads(match[2])
-            head, verdict = meta["head"], meta["verdict"]
-        except (json.JSONDecodeError, KeyError, TypeError):
+        if status == "invalid" or meta is None:
             invalid.append(dict(id=comment.get("id"), reason="malformed_review_meta"))
             continue
+        head, verdict = meta["head"], meta["verdict"]
         prov_match = re.search(
             r"\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$",
             body,
@@ -1062,7 +1081,7 @@ def collect_review_evidence_from_payloads(
             actor="custom",
             head=head,
             id=comment.get("id"),
-            advisory=match[1] == "advisory",
+            advisory=marker_kind == "advisory",
             base=meta.get("base"),
             baseSha=meta.get("baseSha"),
             submitted=comment.get("created_at"),
@@ -1390,8 +1409,9 @@ def join_policy_reference(
 
     req_source_bound = bool(
         isinstance(req_specs_internal, list)
+        and req_specs_internal
         and all(
-            s.get("app") is not None or s["context"] in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
+            bool(s.get("app")) or s["context"] in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
             for s in req_specs_internal
         )
     )
@@ -2120,9 +2140,11 @@ def _is_hold_resolver(
     assoc = str(author_association or "").upper()
     if assoc == "OWNER":
         return True, False
-    if assoc in ("COLLABORATOR", "MEMBER"):
-        return False, True
-    return False, False
+    if assoc in ("NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "CONTRIBUTOR"):
+        return False, False
+    # Missing author_association (typical of GitHub /issues/{n}/events) or MEMBER/COLLABORATOR
+    # cannot establish repo admin permission offline -> preserve uncertainty without closing hold.
+    return False, True
 
 
 def _extract_owner_wait_and_interruptions(
@@ -3695,7 +3717,7 @@ def build_delivery_record(
 
     owner_part, name_part = repo.split("/", 1)
     effective_owners = {o.lower() for o in (owner_logins or {owner_part}) if isinstance(o, str) and o}
-    bot_login = review_bot or ((central_reviewer or {}).get("login") if isinstance(central_reviewer, dict) else None)
+    bot_login = _resolve_bot_login(review_bot, central_reviewer)
 
     missing_data: list[dict[str, Any]] = []
     for err in endpoint_errors or []:
@@ -4436,11 +4458,7 @@ def collect_pr_live(
     resolved_central = central_reviewer
     if resolved_central is None:
         resolved_central = REV.resolve_review_bot(repo, review_bot)
-    bot_login = review_bot or (
-        resolved_central.get("login")
-        if isinstance(resolved_central, dict) and resolved_central.get("status") == "configured"
-        else None
-    )
+    bot_login = _resolve_bot_login(review_bot, resolved_central)
     trusted_bots = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
 
     # Collect check runs for the final head and (optionally) up to PRIOR_CHECKS_CAP prior revision heads,
@@ -4459,12 +4477,9 @@ def collect_pr_live(
     for rev in reviews or []:
         _add_extra_sha(rev.get("commit_id"))
     for c in comments or []:
-        match, _body = _extract_trusted_review_comment_meta(c, trusted_bots)
-        if match:
-            try:
-                _add_extra_sha(json.loads(match[2]).get("head"))
-            except (ValueError, TypeError):
-                pass
+        status, _marker_kind, meta, _body = _parse_trusted_review_comment_meta(c, trusted_bots)
+        if status == "ok" and meta is not None:
+            _add_extra_sha(meta.get("head"))
     for ev in list(issue_events or []) + list(timeline_events or []):
         if ev.get("event") in ("committed", "head_ref_force_pushed"):
             _add_extra_sha(ev.get("sha") or ev.get("commit_id") or ev.get("after"))
