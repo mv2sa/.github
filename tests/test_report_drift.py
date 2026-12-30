@@ -848,6 +848,381 @@ class ReportDriftTests(unittest.TestCase):
             self.assertEqual(rc_inventory, 1)
             self.assertIn("duplicate JSON key", stderr.getvalue())
 
+    def test_public_scope_rejects_inconsistent_inventory_and_redacts_policy_diagnostics(self):
+        snapshot = _snapshot()
+        public_inventory = INV.collect_inventory(
+            INV.SnapshotClient(snapshot),
+            owner="acme",
+            repos=sorted(snapshot["repos"]),
+            scope="public-participating",
+            generated_at="2026-12-30T00:00:00Z",
+        )
+        inconsistent = copy.deepcopy(public_inventory)
+        inconsistent["repositories"].append(
+            {
+                "repo": "acme/secret-snapshot-repo",
+                "visibility": "private",
+                "required_checks": {"status": "known", "contexts": ["ci"], "strict_policy": False},
+            }
+        )
+        valid_policy = {"schema_version": 1, "repositories": {}}
+        bad_nested_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/app-clean": _clean_repo_policy(),
+                "acme/secret-nested-repo": {"checks": {"strict_policy": True, "typo": True}},
+            },
+        }
+        duplicate_case_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/secret-case-repo": {"checks": {"strict_policy": True}},
+                "ACME/SECRET-CASE-REPO": {"checks": {"strict_policy": False}},
+            },
+        }
+        duplicate_raw_policy = (
+            '{"schema_version":1,"repositories":{'
+            '"acme/app-clean":{"checks":{"strict_policy":true}},'
+            '"acme/secret-duplicate-repo":{"checks":{"strict_policy":true}},'
+            '"acme/secret-duplicate-repo":{"checks":{"strict_policy":false}}}}'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            valid_policy_path = tmp_path / "valid-policy.json"
+            inconsistent_path = tmp_path / "inconsistent-inventory.json"
+            public_path = tmp_path / "public-inventory.json"
+            nested_path = tmp_path / "nested-policy.json"
+            case_path = tmp_path / "case-policy.json"
+            raw_path = tmp_path / "raw-policy.json"
+            valid_policy_path.write_text(json.dumps(valid_policy), encoding="utf-8")
+            inconsistent_path.write_text(json.dumps(inconsistent), encoding="utf-8")
+            public_path.write_text(json.dumps(public_inventory), encoding="utf-8")
+            nested_path.write_text(json.dumps(bad_nested_policy), encoding="utf-8")
+            case_path.write_text(json.dumps(duplicate_case_policy), encoding="utf-8")
+            raw_path.write_text(duplicate_raw_policy, encoding="utf-8")
+
+            for fmt in ("json", "markdown"):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch("sys.stdout", stdout), contextlib.redirect_stderr(stderr):
+                    rc = dr.main(
+                        [
+                            "--policy",
+                            str(valid_policy_path),
+                            "--inventory",
+                            str(inconsistent_path),
+                            "--scope",
+                            "public-participating",
+                            "--format",
+                            fmt,
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("not confirmed public", stderr.getvalue())
+                self.assertNotIn("secret-snapshot-repo", stderr.getvalue())
+
+            for policy_path, expected_error in (
+                (nested_path, "invalid policy"),
+                (case_path, "invalid policy"),
+                (raw_path, "invalid policy"),
+            ):
+                for fmt in ("json", "markdown"):
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with mock.patch("sys.stdout", stdout), contextlib.redirect_stderr(stderr):
+                        rc = dr.main(
+                            [
+                                "--policy",
+                                str(policy_path),
+                                "--inventory",
+                                str(public_path),
+                                "--scope",
+                                "public-participating",
+                                "--format",
+                                fmt,
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertIn(expected_error, stderr.getvalue())
+                    for secret in (
+                        "secret-nested-repo",
+                        "secret-case-repo",
+                        "SECRET-CASE-REPO",
+                        "secret-duplicate-repo",
+                    ):
+                        self.assertNotIn(secret, stderr.getvalue())
+
+    def test_unavailable_ruleset_listing_preserves_confirmed_protection_drift(self):
+        snapshot = _snapshot()
+        snapshot["repos"]["acme/ruleset-listing-error"] = _repo_entry(
+            "ruleset-listing-error",
+            branch_rules=_branch_rules(
+                33,
+                contexts=["ci"],
+                strict=False,
+                copilot=False,
+                deletion=False,
+                non_fast_forward=True,
+                pull_request=False,
+            ),
+            rulesets={"__error__": {"status": 403, "message": "Forbidden"}},
+        )
+        inventory = _collect(snapshot)
+        record = next(r for r in inventory["repositories"] if r["repo"] == "acme/ruleset-listing-error")
+        self.assertEqual(record["branch_rules"]["status"], "unknown")
+        self.assertEqual(record["branch_rules"]["rulesets_status"], "unknown")
+        self.assertIsInstance(record["branch_rules"]["effective_rules"], dict)
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/ruleset-listing-error": {
+                    "protection": {
+                        "protected": True,
+                        "deletion_blocked": True,
+                        "non_fast_forward_blocked": True,
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["expected"], entry["actual"]) for entry in item["drift"]],
+            [("protection.deletion_blocked", True, False)],
+        )
+        self.assertEqual(item["indeterminate"], [])
+
+    def test_partial_inventory_records_are_indeterminate_not_drift_or_clean(self):
+        minimal_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [{"repo": "acme/partial", "visibility": "public"}],
+        }
+        full_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/partial": {
+                    "checks": {"required_contexts": ["validate"], "strict_policy": True},
+                    "protection": {
+                        "protected": True,
+                        "deletion_blocked": True,
+                        "required_approving_review_count": 0,
+                    },
+                    "pins": {
+                        "required_workflows": ["pr-intake.yml"],
+                        "require_step_action_pins": True,
+                        "sha_pinning_required": True,
+                    },
+                    "reviewers": {
+                        "copilot": {"enabled": True, "review_on_push": False},
+                        "review_gate": {"effective_mode": "required"},
+                        "provenance": {"effective_mode": "required"},
+                        "per_repo_review": {"mode": "manual_caller"},
+                        "central_review": {"policy_eligible": True},
+                    },
+                }
+            },
+        }
+        report = dr.evaluate_drift(minimal_inventory, full_policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["drift"], [])
+        self.assertEqual(item["status"], "indeterminate")
+        self.assertEqual(report["summary"]["drift_count"], 0)
+        self.assertEqual(report["summary"]["indeterminate_count"], 15)
+        self.assertEqual(
+            {entry["reason"] for entry in item["indeterminate"]}, {"missing_observation"}
+        )
+        self.assertTrue(
+            {entry["area"] for entry in item["indeterminate"]}
+            == {"checks", "protection", "pins", "reviewers"}
+        )
+
+        # complete=True without reusable_callers must not produce a false clean pin result.
+        pins_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/pins-partial",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "step_actions_unpinned": 0,
+                        "actions_permissions": {
+                            "status": "known",
+                            "sha_pinning_required": True,
+                        },
+                    },
+                }
+            ],
+        }
+        pins_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/pins-partial": {
+                    "pins": {
+                        "required_workflows": ["pr-intake.yml"],
+                        "require_step_action_pins": True,
+                        "sha_pinning_required": True,
+                    }
+                }
+            },
+        }
+        pins_report = dr.evaluate_drift(pins_inventory, pins_policy, evaluated_at="2026-12-30T00:00:00Z")
+        pins_item = pins_report["repositories"][0]
+        self.assertEqual(pins_item["drift"], [])
+        self.assertEqual(pins_item["status"], "indeterminate")
+        self.assertEqual(
+            {(entry["field"], entry["reason"]) for entry in pins_item["indeterminate"]},
+            {
+                ("pins.required_workflows", "missing_observation"),
+                ("pins.reusable_callers", "missing_observation"),
+            },
+        )
+
+        # Explicit null values from the collector remain observable, not missing.
+        null_protection_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/null-known",
+                    "visibility": "public",
+                    "branch_rules": {
+                        "status": "known",
+                        "protected": True,
+                        "effective_rules": {
+                            "deletion_blocked": False,
+                            "required_approving_review_count": None,
+                        },
+                    },
+                    "reviewers": {
+                        "review_gate": {
+                            "effective_mode": "required",
+                            "review_bot_login": None,
+                        }
+                    },
+                    "provenance": {"effective_mode": "advisory", "scope": None},
+                }
+            ],
+        }
+        null_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/null-known": {
+                    "protection": {"deletion_blocked": True, "required_approving_review_count": 0},
+                    "reviewers": {
+                        "review_gate": {
+                            "effective_mode": "required",
+                            "review_bot_login": "acme[bot]",
+                        },
+                        "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+                    },
+                }
+            },
+        }
+        null_report = dr.evaluate_drift(
+            null_protection_inventory, null_policy, evaluated_at="2026-12-30T00:00:00Z"
+        )
+        null_item = null_report["repositories"][0]
+        self.assertEqual(null_item["status"], "drift")
+        self.assertEqual(
+            {(entry["field"], entry["actual"]) for entry in null_item["drift"]},
+            {
+                ("protection.deletion_blocked", False),
+                ("protection.required_approving_review_count", None),
+                ("reviewers.review_gate.review_bot_login", None),
+                ("reviewers.provenance.scope", None),
+            },
+        )
+        self.assertEqual(null_item["indeterminate"], [])
+
+    def test_missing_effective_protection_field_is_indeterminate_not_false_drift(self):
+        inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/partial-branch",
+                    "visibility": "public",
+                    "branch_rules": {
+                        "status": "known",
+                        "protected": True,
+                        "effective_rules": {"deletion_blocked": False},
+                    },
+                }
+            ],
+        }
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/partial-branch": {
+                    "protection": {
+                        "protected": True,
+                        "deletion_blocked": True,
+                        "required_approving_review_count": 0,
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in item["drift"]],
+            [("protection.deletion_blocked", False)],
+        )
+        self.assertEqual(
+            [(entry["field"], entry["reason"]) for entry in item["indeterminate"]],
+            [("protection.required_approving_review_count", "missing_observation")],
+        )
+
+    def test_approved_workflow_revisions_accept_declared_pins_and_reject_invalid(self):
+        inventory = _collect(_snapshot())
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/app-drift": {
+                    "pins": {
+                        "approved_workflow_revisions": {
+                            "pr-intake.yml": [STALE_SHA],
+                        }
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in item["drift"]],
+            [("pins.reusable_callers", "unpinned")],
+        )
+        self.assertEqual(item["drift"][0]["details"]["target_workflow"], "pr-review.yml")
+        self.assertEqual(item["indeterminate"], [])
+
+        for bad_revisions in (
+            {"pr-intake.yml": []},
+            {"pr-intake.yml": ["not-a-sha"]},
+            {"../pr-intake.yml": [STALE_SHA]},
+            {"pr-intake.yml": [STALE_SHA, STALE_SHA]},
+        ):
+            with self.subTest(approved_workflow_revisions=bad_revisions):
+                with self.assertRaises(dr.PolicyError):
+                    dr.validate_policy(
+                        {
+                            "schema_version": 1,
+                            "repositories": {
+                                "acme/app": {
+                                    "pins": {"approved_workflow_revisions": bad_revisions}
+                                }
+                            },
+                        }
+                    )
+
     def test_central_review_exclusion_drift_and_missing_policy_repo(self):
         inventory = _collect(_snapshot())
         policy = {

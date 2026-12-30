@@ -33,6 +33,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
+MISSING = object()
 
 WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.ya?ml$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
@@ -76,6 +77,7 @@ PIN_FIELDS = (
     "allow_local",
     "require_step_action_pins",
     "sha_pinning_required",
+    "approved_workflow_revisions",
 )
 REVIEWER_AREAS = ("copilot", "review_gate", "provenance", "per_repo_review", "central_review")
 COPILOT_FIELDS = ("enabled", "review_on_push", "review_draft_pull_requests")
@@ -252,6 +254,35 @@ def _validate_pins(raw: Any, path: str) -> dict[str, Any]:
     for field in ("allow_local", "require_step_action_pins", "sha_pinning_required"):
         if field in mapping:
             out[field] = _require_bool(mapping[field], f"{path}.{field}")
+    if "approved_workflow_revisions" in mapping:
+        raw_revisions = _require_mapping(
+            mapping["approved_workflow_revisions"], f"{path}.approved_workflow_revisions"
+        )
+        approved: dict[str, list[str]] = {}
+        for index, (raw_workflow, raw_shas) in enumerate(raw_revisions.items()):
+            workflow = _require_string(
+                raw_workflow,
+                f"{path}.approved_workflow_revisions key[{index}]",
+                regex=WORKFLOW_NAME_RE,
+            )
+            if not isinstance(raw_shas, list) or not raw_shas:
+                raise PolicyError(
+                    f"{path}.approved_workflow_revisions[{workflow}] must be a non-empty list of commit SHAs"
+                )
+            shas: list[str] = []
+            for sha_index, raw_sha in enumerate(raw_shas):
+                sha = _require_string(
+                    raw_sha,
+                    f"{path}.approved_workflow_revisions[{workflow}][{sha_index}]",
+                    regex=INV.SHA_RE,
+                )
+                if sha in shas:
+                    raise PolicyError(
+                        f"{path}.approved_workflow_revisions[{workflow}] contains a duplicate SHA"
+                    )
+                shas.append(sha)
+            approved[workflow] = sorted(shas)
+        out["approved_workflow_revisions"] = approved
     return out
 
 
@@ -373,14 +404,14 @@ def validate_policy(policy: Any) -> dict[str, Any]:
 
     repositories = _require_mapping(mapping.get("repositories"), "repositories")
     repo_out: dict[str, Any] = {}
-    for raw_slug, raw_policy in repositories.items():
-        slug = _require_string(raw_slug, "repositories key", regex=INV.REPO_SLUG_RE, max_len=140)
+    for index, (raw_slug, raw_policy) in enumerate(repositories.items()):
+        slug = _require_string(raw_slug, f"repositories[{index}] key", regex=INV.REPO_SLUG_RE, max_len=140)
         if slug.lower().endswith(("/.", "/..")) or "/.." in slug:
-            raise PolicyError("repositories key contains an unsafe path segment")
+            raise PolicyError(f"repositories[{index}] key contains an unsafe path segment")
         key = slug.lower()
         if key in repo_out:
             raise PolicyError("repositories contains duplicate repository keys")
-        repo_out[key] = _validate_repo_policy(raw_policy, f"repositories.{slug}")
+        repo_out[key] = _validate_repo_policy(raw_policy, f"repositories[{index}]")
     normalized["repositories"] = repo_out
     return normalized
 
@@ -394,12 +425,19 @@ def validate_inventory(inventory: Any) -> dict[str, Any]:
     repositories = inventory.get("repositories")
     if not isinstance(repositories, list):
         raise ValueError("inventory repositories must be a list")
+    public_scope = inventory.get("scope") == "public-participating"
     for index, record in enumerate(repositories):
         if not isinstance(record, dict):
             raise ValueError(f"inventory repositories[{index}] must be an object")
         repo = record.get("repo")
         if not isinstance(repo, str) or not INV.REPO_SLUG_RE.fullmatch(repo):
             raise ValueError(f"inventory repositories[{index}] has an invalid repo slug")
+        if public_scope:
+            visibility = record.get("visibility")
+            if not isinstance(visibility, str) or visibility.strip().lower() != "public":
+                raise ValueError(
+                    f"inventory repositories[{index}] is not confirmed public for public-participating scope"
+                )
     return inventory
 
 
@@ -420,18 +458,27 @@ def _eval_checks(record: dict[str, Any], policy: dict[str, Any], out: ReportEntr
     if "checks" not in policy:
         return
     checks_policy = policy["checks"]
-    observed = record.get("required_checks") if isinstance(record.get("required_checks"), dict) else {}
-    if observed.get("status") != "known":
-        reason = _unknown_reason(observed)
+    observed = record.get("required_checks")
+    if not isinstance(observed, dict):
+        for field in checks_policy:
+            out.unknown("checks", f"checks.{field}", "missing_observation")
+        return
+    status = observed.get("status", MISSING)
+    if status != "known":
+        reason = _unknown_reason(observed) if status == "unknown" else "missing_observation"
         for field in checks_policy:
             out.unknown("checks", f"checks.{field}", reason)
         return
 
     if "required_contexts" in checks_policy:
         expected = checks_policy["required_contexts"]
-        raw_contexts = observed.get("contexts")
-        if not isinstance(raw_contexts, list):
+        raw_contexts = observed.get("contexts", MISSING)
+        if raw_contexts is MISSING:
+            out.unknown("checks", "checks.required_contexts", "missing_observation")
+        elif raw_contexts == "unknown":
             out.unknown("checks", "checks.required_contexts", _unknown_reason(observed))
+        elif not isinstance(raw_contexts, list):
+            out.unknown("checks", "checks.required_contexts", "missing_observation")
         else:
             actual = sorted({str(ctx) for ctx in raw_contexts if isinstance(ctx, str)})
             if expected != actual:
@@ -446,8 +493,10 @@ def _eval_checks(record: dict[str, Any], policy: dict[str, Any], out: ReportEntr
 
     if "strict_policy" in checks_policy:
         expected = checks_policy["strict_policy"]
-        actual = observed.get("strict_policy")
-        if actual == "unknown":
+        actual = observed.get("strict_policy", MISSING)
+        if actual is MISSING:
+            out.unknown("checks", "checks.strict_policy", "missing_observation")
+        elif actual == "unknown":
             out.unknown("checks", "checks.strict_policy", _unknown_reason(observed))
         elif actual != expected:
             out.drift("checks", "checks.strict_policy", expected, actual)
@@ -457,33 +506,47 @@ def _eval_protection(record: dict[str, Any], policy: dict[str, Any], out: Report
     if "protection" not in policy:
         return
     protection_policy = policy["protection"]
-    branch_rules = record.get("branch_rules") if isinstance(record.get("branch_rules"), dict) else {}
-    branch_reason = _unknown_reason(branch_rules)
-    if branch_rules.get("status") != "known":
+    branch_rules = record.get("branch_rules")
+    if not isinstance(branch_rules, dict):
         for field in protection_policy:
-            out.unknown("protection", f"protection.{field}", branch_reason)
+            out.unknown("protection", f"protection.{field}", "missing_observation")
         return
+    branch_reason = _unknown_reason(branch_rules)
 
     if "protected" in protection_policy:
         expected = protection_policy["protected"]
-        actual = branch_rules.get("protected")
-        if actual == "unknown":
+        actual = branch_rules.get("protected", MISSING)
+        if actual is MISSING:
+            out.unknown("protection", "protection.protected", "missing_observation")
+        elif actual == "unknown":
             out.unknown("protection", "protection.protected", branch_reason)
+        elif not isinstance(actual, bool):
+            out.unknown("protection", "protection.protected", "unknown_observation")
         elif actual != expected:
             out.drift("protection", "protection.protected", expected, actual)
 
-    effective = branch_rules.get("effective_rules")
     remaining = [field for field in protection_policy if field != "protected"]
     if not remaining:
         return
-    if not isinstance(effective, dict):
+    effective = branch_rules.get("effective_rules", MISSING)
+    if effective is MISSING:
+        for field in remaining:
+            out.unknown("protection", f"protection.{field}", "missing_observation")
+        return
+    if effective == "unknown":
         for field in remaining:
             out.unknown("protection", f"protection.{field}", branch_reason)
         return
+    if not isinstance(effective, dict):
+        for field in remaining:
+            out.unknown("protection", f"protection.{field}", "missing_observation")
+        return
     for field in remaining:
         expected = protection_policy[field]
-        actual = effective.get(field)
-        if actual == "unknown":
+        actual = effective.get(field, MISSING)
+        if actual is MISSING:
+            out.unknown("protection", f"protection.{field}", "missing_observation")
+        elif actual == "unknown":
             out.unknown("protection", f"protection.{field}", branch_reason)
         elif actual != expected:
             out.drift("protection", f"protection.{field}", expected, actual)
@@ -514,10 +577,19 @@ def _eval_pins(
     if "pins" not in policy:
         return
     pins_policy = policy["pins"]
-    workflows = record.get("workflows") if isinstance(record.get("workflows"), dict) else {}
-    complete = workflows.get("complete") is True
-    raw_callers = workflows.get("reusable_callers")
-    callers = [c for c in raw_callers if isinstance(c, dict)] if isinstance(raw_callers, list) else []
+    workflows_raw = record.get("workflows")
+    workflows = workflows_raw if isinstance(workflows_raw, dict) else {}
+    complete_observed = workflows.get("complete", MISSING) if isinstance(workflows_raw, dict) else MISSING
+    complete = complete_observed is True
+    if complete:
+        incomplete_reason = None
+    elif complete_observed is False:
+        incomplete_reason = "workflows_incomplete"
+    else:
+        incomplete_reason = "missing_observation"
+    raw_callers = workflows.get("reusable_callers", MISSING)
+    callers_known = isinstance(raw_callers, list) and all(isinstance(c, dict) for c in raw_callers)
+    callers = list(raw_callers) if callers_known else []
     callers.sort(
         key=lambda c: (
             str(c.get("caller_file") or ""),
@@ -531,39 +603,56 @@ def _eval_pins(
 
     if "required_workflows" in pins_policy:
         expected = pins_policy["required_workflows"]
-        missing = sorted(set(expected) - set(actual_workflows))
-        if missing:
-            if complete:
-                out.drift(
-                    "pins",
-                    "pins.required_workflows",
-                    expected,
-                    actual_workflows,
-                    {"missing": missing},
-                )
-            else:
-                out.unknown(
-                    "pins",
-                    "pins.required_workflows",
-                    "workflows_incomplete",
-                    {"missing": missing},
-                )
+        if not callers_known:
+            out.unknown("pins", "pins.required_workflows", "missing_observation")
+        else:
+            missing = sorted(set(expected) - set(actual_workflows))
+            if missing:
+                if complete:
+                    out.drift(
+                        "pins",
+                        "pins.required_workflows",
+                        expected,
+                        actual_workflows,
+                        {"missing": missing},
+                    )
+                else:
+                    out.unknown(
+                        "pins",
+                        "pins.required_workflows",
+                        incomplete_reason,
+                        {"missing": missing},
+                    )
 
-    if not complete:
+    if not complete or not callers_known:
         parse_errors = workflows.get("parse_errors")
         coverage_details = None
         if isinstance(parse_errors, list):
             cleaned_errors = [str(name) for name in parse_errors if isinstance(name, str)]
             if cleaned_errors:
                 coverage_details = {"parse_errors": cleaned_errors}
-        out.unknown("pins", "pins.reusable_callers", "workflows_incomplete", coverage_details)
+        coverage_reason = incomplete_reason if not complete else "missing_observation"
+        out.unknown("pins", "pins.reusable_callers", coverage_reason, coverage_details)
 
     allow_local = pins_policy.get("allow_local") is True
+    approved_revisions = pins_policy.get("approved_workflow_revisions")
     central = inventory.get("central_review") if isinstance(inventory.get("central_review"), dict) else {}
     source_head_unknown = central.get("head_sha") in (None, "", "unknown")
     for caller in callers:
-        status = caller.get("pin_status")
+        status = caller.get("pin_status", MISSING)
         details = _caller_details(caller)
+        target_workflow = caller.get("target_workflow")
+        approved_shas = (
+            approved_revisions.get(target_workflow)
+            if isinstance(approved_revisions, dict) and isinstance(target_workflow, str)
+            else None
+        )
+        if (
+            isinstance(approved_shas, list)
+            and caller.get("ref_kind") == "sha"
+            and caller.get("ref") in approved_shas
+        ):
+            continue
         if status == "current":
             continue
         if status == "local":
@@ -573,72 +662,98 @@ def _eval_pins(
         if status in ("stale", "unpinned"):
             out.drift("pins", "pins.reusable_callers", "current", status, details)
             continue
-        if source_head_unknown:
+        if status is MISSING:
+            reason = "missing_observation"
+        elif source_head_unknown:
             reason = "source_head_unknown"
         elif not complete:
-            reason = "workflows_incomplete"
+            reason = incomplete_reason
         else:
             reason = "unknown_pin_status"
         out.unknown("pins", "pins.reusable_callers", reason, details)
 
     if pins_policy.get("require_step_action_pins") is True:
-        actual = workflows.get("step_actions_unpinned")
+        actual = workflows.get("step_actions_unpinned", MISSING) if workflows else MISSING
         actual_count = actual if isinstance(actual, int) and not isinstance(actual, bool) else None
         if actual_count is not None and actual_count > 0:
             out.drift("pins", "pins.step_actions_unpinned", 0, actual_count)
         if not complete:
-            out.unknown("pins", "pins.step_actions_unpinned", "workflows_incomplete")
+            out.unknown("pins", "pins.step_actions_unpinned", incomplete_reason)
         elif actual_count is None:
-            out.unknown("pins", "pins.step_actions_unpinned", "unknown_observation")
+            reason = "missing_observation" if actual is MISSING else "unknown_observation"
+            out.unknown("pins", "pins.step_actions_unpinned", reason)
 
     if "sha_pinning_required" in pins_policy:
         expected = pins_policy["sha_pinning_required"]
         actions_permissions = (
-            workflows.get("actions_permissions")
-            if isinstance(workflows.get("actions_permissions"), dict)
-            else {}
+            workflows.get("actions_permissions", MISSING) if workflows else MISSING
         )
-        actual = actions_permissions.get("sha_pinning_required")
-        if actual == "unknown" or actual is None:
-            out.unknown(
-                "pins",
-                "pins.sha_pinning_required",
-                _unknown_reason(actions_permissions),
-            )
-        elif actual != expected:
-            out.drift("pins", "pins.sha_pinning_required", expected, actual)
+        if not isinstance(actions_permissions, dict):
+            reason = "missing_observation" if actions_permissions is MISSING else "unknown_observation"
+            out.unknown("pins", "pins.sha_pinning_required", reason)
+        else:
+            actual = actions_permissions.get("sha_pinning_required", MISSING)
+            if actual is MISSING:
+                out.unknown("pins", "pins.sha_pinning_required", "missing_observation")
+            elif actual == "unknown":
+                out.unknown(
+                    "pins",
+                    "pins.sha_pinning_required",
+                    _unknown_reason(actions_permissions),
+                )
+            elif not isinstance(actual, bool):
+                out.unknown("pins", "pins.sha_pinning_required", "unknown_observation")
+            elif actual != expected:
+                out.drift("pins", "pins.sha_pinning_required", expected, actual)
 
 
 def _eval_copilot(record: dict[str, Any], policy: dict[str, Any], out: ReportEntry) -> None:
     copilot_policy = policy.get("copilot")
     if not isinstance(copilot_policy, dict):
         return
-    copilot_obs = record.get("copilot") if isinstance(record.get("copilot"), dict) else {}
-    rule = copilot_obs.get("ruleset_rule") if isinstance(copilot_obs.get("ruleset_rule"), dict) else {}
-    if rule.get("status") != "known":
-        reason = _unknown_reason(rule)
+    copilot_obs = record.get("copilot")
+    if not isinstance(copilot_obs, dict):
+        for field in copilot_policy:
+            out.unknown("reviewers", f"reviewers.copilot.{field}", "missing_observation")
+        return
+    rule = copilot_obs.get("ruleset_rule")
+    if not isinstance(rule, dict):
+        for field in copilot_policy:
+            out.unknown("reviewers", f"reviewers.copilot.{field}", "missing_observation")
+        return
+    status = rule.get("status", MISSING)
+    if status != "known":
+        reason = _unknown_reason(rule) if status == "unknown" else "missing_observation"
         for field in copilot_policy:
             out.unknown("reviewers", f"reviewers.copilot.{field}", reason)
         return
     for field, expected in copilot_policy.items():
-        actual = rule.get(field)
-        if actual == "unknown":
+        actual = rule.get(field, MISSING)
+        if actual is MISSING:
+            out.unknown("reviewers", f"reviewers.copilot.{field}", "missing_observation")
+        elif actual == "unknown":
             out.unknown("reviewers", f"reviewers.copilot.{field}", _unknown_reason(rule))
         elif actual != expected:
             out.drift("reviewers", f"reviewers.copilot.{field}", expected, actual)
 
 
 def _eval_named_section(
-    observed_section: dict[str, Any],
+    observed_section: Any,
     section_policy: dict[str, Any],
     section_name: str,
     out: ReportEntry,
     default_reason: str = "unknown_observation",
 ) -> None:
+    if not isinstance(observed_section, dict):
+        for field in section_policy:
+            out.unknown("reviewers", f"reviewers.{section_name}.{field}", "missing_observation")
+        return
     for field, expected in section_policy.items():
-        actual = observed_section.get(field)
+        actual = observed_section.get(field, MISSING)
         field_name = f"reviewers.{section_name}.{field}"
-        if actual == "unknown":
+        if actual is MISSING:
+            out.unknown("reviewers", field_name, "missing_observation")
+        elif actual == "unknown":
             out.unknown("reviewers", field_name, _unknown_reason(observed_section, default_reason))
         elif actual != expected:
             out.drift("reviewers", field_name, expected, actual)
@@ -654,54 +769,69 @@ def _eval_reviewers(record: dict[str, Any], policy: dict[str, Any], out: ReportE
         _eval_copilot(record, reviewers_policy, out)
 
     if "review_gate" in reviewers_policy:
-        observed = (
-            reviewers_obs.get("review_gate")
-            if isinstance(reviewers_obs.get("review_gate"), dict)
-            else {}
-        )
+        observed = reviewers_obs.get("review_gate")
         _eval_named_section(observed, reviewers_policy["review_gate"], "review_gate", out)
 
     if "provenance" in reviewers_policy:
-        observed = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
+        observed = record.get("provenance")
         _eval_named_section(observed, reviewers_policy["provenance"], "provenance", out)
 
     if "per_repo_review" in reviewers_policy:
-        observed = (
-            reviewers_obs.get("per_repo_review")
-            if isinstance(reviewers_obs.get("per_repo_review"), dict)
-            else {}
-        )
+        observed = reviewers_obs.get("per_repo_review")
         expected = reviewers_policy["per_repo_review"]["mode"]
-        actual = observed.get("mode")
-        if _mode_value_is_unknown(actual):
-            workflows = record.get("workflows") if isinstance(record.get("workflows"), dict) else {}
-            reason = "workflows_incomplete" if workflows.get("complete") is not True else "unknown_observation"
-            out.unknown("reviewers", "reviewers.per_repo_review.mode", reason)
-        elif actual != expected:
-            out.drift("reviewers", "reviewers.per_repo_review.mode", expected, actual)
+        if not isinstance(observed, dict):
+            out.unknown("reviewers", "reviewers.per_repo_review.mode", "missing_observation")
+        else:
+            actual = observed.get("mode", MISSING)
+            if actual is MISSING:
+                out.unknown("reviewers", "reviewers.per_repo_review.mode", "missing_observation")
+            elif _mode_value_is_unknown(actual):
+                workflows = record.get("workflows") if isinstance(record.get("workflows"), dict) else {}
+                complete = workflows.get("complete", MISSING)
+                if complete is False:
+                    reason = "workflows_incomplete"
+                elif complete is True:
+                    reason = "unknown_observation"
+                else:
+                    reason = "missing_observation"
+                out.unknown("reviewers", "reviewers.per_repo_review.mode", reason)
+            elif actual != expected:
+                out.drift("reviewers", "reviewers.per_repo_review.mode", expected, actual)
 
     if "central_review" in reviewers_policy:
-        observed = (
-            reviewers_obs.get("central_review")
-            if isinstance(reviewers_obs.get("central_review"), dict)
-            else {}
-        )
+        observed = reviewers_obs.get("central_review")
         central_policy = reviewers_policy["central_review"]
-        policy_eligible = observed.get("policy_eligible")
+        if not isinstance(observed, dict):
+            for field in central_policy:
+                out.unknown("reviewers", f"reviewers.central_review.{field}", "missing_observation")
+            return
+        policy_eligible = observed.get("policy_eligible", MISSING)
         if "policy_eligible" in central_policy:
             expected = central_policy["policy_eligible"]
-            if policy_eligible == "unknown":
+            if policy_eligible is MISSING:
+                out.unknown("reviewers", "reviewers.central_review.policy_eligible", "missing_observation")
+            elif policy_eligible == "unknown":
                 out.unknown("reviewers", "reviewers.central_review.policy_eligible", "unknown_observation")
             elif policy_eligible != expected:
                 out.drift("reviewers", "reviewers.central_review.policy_eligible", expected, policy_eligible)
         if "ineligible_reason" in central_policy:
             expected = central_policy["ineligible_reason"]
-            if policy_eligible == "unknown":
-                out.unknown("reviewers", "reviewers.central_review.ineligible_reason", "unknown_observation")
-            else:
-                actual = observed.get("ineligible_reason")
-                if actual != expected:
-                    out.drift("reviewers", "reviewers.central_review.ineligible_reason", expected, actual)
+            actual = observed.get("ineligible_reason", MISSING)
+            if actual is MISSING:
+                if policy_eligible is True:
+                    out.drift("reviewers", "reviewers.central_review.ineligible_reason", expected, None)
+                elif policy_eligible == "unknown":
+                    out.unknown("reviewers", "reviewers.central_review.ineligible_reason", "unknown_observation")
+                else:
+                    out.unknown("reviewers", "reviewers.central_review.ineligible_reason", "missing_observation")
+            elif actual == "unknown":
+                out.unknown(
+                    "reviewers",
+                    "reviewers.central_review.ineligible_reason",
+                    _unknown_reason(observed),
+                )
+            elif actual != expected:
+                out.drift("reviewers", "reviewers.central_review.ineligible_reason", expected, actual)
 
 
 def _count_inventory_unknowns(inventory: dict[str, Any]) -> int:
@@ -731,7 +861,7 @@ def evaluate_drift(
     for record in validated_inventory["repositories"]:
         slug = record["repo"].lower()
         if slug in records_by_slug:
-            raise ValueError(f"inventory contains duplicate repository '{record['repo']}'")
+            raise ValueError("inventory contains duplicate repository entry")
         records_by_slug[slug] = record
 
     policy_repos: dict[str, Any] = validated_policy["repositories"]
@@ -890,7 +1020,7 @@ def _decode_json_no_duplicates(raw_text: str, *, label: str) -> Any:
         result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
-                raise DuplicateKeyError(f"{label} contains duplicate JSON key '{key}'")
+                raise DuplicateKeyError(f"{label} contains duplicate JSON key")
             result[key] = value
         return result
 
