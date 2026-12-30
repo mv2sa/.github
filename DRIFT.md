@@ -29,7 +29,9 @@ python3 scripts/report-drift.py --policy intended-policy.json --inventory invent
 
 Input files must reside inside the working directory or system temporary
 directory and are bounded to 50 MiB. Policy keys are validated against a strict
-allowlist so typos fail closed instead of silently skipping checks.
+allowlist so typos fail closed instead of silently skipping checks. JSON inputs
+reject duplicate object keys at every nesting level instead of silently letting
+a later key overwrite an earlier enrollment or expectation.
 
 ## Policy Contract (`schema_version: 1`)
 
@@ -104,11 +106,18 @@ counts by area, per-repository `drift` and `indeterminate` entries, plus
 - **Drift** means a known observed value differs from the declared expectation.
 - **Indeterminate** means the observation is genuinely `unknown` or incomplete
   (for example `plan_restricted`, `workflows_incomplete`, or
-  `source_head_unknown`). Unknowns are never coerced into drift or clean.
+  `source_head_unknown`). Unknowns are never coerced into drift or clean. An
+  incomplete workflow scan always reports indeterminate reusable-caller
+  coverage, even when every caller observed so far is current or step-action
+  pin checks are disabled; independently confirmed drift is still retained.
+  Compound review modes with an unknown component (such as
+  `unknown+copilot_watcher`) are also indeterminate rather than drift.
 - **Unmanaged** repositories appear in the inventory but are absent from the
   policy. They are listed for visibility and never evaluated.
 - **Missing** repositories are listed in the policy but absent from the
-  inventory snapshot; they mark coverage as indeterminate, not drift.
+  inventory snapshot; they mark coverage as indeterminate, not drift. Under
+  `public-participating` scope their identifiers are redacted in both JSON and
+  Markdown while preserving the missing count.
 - Markdown output provides a status table, drift details, indeterminate checks,
   missing policy repositories, and unmanaged inventory repositories.
 
@@ -120,9 +129,10 @@ python3 -B -m unittest discover -s tests
 ```
 
 Focused tests use sanitized fixtures to demonstrate detection of drift in all
-four areas, unknown/incomplete handling, central-review exclusion, policy
-validation, offline file and stdin-snapshot modes, and the absence of mutation
-or alerting behavior.
+four areas, unknown/incomplete handling and partial-scan coverage, compound
+unknown review modes, central-review exclusion, public-scope redaction,
+duplicate-key rejection, policy validation, offline file and stdin-snapshot
+modes, and the absence of mutation or alerting behavior.
 
 ## Known Limits
 

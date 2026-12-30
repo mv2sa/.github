@@ -613,13 +613,19 @@ class ReportDriftTests(unittest.TestCase):
         incomplete = by_repo["acme/incomplete-pins"]
         self.assertEqual(incomplete["drift"], [])
         self.assertEqual(incomplete["status"], "indeterminate")
+        incomplete_reasons = {item["field"]: item["reason"] for item in incomplete["indeterminate"]}
         self.assertEqual(
-            {item["field"]: item["reason"] for item in incomplete["indeterminate"]},
+            incomplete_reasons,
             {
                 "pins.required_workflows": "workflows_incomplete",
+                "pins.reusable_callers": "workflows_incomplete",
                 "pins.step_actions_unpinned": "workflows_incomplete",
             },
         )
+        coverage = next(
+            item for item in incomplete["indeterminate"] if item["field"] == "pins.reusable_callers"
+        )
+        self.assertEqual(coverage["details"], {"parse_errors": ["broken.yml"]})
 
         # Unknown central review eligibility is also indeterminate, never drift.
         policy = {
@@ -638,6 +644,176 @@ class ReportDriftTests(unittest.TestCase):
             item["indeterminate"][0]["field"], "reviewers.central_review.policy_eligible"
         )
         self.assertEqual(item["indeterminate"][0]["reason"], "unknown_observation")
+
+    def test_incomplete_workflow_scan_is_indeterminate_even_when_observed_callers_are_clean(self):
+        inventory = _collect(_snapshot())
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/incomplete-pins": {
+                    "pins": {"required_workflows": ["pr-intake.yml"]}
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["drift"], [])
+        self.assertEqual(item["status"], "indeterminate")
+        self.assertEqual(
+            {(entry["field"], entry["reason"]) for entry in item["indeterminate"]},
+            {("pins.reusable_callers", "workflows_incomplete")},
+        )
+        self.assertEqual(item["indeterminate"][0]["details"], {"parse_errors": ["broken.yml"]})
+
+        # Confirmed drift is retained alongside incomplete-coverage uncertainty.
+        snapshot = _snapshot()
+        snapshot["repos"]["acme/incomplete-pins"]["files"][".github/workflows/pr-intake.yml"] = (
+            _pr_intake_workflow(ref=STALE_SHA)
+        )
+        partial_inventory = _collect(snapshot)
+        partial_report = dr.evaluate_drift(partial_inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        partial = partial_report["repositories"][0]
+        self.assertEqual(partial["status"], "drift")
+        self.assertEqual([entry["field"] for entry in partial["drift"]], ["pins.reusable_callers"])
+        self.assertEqual(partial["drift"][0]["actual"], "stale")
+        self.assertIn(
+            ("pins.reusable_callers", "workflows_incomplete"),
+            {(entry["field"], entry["reason"]) for entry in partial["indeterminate"]},
+        )
+
+    def test_compound_unknown_review_mode_is_indeterminate_not_drift(self):
+        snapshot = _snapshot()
+        snapshot["repos"]["acme/unknown-watcher"] = _repo_entry(
+            "unknown-watcher",
+            branch_rules=[],
+            rulesets=[],
+            actions_workflows=[
+                {"path": ".github/workflows/pr-review.yml", "state": "active"},
+                {"path": ".github/workflows/copilot-review-watcher.yml", "state": "active"},
+            ],
+            files={
+                ".github/workflows/pr-review.yml": (
+                    "name: PR review\n"
+                    "on: issue_comment\n"
+                    "jobs:\n"
+                    "  review:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-review.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      rotate: ${{ vars.ROTATE_UNKNOWN }}\n"
+                ),
+                ".github/workflows/copilot-review-watcher.yml": (
+                    "name: Copilot review watcher\n"
+                    "on: pull_request_review\n"
+                    "jobs:\n"
+                    "  watch:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: echo watch\n"
+                ),
+            },
+        )
+        inventory = _collect(snapshot)
+        record = next(r for r in inventory["repositories"] if r["repo"] == "acme/unknown-watcher")
+        self.assertEqual(record["reviewers"]["per_repo_review"]["mode"], "unknown+copilot_watcher")
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/unknown-watcher": {
+                    "reviewers": {
+                        "per_repo_review": {"mode": "rotation_caller+copilot_watcher"}
+                    }
+                }
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["drift"], [])
+        self.assertEqual(item["status"], "indeterminate")
+        self.assertEqual(
+            [(entry["field"], entry["reason"]) for entry in item["indeterminate"]],
+            [("reviewers.per_repo_review.mode", "unknown_observation")],
+        )
+
+    def test_public_scope_redacts_missing_repository_identifiers_in_json_and_markdown(self):
+        snapshot = _snapshot()
+        inventory = INV.collect_inventory(
+            INV.SnapshotClient(snapshot),
+            owner="acme",
+            repos=sorted(snapshot["repos"]),
+            scope="public-participating",
+            generated_at="2026-12-30T00:00:00Z",
+        )
+        policy = {
+            "schema_version": 1,
+            "policy_id": "public-scope-fixture",
+            "repositories": {
+                "acme/app-clean": _clean_repo_policy(),
+                "acme/hidden-private-repo": {
+                    "checks": {"required_contexts": ["validate"], "strict_policy": True}
+                },
+            },
+        }
+        report = dr.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        self.assertEqual(report["inventory_scope"], "public-participating")
+        self.assertEqual(report["status"], "indeterminate")
+        self.assertEqual(report["summary"]["missing_from_inventory_count"], 1)
+        self.assertEqual(
+            report["missing_repositories"],
+            [{"repo": "<redacted>", "reason": "not_in_inventory", "redacted": True}],
+        )
+        self.assertNotIn("hidden-private-repo", json.dumps(report))
+        markdown = dr.format_markdown(report)
+        self.assertNotIn("hidden-private-repo", markdown)
+        self.assertIn("Policy repositories missing from inventory", markdown)
+        self.assertIn("identifier redacted in public scope", markdown)
+        self.assertEqual(report["repositories"][0]["status"], "clean")
+
+    def test_duplicate_json_keys_are_rejected_for_policy_and_inventory_inputs(self):
+        inventory = _collect(_snapshot())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inventory_path = tmp_path / "inventory.json"
+            inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+            duplicate_policies = [
+                (
+                    '{"schema_version":1,"repositories":{'
+                    '"acme/app-clean":{"checks":{"strict_policy":false}},'
+                    '"acme/app-clean":{"checks":{"strict_policy":true}}}}'
+                ),
+                (
+                    '{"schema_version":1,"repositories":{'
+                    '"acme/app-clean":{"checks":{"strict_policy":false,"strict_policy":true}}}}'
+                ),
+            ]
+            for index, raw_policy in enumerate(duplicate_policies):
+                policy_path = tmp_path / f"duplicate-policy-{index}.json"
+                policy_path.write_text(raw_policy, encoding="utf-8")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch("sys.stdout", stdout), contextlib.redirect_stderr(stderr):
+                    rc = dr.main(
+                        ["--policy", str(policy_path), "--inventory", str(inventory_path)]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("invalid policy", stderr.getvalue())
+                self.assertIn("duplicate JSON key", stderr.getvalue())
+
+            valid_policy = tmp_path / "policy.json"
+            valid_policy.write_text(
+                json.dumps({"schema_version": 1, "repositories": {}}), encoding="utf-8"
+            )
+            duplicate_inventory = tmp_path / "duplicate-inventory.json"
+            duplicate_inventory.write_text(
+                '{"schema_version":1,"repositories":[],"repositories":[]}', encoding="utf-8"
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc_inventory = dr.main(
+                    ["--policy", str(valid_policy), "--inventory", str(duplicate_inventory)]
+                )
+            self.assertEqual(rc_inventory, 1)
+            self.assertIn("duplicate JSON key", stderr.getvalue())
 
     def test_central_review_exclusion_drift_and_missing_policy_repo(self):
         inventory = _collect(_snapshot())

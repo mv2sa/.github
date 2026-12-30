@@ -100,6 +100,10 @@ class PolicyError(ValueError):
     """Raised when an intended-policy document violates the strict schema."""
 
 
+class DuplicateKeyError(ValueError):
+    """Raised when a JSON input object contains duplicate keys at any level."""
+
+
 class ReportEntry:
     """Collects drift and indeterminate entries for one repository."""
 
@@ -495,6 +499,12 @@ def _caller_details(caller: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _mode_value_is_unknown(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return any(part == "unknown" for part in value.split("+"))
+
+
 def _eval_pins(
     record: dict[str, Any],
     policy: dict[str, Any],
@@ -538,6 +548,15 @@ def _eval_pins(
                     "workflows_incomplete",
                     {"missing": missing},
                 )
+
+    if not complete:
+        parse_errors = workflows.get("parse_errors")
+        coverage_details = None
+        if isinstance(parse_errors, list):
+            cleaned_errors = [str(name) for name in parse_errors if isinstance(name, str)]
+            if cleaned_errors:
+                coverage_details = {"parse_errors": cleaned_errors}
+        out.unknown("pins", "pins.reusable_callers", "workflows_incomplete", coverage_details)
 
     allow_local = pins_policy.get("allow_local") is True
     central = inventory.get("central_review") if isinstance(inventory.get("central_review"), dict) else {}
@@ -655,7 +674,7 @@ def _eval_reviewers(record: dict[str, Any], policy: dict[str, Any], out: ReportE
         )
         expected = reviewers_policy["per_repo_review"]["mode"]
         actual = observed.get("mode")
-        if actual == "unknown":
+        if _mode_value_is_unknown(actual):
             workflows = record.get("workflows") if isinstance(record.get("workflows"), dict) else {}
             reason = "workflows_incomplete" if workflows.get("complete") is not True else "unknown_observation"
             out.unknown("reviewers", "reviewers.per_repo_review.mode", reason)
@@ -746,11 +765,14 @@ def evaluate_drift(
             }
         )
 
-    missing = [
-        {"repo": slug, "reason": "not_in_inventory"}
-        for slug in sorted(policy_repos)
-        if slug not in records_by_slug
-    ]
+    missing_slugs = [slug for slug in sorted(policy_repos) if slug not in records_by_slug]
+    if validated_inventory.get("scope") == "public-participating":
+        missing = [
+            {"repo": "<redacted>", "reason": "not_in_inventory", "redacted": True}
+            for _slug in missing_slugs
+        ]
+    else:
+        missing = [{"repo": slug, "reason": "not_in_inventory"} for slug in missing_slugs]
     unmanaged = sorted(
         record["repo"]
         for slug, record in records_by_slug.items()
@@ -846,7 +868,8 @@ def format_markdown(report: dict[str, Any]) -> str:
     if report["missing_repositories"]:
         lines.extend(["## Policy repositories missing from inventory", ""])
         for entry in report["missing_repositories"]:
-            lines.append(f"- `{entry['repo']}`: `{entry['reason']}`")
+            suffix = " (identifier redacted in public scope)" if entry.get("redacted") else ""
+            lines.append(f"- `{entry['repo']}`: `{entry['reason']}`{suffix}")
         lines.append("")
 
     if report["unmanaged_repositories"]:
@@ -861,6 +884,21 @@ def format_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _decode_json_no_duplicates(raw_text: str, *, label: str) -> Any:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise DuplicateKeyError(f"{label} contains duplicate JSON key '{key}'")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(raw_text, object_pairs_hook=_hook)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} is not valid JSON: {exc.msg}") from exc
 
 
 def _read_input_text(raw_path: str) -> str:
@@ -932,11 +970,21 @@ def main(argv: list[str] | None = None) -> int:
     _validate_cli(args, parser)
 
     try:
-        policy = json.loads(_read_input_text(args.policy))
+        policy = _decode_json_no_duplicates(_read_input_text(args.policy), label="policy")
+    except DuplicateKeyError as exc:
+        detail = INV.sanitize_detail(str(exc)) or "duplicate policy key"
+        sys.stderr.write(f"ERROR: invalid policy: {detail}\n")
+        return 1
+    except (ValueError, OSError) as exc:
+        detail = INV.sanitize_detail(str(exc)) or "invalid input"
+        sys.stderr.write(f"ERROR: {detail}\n")
+        return 1
+
+    try:
         if args.inventory:
-            inventory = json.loads(_read_input_text(args.inventory))
+            inventory = _decode_json_no_duplicates(_read_input_text(args.inventory), label="inventory")
         elif args.stdin_snapshot:
-            snapshot = json.loads(sys.stdin.read())
+            snapshot = _decode_json_no_duplicates(sys.stdin.read(), label="snapshot")
             if not isinstance(snapshot, dict):
                 raise ValueError("snapshot must be a JSON object")
             client: Any = INV.SnapshotClient(snapshot)
@@ -955,6 +1003,10 @@ def main(argv: list[str] | None = None) -> int:
                 scope=args.scope,
             )
         report = evaluate_drift(inventory, policy)
+    except DuplicateKeyError as exc:
+        detail = INV.sanitize_detail(str(exc)) or "duplicate JSON key"
+        sys.stderr.write(f"ERROR: {detail}\n")
+        return 1
     except PolicyError as exc:
         detail = INV.sanitize_detail(str(exc)) or "invalid policy input"
         sys.stderr.write(f"ERROR: invalid policy: {detail}\n")
