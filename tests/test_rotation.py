@@ -722,7 +722,7 @@ cat response"""
             created_at="now",
             user=dict(login="github-actions[bot]"),
             body="<h3>Code Review Summary</h3>\r\n"
-                 '<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\r\n'
+                 '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\r\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
         with patch("subprocess.check_output", side_effect=[json.dumps(pr), json.dumps([reviews]), json.dumps([[comment]])]):
