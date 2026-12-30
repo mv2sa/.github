@@ -610,7 +610,11 @@ def extract_authorship(
     body_meta = REV.body_provenance(pr_body)
     blocks, unterminated = REV._blocks(REV._strip_fences(pr_body or ""))
 
-    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
     prov_status = view.get("provenance") or {}
     exemptions = reconstruction.get("exemptions") or []
     is_exempt = any(e.get("context") == REV.PROVENANCE_CONTEXT for e in exemptions)
@@ -947,6 +951,20 @@ def _verify_merge_base_from_commit(
     return None
 
 
+def _extract_trusted_review_comment_meta(
+    comment: dict[str, Any],
+    trusted_bots: set[str],
+) -> tuple[re.Match[str] | None, str]:
+    """Match a canonical hosted review comment marker only from trusted bots with the summary prefix."""
+    if (comment.get("user") or {}).get("login") not in trusted_bots:
+        return None, ""
+    body = (comment.get("body") or "").replace("\r\n", "\n")
+    if not body.startswith("<h3>Code Review Summary</h3>"):
+        return None, body
+    match = re.search(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$", body)
+    return match, body
+
+
 def collect_review_evidence_from_payloads(
     repo: str,
     number: int,
@@ -1016,11 +1034,8 @@ def collect_review_evidence_from_payloads(
         ))
 
     for comment in comments:
-        if (comment.get("user") or {}).get("login") not in trusted_bots:
-            continue
-        body = (comment.get("body") or "").replace("\r\n", "\n")
-        match = re.search(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$", body)
-        if not match or not body.startswith("<h3>Code Review Summary</h3>"):
+        match, body = _extract_trusted_review_comment_meta(comment, trusted_bots)
+        if not match:
             continue
         try:
             meta = json.loads(match[2])
@@ -1684,6 +1699,11 @@ def build_verification(
 
     req_specs = policy.get("_required_check_specs")
     policy_scope = policy.get("policy_temporal_scope", UNKNOWN)
+    gov_contexts = (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
+    all_specs_attested = bool(req_specs) and all(
+        bool(spec.get("app")) or spec["context"] in gov_contexts
+        for spec in req_specs
+    ) if isinstance(req_specs, list) else False
     if isinstance(req_specs, list) and req_specs:
         if not check_runs_available and not statuses_available:
             req_coverage = UNKNOWN
@@ -1693,15 +1713,17 @@ def build_verification(
                 req_name = spec["context"]
                 req_app = spec.get("app")
                 applicable_ok: list[bool] = []
-                # Match check runs (app-scoped when inventory specifies an app, else latest effective attempt).
-                if req_app:
-                    att = effective_final_by_name_app.get((req_name, req_app))
-                    if att is not None:
-                        applicable_ok.append(str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
-                else:
-                    eff_cr = effective_check_runs_by_head.get((pr_head_sha or "", req_name))
-                    if eff_cr is not None:
-                        applicable_ok.append(str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
+                # Governance contexts MUST come from reconstructed PR/base-bound commit statuses,
+                # never from an arbitrary same-name check run.
+                if req_name not in gov_contexts:
+                    if req_app:
+                        att = effective_final_by_name_app.get((req_name, req_app))
+                        if att is not None:
+                            applicable_ok.append(str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
+                    else:
+                        eff_cr = effective_check_runs_by_head.get((pr_head_sha or "", req_name))
+                        if eff_cr is not None:
+                            applicable_ok.append(str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
                 # Match commit statuses (strictly PR/base-bound for governance contexts, normalized app).
                 if req_name in effective_statuses:
                     st_eff = effective_statuses[req_name][1]
@@ -1710,8 +1732,21 @@ def build_verification(
                 if not applicable_ok or not all(applicable_ok):
                     unsatisfied = True
                     break
+            if not all_specs_attested and missing_data is not None:
+                missing_data.append({
+                    "section": "verification",
+                    "field": "required_checks_source",
+                    "reason": "required_checks_source_unattested",
+                    "detail": None,
+                })
             if unsatisfied or not (check_runs_available and statuses_available):
                 req_coverage = "partial"
+            elif not all_specs_attested:
+                req_coverage = (
+                    "matched_unattested_against_current_policy"
+                    if policy_scope == "current_policy_post_cutoff"
+                    else "matched_unattested"
+                )
             elif policy_scope == "current_policy_post_cutoff":
                 req_coverage = "verified_against_current_policy"
             else:
@@ -1734,7 +1769,7 @@ def build_verification(
         "status": avail,
         "final_head_summary": counts,
         "required_checks_coverage": req_coverage,
-        "required_checks_source_attested": bool(policy.get("required_checks_source_bound")),
+        "required_checks_source_attested": all_specs_attested,
         "policy_temporal_scope": policy_scope,
         "refs": refs,
     }
@@ -2061,6 +2096,35 @@ def _extract_draft_intervals(
     return merge_intervals(intervals)
 
 
+def _is_hold_resolver(
+    actor: dict[str, Any] | None,
+    author_association: str | None,
+    owner_logins: set[str],
+    *,
+    allow_intake_bot: bool,
+) -> tuple[bool, bool]:
+    """Return (authorized, permission_uncertain) matching pr-intake.yml controlled-hold rules.
+
+    - Only `github-actions[bot]` is exempt when `allow_intake_bot=True` (for trade-off label removals).
+    - Repo owners (`owner_logins` or `author_association == "OWNER"`) are authorized.
+    - Non-owner `MEMBER`/`COLLABORATOR` actors lack attested admin permission offline -> `(False, True)`.
+    - All other bots and external users are unauthorized -> `(False, False)`.
+    """
+    login = (_actor_login(actor) or "").lower()
+    if allow_intake_bot and login == "github-actions[bot]":
+        return True, False
+    if _is_bot_actor(actor):
+        return False, False
+    if login and login in owner_logins:
+        return True, False
+    assoc = str(author_association or "").upper()
+    if assoc == "OWNER":
+        return True, False
+    if assoc in ("COLLABORATOR", "MEMBER"):
+        return False, True
+    return False, False
+
+
 def _extract_owner_wait_and_interruptions(
     events: list[dict[str, Any]],
     comments: list[dict[str, Any]],
@@ -2073,10 +2137,11 @@ def _extract_owner_wait_and_interruptions(
     issue_events_available: bool,
     comments_available: bool,
     reviews_available: bool,
-) -> tuple[list[tuple[datetime, datetime]], dict[str, Any]]:
+) -> tuple[list[tuple[datetime, datetime]], dict[str, Any], bool]:
     wait_intervals: list[tuple[datetime, datetime]] = []
     hold_open_since: dict[str, datetime] = {}
     human_review_req_since: dict[str, datetime] = {}
+    hold_perm_uncertain = False
 
     interruption_events: dict[tuple[Any, ...], dict[str, Any]] = {}
 
@@ -2146,10 +2211,16 @@ def _extract_owner_wait_and_interruptions(
                 if is_owner:
                     add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
             elif lname in OWNER_HOLD_CLEAR_LABELS:
-                # Only a verified owner/maintainer can authorize human:tradeoff-approved (matching pr-intake.yml).
-                if is_owner:
+                # Match pr-intake.yml: only verified owner/admin authorizes human:tradeoff-approved.
+                authorized, uncertain = _is_hold_resolver(
+                    actor, ev.get("author_association"), owner_logins, allow_intake_bot=False
+                )
+                if authorized:
                     if "human:tradeoff-review" in hold_open_since:
                         wait_intervals.append((hold_open_since.pop("human:tradeoff-review"), ts))
+                elif uncertain and "human:tradeoff-review" in hold_open_since:
+                    hold_perm_uncertain = True
+                if is_owner:
                     add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
             elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
                 add_interruption("manual_label_edits", f"labeled:{lname}", ts, "event", ev.get("id"), role)
@@ -2157,9 +2228,17 @@ def _extract_owner_wait_and_interruptions(
         elif etype == "unlabeled":
             lname = (ev.get("label") or {}).get("name") or ""
             if lname in hold_open_since:
-                # Only an owner/maintainer or trusted intake bot can legitimately clear a hold label.
-                if is_owner or _is_bot_actor(actor):
+                # Match pr-intake.yml: only verified owner/admin or github-actions[bot] can clear a controlled hold.
+                authorized, uncertain = _is_hold_resolver(
+                    actor,
+                    ev.get("author_association"),
+                    owner_logins,
+                    allow_intake_bot=(lname in OWNER_HOLD_LABELS),
+                )
+                if authorized:
                     wait_intervals.append((hold_open_since.pop(lname), ts))
+                elif uncertain:
+                    hold_perm_uncertain = True
                 if is_owner:
                     add_interruption("tradeoff_or_hold_resolutions", f"unlabeled:{lname}", ts, "event", ev.get("id"), role)
             elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
@@ -2223,7 +2302,13 @@ def _extract_owner_wait_and_interruptions(
         by_category[cat] = by_category.get(cat, 0) + 1
 
     mid_flight = sum(v for k, v in by_category.items() if k != "manual_merges")
-    all_owner_sources = timeline_available and issue_events_available and comments_available and reviews_available
+    all_owner_sources = (
+        timeline_available
+        and issue_events_available
+        and comments_available
+        and reviews_available
+        and not hold_perm_uncertain
+    )
     any_owner_source = timeline_available or issue_events_available or comments_available or reviews_available
     if all_owner_sources:
         oi_status = "measured"
@@ -2240,7 +2325,7 @@ def _extract_owner_wait_and_interruptions(
         "owner_wait_seconds": _us_to_seconds(sum_intervals_us(merged_wait)) if any_owner_source else None,
         "events": ordered_events,
     }
-    return merged_wait, summary
+    return merged_wait, summary, hold_perm_uncertain
 
 
 def _extract_ci_intervals(
@@ -2337,7 +2422,7 @@ def _revision_boundaries(
         if etype in ("head_ref_force_pushed", "ready_for_review"):
             ts = parse_ts(_event_timestamp(ev))
             sha = str(ev.get("sha") or ev.get("commit_id") or ev.get("after") or "")
-            if ts is not None and ts >= window_start:
+            if ts is not None and window_start <= ts <= window_end:
                 add(ts, sha, "force_push" if etype == "head_ref_force_pushed" else etype)
                 if sha and etype == "head_ref_force_pushed":
                     observed_push_shas.add(sha)
@@ -2365,25 +2450,30 @@ def _revision_boundaries(
         first_sha = revisions[0]["head_sha"]
         if earliest_check_by_head.get(first_sha) == window_start:
             initial_head_shas.add(first_sha)
+    platform_observed_shas: set[str] = set(observed_push_shas)
     for sha, st in earliest_check_by_head.items():
         if sha in initial_head_shas:
             continue
         if sha not in observed_push_shas and st > window_start:
             add(st, sha, "check_run_started")
+            platform_observed_shas.add(sha)
 
-    # 3. Commit timestamps from revisions/events (used when no contradicting push signal exists).
+    # 3. Embedded Git commit timestamps are used ONLY for revisions without a platform-observed push transition.
     for rev in revisions:
         if rev.get("observed_source") not in ("commit", "timeline_commit", "force_push"):
             continue
+        sha = rev["head_sha"]
+        if rev.get("observed_source") != "force_push" and sha in platform_observed_shas:
+            continue
         ts = parse_ts(rev.get("observed_at"))
         if ts is not None:
-            add(ts, rev["head_sha"], rev["observed_source"])
+            add(ts, sha, rev["observed_source"])
 
     for ev in events:
         if ev.get("event") == "committed":
             ts = parse_ts(_event_timestamp(ev))
             sha = str(ev.get("sha") or ev.get("commit_id") or "")
-            if ts is not None and ts >= window_start:
+            if ts is not None and ts >= window_start and sha not in platform_observed_shas:
                 add(ts, sha, "committed")
 
     bounds.sort(key=lambda x: (x[0], x[1]))
@@ -2393,6 +2483,7 @@ def _revision_boundaries(
 def _analyze_reviews_and_corrections(
     pr: dict[str, Any],
     evidence: dict[str, Any],
+    reconstruction: dict[str, Any],
     events: list[dict[str, Any]],
     comments: list[dict[str, Any]],
     check_runs: list[dict[str, Any]],
@@ -2404,11 +2495,23 @@ def _analyze_reviews_and_corrections(
     window_end: datetime,
     *,
     review_bot: str | None = None,
+    reviews_available: bool = True,
+    comments_available: bool = True,
     check_runs_available: bool = True,
     checked_revisions: set[str] | None = None,
+    expected_revisions_count: int = 0,
 ) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]], dict[str, Any]]:
     bounds = _revision_boundaries(revisions, events, check_runs, window_start, window_end)
     pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
+    terminal_view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
+    terminal_final_current: dict[tuple[Any, Any], Any] = {
+        (r.get("source"), r.get("id")): r.get("current")
+        for r in (terminal_view.get("finalRevision") or [])
+    }
     rev_index_by_sha = {
         r["head_sha"]: r.get("index", idx)
         for idx, r in enumerate(revisions, start=1)
@@ -2630,7 +2733,9 @@ def _analyze_reviews_and_corrections(
                 if row.get("baseSha") and other_row.get("baseSha") != row["baseSha"]:
                     return False
                 if head and head == pr_head_sha:
-                    return other_row.get("current") is True
+                    # Resolve final-head eligibility from the reconstructed terminal view (historical base),
+                    # never from live pr.base.sha which advances after merge.
+                    return terminal_final_current.get((other_row.get("source"), other_row.get("id"))) is True
                 return True
 
             same_head_supersede = [
@@ -2683,20 +2788,31 @@ def _analyze_reviews_and_corrections(
 
             if next_bounds:
                 burst_bounds = [b for b in next_bounds if b[0] <= next_review_cutoff] or [next_bounds[0]]
-                # If a SHA has both an earlier commit timestamp and a check_run_started timestamp, use the earliest per-head
-                # transition strictly after `submitted`, taking the final head in the fix burst.
-                by_head_earliest: dict[str, datetime] = {}
-                for b_ts, b_sha, _b_src in burst_bounds:
-                    if b_sha not in by_head_earliest or b_ts < by_head_earliest[b_sha]:
-                        by_head_earliest[b_sha] = b_ts
-                ordered_burst = sorted(by_head_earliest.items(), key=lambda x: (x[1], x[0]))
-                next_head, burst_end_ts = ordered_burst[-1]
+                # Prefer platform-observed push transitions (force_push > check_run_started) over embedded Git
+                # commit dates for the same SHA, then take the final head in the fix burst.
+                _src_rank = {"force_push": 0, "check_run_started": 1, "ready_for_review": 2}
+                by_head_best: dict[str, tuple[int, datetime, str]] = {}
+                for b_ts, b_sha, b_src in burst_bounds:
+                    cand = (_src_rank.get(b_src, 3), b_ts, b_src)
+                    prev_b = by_head_best.get(b_sha)
+                    if prev_b is None or cand < prev_b:
+                        by_head_best[b_sha] = cand
+                ordered_burst = sorted(
+                    ((sha, info[1], info[2]) for sha, info in by_head_best.items()),
+                    key=lambda x: (x[1], x[0]),
+                )
+                next_head, burst_end_ts, burst_end_src = ordered_burst[-1]
                 follow_up_corr_us = _delta_us(submitted, burst_end_ts)
                 correction_intervals.append((submitted, burst_end_ts))
-                burst_heads = [sha for sha, _ts in ordered_burst]
-                heads_checked = check_runs_available and (
-                    checked_revisions is None or all(bh in checked_revisions for bh in burst_heads)
-                )
+                if burst_end_src in ("commit", "timeline_commit", "committed"):
+                    unknown_fields.append("revision_push_time_estimated")
+                burst_heads = [sha for sha, _ts, _src in ordered_burst]
+                if checked_revisions is not None:
+                    heads_checked = check_runs_available and all(bh in checked_revisions for bh in burst_heads)
+                elif expected_revisions_count > 1:
+                    heads_checked = False
+                else:
+                    heads_checked = check_runs_available
                 if heads_checked:
                     burst_ci: list[tuple[datetime, datetime]] = []
                     for bh in burst_heads:
@@ -2714,7 +2830,13 @@ def _analyze_reviews_and_corrections(
                 # a server push/check timestamp). Leave transition duration unknown instead of extending to merge.
                 next_head = later_revisions[0]["head_sha"]
                 unknown_fields.extend(["follow_up_correction_seconds", "revision_push_time_unknown"])
-                if check_runs_available and (checked_revisions is None or next_head in checked_revisions):
+                if checked_revisions is not None:
+                    next_head_checked = check_runs_available and (next_head in checked_revisions)
+                elif expected_revisions_count > 1:
+                    next_head_checked = False
+                else:
+                    next_head_checked = check_runs_available
+                if next_head_checked:
                     re_ci_us = sum_intervals_us(ci_by_head.get(next_head, []))
                 else:
                     unknown_fields.append("re_ci_seconds")
@@ -2784,7 +2906,10 @@ def _analyze_reviews_and_corrections(
         for spec in req_specs:
             req_apps_by_name.setdefault(spec["context"], set()).add(spec.get("app"))
     all_attempts_by_key = verif_state.get("all_attempts_by_key") or {}
+    gov_contexts = (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
     for (_chead, cname), attempts in all_attempts_by_key.items():
+        if cname in gov_contexts:
+            continue
         if known_req_policy and cname not in req_apps_by_name:
             continue
         if known_req_policy:
@@ -2845,7 +2970,9 @@ def _analyze_reviews_and_corrections(
     by_reviewer_us: dict[str, dict[str, int]] = {}
     by_reviewer: dict[str, dict[str, Any]] = {}
     waits_by_reviewer: dict[str, list[int | float]] = {}
+    reviewer_has_oh: set[str] = set()
     total_oh_us = 0
+    has_any_oh = False
     for entry in per_review_rows:
         actor = entry["review_ref"]["actor"]
         bucket = by_reviewer.setdefault(actor, {
@@ -2856,7 +2983,7 @@ def _analyze_reviews_and_corrections(
             "total_review_wait_seconds": 0,
             "median_review_wait_seconds": None,
             "p90_review_wait_seconds": None,
-            "total_known_overhead_seconds": 0,
+            "total_known_overhead_seconds": None,
         })
         acc = by_reviewer_us.setdefault(actor, {"wait_us": 0, "oh_us": 0})
         bucket["reviews"] += 1
@@ -2874,17 +3001,31 @@ def _analyze_reviews_and_corrections(
         if oh_us is not None:
             acc["oh_us"] += oh_us
             total_oh_us += oh_us
+            reviewer_has_oh.add(actor)
+            has_any_oh = True
 
     for actor, bucket in by_reviewer.items():
         wlist = waits_by_reviewer.get(actor, [])
         bucket["median_review_wait_seconds"] = _percentile(wlist, 0.50)
         bucket["p90_review_wait_seconds"] = _percentile(wlist, 0.90)
         bucket["total_review_wait_seconds"] = _us_to_seconds(by_reviewer_us[actor]["wait_us"])
-        bucket["total_known_overhead_seconds"] = _us_to_seconds(by_reviewer_us[actor]["oh_us"])
+        bucket["total_known_overhead_seconds"] = (
+            _us_to_seconds(by_reviewer_us[actor]["oh_us"]) if actor in reviewer_has_oh else None
+        )
 
+    all_review_sources = reviews_available and comments_available
+    any_review_source = reviews_available or comments_available
+    oh_status = "measured" if all_review_sources else ("partial" if any_review_source else UNKNOWN)
+    if has_any_oh:
+        total_known_oh: int | float | None = _us_to_seconds(total_oh_us)
+    elif not per_review_rows and all_review_sources:
+        total_known_oh = 0
+    else:
+        total_known_oh = None
     overhead_summary = {
+        "status": oh_status,
         "reviews_count": len(per_review_rows),
-        "total_known_overhead_seconds": _us_to_seconds(total_oh_us) if per_review_rows else 0,
+        "total_known_overhead_seconds": total_known_oh,
         "by_reviewer": by_reviewer,
         "reviews": per_review_rows,
     }
@@ -2925,8 +3066,14 @@ def _extract_merge_wait_with_reviews(
     # Check effective verification outcomes using the shared canonical verification model.
     req_specs = verif_state.get("req_specs")
     known_req_policy = isinstance(req_specs, list)
+    passing_coverages = (
+        "verified",
+        "verified_against_current_policy",
+        "matched_unattested",
+        "matched_unattested_against_current_policy",
+    )
     if known_req_policy:
-        if req_specs and verification.get("required_checks_coverage") not in ("verified", "verified_against_current_policy"):
+        if req_specs and verification.get("required_checks_coverage") not in passing_coverages:
             return []
     else:
         summary = verification.get("final_head_summary") or {}
@@ -2967,22 +3114,24 @@ def _extract_merge_wait_with_reviews(
     eff_by_name_app = verif_state.get("effective_final_by_name_app") or {}
     eff_statuses = verif_state.get("effective_statuses") or {}
 
+    gov_contexts = (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
     if known_req_policy:
         for spec in req_specs:
             rname = spec["context"]
             rapp = spec.get("app")
-            if rapp:
-                att = eff_by_name_app.get((rname, rapp))
-                if att and str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
-                    comp = att.get("completed_dt") or att.get("started_dt")
-                    if comp is not None and window_start <= comp <= window_end:
-                        candidates.append(comp)
-            else:
-                eff_cr = eff_cr_by_head.get((head, rname))
-                if eff_cr and str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
-                    comp = eff_cr[1].get("completed_dt") or eff_cr[1].get("started_dt")
-                    if comp is not None and window_start <= comp <= window_end:
-                        candidates.append(comp)
+            if rname not in gov_contexts:
+                if rapp:
+                    att = eff_by_name_app.get((rname, rapp))
+                    if att and str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
+                        comp = att.get("completed_dt") or att.get("started_dt")
+                        if comp is not None and window_start <= comp <= window_end:
+                            candidates.append(comp)
+                else:
+                    eff_cr = eff_cr_by_head.get((head, rname))
+                    if eff_cr and str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
+                        comp = eff_cr[1].get("completed_dt") or eff_cr[1].get("started_dt")
+                        if comp is not None and window_start <= comp <= window_end:
+                            candidates.append(comp)
             if rname in eff_statuses:
                 st_eff = eff_statuses[rname][1]
                 if (not rapp or _norm_app(st_eff.get("app")) == rapp) and str(st_eff.get("conclusion") or "").lower() == "success":
@@ -3088,6 +3237,7 @@ def compute_timing(
                 "events": [],
             },
             "per_review_overhead": {
+                "status": UNKNOWN,
                 "reviews_count": 0,
                 "total_known_overhead_seconds": None,
                 "by_reviewer": {},
@@ -3103,7 +3253,7 @@ def compute_timing(
     )
     spans_provided = spans_status in ("measured", "partial")
     draft_intervals = _extract_draft_intervals(pr, events, window_start, window_end)
-    owner_intervals, owner_interruptions = _extract_owner_wait_and_interruptions(
+    owner_intervals, owner_interruptions, hold_perm_uncertain = _extract_owner_wait_and_interruptions(
         events,
         comments,
         reviews,
@@ -3115,12 +3265,21 @@ def compute_timing(
         comments_available=comments_available,
         reviews_available=reviews_available,
     )
+    if hold_perm_uncertain:
+        missing_data.append({
+            "section": "timing",
+            "field": "owner_wait",
+            "reason": "owner_hold_resolver_permission_unverified",
+            "detail": None,
+        })
     ci_intervals, ci_by_head, _failed_ci_runs, _passed_ci_by_key = _extract_ci_intervals(
         check_runs, window_start, window_end, anomalies, review_bot=review_bot
     )
+    expected_shas = {r["head_sha"] for r in revisions if isinstance(r.get("head_sha"), str) and r["head_sha"]}
     review_intervals, correction_intervals, per_review_overhead = _analyze_reviews_and_corrections(
         pr,
         evidence,
+        reconstruction,
         events,
         comments,
         check_runs,
@@ -3131,8 +3290,11 @@ def compute_timing(
         window_start,
         window_end,
         review_bot=review_bot,
+        reviews_available=reviews_available,
+        comments_available=comments_available,
         check_runs_available=check_runs_available,
         checked_revisions=checked_revisions,
+        expected_revisions_count=len(expected_shas),
     )
     merge_intervals_list = _extract_merge_wait_with_reviews(
         pr,
@@ -3148,13 +3310,16 @@ def compute_timing(
 
     # Determine aggregate CI completeness independently from final-head availability so we retain
     # observed intervals on partial coverage, propagate missing revision coverage into missing_data,
-    # and reserve `unknown` for wholly unavailable observations.
-    expected_shas = {r["head_sha"] for r in revisions if isinstance(r.get("head_sha"), str) and r["head_sha"]}
+    # and require affirmative per-revision coverage for multi-revision snapshots.
     unchecked_shas: set[str] = set()
     if checked_revisions is not None:
         any_ci_observed = bool(checked_revisions) or bool(ci_intervals)
         unchecked_shas = expected_shas - checked_revisions
         all_shas_checked = check_runs_available and not unchecked_shas
+    elif len(expected_shas) > 1:
+        any_ci_observed = check_runs_available or bool(ci_intervals)
+        unchecked_shas = set(expected_shas)
+        all_shas_checked = False
     else:
         any_ci_observed = check_runs_available or bool(ci_intervals)
         all_shas_checked = check_runs_available
@@ -3253,7 +3418,38 @@ def compute_timing(
     for seg in unknown_segments:
         seg.pop("_us", None)
 
-    owner_all_sources = timeline_available and issue_events_available and comments_available and reviews_available
+    req_unattested = bool(verif_state.get("req_specs")) and not bool(
+        verification.get("required_checks_source_attested")
+    )
+    has_push_unknown = any(
+        "revision_push_time_unknown" in (r.get("unknown_fields") or [])
+        for r in (per_review_overhead.get("reviews") or [])
+    )
+    has_push_estimated = any(
+        "revision_push_time_estimated" in (r.get("unknown_fields") or [])
+        for r in (per_review_overhead.get("reviews") or [])
+    )
+    push_time_reason = (
+        "revision_push_time_unknown"
+        if has_push_unknown
+        else "revision_push_time_estimated"
+        if has_push_estimated
+        else None
+    )
+    if push_time_reason:
+        missing_data.append({
+            "section": "timing",
+            "field": "correction_wait",
+            "reason": push_time_reason,
+            "detail": None,
+        })
+    owner_all_sources = (
+        timeline_available
+        and issue_events_available
+        and comments_available
+        and reviews_available
+        and not hold_perm_uncertain
+    )
     review_all_sources = (
         timeline_available
         and issue_events_available
@@ -3268,6 +3464,7 @@ def compute_timing(
         and reviews_available
         and comments_available
         and ci_status == "measured"
+        and not push_time_reason
     )
     merge_all_sources = (
         timeline_available
@@ -3276,6 +3473,8 @@ def compute_timing(
         and comments_available
         and ci_status == "measured"
         and statuses_available
+        and not req_unattested
+        and not hold_perm_uncertain
     )
 
     timeline_partition: dict[str, dict[str, Any]] = {}
@@ -3315,25 +3514,36 @@ def compute_timing(
                 ),
             }
         elif b == "correction_wait":
-            timeline_partition[b] = {
+            entry_cw: dict[str, Any] = {
                 "seconds": _us_to_seconds(partition_us[b]),
                 "status": "measured" if corr_all_sources else "partial",
             }
+            if push_time_reason:
+                entry_cw["reason"] = push_time_reason
+            timeline_partition[b] = entry_cw
         elif b == "owner_wait":
-            timeline_partition[b] = {
+            entry_ow: dict[str, Any] = {
                 "seconds": _us_to_seconds(partition_us[b]),
                 "status": "measured" if owner_all_sources else "partial",
             }
+            if hold_perm_uncertain:
+                entry_ow["reason"] = "owner_hold_resolver_permission_unverified"
+            timeline_partition[b] = entry_ow
         elif b == "review_wait":
             timeline_partition[b] = {
                 "seconds": _us_to_seconds(partition_us[b]),
                 "status": "measured" if review_all_sources else "partial",
             }
         elif b == "merge_wait":
-            timeline_partition[b] = {
+            entry_mw: dict[str, Any] = {
                 "seconds": _us_to_seconds(partition_us[b]),
                 "status": "measured" if merge_all_sources else "partial",
             }
+            if req_unattested:
+                entry_mw["reason"] = "required_checks_source_unattested"
+            elif hold_perm_uncertain:
+                entry_mw["reason"] = "owner_hold_resolver_permission_unverified"
+            timeline_partition[b] = entry_mw
         elif b == "unknown":
             timeline_partition[b] = {
                 "seconds": _us_to_seconds(partition_us[b]),
@@ -3402,6 +3612,10 @@ def compute_timing(
         and comments_available
         and reviews_available
         and ci_status == "measured"
+        and statuses_available
+        and not req_unattested
+        and not hold_perm_uncertain
+        and not push_time_reason
         and not censored
     )
     return {
@@ -3513,8 +3727,10 @@ def build_delivery_record(
         merge_commit_obj=merge_commit_obj,
         merge_base_sha=merge_base_sha,
     )
-    # For closed-unmerged PRs, reconstruct cutoff state at normalized closed_at so post-close events cannot distort readiness.
+    # For closed-unmerged PRs, reconstruct cutoff state at normalized closed_at so post-close events
+    # cannot distort summaries, completeness, gate/provenance fields, or readiness.
     closed_dt = parse_ts(pr.get("closed_at"))
+    report_ev, report_recon = evidence, reconstruction
     if not pr.get("merged_at") and closed_dt is not None:
         closed_iso = fmt_ts(closed_dt)
         post_close_base_changed = any(
@@ -3529,7 +3745,7 @@ def build_delivery_record(
             else (None if post_close_base_changed else (pr.get("base") or {}).get("sha"))
         )
         pr_at_close = dict(pr, merged_at=closed_iso)
-        _ev_close, recon_close = collect_review_evidence_from_payloads(
+        ev_close, recon_close = collect_review_evidence_from_payloads(
             repo,
             number,
             pr_at_close,
@@ -3543,6 +3759,12 @@ def build_delivery_record(
         )
         if isinstance(recon_close.get("atMerge"), dict):
             reconstruction["atClose"] = recon_close["atMerge"]
+            reconstruction["postClose"] = list(recon_close.get("postMerge") or [])
+            reconstruction["missing"] = list(recon_close.get("missing") or [])
+            reconstruction["absentGates"] = list(recon_close.get("absentGates") or [])
+            reconstruction["exemptions"] = list(recon_close.get("exemptions") or [])
+            reconstruction["changedSinceMerge"] = list(recon_close.get("changedSinceMerge") or [])
+            report_ev, report_recon = ev_close, recon_close
 
     # Propagate completeness gaps directly from review-evidence.py's canonical reporter
     # (guarded against missing head_sha so malformed snapshots never crash with TypeError).
@@ -3560,8 +3782,8 @@ def build_delivery_record(
             "reason": gap,
             "detail": None,
         })
-    if isinstance(evidence.get("head"), str) and evidence["head"]:
-        rev_report = REV.report([(evidence, reconstruction)], central_reviewer=central_reviewer)
+    if isinstance(report_ev.get("head"), str) and report_ev["head"]:
+        rev_report = REV.report([(report_ev, report_recon)], central_reviewer=central_reviewer)
         if rev_report["finalCoverage"]["uncovered"]:
             missing_data.append({
                 "section": "review_evidence",
@@ -3699,8 +3921,17 @@ def build_delivery_record(
         evidence.get("mergeBaseSha"),
     )
 
-    # 9. Merge section.
-    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    # 9. Merge section (uses consistent terminal view: atMerge -> atClose -> latest).
+    view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
+    post_terminal_events = (
+        reconstruction.get("postMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("postClose")
+    ) or []
     merge_section = {
         "merged": bool(reconstruction.get("merged")),
         "state": pr_section["state"],
@@ -3712,7 +3943,7 @@ def build_delivery_record(
         "approved_on_final_at_merge": view.get("approvedOnFinal") if reconstruction.get("merged") else None,
         "gate_status_at_merge": (view.get("gate") or {}).get("state") if view.get("gate") else UNKNOWN,
         "provenance_status_at_merge": (view.get("provenance") or {}).get("state") if view.get("provenance") else UNKNOWN,
-        "post_merge_events_count": len(reconstruction.get("postMerge") or []),
+        "post_merge_events_count": len(post_terminal_events),
     }
 
     # 10. Follow-up refs (4.4 deferred).
@@ -3890,8 +4121,8 @@ def _max_ts_str(*values: Any) -> str | None:
 
 def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     merged = json.loads(json.dumps(incoming))
-    # Persist the incoming source observation's watermark separately from unioned history.
-    merged["source_watermark"] = list(_watermark(incoming))
+    # Persist the maximum source watermark separately from unioned history so watermarks remain monotonic.
+    merged["source_watermark"] = list(max(_watermark(existing), _watermark(incoming)))
     # Preserve earliest first_observed_at and latest last_observed_at across updates.
     first_candidates = [
         str(v) for v in (existing.get("first_observed_at"), existing.get("collected_at"), incoming.get("first_observed_at"), incoming.get("collected_at"))
@@ -4021,24 +4252,29 @@ def merge_records(
         cur = store[rid]
         cur_digest = record_digest(cur)
         inc_digest = rec_copy["record_digest"]
+        cur_wm = _watermark(cur)
+        inc_wm = _watermark(rec_copy)
         if cur_digest == inc_digest:
             cur["last_observed_at"] = _max_ts_str(
                 cur.get("last_observed_at"),
                 rec_copy.get("last_observed_at"),
                 rec_copy.get("collected_at"),
             )
+            if inc_wm > cur_wm:
+                cur["source_watermark"] = list(inc_wm)
             stats["unchanged"] += 1
             return
 
-        # Idempotency check: if merging historical refs from cur into incoming reproduces cur identically, treat as unchanged.
+        # Idempotency check: if merging historical refs from cur into incoming reproduces cur identically, treat as unchanged
+        # while preserving the higher source watermark so subsequent stale replays cannot overwrite newer observations.
         candidate = _merge_historical_refs(cur, rec_copy)
         if candidate["record_digest"] == cur_digest:
             cur["last_observed_at"] = candidate.get("last_observed_at")
+            if inc_wm > cur_wm:
+                cur["source_watermark"] = list(inc_wm)
             stats["unchanged"] += 1
             return
 
-        cur_wm = _watermark(cur)
-        inc_wm = _watermark(rec_copy)
         if inc_wm > cur_wm:
             store[rid] = candidate
             stats["updated"] += 1
@@ -4197,9 +4433,18 @@ def collect_pr_live(
             statuses = st_data or []
             statuses_available = True
 
+    resolved_central = central_reviewer
+    if resolved_central is None:
+        resolved_central = REV.resolve_review_bot(repo, review_bot)
+    bot_login = review_bot or (
+        resolved_central.get("login")
+        if isinstance(resolved_central, dict) and resolved_central.get("status") == "configured"
+        else None
+    )
+    trusted_bots = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
+
     # Collect check runs for the final head and (optionally) up to PRIOR_CHECKS_CAP prior revision heads,
-    # discovering prior SHAs from the exact same revision sources used in the join (commits, native reviews,
-    # hosted review comments, and force-push / commit timeline events).
+    # discovering prior SHAs from the exact same canonical revision sources used in the join.
     shas_for_checks: list[str] = []
     if isinstance(head_sha, str) and SHA_RE.fullmatch(head_sha):
         shas_for_checks.append(head_sha)
@@ -4214,11 +4459,10 @@ def collect_pr_live(
     for rev in reviews or []:
         _add_extra_sha(rev.get("commit_id"))
     for c in comments or []:
-        body = (c.get("body") or "").replace("\r\n", "\n")
-        m = re.search(r"<!-- pr-review-(?:meta|advisory) (\{[^\n]*\}) -->\s*$", body)
-        if m:
+        match, _body = _extract_trusted_review_comment_meta(c, trusted_bots)
+        if match:
             try:
-                _add_extra_sha(json.loads(m[1]).get("head"))
+                _add_extra_sha(json.loads(match[2]).get("head"))
             except (ValueError, TypeError):
                 pass
     for ev in list(issue_events or []) + list(timeline_events or []):
@@ -4262,10 +4506,6 @@ def collect_pr_live(
         mc_data, mc_err = _gh_api_json(f"repos/{repo}/commits/{msha}")
         if mc_err is None and isinstance(mc_data, dict):
             merge_commit_obj = mc_data
-
-    resolved_central = central_reviewer
-    if resolved_central is None:
-        resolved_central = REV.resolve_review_bot(repo, review_bot)
 
     return build_delivery_record(
         repo,
