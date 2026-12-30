@@ -1571,6 +1571,516 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
             part["correction_wait"]["seconds"],
         )
 
+    def test_r4_p0_1_unvalidated_inputs_oversized_issue_malformed_stdin_and_missing_head(self):
+        # 1. Oversized 5000-digit issue ref in PR body must not raise ValueError; valid ref still captured.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["pr"]["body"] = f"Fixes #{'9' * 5000}\nPart of #46\n" + snap["pr"]["body"]
+        rec = db.build_from_snapshot(snap)
+        nums = {x["number"] for x in rec["follow_up"]["linked_issues"]}
+        self.assertIn(46, nums)
+
+        # 2. Snapshot missing pr.head.sha does not crash REV.report; records missing_or_invalid_head_sha.
+        snap_no_head = _full_snapshot(with_agent_spans=True)
+        snap_no_head["pr"]["head"] = {}
+        rec_nh = db.build_from_snapshot(snap_no_head)
+        self.assertTrue(rec_nh["incomplete"])
+        self.assertTrue(any(m["reason"] == "missing_or_invalid_head_sha" for m in rec_nh["missing_data"]))
+
+        # 3. Malformed JSON on --stdin-snapshot exits cleanly with code 1 and stderr message (no traceback).
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        orig_stdin = sys.stdin
+        try:
+            sys.stdin = io.StringIO("{not valid json")
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = db.main(["--stdin-snapshot"])
+        finally:
+            sys.stdin = orig_stdin
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR:", err_buf.getvalue())
+
+    def test_r4_p0_2_ledger_source_watermark_accepts_new_verification_after_historical_union(self):
+        # 1. Open snapshot observes H3 (later force-pushed away) + H1.
+        open_snap = _full_snapshot(with_agent_spans=True)
+        open_snap["pr"]["state"] = "open"
+        open_snap["pr"]["merged_at"] = None
+        open_snap["pr"]["closed_at"] = None
+        open_snap["pr"]["updated_at"] = "2026-01-01T10:15:00Z"
+        open_snap["pr"]["head"] = {"sha": H1}
+        open_snap["commits"] = [
+            {"sha": H3, "commit": {"committer": {"date": "2026-01-01T09:50:00Z"}}},
+            open_snap["commits"][0],
+        ]
+        open_snap["comments"] = [open_snap["comments"][0]]
+        open_snap["observed_at"] = "2026-01-01T10:15:00Z"
+        rec_open = db.build_from_snapshot(open_snap)
+
+        # 2. First merged snapshot has H1+H2 (H3 gone) and 2 check runs.
+        m1_snap = _full_snapshot(with_agent_spans=True)
+        m1_snap["check_runs"] = m1_snap["check_runs"][:2]
+        rec_m1 = db.build_from_snapshot(m1_snap)
+
+        merged1 = db.merge_records([rec_open], [rec_m1])
+        self.assertEqual(merged1["stats"]["updated"], 1)
+        # Unioned record now has 3 revisions (H3 preserved + H1 + H2), while source_watermark keeps M1's 2 revisions.
+        self.assertEqual(len(merged1["records"][0]["revisions"]), 3)
+
+        # 3. Second merged snapshot at SAME updated_at discovers a 3rd check run (still only H1+H2).
+        # Must UPDATE cleanly (NOT skipped_stale despite having 2 revisions < 3 unioned revisions!).
+        m2_snap = _full_snapshot(with_agent_spans=True)
+        rec_m2 = db.build_from_snapshot(m2_snap)
+        merged2 = db.merge_records(merged1["records"], [rec_m2])
+        self.assertEqual(merged2["stats"]["updated"], 1)
+        self.assertEqual(merged2["stats"]["skipped_stale"], 0)
+        self.assertEqual(len(merged2["records"][0]["revisions"]), 3)
+        self.assertTrue(any(r["id"] == 8003 for r in merged2["records"][0]["verification"]["refs"]))
+
+    def test_r4_p0_3_verification_names_and_anomalies_enforce_privacy_boundary(self):
+        snap = _full_snapshot(with_agent_spans=True)
+        secret_name = "Build /home/alice/private-repo ghp_" + ("z" * 24)
+        skew_secret = "Skew ses_abcdef123456 /Users/bob/app"
+        snap["check_runs"].extend([
+            {
+                "id": 8801,
+                "head_sha": H2,
+                "name": secret_name,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-01-01T10:30:00Z",
+                "completed_at": "2026-01-01T10:31:00Z",
+                "app": {"slug": "github-actions"},
+            },
+            {
+                "id": 8802,
+                "head_sha": H2,
+                "name": skew_secret,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-01-01T10:31:10Z",
+                "completed_at": "2026-01-01T10:31:05Z",
+                "app": {"slug": "github-actions"},
+            },
+        ])
+        snap["statuses"].append({
+            "id": 7801,
+            "context": "ci /home/alice/secret-status",
+            "state": "success",
+            "created_at": "2026-01-01T10:31:00Z",
+            "creator": {"login": "github-actions[bot]"},
+        })
+        rec = db.build_from_snapshot(snap)
+        serialized = json.dumps(rec)
+        self.assertNotIn("/home/alice", serialized)
+        self.assertNotIn("/Users/bob", serialized)
+        self.assertNotIn("ghp_" + ("z" * 24), serialized)
+        self.assertNotIn("ses_abcdef123456", serialized)
+        self.assertTrue(any(r["name"].startswith("redacted:") for r in rec["verification"]["refs"]))
+        self.assertTrue(any(a["name"].startswith("redacted:") for a in rec["timing"]["anomalies"]))
+
+    def test_r4_p1_4_overlapping_attempts_share_effective_selection_across_verif_readiness_correction(self):
+        # Older Validate attempt starts 10:30, fails 10:50; newer Validate starts 10:35, passes 10:40.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["issue_events"] = [e for e in snap["issue_events"] if e.get("event") == "merged"]
+        snap["statuses"] = [snap["statuses"][0]]
+        snap["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap["check_runs"] = [c for c in snap["check_runs"] if c["head_sha"] != H2] + [
+            {
+                "id": 8601,
+                "head_sha": H2,
+                "name": "Validate",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-01-01T10:30:00Z",
+                "completed_at": "2026-01-01T10:50:00Z",
+                "app": {"slug": "github-actions"},
+            },
+            {
+                "id": 8602,
+                "head_sha": H2,
+                "name": "Validate",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-01-01T10:35:00Z",
+                "completed_at": "2026-01-01T10:40:00Z",
+                "app": {"slug": "github-actions"},
+            },
+        ]
+        rec = db.build_from_snapshot(snap)
+        self.assertEqual(rec["verification"]["required_checks_coverage"], "verified")
+        # Superseded older failure at 10:50 must NOT open correction_wait or wipe merge_wait (10:40 -> 11:00 = 1200s;
+        # CI ran 10:30-10:50 so disjoint partition gives ci_wait 10:30-10:50 and merge_wait 10:50-11:00 = 600s,
+        # while raw merge_wait category_total = 1200s and correction_wait on H2 = 0!).
+        self.assertEqual(rec["timing"]["category_totals"]["merge_wait"], 1200)
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["seconds"], 600)
+
+    def test_r4_p1_5_source_binding_peer_gate_rejection_post_cutoff_policy_and_skipped_check(self):
+        # 1. Peer PR's mv2sa/review-gate status on same SHA must NOT satisfy this PR's required check.
+        snap_peer = _full_snapshot(with_agent_spans=True)
+        snap_peer["statuses"][1]["description"] = "#999@main | Ready to merge"
+        rec_peer = db.build_from_snapshot(snap_peer)
+        self.assertEqual(rec_peer["verification"]["required_checks_coverage"], "partial")
+
+        # 2. App-bound required check rejects wrong-app check with the same name.
+        snap_app = _full_snapshot(with_agent_spans=True)
+        snap_app["inventory"]["repositories"][0]["required_checks"] = {
+            "status": "known",
+            "checks": [{"context": "Validate", "app": "trusted-ci"}],
+        }
+        rec_app = db.build_from_snapshot(snap_app)
+        self.assertEqual(rec_app["verification"]["required_checks_coverage"], "partial")
+        self.assertTrue(rec_app["verification"]["required_checks_source_attested"])
+
+        # 3. Post-cutoff inventory snapshot reports verified_against_current_policy (distinct from historical verified).
+        snap_post_pol = _full_snapshot(with_agent_spans=True)
+        snap_post_pol["inventory"]["generated_at"] = "2026-01-05T00:00:00Z"
+        rec_pp = db.build_from_snapshot(snap_post_pol)
+        self.assertEqual(rec_pp["policy"]["policy_temporal_scope"], "current_policy_post_cutoff")
+        self.assertEqual(rec_pp["verification"]["required_checks_coverage"], "verified_against_current_policy")
+
+        # 4. GitHub-accepted skipped required check & required review_bot check completion timestamp in readiness.
+        snap_skip = _full_snapshot(with_agent_spans=True)
+        snap_skip["issue_events"] = [e for e in snap_skip["issue_events"] if e.get("event") == "merged"]
+        snap_skip["statuses"] = [snap_skip["statuses"][0]]
+        snap_skip["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate", "CodeRabbit"]
+        snap_skip["check_runs"] = [c for c in snap_skip["check_runs"] if c["head_sha"] != H2] + [
+            {
+                "id": 8701,
+                "head_sha": H2,
+                "name": "Validate",
+                "status": "completed",
+                "conclusion": "skipped",
+                "started_at": "2026-01-01T10:30:00Z",
+                "completed_at": "2026-01-01T10:30:05Z",
+                "app": {"slug": "github-actions"},
+            },
+            {
+                "id": 8702,
+                "head_sha": H2,
+                "name": "CodeRabbit",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-01-01T10:35:00Z",
+                "completed_at": "2026-01-01T10:40:00Z",
+                "app": {"slug": "coderabbitai"},
+            },
+        ]
+        rec_skip = db.build_from_snapshot(snap_skip)
+        self.assertEqual(rec_skip["verification"]["required_checks_coverage"], "verified")
+        # Readiness waits for required CodeRabbit completion at 10:40 -> merge_wait = 1200s (not 1500s from 10:35).
+        self.assertEqual(rec_skip["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1200)
+
+    def test_r4_p1_6_missing_revision_coverage_propagates_to_incomplete_and_dependent_buckets(self):
+        # Complete snapshot with H1+H2, final head checked, but checked_revisions omits H1 -> incomplete: True!
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["checked_revisions"] = [H2]
+        rec = db.build_from_snapshot(snap)
+        self.assertTrue(rec["incomplete"])
+        self.assertEqual(rec["timing"]["timeline_partition"]["ci_wait"]["status"], "partial")
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["status"], "partial")
+        self.assertTrue(any(m["reason"] == "missing_revision_check_runs" for m in rec["missing_data"]))
+
+        # Null (unavailable) check_runs in snapshot is distinguished from explicit empty list [].
+        snap_null = _full_snapshot(with_agent_spans=True)
+        snap_null["check_runs"] = None
+        rec_null = db.build_from_snapshot(snap_null)
+        self.assertIsNone(rec_null["timing"]["timeline_partition"]["ci_wait"]["seconds"])
+        self.assertEqual(rec_null["timing"]["timeline_partition"]["ci_wait"]["status"], "unknown")
+
+    def test_r4_p1_7_non_authoritative_reviews_advisory_blocking_base_mismatch_and_late_comment(self):
+        # 1. Advisory needs-changes must NOT open a blocking correction window.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["issue_events"] = [e for e in snap["issue_events"] if e.get("event") == "merged"]
+        snap["statuses"] = [snap["statuses"][0]]
+        snap["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        adv_block = _custom_review_comment(
+            5801, head=H2, verdict="needs-changes", round_num=3, created_at="2026-01-01T10:36:00Z", mode="delta"
+        )
+        adv_block["body"] = adv_block["body"].replace("<!-- pr-review-meta ", "<!-- pr-review-advisory ")
+        snap["comments"].append(adv_block)
+        # 2. Late COMMENTED review at 10:50 must NOT postpone merge_wait (which starts at 10:35 -> 11:00 = 1500s).
+        snap["reviews"].append({
+            "id": 9801,
+            "commit_id": H2,
+            "state": "COMMENTED",
+            "submitted_at": "2026-01-01T10:50:00Z",
+            "body": "Late non-decision note.",
+            "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"},
+        })
+        rec = db.build_from_snapshot(snap)
+        by_id = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec["timing"]["per_review_overhead"]["reviews"]}
+        self.assertIsNone(by_id[("comment", 5801)]["follow_up_correction_seconds"])
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1500)
+
+        # 3. Same-HEAD approval on a DIFFERENT baseSha must NOT close an earlier blocking review's correction window.
+        snap_base = _full_snapshot(with_agent_spans=True)
+        snap_base["issue_events"] = [e for e in snap_base["issue_events"] if e.get("event") == "merged"]
+        snap_base["statuses"] = [snap_base["statuses"][0]]
+        snap_base["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        wrong_base_ok = _custom_review_comment(
+            5803, head=H2, verdict="approved", round_num=3, created_at="2026-01-01T10:34:00Z", mode="delta"
+        )
+        wrong_base_ok["body"] = wrong_base_ok["body"].replace(f'"baseSha": "{BASE}"', f'"baseSha": "{"d" * 40}"')
+        snap_base["comments"] = [
+            snap_base["comments"][0],
+            _custom_review_comment(5802, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:32:00Z", mode="delta"),
+            wrong_base_ok,
+        ]
+        rec_base = db.build_from_snapshot(snap_base)
+        by_id_b = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec_base["timing"]["per_review_overhead"]["reviews"]}
+        self.assertEqual(by_id_b[("comment", 5802)]["follow_up_correction_seconds"], 1680)
+
+    def test_r4_p1_8_post_approval_draft_excluded_and_closed_unmerged_cutoff_respected(self):
+        # 1. Approved at 10:45, converted back to draft 10:50 -> 10:55, merged 11:00:
+        #    merge_wait = (10:45-10:50) + (10:55-11:00) = 600s, NOT 900s!
+        snap_draft = _full_snapshot(with_agent_spans=True)
+        snap_draft["timeline_events"].extend([
+            {"id": 6801, "event": "convert_to_draft", "created_at": "2026-01-01T10:50:00Z", "actor": {"login": "mv2sa", "type": "User"}},
+            {"id": 6802, "event": "ready_for_review", "created_at": "2026-01-01T10:55:00Z", "actor": {"login": "mv2sa", "type": "User"}},
+        ])
+        rec_draft = db.build_from_snapshot(snap_draft)
+        self.assertEqual(rec_draft["timing"]["timeline_partition"]["merge_wait"]["seconds"], 600)
+        self.assertEqual(rec_draft["timing"]["timeline_partition"]["unknown"]["seconds"], 300)
+
+        # 2. Closed-unmerged PR at 11:00 with a failing check run AFTER closure (11:05) keeps pre-close merge_wait (900s).
+        snap_closed = _full_snapshot(with_agent_spans=True)
+        snap_closed["pr"]["merged_at"] = None
+        snap_closed["pr"]["merge_commit_sha"] = None
+        snap_closed["check_runs"].append({
+            "id": 8850,
+            "head_sha": H2,
+            "name": "Validate",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-01-01T11:05:00Z",
+            "completed_at": "2026-01-01T11:06:00Z",
+            "app": {"slug": "github-actions"},
+        })
+        rec_closed = db.build_from_snapshot(snap_closed)
+        self.assertEqual(rec_closed["verification"]["required_checks_coverage"], "verified")
+        self.assertEqual(rec_closed["timing"]["timeline_partition"]["merge_wait"]["seconds"], 900)
+
+    def test_r4_p1_9_backdated_local_commit_without_push_event_reports_unknown_transition(self):
+        # H2 committed locally at 10:05 (before Round-1 review at 10:10), pushed later with no force_push or check_run on H2.
+        snap = _full_snapshot(with_agent_spans=False)
+        snap["commits"][1]["commit"]["committer"]["date"] = "2026-01-01T10:05:00Z"
+        snap["timeline_events"] = [e for e in snap["timeline_events"] if e.get("event") != "committed"]
+        snap["check_runs"] = [c for c in snap["check_runs"] if c["head_sha"] != H2]
+        rec = db.build_from_snapshot(snap)
+        by_id = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec["timing"]["per_review_overhead"]["reviews"]}
+        r1 = by_id[("comment", 5001)]
+        self.assertEqual(r1["follow_up_head"], H2)
+        self.assertIsNone(r1["follow_up_correction_seconds"])
+        self.assertIn("revision_push_time_unknown", r1["unknown_fields"])
+
+    def test_r4_p1_10_owner_hold_only_closes_on_authorized_applicable_resolution(self):
+        # 1. Generic human:reviewed label or unauthorized non-owner human:tradeoff-approved / unlabel must NOT close hold.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["issue_events"] = [
+            {
+                "id": 6901,
+                "event": "labeled",
+                "created_at": "2026-01-01T10:35:00Z",
+                "actor": {"login": "github-actions[bot]", "type": "Bot"},
+                "label": {"name": "human:tradeoff-review"},
+            },
+            {
+                "id": 6902,
+                "event": "labeled",
+                "created_at": "2026-01-01T10:38:00Z",
+                "actor": {"login": "mv2sa", "type": "User"},
+                "label": {"name": "human:reviewed"},
+            },
+            {
+                "id": 6903,
+                "event": "labeled",
+                "created_at": "2026-01-01T10:40:00Z",
+                "actor": {"login": "external-user", "type": "User"},
+                "author_association": "NONE",
+                "label": {"name": "human:tradeoff-approved"},
+            },
+            {
+                "id": 6904,
+                "event": "unlabeled",
+                "created_at": "2026-01-01T10:42:00Z",
+                "actor": {"login": "external-user", "type": "User"},
+                "author_association": "NONE",
+                "label": {"name": "human:tradeoff-review"},
+            },
+            {
+                "id": 6905,
+                "event": "labeled",
+                "created_at": "2026-01-01T10:50:00Z",
+                "actor": {"login": "mv2sa", "type": "User"},
+                "label": {"name": "human:tradeoff-approved"},
+            },
+            {
+                "id": 6906,
+                "event": "merged",
+                "created_at": "2026-01-01T11:00:00Z",
+                "actor": {"login": "mv2sa", "type": "User"},
+                "commit_id": MERGE_COMMIT,
+            },
+        ]
+        rec = db.build_from_snapshot(snap)
+        # Hold runs 10:35 -> 10:50 = 900s (ignoring human:reviewed at 10:38 and external user at 10:40/10:42!).
+        self.assertEqual(rec["timing"]["timeline_partition"]["owner_wait"]["seconds"], 900)
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["seconds"], 600)
+
+    def test_local_p1_1_peer_pr_and_unfinalized_provenance_status_rejected(self):
+        # 1. Peer-PR mv2sa/pr-provenance status on same SHA (witness=None) must NOT satisfy required check or merge_wait.
+        snap_peer = _full_snapshot(with_agent_spans=True)
+        snap_peer["inventory"]["repositories"][0]["required_checks"]["contexts"] = [
+            "Validate",
+            "mv2sa/review-gate",
+            "mv2sa/pr-provenance",
+        ]
+        snap_peer["statuses"][0]["description"] = snap_peer["statuses"][0]["description"].replace("#42@", "#999@")
+        rec_peer = db.build_from_snapshot(snap_peer)
+        self.assertEqual(rec_peer["verification"]["required_checks_coverage"], "partial")
+        self.assertEqual(rec_peer["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+
+        # 2. Unfinalized mv2sa/pr-provenance status (state=success, superseded by peer PR / witnessFinalized=False)
+        #    must NOT satisfy required check or merge_wait.
+        snap_unfin = _full_snapshot(with_agent_spans=True)
+        snap_unfin["inventory"]["repositories"][0]["required_checks"]["contexts"] = [
+            "Validate",
+            "mv2sa/review-gate",
+            "mv2sa/pr-provenance",
+        ]
+        snap_unfin["statuses"].append({
+            "id": 7099,
+            "context": "mv2sa/pr-provenance",
+            "state": "success",
+            "created_at": "2026-01-01T10:32:00Z",
+            "description": "#999@main | OK v1 sha256:abcdef012345",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": "https://github.com/mv2sa/example/actions/runs/99",
+        })
+        rec_unfin = db.build_from_snapshot(snap_unfin)
+        self.assertEqual(rec_unfin["verification"]["required_checks_coverage"], "partial")
+        self.assertEqual(rec_unfin["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+
+    def test_local_p1_2_same_head_prior_revision_and_missing_base_final_head(self):
+        # 1. Prior revision (H1 != pr.head.sha) same-HEAD blocking custom review superseded by same-HEAD approval
+        #    (matching baseSha) closes follow_up_correction_seconds at the approval (10:15, 300s), not at H2 (10:30, 1200s).
+        snap_prior = _full_snapshot(with_agent_spans=True)
+        snap_prior["comments"].insert(
+            1,
+            _custom_review_comment(
+                50012, head=H1, verdict="approved", round_num=2, created_at="2026-01-01T10:15:00Z", mode="delta"
+            ),
+        )
+        snap_prior["comments"][2] = _custom_review_comment(
+            5002, head=H2, verdict="approved", round_num=3, created_at="2026-01-01T10:35:00Z", mode="delta"
+        )
+        rec_prior = db.build_from_snapshot(snap_prior)
+        by_id_prior = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec_prior["timing"]["per_review_overhead"]["reviews"]}
+        self.assertEqual(by_id_prior[("comment", 5001)]["follow_up_correction_seconds"], 300)
+
+        # 2. Final head (H2) custom approval missing base/baseSha (current is None) must NOT close blocking review.
+        snap_nobase = _full_snapshot(with_agent_spans=True)
+        snap_nobase["issue_events"] = [e for e in snap_nobase["issue_events"] if e.get("event") == "merged"]
+        snap_nobase["statuses"] = [snap_nobase["statuses"][0]]
+        snap_nobase["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        no_base_ok = _custom_review_comment(
+            5092, head=H2, verdict="approved", round_num=3, created_at="2026-01-01T10:34:00Z", mode="delta"
+        )
+        no_base_ok["body"] = (
+            no_base_ok["body"]
+            .replace('"base": "main", ', "")
+            .replace(f'"baseSha": "{BASE}", ', "")
+        )
+        snap_nobase["comments"] = [
+            snap_nobase["comments"][0],
+            _custom_review_comment(5091, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:32:00Z", mode="delta"),
+            no_base_ok,
+        ]
+        rec_nb = db.build_from_snapshot(snap_nobase)
+        by_id_nb = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec_nb["timing"]["per_review_overhead"]["reviews"]}
+        # Stays unresolved through merge (10:32 -> 11:00 = 1680s), not closed at 10:34 (120s).
+        self.assertEqual(by_id_nb[("comment", 5091)]["follow_up_correction_seconds"], 1680)
+
+    def test_local_p1_3_app_bound_status_bot_suffix_and_scoped_failure_correction(self):
+        # 1. App-bound commit status {"context": "mv2sa/review-gate", "app": "github-actions"} matches github-actions[bot].
+        # 2. Unrelated app's failing "Validate" check does NOT open failure-driven correction_wait for
+        #    {"context": "Validate", "app": "github-actions"} or wipe merge_wait.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["inventory"]["repositories"][0]["required_checks"] = {
+            "status": "known",
+            "checks": [
+                {"context": "Validate", "app": "github-actions"},
+                {"context": "mv2sa/review-gate", "app": "github-actions"},
+            ],
+        }
+        snap["check_runs"].append({
+            "id": 8910,
+            "head_sha": H2,
+            "name": "Validate",
+            "status": "completed",
+            "conclusion": "failure",
+            "started_at": "2026-01-01T10:46:00Z",
+            "completed_at": "2026-01-01T10:47:00Z",
+            "app": {"slug": "untrusted-ci"},
+        })
+        rec = db.build_from_snapshot(snap)
+        self.assertEqual(rec["verification"]["required_checks_coverage"], "verified")
+        # Merge wait from 10:45 -> 11:00 (900s), minus the 60s CI overlap (10:46-10:47) = 840s;
+        # critically, the untrusted failure at 10:47 must NOT open a correction_wait wiping 10:47 -> 11:00!
+        self.assertEqual(rec["timing"]["category_totals"]["merge_wait"], 900)
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["seconds"], 840)
+
+    def test_local_p1_4_closed_unmerged_custom_only_at_close_scope_and_post_close_exclusion(self):
+        # Closed-unmerged PR with custom-only final approval (no GitHub PR review) and post-close activity:
+        # retains atClose approval & merge_wait, sets scope=="at_close", and ignores post-close reviews/gates.
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["pr"]["merged_at"] = None
+        snap["pr"]["merge_commit_sha"] = None
+        snap["reviews"] = []
+        # Post-close blocking custom review and failing gate must be excluded from atClose.
+        snap["comments"].append(
+            _custom_review_comment(
+                5999, head=H2, verdict="needs-changes", round_num=3, created_at="2026-01-01T11:05:00Z", mode="delta"
+            )
+        )
+        snap["statuses"].append({
+            "id": 7999,
+            "context": "mv2sa/review-gate",
+            "state": "failure",
+            "created_at": "2026-01-01T11:06:00Z",
+            "description": "#42@main | Blocked post-close",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": "https://github.com/mv2sa/example/actions/runs/9",
+        })
+        rec = db.build_from_snapshot(snap)
+        self.assertEqual(rec["review_evidence"]["at_merge_summary"]["scope"], "at_close")
+        self.assertTrue(rec["review_evidence"]["at_merge_summary"]["approved_on_final"])
+        final_ids = [r["id"] for r in rec["review_evidence"]["at_merge_summary"]["final_revision_refs"]]
+        self.assertIn(5002, final_ids)
+        self.assertNotIn(5999, final_ids)
+        self.assertEqual(rec["verification"]["required_checks_coverage"], "verified")
+        self.assertEqual(rec["timing"]["timeline_partition"]["merge_wait"]["seconds"], 900)
+
+    def test_local_p1_5_missing_issue_events_and_backdated_commit_with_server_check_bound(self):
+        # 1. Missing issue_events_available=False marks both review_wait and merge_wait "partial" (not "measured").
+        snap_no_iev = _full_snapshot(with_agent_spans=True)
+        snap_no_iev["issue_events_available"] = False
+        snap_no_iev["issue_events"] = []
+        rec_no_iev = db.build_from_snapshot(snap_no_iev)
+        self.assertEqual(rec_no_iev["timing"]["timeline_partition"]["review_wait"]["status"], "partial")
+        self.assertEqual(rec_no_iev["timing"]["timeline_partition"]["merge_wait"]["status"], "partial")
+        self.assertTrue(rec_no_iev["incomplete"])
+
+        # 2. Backdated local commit H2 (committer date 10:05 < R1 10:10) WITH server-observed check_run on H2 at 10:30:
+        #    anchors H2 transition via check_run_started (10:10 -> 10:30 = 1200s) instead of reporting unknown!
+        snap_bd = _full_snapshot(with_agent_spans=False)
+        snap_bd["commits"][1]["commit"]["committer"]["date"] = "2026-01-01T10:05:00Z"
+        snap_bd["timeline_events"] = [e for e in snap_bd["timeline_events"] if e.get("event") != "committed"]
+        rec_bd = db.build_from_snapshot(snap_bd)
+        by_id_bd = {(r["review_ref"]["source"], r["review_ref"]["id"]): r for r in rec_bd["timing"]["per_review_overhead"]["reviews"]}
+        r1 = by_id_bd[("comment", 5001)]
+        self.assertEqual(r1["follow_up_head"], H2)
+        self.assertEqual(r1["follow_up_correction_seconds"], 1200)
+        self.assertNotIn("revision_push_time_unknown", r1["unknown_fields"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,8 +105,9 @@ OWNER_HOLD_LABELS = frozenset({
 })
 OWNER_HOLD_CLEAR_LABELS = frozenset({
     "human:tradeoff-approved",
-    "human:reviewed",
 })
+GITHUB_PASSING_CHECK_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+MAX_ISSUE_NUMBER = 2_147_483_647
 OWNER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 MANUAL_REVIEW_CMD_RE = re.compile(
@@ -280,6 +281,55 @@ def clip_intervals(
 
 def sum_intervals_us(intervals: list[tuple[datetime, datetime]]) -> int:
     return sum(_delta_us(s, e) for s, e in merge_intervals(intervals))
+
+
+def subtract_intervals(
+    base: list[tuple[datetime, datetime]],
+    sub: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Subtract merged `sub` intervals from merged `base` intervals."""
+    b_merged = merge_intervals(base)
+    s_merged = merge_intervals(sub)
+    if not b_merged or not s_merged:
+        return b_merged
+    out: list[tuple[datetime, datetime]] = []
+    for bs, be in b_merged:
+        cur = bs
+        for ss, se in s_merged:
+            if se <= cur:
+                continue
+            if ss >= be:
+                break
+            if ss > cur:
+                out.append((cur, ss))
+            if se > cur:
+                cur = se
+            if cur >= be:
+                break
+        if cur < be:
+            out.append((cur, be))
+    return out
+
+
+def _norm_app(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    return val.strip().lower().removesuffix("[bot]")
+
+
+def _sanitize_check_name(raw_name: Any, missing_data: list[dict[str, Any]] | None = None) -> str:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return UNKNOWN
+    if has_privacy_leak(raw_name):
+        if missing_data is not None:
+            missing_data.append({
+                "section": "verification",
+                "field": "check_name",
+                "reason": "privacy_leak_redacted",
+                "detail": None,
+            })
+        return f"redacted:{_hash_short(raw_name)}"
+    return sanitize_detail(raw_name, max_len=160) or UNKNOWN
 
 
 def _percentile(values: list[int | float], p: float) -> int | float | None:
@@ -1118,7 +1168,18 @@ def summarize_review_evidence(
             "failed_attempts": sum(1 for a in attempts if a.get("outcome") == "failed"),
         })
 
-    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
+    scope_label = (
+        "at_merge"
+        if reconstruction.get("merged")
+        else "at_close"
+        if reconstruction.get("atClose")
+        else "latest"
+    )
     return {
         "trust": "platform_verified",
         "central_reviewer": central_reviewer,
@@ -1132,7 +1193,7 @@ def summarize_review_evidence(
         "hosted_wrappers_count": len(evidence.get("hostedWrappers") or []),
         "unresolved_wrappers_count": len(evidence.get("unresolvedWrappers") or []),
         "at_merge_summary": {
-            "scope": "at_merge" if reconstruction.get("merged") else "latest",
+            "scope": scope_label,
             "approved_on_final": view.get("approvedOnFinal"),
             "final_revision_refs": [
                 {
@@ -1165,7 +1226,11 @@ def join_policy_reference(
     inventory: dict[str, Any] | None,
     missing_data: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
     reviewer_labels = sorted(
         lbl["name"]
         for lbl in (pr.get("labels") or [])
@@ -1247,15 +1312,33 @@ def join_policy_reference(
             bp_status = UNKNOWN
 
         checks = matched.get("required_checks")
+        req_specs: list[dict[str, Any]] | None = None
         if isinstance(checks, dict):
-            if checks.get("status") == "known" and isinstance(checks.get("contexts"), list):
-                req_checks: Any = checks["contexts"]
-            else:
-                req_checks = UNKNOWN
+            if checks.get("status") == "known":
+                raw_list = checks.get("checks") if isinstance(checks.get("checks"), list) else checks.get("contexts")
+                if isinstance(raw_list, list):
+                    req_specs = []
+                    for item in raw_list:
+                        if isinstance(item, str) and item:
+                            req_specs.append({"context": item, "app": None})
+                        elif isinstance(item, dict) and isinstance(item.get("context"), str) and item["context"]:
+                            app_val = item.get("app") or item.get("app_slug")
+                            norm = _norm_app(app_val)
+                            req_specs.append({
+                                "context": item["context"],
+                                "app": norm or None,
+                            })
         elif isinstance(checks, list):
-            req_checks = checks
+            req_specs = [{"context": c, "app": None} for c in checks if isinstance(c, str) and c]
+
+        if req_specs is not None:
+            req_checks: Any = [
+                _sanitize_check_name(s["context"], missing_data) for s in req_specs
+            ]
+            req_specs_internal: Any = req_specs
         else:
             req_checks = UNKNOWN
+            req_specs_internal = None
 
         copilot = matched.get("copilot")
         copilot_status = UNKNOWN
@@ -1271,6 +1354,7 @@ def join_policy_reference(
     else:
         bp_status = UNKNOWN
         req_checks = UNKNOWN
+        req_specs_internal = None
         copilot_status = UNKNOWN
         missing_data.append({
             "section": "policy",
@@ -1278,6 +1362,24 @@ def join_policy_reference(
             "reason": "target_branch_differs_from_inventory_default",
             "detail": f"pr_base={pr_base_ref or UNKNOWN} inventory_default={inv_default_branch or UNKNOWN}",
         })
+
+    # Distinguish historical/concurrent inventory snapshots from post-terminal current-policy snapshots.
+    inv_gen_dt = parse_ts(inventory.get("generated_at"))
+    cutoff_dt = parse_ts(pr.get("merged_at")) or parse_ts(pr.get("closed_at"))
+    if inv_gen_dt is None:
+        policy_temporal_scope = UNKNOWN
+    elif cutoff_dt is not None and inv_gen_dt > cutoff_dt:
+        policy_temporal_scope = "current_policy_post_cutoff"
+    else:
+        policy_temporal_scope = "historical_or_concurrent"
+
+    req_source_bound = bool(
+        isinstance(req_specs_internal, list)
+        and all(
+            s.get("app") is not None or s["context"] in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
+            for s in req_specs_internal
+        )
+    )
 
     prov = matched.get("provenance")
     prov_policy = (
@@ -1328,6 +1430,8 @@ def join_policy_reference(
         "status": "linked" if branch_scope_match else "partial",
         "branch_scope_match": branch_scope_match,
         "inventory_branch": inv_default_branch or UNKNOWN,
+        "policy_temporal_scope": policy_temporal_scope,
+        "required_checks_source_bound": req_source_bound,
         "ref": {
             "inventory_schema_version": inventory.get("schema_version"),
             "generated_at": inventory.get("generated_at"),
@@ -1336,6 +1440,7 @@ def join_policy_reference(
         },
         "branch_protection_status": bp_status,
         "required_checks": req_checks,
+        "_required_check_specs": req_specs_internal,
         "copilot_status": copilot_status,
         "provenance_policy": prov_policy,
         "reviewer_mode": rev_mode,
@@ -1367,86 +1472,120 @@ def build_verification(
     check_runs: list[dict[str, Any]],
     statuses: list[dict[str, Any]],
     pr_head_sha: str | None,
-    merged_at: datetime | None,
+    cutoff_dt: datetime | None,
     policy: dict[str, Any],
+    reconstruction: dict[str, Any],
     *,
     review_bot: str | None = None,
     check_runs_available: bool = True,
     statuses_available: bool = True,
-) -> dict[str, Any]:
+    missing_data: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build verification section and canonical cutoff-aware effective-attempt model shared with timing."""
     refs: list[dict[str, Any]] = []
     counts = dict(total=0, passed=0, failed=0, skipped_or_neutral=0, pending=0, unknown=0)
-    # Track the latest effective pre-cutoff result per check-run name and per commit-status context.
-    effective_check_runs: dict[str, tuple[tuple[str, str, int], dict[str, Any]]] = {}
+    # Canonical effective attempts keyed by (head, raw_name) for check runs and raw_ctx for statuses.
+    all_attempts_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    effective_check_runs_by_head: dict[tuple[str, str], tuple[tuple[str, str, int], dict[str, Any]]] = {}
     effective_statuses: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
 
     for cr in check_runs:
         cid = cr.get("id")
         head = cr.get("head_sha") or pr_head_sha
-        name = str(cr.get("name") or UNKNOWN)
-        app_slug = str((cr.get("app") or {}).get("slug") or UNKNOWN)
+        raw_name = str(cr.get("name") or UNKNOWN)
+        safe_name = _sanitize_check_name(raw_name, missing_data)
+        app_slug = str((cr.get("app") or {}).get("slug") or UNKNOWN).lower()
         status = str(cr.get("status") or UNKNOWN).lower()
         conclusion = str(cr.get("conclusion") or "").lower() or None
         started = parse_ts(cr.get("started_at"))
         completed = parse_ts(cr.get("completed_at"))
         cat = classify_check_run(cr, review_bot=review_bot)
 
-        # Reconstruct at-merge state accurately:
-        # - Started after merge -> post-merge (at_merge=False, excluded from at-merge effective state).
-        # - Started at/before merge & completed after merge (or still running) -> pending/in_progress at merge
-        #   (at_merge=True, post-merge conclusion withheld from at-merge evaluation!).
-        # - Completed at/before merge -> completed at merge with observed status & conclusion.
-        at_merge = None
+        # Reconstruct cutoff state accurately (applies identically to merged_at and closed_at):
+        # - Started after cutoff -> post-cutoff (at_merge=False, excluded from cutoff effective state).
+        # - Started at/before cutoff & completed after cutoff (or still running) -> in_progress at cutoff.
+        # - Completed at/before cutoff -> completed with observed status & conclusion.
+        at_cutoff = None
         eff_status = status
         eff_conclusion = conclusion
-        if merged_at is not None:
-            if started is not None and started > merged_at:
-                at_merge = False
-            elif started is None and completed is not None and completed > merged_at:
-                at_merge = False
+        cutoff_comp = completed
+        if cutoff_dt is not None:
+            if started is not None and started > cutoff_dt:
+                at_cutoff = False
+                cutoff_comp = None
+            elif started is None and completed is not None and completed > cutoff_dt:
+                at_cutoff = False
+                cutoff_comp = None
             elif started is None and completed is None:
-                at_merge = False
-            elif completed is not None and completed <= merged_at:
-                at_merge = True
+                at_cutoff = False
+                cutoff_comp = None
+            elif completed is not None and completed <= cutoff_dt:
+                at_cutoff = True
             else:
-                # Started <= merged_at, completed is None or completed > merged_at: in flight at merge cutoff.
-                at_merge = True
+                at_cutoff = True
                 eff_status = "in_progress"
                 eff_conclusion = None
+                cutoff_comp = None
 
         ref_entry = {
             "source": "check_run",
             "id": cid,
             "head_sha": head,
-            "name": name,
+            "name": safe_name,
             "app": app_slug,
             "category": cat,
             "status": status,
             "conclusion": conclusion,
             "started_at": fmt_ts(started),
             "completed_at": fmt_ts(completed),
-            "at_merge": at_merge,
+            "at_merge": at_cutoff,
         }
-        if merged_at is not None and at_merge is True and eff_status != status:
+        if cutoff_dt is not None and at_cutoff is True and eff_status != status:
             ref_entry["at_merge_status"] = eff_status
             ref_entry["at_merge_conclusion"] = eff_conclusion
         refs.append(ref_entry)
 
-        if head == pr_head_sha and (merged_at is None or at_merge is True):
-            # Order by attempt start time (then completion time at cutoff, then ID) so a rerun started
-            # before merge supersedes an earlier completed run even if it finishes after merge.
-            cutoff_comp = completed if (completed is not None and (merged_at is None or completed <= merged_at)) else None
+        if cutoff_dt is None or at_cutoff is True:
             order_key = (
                 fmt_ts(started or cutoff_comp) or "",
                 fmt_ts(cutoff_comp or started) or "",
                 cid if _is_int(cid) else 0,
             )
-            eff_view = dict(ref_entry, status=eff_status, conclusion=eff_conclusion)
-            prev = effective_check_runs.get(name)
-            if prev is None or order_key >= prev[0]:
-                effective_check_runs[name] = (order_key, eff_view)
+            attempt_obj = {
+                "raw_name": raw_name,
+                "safe_name": safe_name,
+                "head_sha": head,
+                "app": _norm_app(app_slug) or UNKNOWN,
+                "category": cat,
+                "status": eff_status,
+                "conclusion": eff_conclusion,
+                "started_dt": started,
+                "completed_dt": cutoff_comp,
+                "order_key": order_key,
+                "id": cid,
+            }
+            if isinstance(head, str) and head:
+                all_attempts_by_key.setdefault((head, raw_name), []).append(attempt_obj)
+                prev = effective_check_runs_by_head.get((head, raw_name))
+                if prev is None or order_key >= prev[0]:
+                    effective_check_runs_by_head[(head, raw_name)] = (order_key, attempt_obj)
 
-    for _name, (_k, entry) in effective_check_runs.items():
+    # Index effective final-head check runs by raw_name (and per app for app-bound matching).
+    effective_final_by_name_app: dict[tuple[str, str], dict[str, Any]] = {}
+    for (head, raw_name), attempts in all_attempts_by_key.items():
+        if head != pr_head_sha:
+            continue
+        by_app: dict[str, dict[str, Any]] = {}
+        for att in attempts:
+            prev_app = by_app.get(att["app"])
+            if prev_app is None or att["order_key"] >= prev_app["order_key"]:
+                by_app[att["app"]] = att
+        for app_slug, att in by_app.items():
+            effective_final_by_name_app[(raw_name, app_slug)] = att
+
+    for (head, raw_name), (_k, entry) in effective_check_runs_by_head.items():
+        if head != pr_head_sha:
+            continue
         conclusion = entry["conclusion"]
         status = entry["status"]
         counts["total"] += 1
@@ -1461,30 +1600,75 @@ def build_verification(
         else:
             counts["unknown"] += 1
 
+    # Reconstruct canonical PR/base-bound governance statuses from review-evidence.py rather than
+    # trusting arbitrary peer-PR statuses on the same SHA.
+    recon_view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
+    bound_gov_statuses: dict[str, dict[str, Any]] = {}
+    if isinstance(recon_view.get("gate"), dict):
+        bound_gov_statuses[REV.GATE_CONTEXT] = recon_view["gate"]
+    if isinstance(recon_view.get("provenance"), dict):
+        bound_gov_statuses[REV.PROVENANCE_CONTEXT] = recon_view["provenance"]
+
     for st in statuses:
-        ctx = str(st.get("context") or UNKNOWN)
+        raw_ctx = str(st.get("context") or UNKNOWN)
+        safe_ctx = _sanitize_check_name(raw_ctx, missing_data)
         sid = st.get("id")
         created = parse_ts(st.get("created_at"))
-        at_merge = bool(created is not None and created <= merged_at) if merged_at is not None else None
+        at_cutoff = bool(created is not None and created <= cutoff_dt) if cutoff_dt is not None else None
         st_entry = {
             "source": "commit_status",
             "id": sid,
             "head_sha": pr_head_sha,
-            "name": ctx,
-            "app": _actor_login(st.get("creator")) or UNKNOWN,
-            "category": "governance" if ctx in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT) else "ci",
+            "name": safe_ctx,
+            "app": (_actor_login(st.get("creator")) or UNKNOWN).lower(),
+            "category": "governance" if raw_ctx in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT) else "ci",
             "status": "completed" if st.get("state") in ("success", "failure", "error") else str(st.get("state") or UNKNOWN),
             "conclusion": st.get("state"),
             "started_at": fmt_ts(created),
             "completed_at": fmt_ts(created),
-            "at_merge": at_merge,
+            "at_merge": at_cutoff,
         }
         refs.append(st_entry)
-        if merged_at is None or at_merge is True:
+        # Skip raw governance contexts here; they are populated from PR/base-bound reconstruction below.
+        if raw_ctx in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT):
+            continue
+        if cutoff_dt is None or at_cutoff is True:
             order_key = (fmt_ts(created) or "", sid if _is_int(sid) else 0)
-            prev = effective_statuses.get(ctx)
+            prev = effective_statuses.get(raw_ctx)
             if prev is None or order_key >= prev[0]:
-                effective_statuses[ctx] = (order_key, st_entry)
+                effective_statuses[raw_ctx] = (order_key, dict(st_entry, raw_name=raw_ctx, completed_dt=created))
+
+    for gov_ctx, gov_view in bound_gov_statuses.items():
+        g_ts = parse_ts(gov_view.get("at"))
+        g_state = str(gov_view.get("state") or UNKNOWN).lower()
+        if gov_ctx == REV.PROVENANCE_CONTEXT:
+            # Never credit a peer PR's SHA-wide provenance status or an unfinalized witness as passing for this PR.
+            if gov_view.get("witness") is None:
+                continue
+            if g_state == "success" and gov_view.get("witnessFinalized") is not True:
+                g_state = "unfinalized"
+        effective_statuses[gov_ctx] = (
+            (fmt_ts(g_ts) or "", 0),
+            {
+                "source": "commit_status",
+                "id": None,
+                "head_sha": pr_head_sha,
+                "name": gov_ctx,
+                "raw_name": gov_ctx,
+                "app": _norm_app(REV.STATUS_PUBLISHER),
+                "category": "governance",
+                "status": "completed" if g_state in ("success", "failure", "error") else g_state,
+                "conclusion": g_state,
+                "started_at": fmt_ts(g_ts),
+                "completed_at": fmt_ts(g_ts),
+                "completed_dt": g_ts,
+                "at_merge": True if cutoff_dt is not None else None,
+            },
+        )
 
     for _ctx, (_k, st_entry) in effective_statuses.items():
         state = str(st_entry["conclusion"] or UNKNOWN).lower()
@@ -1498,30 +1682,41 @@ def build_verification(
         else:
             counts["unknown"] += 1
 
-    req_checks = policy.get("required_checks")
-    if isinstance(req_checks, list) and req_checks:
+    req_specs = policy.get("_required_check_specs")
+    policy_scope = policy.get("policy_temporal_scope", UNKNOWN)
+    if isinstance(req_specs, list) and req_specs:
         if not check_runs_available and not statuses_available:
             req_coverage = UNKNOWN
         else:
             unsatisfied = False
-            for req in req_checks:
-                applicable_states: list[str] = []
-                if req in effective_check_runs:
-                    cr_eff = effective_check_runs[req][1]
-                    applicable_states.append(str(cr_eff["conclusion"] or cr_eff["status"] or UNKNOWN).lower())
-                if req in effective_statuses:
-                    st_eff = effective_statuses[req][1]
-                    applicable_states.append(str(st_eff["conclusion"] or UNKNOWN).lower())
-                if not applicable_states or any(s != "success" for s in applicable_states):
+            for spec in req_specs:
+                req_name = spec["context"]
+                req_app = spec.get("app")
+                applicable_ok: list[bool] = []
+                # Match check runs (app-scoped when inventory specifies an app, else latest effective attempt).
+                if req_app:
+                    att = effective_final_by_name_app.get((req_name, req_app))
+                    if att is not None:
+                        applicable_ok.append(str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
+                else:
+                    eff_cr = effective_check_runs_by_head.get((pr_head_sha or "", req_name))
+                    if eff_cr is not None:
+                        applicable_ok.append(str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS)
+                # Match commit statuses (strictly PR/base-bound for governance contexts, normalized app).
+                if req_name in effective_statuses:
+                    st_eff = effective_statuses[req_name][1]
+                    if not req_app or _norm_app(st_eff.get("app")) == req_app:
+                        applicable_ok.append(str(st_eff["conclusion"] or "").lower() == "success")
+                if not applicable_ok or not all(applicable_ok):
                     unsatisfied = True
                     break
-            # Require both verification sources (check runs & commit statuses) to be available before
-            # certifying "verified", so an unavailable endpoint cannot mask a failing same-name source.
             if unsatisfied or not (check_runs_available and statuses_available):
                 req_coverage = "partial"
+            elif policy_scope == "current_policy_post_cutoff":
+                req_coverage = "verified_against_current_policy"
             else:
                 req_coverage = "verified"
-    elif isinstance(req_checks, list) and not req_checks:
+    elif isinstance(req_specs, list) and not req_specs:
         req_coverage = "none_required"
     else:
         req_coverage = UNKNOWN
@@ -1534,13 +1729,23 @@ def build_verification(
         else "unavailable"
     )
 
-    return {
+    verification_section = {
         "trust": "platform_verified",
         "status": avail,
         "final_head_summary": counts,
         "required_checks_coverage": req_coverage,
+        "required_checks_source_attested": bool(policy.get("required_checks_source_bound")),
+        "policy_temporal_scope": policy_scope,
         "refs": refs,
     }
+    shared_state = {
+        "all_attempts_by_key": all_attempts_by_key,
+        "effective_check_runs_by_head": effective_check_runs_by_head,
+        "effective_final_by_name_app": effective_final_by_name_app,
+        "effective_statuses": effective_statuses,
+        "req_specs": req_specs,
+    }
+    return verification_section, shared_state
 
 
 # ---------------------------------------------------------------------------
@@ -1687,7 +1892,12 @@ def build_follow_up(
         elif rel in ("ref", "refs"):
             rel = "refs"
         target_repo = m.group("url_repo") or m.group("slug") or repo
-        num = int(m.group("url_num") or m.group("num"))
+        raw_digits = m.group("url_num") or m.group("num") or ""
+        if not raw_digits.isdigit() or len(raw_digits) > 10:
+            continue
+        num = int(raw_digits)
+        if num < 1 or num > MAX_ISSUE_NUMBER:
+            continue
         key = (target_repo.lower(), num, rel)
         if key not in linked_seen:
             linked_seen[key] = {
@@ -1852,7 +2062,6 @@ def _extract_draft_intervals(
 
 
 def _extract_owner_wait_and_interruptions(
-    pr: dict[str, Any],
     events: list[dict[str, Any]],
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
@@ -1937,9 +2146,10 @@ def _extract_owner_wait_and_interruptions(
                 if is_owner:
                     add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
             elif lname in OWNER_HOLD_CLEAR_LABELS:
-                if "human:tradeoff-review" in hold_open_since:
-                    wait_intervals.append((hold_open_since.pop("human:tradeoff-review"), ts))
+                # Only a verified owner/maintainer can authorize human:tradeoff-approved (matching pr-intake.yml).
                 if is_owner:
+                    if "human:tradeoff-review" in hold_open_since:
+                        wait_intervals.append((hold_open_since.pop("human:tradeoff-review"), ts))
                     add_interruption("tradeoff_or_hold_resolutions", f"labeled:{lname}", ts, "event", ev.get("id"), role)
             elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
                 add_interruption("manual_label_edits", f"labeled:{lname}", ts, "event", ev.get("id"), role)
@@ -1947,7 +2157,9 @@ def _extract_owner_wait_and_interruptions(
         elif etype == "unlabeled":
             lname = (ev.get("label") or {}).get("name") or ""
             if lname in hold_open_since:
-                wait_intervals.append((hold_open_since.pop(lname), ts))
+                # Only an owner/maintainer or trusted intake bot can legitimately clear a hold label.
+                if is_owner or _is_bot_actor(actor):
+                    wait_intervals.append((hold_open_since.pop(lname), ts))
                 if is_owner:
                     add_interruption("tradeoff_or_hold_resolutions", f"unlabeled:{lname}", ts, "event", ev.get("id"), role)
             elif is_owner and (lname.startswith("review:") or lname.startswith("reviewer:")):
@@ -2066,7 +2278,7 @@ def _extract_ci_intervals(
                 "kind": "clock_skew",
                 "source": "check_run",
                 "id": cr.get("id"),
-                "name": cr.get("name"),
+                "name": _sanitize_check_name(cr.get("name")),
                 "delta_seconds": _us_to_seconds(_delta_us(started, completed)),
             })
             continue
@@ -2098,12 +2310,18 @@ def _extract_ci_intervals(
 def _revision_boundaries(
     revisions: list[dict[str, Any]],
     events: list[dict[str, Any]],
+    check_runs: list[dict[str, Any]],
     window_start: datetime,
     window_end: datetime,
 ) -> list[tuple[datetime, str, str]]:
-    """Sorted list of (timestamp, head_sha_or_empty, source) representing push/revision boundaries."""
+    """Sorted list of (timestamp, head_sha_or_empty, source) representing observed head/push boundaries.
+
+    Prefers platform-observed push transitions (`force_push`, earliest check-run start on a new head,
+    `ready_for_review`), and retains chronological commit timestamps only when consistent with push order.
+    """
     bounds: list[tuple[datetime, str, str]] = []
     seen: set[tuple[datetime, str]] = set()
+    observed_push_shas: set[str] = set()
 
     def add(ts: datetime | None, sha: str, src: str) -> None:
         if ts is None or ts > window_end:
@@ -2113,8 +2331,48 @@ def _revision_boundaries(
             seen.add(k)
             bounds.append((ts, sha, src))
 
+    # 1. Explicit platform-observed force-push / ready transitions.
+    for ev in events:
+        etype = ev.get("event")
+        if etype in ("head_ref_force_pushed", "ready_for_review"):
+            ts = parse_ts(_event_timestamp(ev))
+            sha = str(ev.get("sha") or ev.get("commit_id") or ev.get("after") or "")
+            if ts is not None and ts >= window_start:
+                add(ts, sha, "force_push" if etype == "head_ref_force_pushed" else etype)
+                if sha and etype == "head_ref_force_pushed":
+                    observed_push_shas.add(sha)
+
+    # 2. Earliest check-run start per head SHA inside the PR window attests a server-observed push
+    #    for subsequent revisions (skip the initial head whose check run starts at PR creation).
+    earliest_check_by_head: dict[str, datetime] = {}
+    for cr in check_runs:
+        sha = cr.get("head_sha")
+        st = parse_ts(cr.get("started_at"))
+        if isinstance(sha, str) and sha and st is not None and window_start <= st <= window_end:
+            prev = earliest_check_by_head.get(sha)
+            if prev is None or st < prev:
+                earliest_check_by_head[sha] = st
+    initial_head_shas = {
+        r["head_sha"]
+        for r in revisions
+        if isinstance(r.get("head_sha"), str)
+        and r.get("observed_source") in ("commit", "timeline_commit")
+        and parse_ts(r.get("observed_at")) is not None
+        and parse_ts(r.get("observed_at")) <= window_start
+        and (earliest_check_by_head.get(r["head_sha"]) is None or earliest_check_by_head[r["head_sha"]] == window_start)
+    }
+    if not initial_head_shas and revisions and isinstance(revisions[0].get("head_sha"), str):
+        first_sha = revisions[0]["head_sha"]
+        if earliest_check_by_head.get(first_sha) == window_start:
+            initial_head_shas.add(first_sha)
+    for sha, st in earliest_check_by_head.items():
+        if sha in initial_head_shas:
+            continue
+        if sha not in observed_push_shas and st > window_start:
+            add(st, sha, "check_run_started")
+
+    # 3. Commit timestamps from revisions/events (used when no contradicting push signal exists).
     for rev in revisions:
-        # Only use platform-verified commit/push timestamps as revision boundaries (never review or author-claimed timestamps).
         if rev.get("observed_source") not in ("commit", "timeline_commit", "force_push"):
             continue
         ts = parse_ts(rev.get("observed_at"))
@@ -2122,12 +2380,11 @@ def _revision_boundaries(
             add(ts, rev["head_sha"], rev["observed_source"])
 
     for ev in events:
-        etype = ev.get("event")
-        if etype in ("committed", "head_ref_force_pushed", "ready_for_review"):
+        if ev.get("event") == "committed":
             ts = parse_ts(_event_timestamp(ev))
             sha = str(ev.get("sha") or ev.get("commit_id") or "")
             if ts is not None and ts >= window_start:
-                add(ts, sha, etype)
+                add(ts, sha, "committed")
 
     bounds.sort(key=lambda x: (x[0], x[1]))
     return bounds
@@ -2141,9 +2398,7 @@ def _analyze_reviews_and_corrections(
     check_runs: list[dict[str, Any]],
     revisions: list[dict[str, Any]],
     ci_by_head: dict[str, list[tuple[datetime, datetime]]],
-    failed_ci_runs: list[tuple[str, str, datetime]],
-    passed_ci_by_key: dict[tuple[str, str], list[datetime]],
-    policy: dict[str, Any],
+    verif_state: dict[str, Any],
     draft_intervals: list[tuple[datetime, datetime]],
     window_start: datetime,
     window_end: datetime,
@@ -2152,7 +2407,13 @@ def _analyze_reviews_and_corrections(
     check_runs_available: bool = True,
     checked_revisions: set[str] | None = None,
 ) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]], dict[str, Any]]:
-    bounds = _revision_boundaries(revisions, events, window_start, window_end)
+    bounds = _revision_boundaries(revisions, events, check_runs, window_start, window_end)
+    pr_head_sha = str((pr.get("head") or {}).get("sha") or "")
+    rev_index_by_sha = {
+        r["head_sha"]: r.get("index", idx)
+        for idx, r in enumerate(revisions, start=1)
+        if isinstance(r.get("head_sha"), str) and r["head_sha"]
+    }
     comment_ts_by_id = {
         c.get("id"): parse_ts(c.get("created_at"))
         for c in comments
@@ -2232,7 +2493,8 @@ def _analyze_reviews_and_corrections(
         actor = str(row.get("actor") or UNKNOWN)
         head = str(row.get("head") or "")
         state = str(row.get("kind") if is_failure else (row.get("state") or UNKNOWN)).lower()
-        is_blocking = (not is_failure) and (state in REV.BLOCKING_STATES)
+        # Advisory reviews never open blocking correction windows.
+        is_blocking = (not is_failure) and (not bool(row.get("advisory"))) and (state in REV.BLOCKING_STATES)
 
         prev_entry = last_submitted_by_actor.get(actor)
         prev_actor_ts = prev_entry[0] if prev_entry else None
@@ -2359,7 +2621,18 @@ def _analyze_reviews_and_corrections(
         next_head: str | None = None
         if is_blocking:
             # Only a genuine non-advisory approval decision by the same reviewer on the same HEAD
-            # supersedes a blocking review (COMMENTED or advisory approvals never clear blockers).
+            # (and matching base/baseSha for custom reviews) supersedes a blocking review.
+            def _same_base_eligible(other_row: dict[str, Any]) -> bool:
+                if actor != "custom":
+                    return True
+                if row.get("base") and other_row.get("base") != row["base"]:
+                    return False
+                if row.get("baseSha") and other_row.get("baseSha") != row["baseSha"]:
+                    return False
+                if head and head == pr_head_sha:
+                    return other_row.get("current") is True
+                return True
+
             same_head_supersede = [
                 other["submitted_dt"]
                 for other in combined_items
@@ -2369,6 +2642,7 @@ def _analyze_reviews_and_corrections(
                 and str(other["row"].get("head") or "") == head
                 and not other["row"].get("advisory")
                 and str(other["row"].get("state") or "").lower() == "approved"
+                and _same_base_eligible(other["row"])
             ]
             supersede_at = same_head_supersede[0] if same_head_supersede else None
 
@@ -2381,21 +2655,45 @@ def _analyze_reviews_and_corrections(
             if supersede_at is not None and supersede_at < next_review_cutoff:
                 next_review_cutoff = supersede_at
 
+            # Prefer explicit PR push/check transitions over raw Git commit timestamps, and detect
+            # backdated local commits (later revision in PR whose commit date predates feedback).
+            cur_rev_idx = rev_index_by_sha.get(head, 0)
+            def _is_forward_bound(b: tuple[datetime, str, str]) -> bool:
+                if not b[1] or b[1] == head:
+                    return False
+                # Server-observed push transitions are always authoritative even if local commit date was backdated.
+                if b[2] in ("force_push", "check_run_started"):
+                    return True
+                return rev_index_by_sha.get(b[1], cur_rev_idx + 1) >= cur_rev_idx
+
             next_bounds = [
                 b for b in bounds
-                if submitted < b[0] <= next_review_cutoff and b[1] and b[1] != head
+                if submitted < b[0] <= next_review_cutoff and _is_forward_bound(b)
             ]
             if not next_bounds and supersede_at is None:
                 next_bounds = [
                     b for b in bounds
-                    if b[0] > submitted and b[1] and b[1] != head
+                    if b[0] > submitted and _is_forward_bound(b)
                 ]
+
+            later_revisions = [
+                r for r in revisions
+                if r.get("head_sha") and r["head_sha"] != head and r.get("index", 0) > cur_rev_idx
+            ]
+
             if next_bounds:
                 burst_bounds = [b for b in next_bounds if b[0] <= next_review_cutoff] or [next_bounds[0]]
-                burst_end_ts, next_head, _ = burst_bounds[-1]
+                # If a SHA has both an earlier commit timestamp and a check_run_started timestamp, use the earliest per-head
+                # transition strictly after `submitted`, taking the final head in the fix burst.
+                by_head_earliest: dict[str, datetime] = {}
+                for b_ts, b_sha, _b_src in burst_bounds:
+                    if b_sha not in by_head_earliest or b_ts < by_head_earliest[b_sha]:
+                        by_head_earliest[b_sha] = b_ts
+                ordered_burst = sorted(by_head_earliest.items(), key=lambda x: (x[1], x[0]))
+                next_head, burst_end_ts = ordered_burst[-1]
                 follow_up_corr_us = _delta_us(submitted, burst_end_ts)
                 correction_intervals.append((submitted, burst_end_ts))
-                burst_heads = list(dict.fromkeys(b[1] for b in burst_bounds if b[1]))
+                burst_heads = [sha for sha, _ts in ordered_burst]
                 heads_checked = check_runs_available and (
                     checked_revisions is None or all(bh in checked_revisions for bh in burst_heads)
                 )
@@ -2407,10 +2705,19 @@ def _analyze_reviews_and_corrections(
                 else:
                     unknown_fields.append("re_ci_seconds")
             elif supersede_at is not None:
-                # Blocking review was superseded on the same HEAD (e.g., approved on retry); close cleanly.
+                # Blocking review was superseded on the same HEAD (and base); close cleanly.
                 if supersede_at > submitted:
                     follow_up_corr_us = _delta_us(submitted, supersede_at)
                     correction_intervals.append((submitted, supersede_at))
+            elif later_revisions:
+                # A follow-up revision exists (e.g., locally committed before feedback and pushed later without
+                # a server push/check timestamp). Leave transition duration unknown instead of extending to merge.
+                next_head = later_revisions[0]["head_sha"]
+                unknown_fields.extend(["follow_up_correction_seconds", "revision_push_time_unknown"])
+                if check_runs_available and (checked_revisions is None or next_head in checked_revisions):
+                    re_ci_us = sum_intervals_us(ci_by_head.get(next_head, []))
+                else:
+                    unknown_fields.append("re_ci_seconds")
             else:
                 if window_end > submitted:
                     follow_up_corr_us = _delta_us(submitted, window_end)
@@ -2467,23 +2774,58 @@ def _analyze_reviews_and_corrections(
         next_b = [b[0] for b in bounds if b[0] > needs_changes_start]
         correction_intervals.append((needs_changes_start, next_b[0] if next_b else window_end))
 
-    req_checks = policy.get("required_checks")
-    known_req_policy = isinstance(req_checks, list)
-    req_set = set(req_checks) if known_req_policy else set()
-    for cname, chead, fail_ts in failed_ci_runs:
-        # When required-check policy is known, optional/advisory CI failures must not block merge_wait with correction_wait.
-        if known_req_policy and cname not in req_set:
+    # Share the canonical cutoff-aware attempt model from build_verification so an older overlapping
+    # failure finishing after a newer passing attempt NEVER opens a superseded correction window,
+    # and app-bound required checks only consider attempts from their bound app.
+    req_specs = verif_state.get("req_specs")
+    known_req_policy = isinstance(req_specs, list)
+    req_apps_by_name: dict[str, set[str | None]] = {}
+    if known_req_policy:
+        for spec in req_specs:
+            req_apps_by_name.setdefault(spec["context"], set()).add(spec.get("app"))
+    all_attempts_by_key = verif_state.get("all_attempts_by_key") or {}
+    for (_chead, cname), attempts in all_attempts_by_key.items():
+        if known_req_policy and cname not in req_apps_by_name:
             continue
-        end_candidates = [window_end]
-        next_b = [b[0] for b in bounds if b[0] > fail_ts]
-        if next_b:
-            end_candidates.append(next_b[0])
-        recoveries = [t for t in passed_ci_by_key.get((cname, chead), []) if t > fail_ts]
-        if recoveries:
-            end_candidates.append(recoveries[0])
-        end_ts = min(end_candidates)
-        if end_ts > fail_ts:
-            correction_intervals.append((fail_ts, end_ts))
+        if known_req_policy:
+            allowed_apps = req_apps_by_name[cname]
+            groups: list[list[dict[str, Any]]] = []
+            if None in allowed_apps:
+                groups.append(attempts)
+            for bound_app in sorted(a for a in allowed_apps if a is not None):
+                scoped = [a for a in attempts if _norm_app(a.get("app")) == bound_app]
+                if scoped:
+                    groups.append(scoped)
+        else:
+            groups = [attempts]
+
+        for grp in groups:
+            ordered_att = sorted(grp, key=lambda a: a["order_key"])
+            for idx, att in enumerate(ordered_att):
+                if att["category"] != "ci" and not (known_req_policy and cname in req_apps_by_name):
+                    continue
+                if str(att["conclusion"] or "").lower() not in ("failure", "timed_out"):
+                    continue
+                fail_ts = att.get("completed_dt")
+                if fail_ts is None or fail_ts < window_start or fail_ts > window_end:
+                    continue
+                newer_passing = [
+                    other for other in ordered_att[idx + 1:]
+                    if str(other["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS
+                    and other.get("completed_dt") is not None
+                ]
+                if any(other["completed_dt"] <= fail_ts for other in newer_passing):
+                    continue
+                end_candidates = [window_end]
+                next_b = [b[0] for b in bounds if b[0] > fail_ts]
+                if next_b:
+                    end_candidates.append(next_b[0])
+                later_recoveries = [other["completed_dt"] for other in newer_passing if other["completed_dt"] > fail_ts]
+                if later_recoveries:
+                    end_candidates.append(min(later_recoveries))
+                end_ts = min(end_candidates)
+                if end_ts > fail_ts:
+                    correction_intervals.append((fail_ts, end_ts))
 
     # Pending review wait if `review:needed` is still open at window_end (censored PR).
     review_needed_since: datetime | None = None
@@ -2558,12 +2900,17 @@ def _extract_merge_wait_with_reviews(
     evidence: dict[str, Any],
     reconstruction: dict[str, Any],
     verification: dict[str, Any],
-    policy: dict[str, Any],
+    verif_state: dict[str, Any],
     owner_wait_intervals: list[tuple[datetime, datetime]],
+    draft_intervals: list[tuple[datetime, datetime]],
     window_start: datetime,
     window_end: datetime,
 ) -> list[tuple[datetime, datetime]]:
-    view = (reconstruction.get("atMerge") if reconstruction.get("merged") else None) or reconstruction.get("latest") or {}
+    view = (
+        reconstruction.get("atMerge")
+        if reconstruction.get("merged")
+        else reconstruction.get("atClose") or reconstruction.get("latest")
+    ) or {}
     approved_final = bool(view.get("approvedOnFinal"))
     gate = view.get("gate")
     gate_state = gate.get("state") if isinstance(gate, dict) else None
@@ -2575,14 +2922,11 @@ def _extract_merge_wait_with_reviews(
     if not approved_final and not gate_ok:
         return []
 
-    # Check effective verification outcomes on the final head before crediting merge_wait.
-    # When policy.required_checks is known, evaluate readiness against required checks (ignoring optional failures);
-    # only fall back to rejecting on any observed failure when required_checks policy is unknown.
-    req_checks = policy.get("required_checks")
-    known_req_policy = isinstance(req_checks, list)
-    req_set = set(req_checks) if known_req_policy else set()
+    # Check effective verification outcomes using the shared canonical verification model.
+    req_specs = verif_state.get("req_specs")
+    known_req_policy = isinstance(req_specs, list)
     if known_req_policy:
-        if req_checks and verification.get("required_checks_coverage") != "verified":
+        if req_specs and verification.get("required_checks_coverage") not in ("verified", "verified_against_current_policy"):
             return []
     else:
         summary = verification.get("final_head_summary") or {}
@@ -2595,19 +2939,20 @@ def _extract_merge_wait_with_reviews(
         for r in (evidence.get("evidence") or [])
     }
 
-    # Ensure no unresolved blocking final-head decision exists.
+    # Only decision-bearing, non-advisory, current reviews affect readiness timing (late COMMENTED does not).
     latest_by_actor: dict[str, tuple[datetime, str]] = {}
     candidates: list[datetime] = []
     for row in view.get("finalRevision") or []:
         if row.get("advisory") or row.get("current") is not True:
             continue
         state = str(row.get("state") or "").lower()
+        if state not in REV.DECISION_STATES:
+            continue
         ts = submitted_lookup.get((row.get("source"), row.get("id")))
         if ts is not None and window_start <= ts <= window_end:
-            if state in REV.DECISION_STATES:
-                prev = latest_by_actor.get(str(row.get("actor")))
-                if prev is None or ts >= prev[0]:
-                    latest_by_actor[str(row.get("actor"))] = (ts, state)
+            prev = latest_by_actor.get(str(row.get("actor")))
+            if prev is None or ts >= prev[0]:
+                latest_by_actor[str(row.get("actor"))] = (ts, state)
             candidates.append(ts)
     if any(st in REV.BLOCKING_STATES for _ts, st in latest_by_actor.values()):
         return []
@@ -2617,30 +2962,46 @@ def _extract_merge_wait_with_reviews(
         if gts is not None and window_start <= gts <= window_end:
             candidates.append(gts)
 
-    # Use effective passing final-head CI/governance verification completions only
-    # (scoped to required checks + governance when required-check policy is known).
-    latest_verif_by_key: dict[tuple[str, str], tuple[datetime, str]] = {}
-    for ref in verification.get("refs") or []:
-        if ref.get("head_sha") != head or ref.get("category") not in ("ci", "governance"):
-            continue
-        if known_req_policy and ref.get("category") == "ci" and ref.get("name") not in req_set:
-            continue
-        if ref.get("at_merge") is False:
-            continue
-        if ref.get("at_merge_status") == "in_progress":
-            continue
-        comp = parse_ts(ref.get("completed_at")) or parse_ts(ref.get("started_at"))
-        if comp is None or comp < window_start or comp > window_end:
-            continue
-        key = (str(ref.get("source")), str(ref.get("name")))
-        concl = str(ref.get("conclusion") or "").lower()
-        prev = latest_verif_by_key.get(key)
-        if prev is None or comp >= prev[0]:
-            latest_verif_by_key[key] = (comp, concl)
+    # Use the EXACT SAME effective attempts chosen by build_verification (including required review_bot checks!).
+    eff_cr_by_head = verif_state.get("effective_check_runs_by_head") or {}
+    eff_by_name_app = verif_state.get("effective_final_by_name_app") or {}
+    eff_statuses = verif_state.get("effective_statuses") or {}
 
-    for comp, concl in latest_verif_by_key.values():
-        if concl == "success":
-            candidates.append(comp)
+    if known_req_policy:
+        for spec in req_specs:
+            rname = spec["context"]
+            rapp = spec.get("app")
+            if rapp:
+                att = eff_by_name_app.get((rname, rapp))
+                if att and str(att["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
+                    comp = att.get("completed_dt") or att.get("started_dt")
+                    if comp is not None and window_start <= comp <= window_end:
+                        candidates.append(comp)
+            else:
+                eff_cr = eff_cr_by_head.get((head, rname))
+                if eff_cr and str(eff_cr[1]["conclusion"] or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
+                    comp = eff_cr[1].get("completed_dt") or eff_cr[1].get("started_dt")
+                    if comp is not None and window_start <= comp <= window_end:
+                        candidates.append(comp)
+            if rname in eff_statuses:
+                st_eff = eff_statuses[rname][1]
+                if (not rapp or _norm_app(st_eff.get("app")) == rapp) and str(st_eff.get("conclusion") or "").lower() == "success":
+                    comp = st_eff.get("completed_dt")
+                    if comp is not None and window_start <= comp <= window_end:
+                        candidates.append(comp)
+    else:
+        for (h, _rname), (_k, att) in eff_cr_by_head.items():
+            if h != head or att.get("category") not in ("ci", "governance"):
+                continue
+            if str(att.get("conclusion") or "").lower() in GITHUB_PASSING_CHECK_CONCLUSIONS:
+                comp = att.get("completed_dt") or att.get("started_dt")
+                if comp is not None and window_start <= comp <= window_end:
+                    candidates.append(comp)
+        for _ctx, (_k, st_eff) in eff_statuses.items():
+            if str(st_eff.get("conclusion") or "").lower() == "success":
+                comp = st_eff.get("completed_dt")
+                if comp is not None and window_start <= comp <= window_end:
+                    candidates.append(comp)
 
     for _s, e in owner_wait_intervals:
         if e < window_end:
@@ -2651,9 +3012,10 @@ def _extract_merge_wait_with_reviews(
     if not candidates:
         return []
     ready_at = max(candidates)
-    if window_end > ready_at:
-        return [(ready_at, window_end)]
-    return []
+    if window_end <= ready_at:
+        return []
+    # Exclude draft intervals so converting an approved PR back to draft never accrues merge_wait.
+    return subtract_intervals([(ready_at, window_end)], draft_intervals)
 
 
 def compute_timing(
@@ -2661,7 +3023,7 @@ def compute_timing(
     evidence: dict[str, Any],
     reconstruction: dict[str, Any],
     verification: dict[str, Any],
-    policy: dict[str, Any],
+    verif_state: dict[str, Any],
     events: list[dict[str, Any]],
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
@@ -2677,6 +3039,7 @@ def compute_timing(
     comments_available: bool = True,
     reviews_available: bool = True,
     check_runs_available: bool = True,
+    statuses_available: bool = True,
     checked_revisions: set[str] | None = None,
     missing_data: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -2741,7 +3104,6 @@ def compute_timing(
     spans_provided = spans_status in ("measured", "partial")
     draft_intervals = _extract_draft_intervals(pr, events, window_start, window_end)
     owner_intervals, owner_interruptions = _extract_owner_wait_and_interruptions(
-        pr,
         events,
         comments,
         reviews,
@@ -2753,7 +3115,7 @@ def compute_timing(
         comments_available=comments_available,
         reviews_available=reviews_available,
     )
-    ci_intervals, ci_by_head, failed_ci_runs, passed_ci_by_key = _extract_ci_intervals(
+    ci_intervals, ci_by_head, _failed_ci_runs, _passed_ci_by_key = _extract_ci_intervals(
         check_runs, window_start, window_end, anomalies, review_bot=review_bot
     )
     review_intervals, correction_intervals, per_review_overhead = _analyze_reviews_and_corrections(
@@ -2764,9 +3126,7 @@ def compute_timing(
         check_runs,
         revisions,
         ci_by_head,
-        failed_ci_runs,
-        passed_ci_by_key,
-        policy,
+        verif_state,
         draft_intervals,
         window_start,
         window_end,
@@ -2775,15 +3135,26 @@ def compute_timing(
         checked_revisions=checked_revisions,
     )
     merge_intervals_list = _extract_merge_wait_with_reviews(
-        pr, evidence, reconstruction, verification, policy, owner_intervals, window_start, window_end
+        pr,
+        evidence,
+        reconstruction,
+        verification,
+        verif_state,
+        owner_intervals,
+        draft_intervals,
+        window_start,
+        window_end,
     )
 
     # Determine aggregate CI completeness independently from final-head availability so we retain
-    # observed intervals on partial coverage and reserve `unknown` for wholly unavailable observations.
+    # observed intervals on partial coverage, propagate missing revision coverage into missing_data,
+    # and reserve `unknown` for wholly unavailable observations.
     expected_shas = {r["head_sha"] for r in revisions if isinstance(r.get("head_sha"), str) and r["head_sha"]}
+    unchecked_shas: set[str] = set()
     if checked_revisions is not None:
         any_ci_observed = bool(checked_revisions) or bool(ci_intervals)
-        all_shas_checked = check_runs_available and (not expected_shas or expected_shas.issubset(checked_revisions))
+        unchecked_shas = expected_shas - checked_revisions
+        all_shas_checked = check_runs_available and not unchecked_shas
     else:
         any_ci_observed = check_runs_available or bool(ci_intervals)
         all_shas_checked = check_runs_available
@@ -2795,6 +3166,13 @@ def compute_timing(
         )
         for m in missing_data
     )
+    if unchecked_shas and not has_prior_ci_gap and check_runs_available:
+        missing_data.append({
+            "section": "verification",
+            "field": "prior_check_runs",
+            "reason": "missing_revision_check_runs",
+            "detail": f"unchecked={len(unchecked_shas)}",
+        })
     if not any_ci_observed:
         ci_status = UNKNOWN
         ci_reason: str | None = "check_runs_unavailable"
@@ -2875,6 +3253,31 @@ def compute_timing(
     for seg in unknown_segments:
         seg.pop("_us", None)
 
+    owner_all_sources = timeline_available and issue_events_available and comments_available and reviews_available
+    review_all_sources = (
+        timeline_available
+        and issue_events_available
+        and reviews_available
+        and comments_available
+        and ci_status == "measured"
+    )
+    corr_all_sources = (
+        spans_status == "measured"
+        and timeline_available
+        and issue_events_available
+        and reviews_available
+        and comments_available
+        and ci_status == "measured"
+    )
+    merge_all_sources = (
+        timeline_available
+        and issue_events_available
+        and reviews_available
+        and comments_available
+        and ci_status == "measured"
+        and statuses_available
+    )
+
     timeline_partition: dict[str, dict[str, Any]] = {}
     for b in BUCKET_PRIORITY:
         if b == "active_agent_work" and not spans_provided:
@@ -2910,6 +3313,26 @@ def compute_timing(
                     if spans_status == "partial"
                     else "includes_unmeasured_active_agent_work"
                 ),
+            }
+        elif b == "correction_wait":
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "measured" if corr_all_sources else "partial",
+            }
+        elif b == "owner_wait":
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "measured" if owner_all_sources else "partial",
+            }
+        elif b == "review_wait":
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "measured" if review_all_sources else "partial",
+            }
+        elif b == "merge_wait":
+            timeline_partition[b] = {
+                "seconds": _us_to_seconds(partition_us[b]),
+                "status": "measured" if merge_all_sources else "partial",
             }
         elif b == "unknown":
             timeline_partition[b] = {
@@ -3009,11 +3432,11 @@ def compute_timing(
 # ---------------------------------------------------------------------------
 
 def record_digest(record: dict[str, Any]) -> str:
-    """Deterministic SHA-256-12 over normalized record content, excluding ephemeral timestamps."""
+    """Deterministic SHA-256-12 over normalized record content, excluding ephemeral/ledger metadata."""
     stable = {
         k: v
         for k, v in record.items()
-        if k not in ("record_digest", "collected_at", "first_observed_at", "last_observed_at")
+        if k not in ("record_digest", "collected_at", "first_observed_at", "last_observed_at", "source_watermark")
     }
     return REV.digest12(stable)
 
@@ -3053,6 +3476,8 @@ def build_delivery_record(
     repo = validate_repo_slug(repo)
     if not _is_int(number) or number < 1:
         raise ValueError(f"PR number must be a positive integer, got {number!r}")
+    if not isinstance(pr, dict):
+        raise ValueError("PR payload must be a JSON object")
 
     owner_part, name_part = repo.split("/", 1)
     effective_owners = {o.lower() for o in (owner_logins or {owner_part}) if isinstance(o, str) and o}
@@ -3075,7 +3500,7 @@ def build_delivery_record(
     d_commits, dup_commits = dedupe_commits(commits or [])
     d_events, dup_events = dedupe_events(issue_events or [], timeline_events or [])
 
-    # 2. Review evidence & at-merge reconstruction (reusing review-evidence.py).
+    # 2. Review evidence & at-merge (or at-close for closed-unmerged PRs) reconstruction.
     evidence, reconstruction = collect_review_evidence_from_payloads(
         repo,
         number,
@@ -3088,10 +3513,39 @@ def build_delivery_record(
         merge_commit_obj=merge_commit_obj,
         merge_base_sha=merge_base_sha,
     )
+    # For closed-unmerged PRs, reconstruct cutoff state at normalized closed_at so post-close events cannot distort readiness.
+    closed_dt = parse_ts(pr.get("closed_at"))
+    if not pr.get("merged_at") and closed_dt is not None:
+        closed_iso = fmt_ts(closed_dt)
+        post_close_base_changed = any(
+            ev.get("event") == "base_ref_changed"
+            and parse_ts(_event_timestamp(ev)) is not None
+            and parse_ts(_event_timestamp(ev)) > closed_dt
+            for ev in d_events
+        )
+        close_base_sha = (
+            merge_base_sha
+            if merge_base_sha is not None
+            else (None if post_close_base_changed else (pr.get("base") or {}).get("sha"))
+        )
+        pr_at_close = dict(pr, merged_at=closed_iso)
+        _ev_close, recon_close = collect_review_evidence_from_payloads(
+            repo,
+            number,
+            pr_at_close,
+            d_reviews,
+            d_comments,
+            d_statuses,
+            d_events,
+            review_bot=bot_login,
+            merge_commit_obj=None,
+            merge_base_sha=close_base_sha,
+        )
+        if isinstance(recon_close.get("atMerge"), dict):
+            reconstruction["atClose"] = recon_close["atMerge"]
+
     # Propagate completeness gaps directly from review-evidence.py's canonical reporter
-    # (preserves native-reviewer identityNotExposed exception while catching telemetry,
-    # verified final coverage, base verification, digest, invalid-marker, and central-bot gaps).
-    rev_report = REV.report([(evidence, reconstruction)], central_reviewer=central_reviewer)
+    # (guarded against missing head_sha so malformed snapshots never crash with TypeError).
     if isinstance(central_reviewer, dict) and central_reviewer.get("status") == "unverified":
         missing_data.append({
             "section": "review_evidence",
@@ -3106,40 +3560,49 @@ def build_delivery_record(
             "reason": gap,
             "detail": None,
         })
-    if rev_report["finalCoverage"]["uncovered"]:
-        missing_data.append({
-            "section": "review_evidence",
-            "field": "final_coverage",
-            "reason": "no_verified_final_revision_coverage",
-            "detail": None,
-        })
-    if rev_report["finalCoverage"]["baseUnverified"]:
-        missing_data.append({
-            "section": "review_evidence",
-            "field": "final_coverage",
-            "reason": "final_custom_review_base_unverified",
-            "detail": None,
-        })
-    for client_name, cstats in (rev_report.get("clients") or {}).items():
-        if cstats.get("telemetryUnavailable") or cstats.get("provenanceMissing"):
+    if isinstance(evidence.get("head"), str) and evidence["head"]:
+        rev_report = REV.report([(evidence, reconstruction)], central_reviewer=central_reviewer)
+        if rev_report["finalCoverage"]["uncovered"]:
             missing_data.append({
                 "section": "review_evidence",
-                "field": f"client:{client_name}",
-                "reason": "hosted_review_telemetry_unavailable",
-                "detail": f"telemetryUnavailable={cstats.get('telemetryUnavailable', 0)} provenanceMissing={cstats.get('provenanceMissing', 0)}",
+                "field": "final_coverage",
+                "reason": "no_verified_final_revision_coverage",
+                "detail": None,
             })
-    for disc in rev_report.get("digestDiscrepancies") or []:
+        if rev_report["finalCoverage"]["baseUnverified"]:
+            missing_data.append({
+                "section": "review_evidence",
+                "field": "final_coverage",
+                "reason": "final_custom_review_base_unverified",
+                "detail": None,
+            })
+        for client_name, cstats in (rev_report.get("clients") or {}).items():
+            if cstats.get("telemetryUnavailable") or cstats.get("provenanceMissing"):
+                missing_data.append({
+                    "section": "review_evidence",
+                    "field": f"client:{client_name}",
+                    "reason": "hosted_review_telemetry_unavailable",
+                    "detail": f"telemetryUnavailable={cstats.get('telemetryUnavailable', 0)} provenanceMissing={cstats.get('provenanceMissing', 0)}",
+                })
+        for disc in rev_report.get("digestDiscrepancies") or []:
+            missing_data.append({
+                "section": "authorship",
+                "field": "provenance_witness",
+                "reason": disc.get("kind") or "digest_discrepancy",
+                "detail": None,
+            })
+        for inv_row in rev_report.get("invalidEvidence") or []:
+            missing_data.append({
+                "section": "review_evidence",
+                "field": f"comment:{inv_row.get('id')}",
+                "reason": inv_row.get("reason") or "invalid_review_marker",
+                "detail": None,
+            })
+    else:
         missing_data.append({
-            "section": "authorship",
-            "field": "provenance_witness",
-            "reason": disc.get("kind") or "digest_discrepancy",
-            "detail": None,
-        })
-    for inv_row in rev_report.get("invalidEvidence") or []:
-        missing_data.append({
-            "section": "review_evidence",
-            "field": f"comment:{inv_row.get('id')}",
-            "reason": inv_row.get("reason") or "invalid_review_marker",
+            "section": "pr",
+            "field": "head.sha",
+            "reason": "missing_or_invalid_head_sha",
             "detail": None,
         })
     review_summary = summarize_review_evidence(evidence, reconstruction, central_reviewer)
@@ -3207,17 +3670,23 @@ def build_delivery_record(
         missing_data,
     )
 
-    # 7. Verification join by reference.
-    verification_section = build_verification(
+    # 7. Verification join by reference (reconstructed at terminal cutoff: merged_at or closed_at).
+    terminal_cutoff = merged_dt or closed_dt
+    verification_section, verif_state = build_verification(
         d_checks,
         d_statuses,
         pr_head_sha,
-        merged_dt,
+        terminal_cutoff,
         policy_section,
+        reconstruction,
         review_bot=bot_login,
         check_runs_available=check_runs_available,
         statuses_available=statuses_available,
+        missing_data=missing_data,
     )
+
+    # Strip internal-only check specs from serialized policy section after verification consumes them.
+    policy_section.pop("_required_check_specs", None)
 
     # 8. Revisions join by reference.
     revisions_section = build_revisions(
@@ -3256,7 +3725,7 @@ def build_delivery_record(
         evidence,
         reconstruction,
         verification_section,
-        policy_section,
+        verif_state,
         d_events,
         d_comments,
         d_reviews,
@@ -3271,6 +3740,7 @@ def build_delivery_record(
         comments_available=comments_available,
         reviews_available=reviews_available,
         check_runs_available=check_runs_available,
+        statuses_available=statuses_available,
         checked_revisions=checked_revisions,
         missing_data=missing_data,
     )
@@ -3368,6 +3838,7 @@ def build_delivery_record(
         "missing_data": uniq_missing,
         "incomplete": bool(uniq_missing or timing_section["window"]["censored"]),
     }
+    record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
     return record
 
@@ -3376,7 +3847,7 @@ def build_delivery_record(
 # Cross-record ledger deduplication / monotonic merge (4.1)
 # ---------------------------------------------------------------------------
 
-def _watermark(rec: dict[str, Any]) -> tuple[int, str, str, int, int, int, str]:
+def _raw_source_watermark(rec: dict[str, Any]) -> tuple[int, str, str, int, int, int, int, str]:
     pr = rec.get("pr") or {}
     state = str(pr.get("state") or UNKNOWN)
     rank = STATE_RANK.get(state, 0)
@@ -3384,11 +3855,32 @@ def _watermark(rec: dict[str, Any]) -> tuple[int, str, str, int, int, int, str]:
     updated_at = str(pr.get("updated_at") or "")
     rev_count = len(rec.get("revisions") or [])
     ev_count = len((rec.get("review_evidence") or {}).get("entries") or [])
+    verif_count = len((rec.get("verification") or {}).get("refs") or [])
     fu = rec.get("follow_up") or {}
     fu_count = len(fu.get("linked_issues") or []) + len(fu.get("cross_references") or [])
     window = (rec.get("timing") or {}).get("window") or {}
     censored_end = str(window.get("end") or "") if window.get("censored") else ""
-    return (rank, terminal_at, updated_at, rev_count, ev_count, fu_count, censored_end)
+    return (rank, terminal_at, updated_at, rev_count, ev_count, verif_count, fu_count, censored_end)
+
+
+def _watermark(rec: dict[str, Any]) -> tuple[int, str, str, int, int, int, int, str]:
+    """Return the persisted source observation watermark (unaffected by unioned historical refs)."""
+    sw = rec.get("source_watermark")
+    if isinstance(sw, list) and len(sw) == 8:
+        try:
+            return (
+                int(sw[0]),
+                str(sw[1]),
+                str(sw[2]),
+                int(sw[3]),
+                int(sw[4]),
+                int(sw[5]),
+                int(sw[6]),
+                str(sw[7]),
+            )
+        except (TypeError, ValueError):
+            pass
+    return _raw_source_watermark(rec)
 
 
 def _max_ts_str(*values: Any) -> str | None:
@@ -3398,6 +3890,8 @@ def _max_ts_str(*values: Any) -> str | None:
 
 def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     merged = json.loads(json.dumps(incoming))
+    # Persist the incoming source observation's watermark separately from unioned history.
+    merged["source_watermark"] = list(_watermark(incoming))
     # Preserve earliest first_observed_at and latest last_observed_at across updates.
     first_candidates = [
         str(v) for v in (existing.get("first_observed_at"), existing.get("collected_at"), incoming.get("first_observed_at"), incoming.get("collected_at"))
@@ -3514,6 +4008,7 @@ def merge_records(
             return
         rid = rec["record_id"].lower()
         rec_copy = json.loads(json.dumps(rec))
+        rec_copy["source_watermark"] = list(_watermark(rec_copy))
         rec_copy["record_digest"] = record_digest(rec_copy)
         if rid not in store:
             rec_copy.setdefault("first_observed_at", rec_copy.get("collected_at"))
@@ -3702,19 +4197,33 @@ def collect_pr_live(
             statuses = st_data or []
             statuses_available = True
 
-    # Collect check runs for the final head and (optionally) up to PRIOR_CHECKS_CAP prior revision heads.
+    # Collect check runs for the final head and (optionally) up to PRIOR_CHECKS_CAP prior revision heads,
+    # discovering prior SHAs from the exact same revision sources used in the join (commits, native reviews,
+    # hosted review comments, and force-push / commit timeline events).
     shas_for_checks: list[str] = []
     if isinstance(head_sha, str) and SHA_RE.fullmatch(head_sha):
         shas_for_checks.append(head_sha)
     extra_shas: list[str] = []
+
+    def _add_extra_sha(candidate: Any) -> None:
+        if isinstance(candidate, str) and SHA_RE.fullmatch(candidate) and candidate not in shas_for_checks and candidate not in extra_shas:
+            extra_shas.append(candidate)
+
     for cm in commits or []:
-        s = cm.get("sha")
-        if isinstance(s, str) and SHA_RE.fullmatch(s) and s not in shas_for_checks and s not in extra_shas:
-            extra_shas.append(s)
+        _add_extra_sha(cm.get("sha"))
     for rev in reviews or []:
-        s = rev.get("commit_id")
-        if isinstance(s, str) and SHA_RE.fullmatch(s) and s not in shas_for_checks and s not in extra_shas:
-            extra_shas.append(s)
+        _add_extra_sha(rev.get("commit_id"))
+    for c in comments or []:
+        body = (c.get("body") or "").replace("\r\n", "\n")
+        m = re.search(r"<!-- pr-review-(?:meta|advisory) (\{[^\n]*\}) -->\s*$", body)
+        if m:
+            try:
+                _add_extra_sha(json.loads(m[1]).get("head"))
+            except (ValueError, TypeError):
+                pass
+    for ev in list(issue_events or []) + list(timeline_events or []):
+        if ev.get("event") in ("committed", "head_ref_force_pushed"):
+            _add_extra_sha(ev.get("sha") or ev.get("commit_id") or ev.get("after"))
 
     if include_prior_checks:
         if len(extra_shas) > PRIOR_CHECKS_CAP:
@@ -3797,8 +4306,15 @@ def build_from_snapshot(
     owner_logins: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a delivery record completely offline from a sanitized API snapshot bundle."""
-    repo = snapshot["repo"]
-    number = snapshot["number"]
+    if not isinstance(snapshot, dict):
+        raise ValueError("Snapshot must be a JSON object")
+    repo = snapshot.get("repo")
+    number = snapshot.get("number")
+    if not isinstance(repo, str) or not _is_int(number) or number < 1:
+        raise ValueError("Snapshot must provide string 'repo' and positive integer 'number'")
+    pr_obj = snapshot.get("pr")
+    if not isinstance(pr_obj, dict):
+        raise ValueError("Snapshot must provide a 'pr' object")
     inv = inventory if inventory is not None else snapshot.get("inventory")
     spans = agent_spans if agent_spans is not None else snapshot.get("agent_spans")
     owners = owner_logins
@@ -3808,7 +4324,8 @@ def build_from_snapshot(
     def _avail(flag_key: str, data_key: str) -> bool:
         if flag_key in snapshot:
             return bool(snapshot[flag_key])
-        return data_key in snapshot
+        # Distinguish explicit empty collections ([]) from omitted or null values (unavailable).
+        return data_key in snapshot and isinstance(snapshot[data_key], list)
 
     raw_checked = snapshot.get("checked_revisions")
     checked_revs = {str(s) for s in raw_checked if isinstance(s, str)} if isinstance(raw_checked, list) else None
@@ -3816,25 +4333,25 @@ def build_from_snapshot(
     return build_delivery_record(
         repo,
         number,
-        pr=snapshot.get("pr") or {},
-        reviews=snapshot.get("reviews") or [],
-        comments=snapshot.get("comments") or [],
-        statuses=snapshot.get("statuses") or [],
-        issue_events=snapshot.get("issue_events") or [],
-        timeline_events=snapshot.get("timeline_events") or [],
-        check_runs=snapshot.get("check_runs") or [],
-        commits=snapshot.get("commits") or [],
-        repo_meta=snapshot.get("repo_meta"),
-        merge_commit_obj=snapshot.get("merge_commit"),
-        merge_base_sha=snapshot.get("merge_base_sha"),
+        pr=pr_obj,
+        reviews=snapshot.get("reviews") if isinstance(snapshot.get("reviews"), list) else [],
+        comments=snapshot.get("comments") if isinstance(snapshot.get("comments"), list) else [],
+        statuses=snapshot.get("statuses") if isinstance(snapshot.get("statuses"), list) else [],
+        issue_events=snapshot.get("issue_events") if isinstance(snapshot.get("issue_events"), list) else [],
+        timeline_events=snapshot.get("timeline_events") if isinstance(snapshot.get("timeline_events"), list) else [],
+        check_runs=snapshot.get("check_runs") if isinstance(snapshot.get("check_runs"), list) else [],
+        commits=snapshot.get("commits") if isinstance(snapshot.get("commits"), list) else [],
+        repo_meta=snapshot.get("repo_meta") if isinstance(snapshot.get("repo_meta"), dict) else None,
+        merge_commit_obj=snapshot.get("merge_commit") if isinstance(snapshot.get("merge_commit"), dict) else None,
+        merge_base_sha=snapshot.get("merge_base_sha") if isinstance(snapshot.get("merge_base_sha"), str) else None,
         inventory=inv,
-        central_reviewer=snapshot.get("central_reviewer"),
-        review_bot=review_bot or snapshot.get("review_bot"),
+        central_reviewer=snapshot.get("central_reviewer") if isinstance(snapshot.get("central_reviewer"), dict) else None,
+        review_bot=review_bot or (snapshot.get("review_bot") if isinstance(snapshot.get("review_bot"), str) else None),
         owner_logins=owners,
         agent_spans=spans,
-        collected_at=snapshot.get("collected_at"),
+        collected_at=snapshot.get("collected_at") if isinstance(snapshot.get("collected_at"), str) else None,
         observed_at=parse_ts(snapshot.get("observed_at")),
-        endpoint_errors=snapshot.get("endpoint_errors") or [],
+        endpoint_errors=snapshot.get("endpoint_errors") if isinstance(snapshot.get("endpoint_errors"), list) else [],
         reviews_available=_avail("reviews_available", "reviews"),
         comments_available=_avail("comments_available", "comments"),
         issue_events_available=_avail("issue_events_available", "issue_events"),
@@ -4037,20 +4554,23 @@ def main(argv: list[str] | None = None) -> int:
     single_mode = False
 
     if args.stdin_snapshot:
-        snapshot = json.loads(sys.stdin.read())
         try:
+            snapshot = json.loads(sys.stdin.read())
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("repo"), str) or not _is_int(snapshot.get("number")) or snapshot["number"] < 1:
+                raise ValueError("Snapshot must be a JSON object with string 'repo', positive integer 'number', and 'pr' object")
             scoped_spans = _spans_for_pr(raw_agent_spans, snapshot["repo"], snapshot["number"], batch_mode=False)
-        except ValueError as exc:
-            parser.error(str(exc))
-        records = [
-            build_from_snapshot(
-                snapshot,
-                inventory=inventory,
-                agent_spans=scoped_spans,
-                review_bot=args.review_bot,
-                owner_logins=owners,
-            )
-        ]
+            records = [
+                build_from_snapshot(
+                    snapshot,
+                    inventory=inventory,
+                    agent_spans=scoped_spans,
+                    review_bot=args.review_bot,
+                    owner_logins=owners,
+                )
+            ]
+        except (ValueError, TypeError) as exc:
+            sys.stderr.write(f"ERROR: {sanitize_detail(str(exc))}\n")
+            return 1
         single_mode = True
     else:
         if not args.repo:
