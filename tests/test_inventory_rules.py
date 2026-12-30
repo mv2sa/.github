@@ -107,6 +107,11 @@ def _sanitized_snapshot() -> dict:
                     {"name": "PR_REVIEW_HIGH_MODELS", "value": "openai/model-b#medium"},
                 ],
                 "actions_secret_names": ["CENTRAL_REVIEW_APP_PRIVATE_KEY", "OPENAI_API_KEY"],
+                "actions_workflows": [
+                    {"path": ".github/workflows/self-intake.yml", "state": "active"},
+                    {"path": ".github/workflows/review-pilot.yml", "state": "active"},
+                    {"path": ".github/workflows/central-pr-review.yml", "state": "active"},
+                ],
                 "files": {
                     ".github/workflows/self-intake.yml": (
                         "name: Self intake\n"
@@ -202,6 +207,11 @@ def _sanitized_snapshot() -> dict:
                         ),
                     },
                 ],
+                "actions_workflows": [
+                    {"path": ".github/workflows/pr-intake.yml", "state": "active"},
+                    {"path": ".github/workflows/pr-review.yml", "state": "active"},
+                    {"path": ".github/workflows/copilot-review-watcher.yml", "state": "active"},
+                ],
                 "files": {
                     ".github/copilot-instructions.md": "# instructions\n",
                     ".github/instructions/security.instructions.md": "# sec\n",
@@ -249,6 +259,9 @@ def _sanitized_snapshot() -> dict:
                     "can_approve_pull_request_reviews": False,
                 },
                 "actions_variables": [],
+                "actions_workflows": [
+                    {"path": ".github/workflows/pr-intake.yml", "state": "active"},
+                ],
                 "files": {
                     ".github/workflows/pr-intake.yml": (
                         "name: PR intake\n"
@@ -284,6 +297,9 @@ def _sanitized_snapshot() -> dict:
                     "can_approve_pull_request_reviews": False,
                 },
                 "actions_variables": [],
+                "actions_workflows": [
+                    {"path": ".github/workflows/pr-intake.yml", "state": "active"},
+                ],
                 "files": {
                     ".github/workflows/pr-intake.yml": (
                         "name: PR intake\n"
@@ -323,6 +339,9 @@ def _sanitized_snapshot() -> dict:
                     "can_approve_pull_request_reviews": False,
                 },
                 "actions_variables": [],
+                "actions_workflows": [
+                    {"path": ".github/workflows/pr-intake.yml", "state": "active"},
+                ],
                 "files": {
                     ".github/workflows/pr-intake.yml": (
                         "name: PR intake\n"
@@ -920,6 +939,10 @@ class InventoryRulesTests(unittest.TestCase):
                 "can_approve_pull_request_reviews": False,
             },
             "actions_variables": [],
+            "actions_workflows": [
+                {"path": ".github/workflows/a-first.yml", "state": "active"},
+                {"path": ".github/workflows/z-second.yml", "state": "active"},
+            ],
             "files": {
                 ".github/workflows/a-first.yml": (
                     "name: First\n"
@@ -1085,6 +1108,129 @@ class InventoryRulesTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 inv.main(["--repo", "bad/repo/extra"])
         self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_public_scope_suppresses_timeout_diagnostic_and_requires_positive_public_visibility(self):
+        snap = _sanitized_snapshot()
+        snap["repos"]["acme/secret-timeout"] = {
+            "meta": {
+                "__error__": {
+                    "reason": "api_error",
+                    "detail": "Command ['gh', 'api', 'repos/acme/secret-timeout'] timed out after 30 seconds",
+                }
+            }
+        }
+        # Missing private bool with visibility=private, internal visibility, contradictory visibility, and missing fields.
+        snap["repos"]["acme/priv-vis-only"] = {
+            "meta": {"name": "priv-vis-only", "full_name": "acme/priv-vis-only", "default_branch": "main", "visibility": "private"},
+            "files": {},
+        }
+        snap["repos"]["acme/internal-repo"] = {
+            "meta": {"name": "internal-repo", "full_name": "acme/internal-repo", "default_branch": "main", "private": False, "visibility": "internal"},
+            "files": {},
+        }
+        snap["repos"]["acme/missing-vis"] = {
+            "meta": {"name": "missing-vis", "full_name": "acme/missing-vis", "default_branch": "main"},
+            "files": {},
+        }
+        snap["repos"]["acme/.github"]["actions_variables"].append(
+            {
+                "name": "CENTRAL_REVIEW_REPOS",
+                "value": "app-strict,priv-vis-only,internal-repo,missing-vis",
+            }
+        )
+
+        # Discovery path must exclude all unconfirmed/non-public repos and redact them from central filters.
+        disc = inv.collect_inventory(inv.SnapshotClient(snap), owner="acme", scope="public-participating")
+        disc_json = json.dumps(disc)
+        for hidden in ("secret-timeout", "priv-vis-only", "internal-repo", "missing-vis"):
+            self.assertNotIn(hidden, disc_json)
+        self.assertEqual(disc["central_review"]["allow_repos"], ["acme/app-strict"])
+
+        # Explicit path must suppress repository-specific timeout diagnostic and filter unconfirmed visibility.
+        exp = inv.collect_inventory(
+            inv.SnapshotClient(snap),
+            owner="acme",
+            scope="public-participating",
+            repos=["acme/app-strict", "acme/secret-timeout", "acme/priv-vis-only", "acme/internal-repo", "acme/missing-vis"],
+        )
+        exp_json = json.dumps(exp)
+        for hidden in ("secret-timeout", "priv-vis-only", "internal-repo", "missing-vis"):
+            self.assertNotIn(hidden, exp_json)
+        self.assertEqual([r["repo"] for r in exp["repositories"]], ["acme/app-strict"])
+        self.assertEqual(exp["summary"]["skipped"]["private_filtered"], 3)
+        self.assertEqual(exp["discovery_unknowns"], [{"field": "repo.explicit_lookup", "reason": "api_error"}])
+
+    def test_missing_snapshot_workflow_states_stay_unknown_and_disabled_watcher_excluded(self):
+        snap = _sanitized_snapshot()
+        # Omit actions_workflows -> activation must stay unknown (not promoted to active).
+        snap["repos"]["acme/no-states"] = {
+            "meta": _make_repo_meta("no-states"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/pr-intake.yml": (
+                    "name: PR intake\n"
+                    "on: pull_request_target\n"
+                    "jobs:\n"
+                    "  intake:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      enable-review-gate: true\n"
+                )
+            },
+        }
+        # Registered active watcher workflow whose only job has if: false must NOT contribute active watcher mode.
+        snap["repos"]["acme/disabled-watcher"] = {
+            "meta": _make_repo_meta("disabled-watcher"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_workflows": [
+                {"path": ".github/workflows/copilot-review-watcher.yml", "state": "active"},
+            ],
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/copilot-review-watcher.yml": (
+                    "name: Copilot review watcher\n"
+                    "on: pull_request_review\n"
+                    "jobs:\n"
+                    "  watch:\n"
+                    "    if: false\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps: []\n"
+                )
+            },
+        }
+
+        res = inv.collect_inventory(
+            inv.SnapshotClient(snap),
+            owner="acme",
+            repos=["acme/no-states", "acme/disabled-watcher"],
+        )
+        by_repo = {r["repo"]: r for r in res["repositories"]}
+
+        ns = by_repo["acme/no-states"]
+        self.assertEqual(ns["workflows"]["activation_states_status"], "unknown")
+        self.assertEqual(ns["reviewers"]["review_gate"]["executable"], "unknown")
+        self.assertEqual(ns["reviewers"]["review_gate"]["emitted"], "unknown")
+        self.assertEqual(ns["reviewers"]["review_gate"]["effective_mode"], "unknown")
+
+        dw = by_repo["acme/disabled-watcher"]
+        self.assertEqual(dw["reviewers"]["per_repo_review"]["watcher_workflows"], ["copilot-review-watcher.yml"])
+        self.assertEqual(dw["reviewers"]["per_repo_review"]["active_watcher_workflows"], [])
+        self.assertEqual(dw["reviewers"]["per_repo_review"]["mode"], "disabled")
 
 
 if __name__ == "__main__":

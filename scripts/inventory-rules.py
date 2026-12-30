@@ -197,7 +197,9 @@ class GhApiClient:
                 check=False,
                 timeout=30,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired:
+            return ApiResult(ok=False, reason="api_error", detail="gh api request timed out")
+        except OSError as exc:
             return ApiResult(ok=False, reason="api_error", detail=sanitize_detail(str(exc)))
         if proc.returncode != 0:
             status, message = _extract_http_status_and_message(proc.stdout, proc.stderr)
@@ -483,16 +485,7 @@ class SnapshotClient:
         entry = self._repo_entry(slug)
         if "actions_workflows" in entry:
             return self._to_result(entry["actions_workflows"])
-        # In fixtures that omit actions_workflows, default checked-in workflows to active.
-        files = entry.get("files") or {}
-        if isinstance(files, dict):
-            derived = [
-                {"path": p.strip("/"), "state": "active"}
-                for p in sorted(files)
-                if p.strip("/").startswith(".github/workflows/") and p.endswith((".yml", ".yaml"))
-            ]
-            return ApiResult(ok=True, data=derived, status=200)
-        return ApiResult(ok=True, data=[], status=200)
+        return ApiResult(ok=False, status=404, reason="not_found", detail="Not Found")
 
     def list_actions_variables(self, slug: str) -> ApiResult:
         entry = self._repo_entry(slug)
@@ -808,6 +801,7 @@ def _inspect_workflows(
     intake_callers: list[dict[str, Any]] = []
     review_callers: list[dict[str, Any]] = []
     watcher_workflows: list[str] = []
+    enabled_watcher_workflows: list[str] = []
     parse_errors: list[str] = []
     step_actions_total = 0
     step_actions_unpinned = 0
@@ -834,12 +828,17 @@ def _inspect_workflows(
             continue
 
         wf_name = str(doc.get("name") or "")
-        if fname == "copilot-review-watcher.yml" or "copilot review watcher" in wf_name.lower():
+        is_watcher = fname == "copilot-review-watcher.yml" or "copilot review watcher" in wf_name.lower()
+        if is_watcher:
             watcher_workflows.append(fname)
 
         jobs = doc.get("jobs")
         if not isinstance(jobs, dict):
             continue
+        if is_watcher and any(
+            isinstance(j, dict) and not _is_job_statically_disabled(j) for j in jobs.values()
+        ):
+            enabled_watcher_workflows.append(fname)
         for job_id, job in jobs.items():
             if not isinstance(job, dict):
                 continue
@@ -947,6 +946,7 @@ def _inspect_workflows(
         "intake_callers": intake_callers,
         "review_callers": review_callers,
         "watcher_workflows": watcher_workflows,
+        "enabled_watcher_workflows": enabled_watcher_workflows,
         "step_actions_total": step_actions_total,
         "step_actions_unpinned": step_actions_unpinned,
         "unknowns": list(unknowns),
@@ -1903,7 +1903,7 @@ def inventory_repository(
 
     active_watchers: list[str] = []
     watcher_unknown = False
-    for wname in workflow_info["watcher_workflows"]:
+    for wname in workflow_info.get("enabled_watcher_workflows", []):
         wpath = f".github/workflows/{wname}"
         wstate = wf_states.get(wpath) if wf_states_status == "known" else None
         if actions_enabled is False or (wstate is not None and wstate != "active"):
@@ -1983,6 +1983,18 @@ def inventory_repository(
     }
 
 
+def _is_confirmed_public(meta: dict[str, Any]) -> bool:
+    """Fail-closed check that repository metadata positively confirms public visibility."""
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("private") is not False:
+        return False
+    vis = meta.get("visibility")
+    if vis is not None and str(vis).strip().lower() != "public":
+        return False
+    return True
+
+
 def _redact_non_public_central_filters(
     central_config: dict[str, Any],
     public_slugs: set[str],
@@ -2023,14 +2035,16 @@ def collect_inventory(
         for slug in repos:
             meta_res = client.get_repo(slug)
             if not meta_res.ok or not isinstance(meta_res.data, dict):
-                field = "repo.explicit_lookup" if scope == "public-participating" else f"repo.{slug}"
-                _add_unknown(discovery_unknowns, field, meta_res.reason or "api_error", meta_res.detail)
+                if scope == "public-participating":
+                    _add_unknown(discovery_unknowns, "repo.explicit_lookup", meta_res.reason or "api_error")
+                else:
+                    _add_unknown(discovery_unknowns, f"repo.{slug}", meta_res.reason or "api_error", meta_res.detail)
                 continue
             meta = meta_res.data
-            if scope == "public-participating" and meta.get("private"):
+            if scope == "public-participating" and not _is_confirmed_public(meta):
                 skipped_counts["private_filtered"] += 1
                 continue
-            if not meta.get("private"):
+            if _is_confirmed_public(meta):
                 public_slugs.add(str(meta.get("full_name") or slug).lower())
             records.append(
                 inventory_repository(client, meta, owner, source_head_sha, central_config)
@@ -2053,7 +2067,7 @@ def collect_inventory(
         public_slugs = {
             str(r.get("full_name") or f"{owner}/{r.get('name', '')}").lower()
             for r in candidates
-            if not r.get("private")
+            if _is_confirmed_public(r)
         }
         allow_list = central_config.get("allow_repos") if isinstance(central_config.get("allow_repos"), list) else []
 
@@ -2073,7 +2087,7 @@ def collect_inventory(
             if meta.get("fork"):
                 skipped_counts["fork"] += 1
                 continue
-            if scope == "public-participating" and meta.get("private"):
+            if scope == "public-participating" and not _is_confirmed_public(meta):
                 skipped_counts["private_filtered"] += 1
                 continue
 
