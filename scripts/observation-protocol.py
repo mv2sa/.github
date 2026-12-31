@@ -901,7 +901,7 @@ def _extract_delivery_baseline_ready_at(
                 if isinstance(reason, str) and reason in DRAFT_UNKNOWN_REASONS:
                     saw_draft_evidence = True
 
-    if saw_draft_evidence:
+    if saw_draft_evidence and pr_sec.get("draft") is not True:
         return None, True
 
     return None, False
@@ -1140,6 +1140,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "state": state,
             "draft": draft,
             "draft_never_ready": draft and ready_at is None,
+            "start_ambiguous": start_ambiguous,
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
             "merged_at": merged_at,
@@ -1250,6 +1251,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             f"records[{idx}].draft_never_ready",
             default=(draft and ready_at_raw is None and eligible_start_raw is None),
         ),
+        "start_ambiguous": False,
         "created_at": _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].created_at")) if created_at_raw is not None else None,
         "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw is not None else None,
         "merged_at": merged_at,
@@ -1378,6 +1380,10 @@ def build_baseline(
     normalized_hist: list[dict[str, Any]] = []
     for idx, raw in enumerate(historical_records or []):
         rec = _normalize_record(raw, protocol, idx)
+        if rec["start_ambiguous"]:
+            raise ProtocolError(
+                f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
+            )
         ts_raw = rec["eligible_start_at"] or rec["created_at"]
         if ts_raw is not None:
             rec_dt = _parse_utc_ts(ts_raw, f"historical[{idx}].eligible_start_at")
@@ -1516,6 +1522,10 @@ def build_report(
     norm_hist = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(historical_records or [])]
     norm_hist, hist_dupes = _dedupe_records(norm_hist)
     for idx, rec in enumerate(norm_hist):
+        if rec["start_ambiguous"]:
+            raise ProtocolError(
+                f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
+            )
         ts_raw = rec["eligible_start_at"] or rec["created_at"]
         if ts_raw is not None and _parse_utc_ts(ts_raw, f"historical[{idx}]") >= start_dt:
             raise ProtocolError("historical input contains a record on or after day_zero_utc")
@@ -1529,18 +1539,28 @@ def build_report(
     separated_historical: list[dict[str, Any]] = []
 
     for rec in norm_input:
-        ts_raw = rec["eligible_start_at"] or rec["created_at"]
-        rec_dt = _parse_utc_ts(ts_raw, "record.timestamp") if ts_raw else None
+        if rec["start_ambiguous"]:
+            # Cannot claim historical or draft_never_ready without an authoritative first-ready timestamp.
+            # Only exclude as post_window if created_at itself is already outside the cutoff.
+            created_dt = _parse_utc_ts(rec["created_at"], "record.created_at") if rec["created_at"] else None
+            if created_dt is not None and not _within_cutoff(
+                created_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
+            ):
+                exclusions_by_reason["post_window"] += 1
+                continue
+        else:
+            ts_raw = rec["eligible_start_at"] or rec["created_at"]
+            rec_dt = _parse_utc_ts(ts_raw, "record.timestamp") if ts_raw else None
 
-        # Strictly separate pre-day-zero historical feasibility data
-        if rec_dt is not None and rec_dt < start_dt:
-            separated_historical.append(rec)
-            continue
+            # Strictly separate pre-day-zero historical feasibility data
+            if rec_dt is not None and rec_dt < start_dt:
+                separated_historical.append(rec)
+                continue
 
-        # Enforce half-open [start_utc, end_utc) AND interim as-of cutoff (rec_dt <= eval_dt)
-        if rec_dt is not None and not _within_cutoff(rec_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete):
-            exclusions_by_reason["post_window"] += 1
-            continue
+            # Enforce half-open [start_utc, end_utc) AND interim as-of cutoff (rec_dt <= eval_dt)
+            if rec_dt is not None and not _within_cutoff(rec_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete):
+                exclusions_by_reason["post_window"] += 1
+                continue
 
         repo_cfg = enrolled_map.get(rec["repo"].lower())
         if elig_cfg["require_enrolled_repository"] and repo_cfg is None:
@@ -1555,7 +1575,9 @@ def build_report(
         if rec["author_type"] == "bot" or rec["author_type"] not in elig_cfg["allowed_author_types"]:
             exclusions_by_reason["bot_authored"] += 1
             continue
-        if elig_cfg["require_non_draft_start_in_window"] and (rec["draft_never_ready"] or rec["eligible_start_at"] is None):
+        if elig_cfg["require_non_draft_start_in_window"] and not rec["start_ambiguous"] and (
+            rec["draft_never_ready"] or rec["eligible_start_at"] is None
+        ):
             exclusions_by_reason["draft_never_ready"] += 1
             continue
         if elig_cfg["require_default_base_branch"] and not rec["is_default_base"]:
@@ -1575,6 +1597,7 @@ def build_report(
     n_eligible = len(eligible)
     complete_count = sum(1 for r in eligible if r["complete"])
     incomplete_count = n_eligible - complete_count
+    ambiguous_draft_starts_count = sum(1 for r in eligible if r["start_ambiguous"])
     attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
     unattributed_count = n_eligible - attributed_count
 
@@ -1895,6 +1918,7 @@ def build_report(
             "exploratory_target_range": list(comp_cfg["exploratory_target_range"]),
             "complete_records": complete_count,
             "incomplete_records": incomplete_count,
+            "ambiguous_draft_starts": ambiguous_draft_starts_count,
             "completeness_rate": completeness_rate,
             "reviewer_attributed_records": attributed_count,
             "reviewer_unattributed_records": unattributed_count,

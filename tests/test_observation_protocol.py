@@ -869,8 +869,9 @@ class ObservationReportTests(unittest.TestCase):
             "incomplete": False,
             "observation": {"substantive_exchanges": 0, "first_clean_achieved": True},
         }
-        # 2) Draft with intervening activity in unknown_intervals (no explicit ready_for_review_at) -> NOT inferred as ready/historical
-        draft_gap_only = {
+        # 2) Draft created BEFORE day_zero with intervening activity in unknown_intervals (no explicit ready_for_review_at)
+        #    -> must NOT be classified as historical or draft_never_ready; stays in incomplete accounting
+        draft_pre_day_zero_ambiguous = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
             "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
@@ -878,7 +879,7 @@ class ObservationReportTests(unittest.TestCase):
                 "number": 100,
                 "state": "merged",
                 "draft": False,
-                "created_at": "2027-01-02T10:00:00Z",
+                "created_at": "2026-12-29T10:00:00Z",
                 "head_sha": "d" * 40,
                 "base_ref": "main",
                 "author_type": "User",
@@ -892,7 +893,7 @@ class ObservationReportTests(unittest.TestCase):
                 "window": {"censored": False},
                 "unknown_accounting": {
                     "unknown_intervals": [
-                        {"reason": "draft_without_agent_telemetry", "start": "2027-01-02T10:00:00Z", "end": "2027-01-02T11:00:00Z"}
+                        {"reason": "draft_without_agent_telemetry", "start": "2026-12-29T10:00:00Z", "end": "2026-12-29T11:00:00Z"}
                     ]
                 },
             },
@@ -900,7 +901,8 @@ class ObservationReportTests(unittest.TestCase):
             "incomplete": False,
             "observation": {"substantive_exchanges": 0, "first_clean_achieved": True},
         }
-        # 3) PR that returned to draft with a later ready_for_review trigger (no explicit ready_for_review_at) -> NOT inferred
+        # 3) PR created IN-WINDOW that returned to draft with a later ready_for_review trigger (no explicit ready_for_review_at)
+        #    -> must NOT be excluded as draft_never_ready; stays in incomplete accounting
         re_ready_trigger_only = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
@@ -935,12 +937,32 @@ class ObservationReportTests(unittest.TestCase):
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
-            records=[draft_crossing_explicit, draft_gap_only, re_ready_trigger_only],
+            records=[draft_crossing_explicit, draft_pre_day_zero_ambiguous, re_ready_trigger_only],
             prerequisites_verified=True,
         )
-        self.assertEqual(cross_report["sample_and_completeness"]["eligible_starts"], 1)
-        self.assertEqual(cross_report["exclusions"]["by_reason"], {"draft_never_ready": 2})
+        # All 3 remain in eligible accounting: PR 99 is complete, PR 100 (pre-day-zero) and PR 101 (in-window) are incomplete ambiguous starts
+        self.assertEqual(cross_report["sample_and_completeness"]["eligible_starts"], 3)
+        self.assertEqual(cross_report["sample_and_completeness"]["complete_records"], 1)
+        self.assertEqual(cross_report["sample_and_completeness"]["incomplete_records"], 2)
+        self.assertEqual(cross_report["sample_and_completeness"]["ambiguous_draft_starts"], 2)
+        self.assertEqual(cross_report["exclusions"]["total"], 0)
         self.assertEqual(cross_report["historical_feasibility"]["total_records"], 0)
+
+        # Historical input validation rejects ambiguous draft starts in both build_baseline and build_report
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_baseline(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                historical_records=[draft_pre_day_zero_ambiguous],
+            )
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_report(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                evaluated_at_utc="2027-01-31T00:00:00Z",
+                records=[],
+                historical_records=[draft_pre_day_zero_ambiguous],
+            )
 
     def test_deduplication_case_insensitive_and_conflict_rejection(self) -> None:
         pr_a = _make_eligible_pr(10, repo="mv2sa/agent-toolkit")
