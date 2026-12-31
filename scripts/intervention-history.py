@@ -11,9 +11,11 @@ Implements mv2sa/.github#61 item 3.8:
 - Attributes routing, model, effort, prompt, severity, review-policy, workflow-pin,
   and toolkit-version changes to affected repositories and cohorts.
 - Flags observable outages, quotas, fallbacks, and uncertain intervals (including
-  missing/malformed telemetry and excessive snapshot gaps).
+  missing/malformed telemetry, unexpected snapshot unknowns, repository disappearances,
+  and leading/interior/trailing snapshot gaps).
 - Segments observation windows at mid-window interventions and computes cohort
-  comparisons while strictly separating operational failures from reviewer quality.
+  comparisons while strictly separating operational failures from reviewer quality
+  and separating clean execution counts from evaluated quality denominators.
 
 Strictly read-only and offline: never calls GitHub, never mutates settings or
 policy, never emits raw PR/comment/prompt text, local paths, tokens, or session IDs.
@@ -23,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import importlib.util
 import json
@@ -86,7 +88,8 @@ OUTAGE_CATEGORIES = frozenset(
         "infra_failure",
     }
 )
-UNCERTAIN_ROUTE_STATUSES = frozenset({"absent", "malformed", "unbound", "head_mismatch"})
+UNCERTAIN_ROUTE_STATUSES = frozenset({"absent", "malformed", "unbound", "head_mismatch", "conflict", UNKNOWN})
+EXPECTED_UNKNOWN_REASONS = frozenset({"not_exposed_by_api"})
 
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,79}$")
 SAFE_DIGEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
@@ -179,6 +182,19 @@ def _require_str(value: Any, path: str, *, max_len: int = 200) -> str:
         raise HistoryError(str(exc)) from exc
 
 
+def _require_printable_allow_empty(value: Any, path: str, *, max_len: int = 200) -> str:
+    """Validate a config string that may legitimately be empty (e.g. default target-repo '')."""
+    if (
+        not isinstance(value, str)
+        or len(value) > max_len
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise HistoryError(f"{path} must be a printable string")
+    if value and OP._has_privacy_leak(value):
+        raise HistoryError(f"{path} contains sensitive token, path, or session identifier")
+    return value
+
+
 def _require_repo_or_wildcard(value: Any, path: str) -> str:
     text = _require_str(value, path, max_len=120)
     if text == "*":
@@ -211,7 +227,7 @@ def _sanitize_value(value: Any, path: str, *, depth: int = 0) -> Any:
             raise HistoryError(f"{path} must be finite")
         return value
     if isinstance(value, str):
-        return _require_str(value, path, max_len=200)
+        return _require_printable_allow_empty(value, path, max_len=200)
     if isinstance(value, list):
         return [_sanitize_value(item, f"{path}[{i}]", depth=depth + 1) for i, item in enumerate(value)]
     if isinstance(value, dict):
@@ -231,10 +247,24 @@ def _contains_unknown(value: Any) -> bool:
         return any(_contains_unknown(item) for item in value)
     if isinstance(value, dict):
         if value.get("status") == UNKNOWN:
-            return value.get("reason") != "not_exposed_by_api"
+            return value.get("reason") not in EXPECTED_UNKNOWN_REASONS
         if value.get("complete") is False:
             return True
         return any(_contains_unknown(v) for v in value.values())
+    return False
+
+
+def _has_unexpected_unknown_entries(entries: list[Any], path: str) -> bool:
+    for idx, item in enumerate(entries):
+        if isinstance(item, dict):
+            reason = item.get("reason")
+            if isinstance(reason, str) and reason in EXPECTED_UNKNOWN_REASONS:
+                continue
+            return True
+        if isinstance(item, str):
+            _require_str(item, f"{path}[{idx}]", max_len=200)
+            return True
+        raise HistoryError(f"{path}[{idx}] must be a JSON object or string")
     return False
 
 
@@ -322,7 +352,7 @@ def _extract_policy_snapshot_repos(
     if disc_unknowns is not None:
         if not isinstance(disc_unknowns, list):
             raise HistoryError(f"policy_snapshots[{idx}].discovery_unknowns must be a JSON array")
-        if len(disc_unknowns) > 0:
+        if _has_unexpected_unknown_entries(disc_unknowns, f"policy_snapshots[{idx}].discovery_unknowns"):
             missing_fields.append("*:discovery_unknowns")
 
     repo_states: dict[str, dict[str, Any]] = {}
@@ -380,7 +410,7 @@ def _extract_policy_snapshot_repos(
         if repo_unknowns is not None:
             if not isinstance(repo_unknowns, list):
                 raise HistoryError(f"policy_snapshots[{idx}].repositories.unknowns must be a JSON array")
-            if len(repo_unknowns) > 0:
+            if _has_unexpected_unknown_entries(repo_unknowns, f"policy_snapshots[{idx}].repositories.unknowns"):
                 missing_fields.append(f"{slug}:unknowns")
 
         for r_key in ("routing", "model", "effort", "prompt_digest", "severity_policy"):
@@ -388,7 +418,7 @@ def _extract_policy_snapshot_repos(
                 routing_cfg[r_key] = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
 
         cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"policy_snapshots[{idx}].affected_cohorts")
-        if not cohorts and isinstance(obj.get("category"), str):
+        if not cohorts and isinstance(obj.get("category"), str) and obj["category"]:
             cohorts = [f"policy:{obj['category']}"]
 
         repo_states[low] = {
@@ -406,18 +436,28 @@ def _derive_policy_snapshot_interventions(
     snapshots: list[dict[str, Any]],
     *,
     max_gap_hours: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Diff chronological policy snapshots to emit dated interventions and uncertain intervals."""
+    window_start_dt: datetime | None = None,
+    window_end_dt: datetime | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Diff chronological policy snapshots while retaining last-known per-repo state.
+
+    Returns (interventions, uncertain_intervals, in_window_snapshot_count).
+    """
     parsed = [_extract_policy_snapshot_repos(s, i) for i, s in enumerate(snapshots)]
     parsed.sort(key=lambda item: item[0])
 
     interventions: list[dict[str, Any]] = []
     uncertain: list[dict[str, Any]] = []
+    in_window_count = 0
 
     prev_ts: datetime | None = None
-    prev_repos: dict[str, dict[str, Any]] = {}
+    last_known_repos: dict[str, dict[str, Any]] = {}
+    last_seen_ts_by_repo: dict[str, datetime] = {}
 
     for ts, repo_states, missing_fields in parsed:
+        if window_start_dt is not None and window_end_dt is not None and window_start_dt <= ts < window_end_dt:
+            in_window_count += 1
+
         if missing_fields:
             uncertain.append(
                 {
@@ -435,7 +475,7 @@ def _derive_policy_snapshot_interventions(
             gap_hours = (ts - prev_ts).total_seconds() / 3600.0
             if gap_hours > max_gap_hours:
                 all_slugs = sorted(
-                    {r["slug"] for r in prev_repos.values()} | {r["slug"] for r in repo_states.values()}
+                    {r["slug"] for r in last_known_repos.values()} | {r["slug"] for r in repo_states.values()}
                 )
                 uncertain.append(
                     {
@@ -449,9 +489,25 @@ def _derive_policy_snapshot_interventions(
                     }
                 )
 
-            for low in sorted(set(prev_repos) & set(repo_states)):
-                before = prev_repos[low]
-                after = repo_states[low]
+            # Flag previously observed repositories missing from this snapshot (while retaining their last-known state!)
+            disappeared = sorted(set(last_known_repos) - set(repo_states))
+            if disappeared:
+                uncertain.append(
+                    {
+                        "kind": "uncertain",
+                        "reason": "missing_repository_observation",
+                        "start_utc": _fmt_utc(ts),
+                        "end_utc": _fmt_utc(ts),
+                        "source": "policy_snapshot",
+                        "affected_repositories": sorted(last_known_repos[k]["slug"] for k in disappeared),
+                        "detail": f"{len(disappeared)} previously observed repository(ies) missing from policy snapshot.",
+                    }
+                )
+
+            for low, after in sorted(repo_states.items()):
+                before = last_known_repos.get(low)
+                if before is None:
+                    continue
                 slug = after["slug"]
                 changed_cats: list[str] = []
                 diff_before: dict[str, Any] = {}
@@ -495,15 +551,52 @@ def _derive_policy_snapshot_interventions(
                     interventions.append(entry)
 
         prev_ts = ts
-        prev_repos = repo_states
+        for low, state in repo_states.items():
+            last_known_repos[low] = state
+            last_seen_ts_by_repo[low] = ts
 
-    return interventions, uncertain
+    # Check leading and trailing window gaps when snapshots exist inside or around a bounded window
+    if window_start_dt is not None and window_end_dt is not None and parsed:
+        all_known_slugs = sorted({r["slug"] for r in last_known_repos.values()}) or ["*"]
+        in_win_ts = [ts for ts, _, _ in parsed if window_start_dt <= ts < window_end_dt]
+        pre_win_ts = [ts for ts, _, _ in parsed if ts < window_start_dt]
+        if in_win_ts:
+            anchor_start = max(pre_win_ts) if pre_win_ts else window_start_dt
+            first_in = min(in_win_ts)
+            if (first_in - anchor_start).total_seconds() / 3600.0 > max_gap_hours:
+                gap_s = max(anchor_start, window_start_dt)
+                uncertain.append(
+                    {
+                        "kind": "uncertain",
+                        "reason": "telemetry_gap",
+                        "start_utc": _fmt_utc(gap_s),
+                        "end_utc": _fmt_utc(first_in),
+                        "source": "policy_snapshot",
+                        "affected_repositories": all_known_slugs,
+                        "detail": f"Leading policy snapshot gap exceeds max_gap_hours ({max_gap_hours}h).",
+                    }
+                )
+            last_in = max(in_win_ts)
+            if (window_end_dt - last_in).total_seconds() / 3600.0 > max_gap_hours:
+                uncertain.append(
+                    {
+                        "kind": "uncertain",
+                        "reason": "telemetry_gap",
+                        "start_utc": _fmt_utc(last_in),
+                        "end_utc": _fmt_utc(window_end_dt),
+                        "source": "policy_snapshot",
+                        "affected_repositories": all_known_slugs,
+                        "detail": f"Trailing policy snapshot gap exceeds max_gap_hours ({max_gap_hours}h).",
+                    }
+                )
+
+    return interventions, uncertain, in_window_count
 
 
 def _derive_workflow_revision_interventions(
     revisions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Diff chronological workflow pin / prompt / severity / routing revisions."""
+    """Diff chronological workflow revisions per concrete deployment scope without cross-repo leakage."""
     normalized: list[dict[str, Any]] = []
     for idx, raw in enumerate(revisions):
         obj = _require_dict(raw, f"workflow_revisions[{idx}]")
@@ -526,19 +619,12 @@ def _derive_workflow_revision_interventions(
             if val is not None:
                 state[field] = _sanitize_value(val, f"workflow_revisions[{idx}].{field}")
 
-        normalized.append(
-            {
-                "ts": ts,
-                "workflow": workflow,
-                "repos": repos,
-                "cohorts": cohorts,
-                "state": state,
-            }
-        )
+        normalized.append({"ts": ts, "workflow": workflow, "repos": repos, "cohorts": cohorts, "state": state})
 
     normalized.sort(key=lambda item: (item["workflow"], item["ts"]))
     interventions: list[dict[str, Any]] = []
-    last_by_wf: dict[str, dict[str, Any]] = {}
+    # Track last state per (workflow, repo_low) so interleaved independent repos never manufacture diffs
+    last_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
 
     field_to_cat = (
         ("commit_sha", "workflow_pin"),
@@ -551,39 +637,58 @@ def _derive_workflow_revision_interventions(
     )
 
     for rec in normalized:
-        key = rec["workflow"]
-        prev = last_by_wf.get(key)
-        if prev is not None:
-            changed_cats: list[str] = []
-            diff_before: dict[str, Any] = {}
-            diff_after: dict[str, Any] = {}
-            for field, cat in field_to_cat:
-                b_val = prev["state"].get(field)
-                a_val = rec["state"].get(field)
-                if b_val != a_val:
-                    changed_cats.append(cat)
-                    diff_before[field] = b_val
-                    diff_after[field] = a_val
-            if prev["repos"] != rec["repos"]:
-                changed_cats.append("routing")
-                diff_before["affected_repositories"] = prev["repos"]
-                diff_after["affected_repositories"] = rec["repos"]
-            if changed_cats:
-                cohorts = sorted(set(prev["cohorts"]) | set(rec["cohorts"])) or [f"workflow:{rec['workflow']}"]
-                affected_repos = sorted(set(prev["repos"]) | set(rec["repos"]))
-                entry = {
-                    "timestamp_utc": _fmt_utc(rec["ts"]),
-                    "source": "workflow_pin",
-                    "workflow": rec["workflow"],
-                    "change_categories": sorted(set(changed_cats)),
-                    "affected_repositories": affected_repos,
-                    "affected_cohorts": cohorts,
-                    "before": diff_before,
-                    "after": diff_after,
-                }
-                entry["intervention_id"] = _canonical_digest(entry)
-                interventions.append(entry)
-        last_by_wf[key] = rec
+        wf = rec["workflow"]
+        grouped_diffs: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
+        for slug in rec["repos"]:
+            scope_key = (wf, slug.lower())
+            prev = last_by_scope.get(scope_key)
+            if prev is not None:
+                changed_cats: list[str] = []
+                diff_before: dict[str, Any] = {}
+                diff_after: dict[str, Any] = {}
+                for field, cat in field_to_cat:
+                    b_val = prev["state"].get(field)
+                    a_val = rec["state"].get(field)
+                    if b_val != a_val:
+                        changed_cats.append(cat)
+                        diff_before[field] = b_val
+                        diff_after[field] = a_val
+                if changed_cats:
+                    cats_tuple = tuple(sorted(set(changed_cats)))
+                    gkey = (
+                        cats_tuple,
+                        json.dumps(diff_before, sort_keys=True),
+                        json.dumps(diff_after, sort_keys=True),
+                    )
+                    grp = grouped_diffs.setdefault(
+                        gkey,
+                        {
+                            "cats": list(cats_tuple),
+                            "before": diff_before,
+                            "after": diff_after,
+                            "repos": set(),
+                            "cohorts": set(),
+                        },
+                    )
+                    grp["repos"].add(slug)
+                    grp["cohorts"].update(prev["cohorts"])
+                    grp["cohorts"].update(rec["cohorts"])
+            last_by_scope[scope_key] = rec
+
+        for grp in grouped_diffs.values():
+            cohorts = sorted(grp["cohorts"]) or [f"workflow:{wf}"]
+            entry = {
+                "timestamp_utc": _fmt_utc(rec["ts"]),
+                "source": "workflow_pin",
+                "workflow": wf,
+                "change_categories": grp["cats"],
+                "affected_repositories": sorted(grp["repos"]),
+                "affected_cohorts": cohorts,
+                "before": grp["before"],
+                "after": grp["after"],
+            }
+            entry["intervention_id"] = _canonical_digest(entry)
+            interventions.append(entry)
 
     return interventions
 
@@ -591,7 +696,7 @@ def _derive_workflow_revision_interventions(
 def _derive_toolkit_version_interventions(
     versions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Diff chronological Toolkit version observations to emit dated interventions."""
+    """Diff chronological Toolkit version observations per deployment scope without cross-repo leakage."""
     normalized: list[dict[str, Any]] = []
     for idx, raw in enumerate(versions):
         obj = _require_dict(raw, f"toolkit_versions[{idx}]")
@@ -614,7 +719,7 @@ def _derive_toolkit_version_interventions(
 
     normalized.sort(key=lambda item: item["ts"])
     interventions: list[dict[str, Any]] = []
-    prev: dict[str, Any] | None = None
+    last_by_repo: dict[str, dict[str, Any]] = {}
 
     field_to_cat = (
         ("version", "toolkit_version"),
@@ -628,36 +733,56 @@ def _derive_toolkit_version_interventions(
     )
 
     for rec in normalized:
-        if prev is not None:
-            changed_cats: list[str] = []
-            diff_before: dict[str, Any] = {}
-            diff_after: dict[str, Any] = {}
-            for field, cat in field_to_cat:
-                b_val = prev["state"].get(field)
-                a_val = rec["state"].get(field)
-                if b_val != a_val:
-                    changed_cats.append(cat)
-                    diff_before[field] = b_val
-                    diff_after[field] = a_val
-            if prev["repos"] != rec["repos"]:
-                changed_cats.append("toolkit_version")
-                diff_before["affected_repositories"] = prev["repos"]
-                diff_after["affected_repositories"] = rec["repos"]
-            if changed_cats:
-                cohorts = sorted(set(prev["cohorts"]) | set(rec["cohorts"])) or ["toolkit:all"]
-                affected_repos = sorted(set(prev["repos"]) | set(rec["repos"]))
-                entry = {
-                    "timestamp_utc": _fmt_utc(rec["ts"]),
-                    "source": "toolkit_version",
-                    "change_categories": sorted(set(changed_cats)),
-                    "affected_repositories": affected_repos,
-                    "affected_cohorts": cohorts,
-                    "before": diff_before,
-                    "after": diff_after,
-                }
-                entry["intervention_id"] = _canonical_digest(entry)
-                interventions.append(entry)
-        prev = rec
+        grouped_diffs: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
+        for slug in rec["repos"]:
+            scope_key = slug.lower()
+            prev = last_by_repo.get(scope_key)
+            if prev is not None:
+                changed_cats: list[str] = []
+                diff_before: dict[str, Any] = {}
+                diff_after: dict[str, Any] = {}
+                for field, cat in field_to_cat:
+                    b_val = prev["state"].get(field)
+                    a_val = rec["state"].get(field)
+                    if b_val != a_val:
+                        changed_cats.append(cat)
+                        diff_before[field] = b_val
+                        diff_after[field] = a_val
+                if changed_cats:
+                    cats_tuple = tuple(sorted(set(changed_cats)))
+                    gkey = (
+                        cats_tuple,
+                        json.dumps(diff_before, sort_keys=True),
+                        json.dumps(diff_after, sort_keys=True),
+                    )
+                    grp = grouped_diffs.setdefault(
+                        gkey,
+                        {
+                            "cats": list(cats_tuple),
+                            "before": diff_before,
+                            "after": diff_after,
+                            "repos": set(),
+                            "cohorts": set(),
+                        },
+                    )
+                    grp["repos"].add(slug)
+                    grp["cohorts"].update(prev["cohorts"])
+                    grp["cohorts"].update(rec["cohorts"])
+            last_by_repo[scope_key] = rec
+
+        for grp in grouped_diffs.values():
+            cohorts = sorted(grp["cohorts"]) or ["toolkit:all"]
+            entry = {
+                "timestamp_utc": _fmt_utc(rec["ts"]),
+                "source": "toolkit_version",
+                "change_categories": grp["cats"],
+                "affected_repositories": sorted(grp["repos"]),
+                "affected_cohorts": cohorts,
+                "before": grp["before"],
+                "after": grp["after"],
+            }
+            entry["intervention_id"] = _canonical_digest(entry)
+            interventions.append(entry)
 
     return interventions
 
@@ -674,22 +799,19 @@ def _classify_operational_status(
     fallback_flag: bool | None = None,
     failed_attempts_count: int | None = None,
 ) -> tuple[str | None, str | None]:
-    """Classify observable operational incidents strictly separately from reviewer quality.
-
-    Returns (incident_kind, detail_reason) or (None, None) for normal clean execution.
-    """
+    """Classify observable operational incidents strictly using allowlisted public reason codes."""
     fc = failure_category.lower() if isinstance(failure_category, str) else None
     trig = trigger.lower() if isinstance(trigger, str) else None
     outc = outcome.lower() if isinstance(outcome, str) else None
+    rs = route_status.lower() if isinstance(route_status, str) else None
 
-    if route_status in UNCERTAIN_ROUTE_STATUSES:
-        return "uncertain", f"route_{route_status}"
+    if rs in UNCERTAIN_ROUTE_STATUSES:
+        return "uncertain", f"route_{rs}"
 
-    # Check attempt-level failures for fallback or terminal operational failure
     attempt_failures: list[str] = []
     for att in attempts:
         a_out = str(att.get("outcome") or "").lower()
-        a_fc = str(att.get("failure_category") or "").lower() if att.get("failure_category") is not None else None
+        a_fc = str(att.get("failure_category") or "").lower() if isinstance(att.get("failure_category"), str) else None
         a_http = att.get("http_status") if _is_int(att.get("http_status")) else None
         if a_out == "failed" or a_fc:
             if a_fc in QUOTA_CATEGORIES:
@@ -699,7 +821,6 @@ def _classify_operational_status(
             else:
                 attempt_failures.append("uncertain")
 
-    # Fallback: explicit flag, failed earlier attempt(s) then succeeded, or copilot_fallback trigger
     if trig == "copilot_fallback" or outc == "fallback" or fallback_flag is True:
         return "fallback", "copilot_fallback" if trig == "copilot_fallback" else "route_fallback"
     if len(attempts) > 1 and succeeded is not None and attempt_failures:
@@ -709,15 +830,16 @@ def _classify_operational_status(
             return "fallback", "fallback_after_failed_attempt"
         return "outage", "failed_attempts"
 
-    # Direct terminal failure categories
+    # Strict allowlist mapping — never echo arbitrary raw failure strings into output
     if fc in QUOTA_CATEGORIES:
         return "quota", fc
-    if fc in OUTAGE_CATEGORIES or (http_status is not None and (http_status == 429 or http_status >= 500)):
-        return "outage", fc or f"http_{http_status}"
-    if fc == UNKNOWN or outc == "unknown":
+    if fc in OUTAGE_CATEGORIES:
+        return "outage", fc
+    if http_status is not None and (http_status == 429 or http_status >= 500):
+        return "outage", f"http_{http_status}"
+    if fc == UNKNOWN or outc == UNKNOWN:
         return "uncertain", "unknown_failure_category"
 
-    # All-failed route.attempts without succeeded model (even when top-level outcome is omitted)
     if attempt_failures and succeeded is None:
         if "quota" in attempt_failures:
             return "quota", "attempt_quota"
@@ -725,7 +847,7 @@ def _classify_operational_status(
             return "outage", "attempt_outage"
         return "uncertain", "attempt_unclassified_failure"
 
-    if outc == "failed":
+    if outc == "failed" or (fc is not None and fc != ""):
         return "uncertain", "unclassified_failure"
 
     return None, None
@@ -766,7 +888,7 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                 raise HistoryError(f"platform_evidence[{idx}].review_evidence.failures must be a JSON array")
 
             emitted_any = False
-            pr_obs_attributed = False
+            pr_entries: list[dict[str, Any]] = []
 
             for e_idx, entry in enumerate(entries or []):
                 if not isinstance(entry, dict):
@@ -776,7 +898,6 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                 e_ts = _parse_utc(e_ts_raw, f"platform_evidence[{idx}].review_evidence.entries[{e_idx}].submitted_at")
                 reviewer = _require_str(entry.get("actor") or entry.get("reviewer") or UNKNOWN, f"platform_evidence[{idx}].entries[{e_idx}].reviewer", max_len=80)
 
-                # Support BOTH nested `route` object AND real `delivery-baseline.py` v1 flattened fields
                 route_raw = entry.get("route")
                 if route_raw is not None and not isinstance(route_raw, dict):
                     raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route must be a JSON object")
@@ -799,12 +920,16 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                     raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route.succeeded must be a JSON object")
                 succeeded = succeeded_raw
 
-                fallback_flag = entry.get("fallback")
+                fallback_flag = route_obj.get("fallback") if "fallback" in route_obj else entry.get("fallback")
                 if fallback_flag is not None and not isinstance(fallback_flag, bool):
                     raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].fallback must be a boolean or null")
                 failed_attempts = entry.get("failed_attempts")
                 if failed_attempts is not None and (not _is_int(failed_attempts) or failed_attempts < 0):
                     raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].failed_attempts must be a non-negative integer or null")
+
+                fc_raw = entry.get("failure_category")
+                if fc_raw is not None:
+                    _require_str(fc_raw, f"platform_evidence[{idx}].entries[{e_idx}].failure_category", max_len=120)
 
                 if isinstance(succeeded, dict):
                     provider = _require_str(succeeded["provider"], "route.provider", max_len=64) if succeeded.get("provider") is not None else UNKNOWN
@@ -821,7 +946,7 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                     route_status=route_status,
                     attempts=attempts,
                     succeeded=succeeded,
-                    failure_category=entry.get("failure_category") if isinstance(entry.get("failure_category"), str) else None,
+                    failure_category=fc_raw,
                     http_status=entry.get("http_status") if _is_int(entry.get("http_status")) else None,
                     trigger=entry.get("trigger") if isinstance(entry.get("trigger"), str) else None,
                     outcome=entry.get("outcome") if isinstance(entry.get("outcome"), str) else None,
@@ -829,15 +954,14 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                     failed_attempts_count=failed_attempts,
                 )
 
-                # Attribute PR-level observation metrics at most once per PR (never double-count across entries)
                 entry_exchanges = entry.get("substantive_exchanges")
+                if entry_exchanges is not None and (not _is_int(entry_exchanges) or entry_exchanges < 0):
+                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].substantive_exchanges must be a non-negative integer or null")
                 entry_clean = entry.get("first_clean_achieved")
-                if entry_exchanges is None and entry_clean is None and inc_kind is None and not pr_obs_attributed:
-                    entry_exchanges = obs_exchanges
-                    entry_clean = obs_first_clean
-                    pr_obs_attributed = True
+                if entry_clean is not None and not isinstance(entry_clean, bool):
+                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].first_clean_achieved must be a boolean or null")
 
-                events.append(
+                pr_entries.append(
                     {
                         "ts": e_ts,
                         "repo": repo,
@@ -850,10 +974,22 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                         "effort": effort,
                         "incident_kind": inc_kind,
                         "incident_reason": inc_reason,
-                        "substantive_exchanges": entry_exchanges if _is_int(entry_exchanges) and entry_exchanges >= 0 else None,
-                        "first_clean_achieved": entry_clean if isinstance(entry_clean, bool) else None,
+                        "substantive_exchanges": entry_exchanges,
+                        "first_clean_achieved": entry_clean,
+                        "pr_level_exchanges": obs_exchanges,
+                        "pr_level_first_clean": obs_first_clean,
                     }
                 )
+
+            # Only assign shared PR-level observation to an entry if there is a single unambiguous clean reviewer on the PR
+            clean_pr_entries = [e for e in pr_entries if e["incident_kind"] is None]
+            distinct_clean_reviewers = {e["reviewer"].lower() for e in clean_pr_entries}
+            if len(distinct_clean_reviewers) == 1 and len(clean_pr_entries) == 1:
+                only = clean_pr_entries[0]
+                if only["substantive_exchanges"] is None and only["first_clean_achieved"] is None:
+                    only["substantive_exchanges"] = obs_exchanges
+                    only["first_clean_achieved"] = obs_first_clean
+            events.extend(pr_entries)
 
             for f_idx, fail in enumerate(failures or []):
                 if not isinstance(fail, dict):
@@ -863,8 +999,8 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                 f_ts = _parse_utc(f_ts_raw, f"platform_evidence[{idx}].failures[{f_idx}].submitted_at")
                 reviewer = _require_str(fail.get("actor") or fail.get("reviewer") or UNKNOWN, f"platform_evidence[{idx}].failures[{f_idx}].reviewer", max_len=80)
                 fc_raw = fail.get("failure_category") if fail.get("failure_category") is not None else fail.get("kind")
-                if fc_raw is not None and not isinstance(fc_raw, str):
-                    raise HistoryError(f"platform_evidence[{idx}].failures[{f_idx}].kind must be a string")
+                if fc_raw is not None:
+                    _require_str(fc_raw, f"platform_evidence[{idx}].failures[{f_idx}].kind", max_len=120)
                 fc = fc_raw or "unable_to_review"
                 inc_kind, inc_reason = _classify_operational_status(
                     route_status=None,
@@ -887,9 +1023,11 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                         "model": UNKNOWN,
                         "effort": UNKNOWN,
                         "incident_kind": inc_kind or "uncertain",
-                        "incident_reason": inc_reason or fc,
+                        "incident_reason": inc_reason or "unclassified_failure",
                         "substantive_exchanges": None,
                         "first_clean_achieved": None,
+                        "pr_level_exchanges": None,
+                        "pr_level_first_clean": None,
                     }
                 )
 
@@ -909,6 +1047,8 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                         "incident_reason": "missing_review_telemetry",
                         "substantive_exchanges": None,
                         "first_clean_achieved": None,
+                        "pr_level_exchanges": None,
+                        "pr_level_first_clean": None,
                     }
                 )
             continue
@@ -932,6 +1072,10 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
         route_status_raw = route_obj.get("status") if "status" in route_obj else obj.get("provenance_status")
         if route_status_raw is not None and not isinstance(route_status_raw, str):
             raise HistoryError(f"platform_evidence[{idx}].route.status must be a string")
+        # Hosted review record with explicit route object lacking a status is missing hosted provenance
+        if route_raw is not None and route_status_raw is None:
+            route_status_raw = "absent"
+
         attempts_raw = route_obj.get("attempts")
         if attempts_raw is not None and not isinstance(attempts_raw, list):
             raise HistoryError(f"platform_evidence[{idx}].route.attempts must be a JSON array")
@@ -967,8 +1111,8 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
             model_cohort = UNKNOWN
 
         fc_raw = obj.get("failure_category") if obj.get("failure_category") is not None else obj.get("kind")
-        if fc_raw is not None and not isinstance(fc_raw, str):
-            raise HistoryError(f"platform_evidence[{idx}].failure_category must be a string")
+        if fc_raw is not None:
+            _require_str(fc_raw, f"platform_evidence[{idx}].failure_category", max_len=120)
         http_raw = obj.get("http_status")
         if http_raw is not None and not _is_int(http_raw):
             raise HistoryError(f"platform_evidence[{idx}].http_status must be an integer")
@@ -978,7 +1122,7 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
         out_raw = obj.get("outcome")
         if out_raw is not None and not isinstance(out_raw, str):
             raise HistoryError(f"platform_evidence[{idx}].outcome must be a string")
-        fallback_flag = obj.get("fallback")
+        fallback_flag = route_obj.get("fallback") if "fallback" in route_obj else obj.get("fallback")
         if fallback_flag is not None and not isinstance(fallback_flag, bool):
             raise HistoryError(f"platform_evidence[{idx}].fallback must be a boolean or null")
         failed_attempts = obj.get("failed_attempts")
@@ -1018,6 +1162,8 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                 "incident_reason": inc_reason,
                 "substantive_exchanges": exchanges,
                 "first_clean_achieved": first_clean,
+                "pr_level_exchanges": exchanges,
+                "pr_level_first_clean": first_clean,
             }
         )
 
@@ -1086,19 +1232,34 @@ def _interval_overlaps_segment(ui_s: datetime, ui_e: datetime, seg_s: datetime, 
 
 
 def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Summarize reviewer quality strictly separately from operational incidents."""
+    """Summarize reviewer quality strictly separately from operational incidents.
+
+    Separates clean execution counts from evaluated quality denominators so missing
+    quality outcomes stay incomplete rather than counting as unsuccessful reviews.
+    """
     quality_events = [e for e in events if e["incident_kind"] is None]
     incident_events = [e for e in events if e["incident_kind"] is not None]
 
-    clean_exchanges = sorted(
-        e["substantive_exchanges"]
-        for e in quality_events
-        if e["first_clean_achieved"] is True and e["substantive_exchanges"] is not None
-    )
-    first_pass_clean = sum(
-        1 for e in quality_events if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0
-    )
-    eventual_clean = sum(1 for e in quality_events if e["first_clean_achieved"] is True)
+    # PR-level quality aggregation (each PR counted once when pr_number is present)
+    pr_outcomes: dict[tuple[str, int], tuple[bool | None, int | None]] = {}
+    anon_outcomes: list[tuple[bool | None, int | None]] = []
+    for e in quality_events:
+        fc = e["first_clean_achieved"] if e["first_clean_achieved"] is not None else e["pr_level_first_clean"]
+        ex = e["substantive_exchanges"] if e["substantive_exchanges"] is not None else e["pr_level_exchanges"]
+        if e["pr_number"] is not None:
+            pk = (e["repo"].lower(), e["pr_number"])
+            if pk not in pr_outcomes or (pr_outcomes[pk][0] is None and fc is not None):
+                pr_outcomes[pk] = (fc, ex)
+        else:
+            anon_outcomes.append((fc, ex))
+
+    all_outcomes = list(pr_outcomes.values()) + anon_outcomes
+    evaluated_outcomes = [(fc, ex) for fc, ex in all_outcomes if fc is not None]
+    missing_outcome_count = len(all_outcomes) - len(evaluated_outcomes)
+
+    clean_exchanges = sorted(ex for fc, ex in evaluated_outcomes if fc is True and ex is not None)
+    first_pass_clean = sum(1 for fc, ex in evaluated_outcomes if fc is True and ex == 0)
+    eventual_clean = sum(1 for fc, _ in evaluated_outcomes if fc is True)
 
     inc_by_kind = Counter(e["incident_kind"] for e in incident_events)
 
@@ -1112,18 +1273,29 @@ def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         grp = cohort_groups[ckey]
         q_grp = [e for e in grp if e["incident_kind"] is None]
         i_grp = [e for e in grp if e["incident_kind"] is not None]
+        q_eval = [e for e in q_grp if e["first_clean_achieved"] is not None]
         q_vals = sorted(
             e["substantive_exchanges"]
-            for e in q_grp
+            for e in q_eval
             if e["first_clean_achieved"] is True and e["substantive_exchanges"] is not None
         )
         by_cohort[ckey] = {
             "total_observations": len(grp),
             "reviewer_quality": {
-                "denominator": len(q_grp),
+                "clean_executions": len(q_grp),
+                "evaluated_denominator": len(q_eval),
+                "missing_outcome_count": len(q_grp) - len(q_eval),
                 "evaluated_clean_denominator": len(q_vals),
-                "first_pass_clean_count": sum(1 for e in q_grp if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0),
-                "eventual_clean_count": sum(1 for e in q_grp if e["first_clean_achieved"] is True),
+                "first_pass_clean_count": sum(1 for e in q_eval if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0),
+                "first_pass_clean_rate": _rate(
+                    sum(1 for e in q_eval if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0),
+                    len(q_eval),
+                ),
+                "eventual_clean_count": sum(1 for e in q_eval if e["first_clean_achieved"] is True),
+                "eventual_clean_rate": _rate(
+                    sum(1 for e in q_eval if e["first_clean_achieved"] is True),
+                    len(q_eval),
+                ),
                 "median_exchanges": _percentile(q_vals, 0.50),
                 "p90_exchanges": _percentile(q_vals, 0.90),
             },
@@ -1136,12 +1308,14 @@ def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "total_observations": len(events),
         "reviewer_quality": {
-            "denominator": len(quality_events),
+            "clean_executions": len(quality_events),
+            "evaluated_denominator": len(evaluated_outcomes),
+            "missing_outcome_count": missing_outcome_count,
             "evaluated_clean_denominator": len(clean_exchanges),
             "first_pass_clean_count": first_pass_clean,
-            "first_pass_clean_rate": _rate(first_pass_clean, len(quality_events)),
+            "first_pass_clean_rate": _rate(first_pass_clean, len(evaluated_outcomes)),
             "eventual_clean_count": eventual_clean,
-            "eventual_clean_rate": _rate(eventual_clean, len(quality_events)),
+            "eventual_clean_rate": _rate(eventual_clean, len(evaluated_outcomes)),
             "median_exchanges": _percentile(clean_exchanges, 0.50),
             "p90_exchanges": _percentile(clean_exchanges, 0.90),
             "operational_failures_excluded_from_quality": len(incident_events),
@@ -1179,8 +1353,11 @@ def build_intervention_history(
         if end_dt <= start_dt:
             raise HistoryError("window_end_utc must be strictly after window_start_utc")
 
-    pol_interventions, pol_uncertain = _derive_policy_snapshot_interventions(
-        policy_snapshots or [], max_gap_hours=max_gap_hours
+    pol_interventions, pol_uncertain, in_window_snap_count = _derive_policy_snapshot_interventions(
+        policy_snapshots or [],
+        max_gap_hours=max_gap_hours,
+        window_start_dt=start_dt,
+        window_end_dt=end_dt,
     )
     wf_interventions = _derive_workflow_revision_interventions(workflow_revisions or [])
     tk_interventions = _derive_toolkit_version_interventions(toolkit_versions or [])
@@ -1195,7 +1372,6 @@ def build_intervention_history(
         key=lambda x: (x["timestamp_utc"], x["source"], x["intervention_id"]),
     )
 
-    # Tag in_window on interventions; strictly_mid_window counts those splitting (start_dt, end_dt)
     in_window_interventions: list[dict[str, Any]] = []
     strictly_mid_window: list[dict[str, Any]] = []
     for item in interventions:
@@ -1211,8 +1387,9 @@ def build_intervention_history(
             item["in_window"] = None
 
     telemetry_uncertain: list[dict[str, Any]] = []
+    window_events = [e for e in plat_events if start_dt is None or (start_dt <= e["ts"] < end_dt)]
     if start_dt is not None and end_dt is not None:
-        if not policy_snapshots:
+        if in_window_snap_count == 0:
             telemetry_uncertain.append(
                 {
                     "kind": "uncertain",
@@ -1221,10 +1398,10 @@ def build_intervention_history(
                     "end_utc": _fmt_utc(end_dt),
                     "source": "telemetry_check",
                     "affected_repositories": ["*"],
-                    "detail": "No policy snapshots supplied for observation window.",
+                    "detail": "No policy snapshots observed inside the requested observation window.",
                 }
             )
-        if not platform_evidence:
+        if len(window_events) == 0:
             telemetry_uncertain.append(
                 {
                     "kind": "uncertain",
@@ -1233,7 +1410,7 @@ def build_intervention_history(
                     "end_utc": _fmt_utc(end_dt),
                     "source": "telemetry_check",
                     "affected_repositories": ["*"],
-                    "detail": "No platform review evidence supplied for observation window.",
+                    "detail": "No platform review evidence observed inside the requested observation window.",
                 }
             )
 
@@ -1246,7 +1423,6 @@ def build_intervention_history(
 
     segments: list[dict[str, Any]] = []
     if start_dt is not None and end_dt is not None:
-        window_events = [e for e in plat_events if start_dt <= e["ts"] < end_dt]
         cut_points = sorted({_parse_utc(it["timestamp_utc"], "cut") for it in strictly_mid_window})
         boundaries = [start_dt] + cut_points + [end_dt]
         for seg_idx in range(len(boundaries) - 1):
@@ -1324,11 +1500,12 @@ def build_intervention_history(
         "segments": segments,
     }
     history["history_digest"] = _canonical_digest(history)
-    return history
+    # Enforce privacy & semantic invariants before emitting derived output
+    return verify_history_manifest(history)
 
 
 def verify_history_manifest(doc: Any) -> dict[str, Any]:
-    """Verify schema version, required structure, invariants, and self-consistent history_digest."""
+    """Verify schema version, structural/semantic invariants, privacy, and history_digest."""
     mapping = _require_dict(doc, "history")
     if not _is_int(mapping.get("schema_version")) or mapping.get("schema_version") != SCHEMA_VERSION:
         raise HistoryError(f"history.schema_version must be {SCHEMA_VERSION}")
@@ -1338,13 +1515,7 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
         raise HistoryError("history.manual_diary_required must be false")
     if mapping.get("operational_failures_separated_from_quality") is not True:
         raise HistoryError("history.operational_failures_separated_from_quality must be true")
-    summary = _require_dict(mapping.get("summary"), "history.summary")
-    if not _is_int(summary.get("total_interventions")) or summary["total_interventions"] < 0:
-        raise HistoryError("history.summary.total_interventions must be a non-negative integer")
-    _require_dict(mapping.get("window"), "history.window")
-    for list_key in ("interventions", "operational_incidents", "uncertain_intervals", "segments"):
-        if not isinstance(mapping.get(list_key), list):
-            raise HistoryError(f"history.{list_key} must be a JSON array")
+
     claimed = mapping.get("history_digest")
     if not isinstance(claimed, str) or len(claimed) != 12:
         raise HistoryError("history.history_digest is missing or malformed")
@@ -1354,6 +1525,96 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     serialized = json.dumps(payload, sort_keys=True)
     if OP._has_privacy_leak(serialized):
         raise HistoryError("history contains sensitive token, path, or session identifier")
+
+    summary = _require_dict(mapping.get("summary"), "history.summary")
+    window = _require_dict(mapping.get("window"), "history.window")
+    for list_key in ("interventions", "operational_incidents", "uncertain_intervals", "segments"):
+        if not isinstance(mapping.get(list_key), list):
+            raise HistoryError(f"history.{list_key} must be a JSON array")
+
+    interventions = mapping["interventions"]
+    incidents = mapping["operational_incidents"]
+    uncertain = mapping["uncertain_intervals"]
+    segments = mapping["segments"]
+
+    # Reconcile intervention schemas and counts
+    intervention_ids: set[str] = set()
+    for i, it in enumerate(interventions):
+        obj = _require_dict(it, f"history.interventions[{i}]")
+        iid = _require_str(obj.get("intervention_id"), f"history.interventions[{i}].intervention_id", max_len=32)
+        _parse_utc(obj.get("timestamp_utc"), f"history.interventions[{i}].timestamp_utc")
+        intervention_ids.add(iid)
+    if not _is_int(summary.get("total_interventions")) or summary["total_interventions"] != len(interventions):
+        raise HistoryError("history.summary.total_interventions does not match interventions length")
+
+    # Reconcile incident & uncertain counts
+    inc_counter: Counter[str] = Counter()
+    for i, inc in enumerate(incidents):
+        obj = _require_dict(inc, f"history.operational_incidents[{i}]")
+        kind = _require_str(obj.get("kind"), f"history.operational_incidents[{i}].kind", max_len=32)
+        if kind not in INCIDENT_KINDS:
+            raise HistoryError(f"history.operational_incidents[{i}].kind is unsupported")
+        inc_counter[kind] += 1
+    inc_by_kind = _require_dict(summary.get("incidents_by_kind"), "history.summary.incidents_by_kind")
+    for k in ("outage", "quota", "fallback", "uncertain"):
+        if not _is_int(inc_by_kind.get(k)) or inc_by_kind[k] != inc_counter.get(k, 0):
+            raise HistoryError(f"history.summary.incidents_by_kind.{k} does not match operational_incidents")
+    if not _is_int(summary.get("uncertain_interval_count")) or summary["uncertain_interval_count"] != len(uncertain):
+        raise HistoryError("history.summary.uncertain_interval_count does not match uncertain_intervals length")
+    if len(uncertain) != inc_counter.get("uncertain", 0):
+        raise HistoryError("history.uncertain_intervals length does not match uncertain operational_incidents")
+
+    # Reconcile segment count, contiguity, intervention refs, and quality/incident totals
+    if not _is_int(summary.get("segment_count")) or summary["segment_count"] != len(segments):
+        raise HistoryError("history.summary.segment_count does not match segments length")
+    if len(segments) < 1:
+        raise HistoryError("history.segments must contain at least one segment")
+    if window.get("window_segmented") != (len(segments) > 1):
+        raise HistoryError("history.window.window_segmented disagrees with segments count")
+
+    win_s_raw, win_e_raw = window.get("start_utc"), window.get("end_utc")
+    bounded = win_s_raw is not None or win_e_raw is not None
+    if bounded:
+        win_s = _parse_utc(win_s_raw, "history.window.start_utc")
+        win_e = _parse_utc(win_e_raw, "history.window.end_utc")
+        if win_e <= win_s:
+            raise HistoryError("history.window.end_utc must be after start_utc")
+
+    prev_end: datetime | None = None
+    for idx, seg in enumerate(segments):
+        s_obj = _require_dict(seg, f"history.segments[{idx}]")
+        if s_obj.get("segment_index") != idx:
+            raise HistoryError(f"history.segments[{idx}].segment_index is out of order")
+        trigs = s_obj.get("triggering_interventions")
+        if not isinstance(trigs, list):
+            raise HistoryError(f"history.segments[{idx}].triggering_interventions must be a JSON array")
+        for tid in trigs:
+            if not isinstance(tid, str) or tid not in intervention_ids:
+                raise HistoryError(f"history.segments[{idx}] references unknown intervention_id")
+        rq = _require_dict(s_obj.get("reviewer_quality"), f"history.segments[{idx}].reviewer_quality")
+        oi = _require_dict(s_obj.get("operational_incidents"), f"history.segments[{idx}].operational_incidents")
+        tot_obs = s_obj.get("total_observations")
+        clean_ex = rq.get("clean_executions")
+        oi_tot = oi.get("total")
+        if not (_is_int(tot_obs) and _is_int(clean_ex) and _is_int(oi_tot)) or tot_obs != clean_ex + oi_tot:
+            raise HistoryError(f"history.segments[{idx}] observation totals do not reconcile")
+        oi_bk = _require_dict(oi.get("by_kind"), f"history.segments[{idx}].operational_incidents.by_kind")
+        if sum(v for v in oi_bk.values() if _is_int(v)) != oi_tot:
+            raise HistoryError(f"history.segments[{idx}] incident by_kind does not sum to total")
+
+        if bounded:
+            seg_s = _parse_utc(s_obj.get("start_utc"), f"history.segments[{idx}].start_utc")
+            seg_e = _parse_utc(s_obj.get("end_utc"), f"history.segments[{idx}].end_utc")
+            if seg_e <= seg_s:
+                raise HistoryError(f"history.segments[{idx}] has non-positive duration")
+            if idx == 0 and seg_s != win_s:
+                raise HistoryError("history.segments[0].start_utc does not match window.start_utc")
+            if prev_end is not None and seg_s != prev_end:
+                raise HistoryError(f"history.segments[{idx}] is not contiguous with previous segment")
+            prev_end = seg_e
+    if bounded and prev_end != win_e:
+        raise HistoryError("history.segments[-1].end_utc does not match window.end_utc")
+
     return mapping
 
 
@@ -1393,14 +1654,14 @@ def _render_markdown(history: dict[str, Any]) -> str:
         "",
         "## Segments",
         "",
-        "| Segment | Start (UTC) | End (UTC) | Quality n | Median exchanges | Operational incidents | Uncertain |",
+        "| Segment | Start (UTC) | End (UTC) | Evaluated quality n | Median exchanges | Operational incidents | Uncertain |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for seg in history["segments"]:
         rq = seg["reviewer_quality"]
         oi = seg["operational_incidents"]
         lines.append(
-            f"| {seg['segment_index']} | `{seg['start_utc']}` | `{seg['end_utc']}` | {rq['denominator']} | {rq['median_exchanges']} | {oi['total']} | `{seg['has_uncertain_interval']}` |"
+            f"| {seg['segment_index']} | `{seg['start_utc']}` | `{seg['end_utc']}` | {rq['evaluated_denominator']} | {rq['median_exchanges']} | {oi['total']} | `{seg['has_uncertain_interval']}` |"
         )
     if history["interventions"]:
         lines.extend(["", "## Interventions", ""])

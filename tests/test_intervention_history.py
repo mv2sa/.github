@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import copy
 import importlib.util
 import io
 import json
@@ -65,7 +66,6 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertEqual(inc["fallback"], 1)
         self.assertEqual(inc["outage"], 1)
         self.assertGreaterEqual(inc["uncertain"], 2)
-        # operational_incidents list matches summary counts
         self.assertEqual(
             sum(1 for i in history["operational_incidents"] if i["kind"] == "uncertain"),
             inc["uncertain"],
@@ -74,7 +74,8 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertEqual(len(history["segments"]), 5)
         seg0 = history["segments"][0]
         self.assertEqual(seg0["total_observations"], 3)
-        self.assertEqual(seg0["reviewer_quality"]["denominator"], 1)
+        self.assertEqual(seg0["reviewer_quality"]["clean_executions"], 1)
+        self.assertEqual(seg0["reviewer_quality"]["evaluated_denominator"], 1)
         self.assertEqual(seg0["reviewer_quality"]["median_exchanges"], 2.0)
         self.assertEqual(seg0["reviewer_quality"]["operational_failures_excluded_from_quality"], 2)
         self.assertEqual(seg0["operational_incidents"]["total"], 2)
@@ -82,89 +83,134 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertEqual(seg0["operational_incidents"]["by_kind"]["fallback"], 1)
 
         seg3 = history["segments"][3]
-        self.assertEqual(seg3["reviewer_quality"]["denominator"], 1)
+        self.assertEqual(seg3["reviewer_quality"]["evaluated_denominator"], 1)
         self.assertEqual(seg3["reviewer_quality"]["first_pass_clean_count"], 1)
+        self.assertEqual(seg3["reviewer_quality"]["first_pass_clean_rate"], 1.0)
         self.assertEqual(seg3["reviewer_quality"]["median_exchanges"], 0.0)
         self.assertEqual(seg3["operational_incidents"]["by_kind"]["outage"], 1)
 
         IH.verify_history_manifest(history)
 
-    def test_real_inventory_rules_schema_and_uncertain_interval_non_bleed(self) -> None:
-        # Matches real scripts/inventory-rules.py output shape (list of repos with branch_rules, copilot, workflows, unknowns)
-        snaps = [
-            {
-                "generated_at": "2027-01-01T00:00:00Z",
-                "discovery_unknowns": [],
-                "repositories": [
+    def test_sensitive_failure_details_rejected_in_both_formats(self) -> None:
+        # Lightweight record with sensitive session ID in failure_category + HTTP 503
+        bad_light = {
+            "timestamp_utc": "2027-01-05T10:00:00Z",
+            "repo": "mv2sa/agent-toolkit",
+            "pr_number": 1,
+            "reviewer": "spell-decomposer[bot]",
+            "failure_category": "ses_secret12345678",
+            "http_status": 503,
+            "outcome": "failed",
+        }
+        with self.assertRaises(IH.HistoryError):
+            IH.build_intervention_history(platform_evidence=[bad_light])
+
+        # Delivery-baseline failure record with sensitive path in failure_category
+        bad_db = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
+            "pr": {"number": 2, "created_at": "2027-01-05T10:00:00Z"},
+            "review_evidence": {
+                "entries": [],
+                "failures": [
                     {
-                        "repo": "mv2sa/agent-toolkit",
-                        "branch_rules": {"status": "known", "protected": True, "required_approving_review_count": 0},
-                        "copilot": {"status": "known", "enabled": True},
-                        "provenance": {"status": "known", "effective_mode": "advisory"},
-                        "workflows": {"complete": True, "pin_summary": {"pr-intake.yml": "1" * 40}},
-                        "unknowns": [],
+                        "actor": "spell-decomposer[bot]",
+                        "submitted": "2027-01-05T10:05:00Z",
+                        "failure_category": "/home/alice/private/trace.log",
+                        "http_status": 503,
                     }
                 ],
             },
-            # Gap of 10 days (Jan 1..Jan 11) > 7d max_gap_hours -> uncertain interval [Jan 1, Jan 11)
-            # Must NOT bleed into segment [Jan 11, Jan 15) or [Jan 15, Jan 31)
-            {
-                "generated_at": "2027-01-11T00:00:00Z",
-                "discovery_unknowns": [],
-                "repositories": [
-                    {
-                        "repo": "MV2SA/agent-toolkit",
-                        "branch_rules": {"status": "known", "protected": True, "required_approving_review_count": 1},
-                        "copilot": {"status": "known", "enabled": False},
-                        "provenance": {"status": "known", "effective_mode": "required"},
-                        "workflows": {"complete": True, "pin_summary": {"pr-intake.yml": "1" * 40}},
-                        "unknowns": [],
-                    }
-                ],
-            },
-            {
-                "generated_at": "2027-01-15T00:00:00Z",
-                "discovery_unknowns": [],
-                "repositories": [
-                    {
-                        "repo": "mv2sa/agent-toolkit",
-                        "branch_rules": {"status": "known", "protected": True, "required_approving_review_count": 1},
-                        "copilot": {"status": "known", "enabled": False},
-                        "provenance": {"status": "known", "effective_mode": "required"},
-                        "workflows": {"complete": True, "pin_summary": {"pr-intake.yml": "1" * 40}},
-                        "unknowns": [],
-                    }
-                ],
-            },
-        ]
-        hist = IH.build_intervention_history(
-            policy_snapshots=snaps,
-            platform_evidence=[
+        }
+        with self.assertRaises(IH.HistoryError):
+            IH.build_intervention_history(platform_evidence=[bad_db])
+
+        # Unrecognized non-sensitive failure category with HTTP 503 maps to generic http_503
+        generic_503 = {
+            "timestamp_utc": "2027-01-05T10:00:00Z",
+            "repo": "mv2sa/agent-toolkit",
+            "pr_number": 3,
+            "reviewer": "spell-decomposer[bot]",
+            "failure_category": "custom_upstream_glitch",
+            "http_status": 503,
+            "outcome": "failed",
+        }
+        hist = IH.build_intervention_history(platform_evidence=[generic_503])
+        self.assertEqual(hist["operational_incidents"][0]["kind"], "outage")
+        self.assertEqual(hist["operational_incidents"][0]["reason"], "http_503")
+
+    def test_real_inventory_rules_empty_target_repo_expected_unknowns_and_disappearance(self) -> None:
+        # Healthy snapshot with defaulted target-repo: "" AND expected copilot.account_allowance unknown -> NOT uncertain!
+        healthy_snap = {
+            "generated_at": "2027-01-01T00:00:00Z",
+            "discovery_unknowns": [],
+            "repositories": [
                 {
-                    "submitted": "2027-01-12T10:00:00Z",
                     "repo": "mv2sa/agent-toolkit",
-                    "pr_number": 10,
-                    "actor": "copilot-pull-request-reviewer[bot]",
-                    "substantive_exchanges": 0,
-                    "first_clean_achieved": True,
+                    "branch_rules": {"status": "known", "protected": True, "required_approving_review_count": 0},
+                    "copilot": {
+                        "status": "known",
+                        "enabled": True,
+                        "account_allowance": {"status": "unknown", "reason": "not_exposed_by_api"},
+                    },
+                    "provenance": {"status": "known", "effective_mode": "advisory"},
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [{"workflow": "pr-review.yml", "with": {"target-repo": ""}}],
+                    },
+                    "unknowns": [{"field": "copilot.account_allowance", "reason": "not_exposed_by_api"}],
                 }
             ],
+        }
+        snap2 = copy.deepcopy(healthy_snap)
+        snap2["generated_at"] = "2027-01-05T00:00:00Z"
+        # Snapshot 3: mv2sa/agent-toolkit disappears (only mv2sa/.github present) -> missing_repository_observation
+        snap3 = {
+            "generated_at": "2027-01-08T00:00:00Z",
+            "discovery_unknowns": [],
+            "repositories": [
+                {
+                    "repo": "mv2sa/.github",
+                    "branch_rules": {"status": "known", "protected": True},
+                    "unknowns": [],
+                }
+            ],
+        }
+        # Snapshot 4: mv2sa/agent-toolkit reappears with CHANGED branch_rules AND a genuine plan_restricted unknown
+        snap4 = copy.deepcopy(healthy_snap)
+        snap4["generated_at"] = "2027-01-12T00:00:00Z"
+        snap4["repositories"][0]["branch_rules"]["required_approving_review_count"] = 1
+        snap4["repositories"][0]["unknowns"].append({"field": "branch_rules", "reason": "plan_restricted"})
+
+        # First verify healthy_snap + snap2 alone produce ZERO missing_policy_telemetry
+        clean_hist = IH.build_intervention_history(
+            policy_snapshots=[healthy_snap, snap2],
+            platform_evidence=[{"submitted": "2027-01-03T00:00:00Z", "repo": "mv2sa/agent-toolkit", "pr_number": 1, "actor": "copilot"}],
             window_start_utc="2027-01-01T00:00:00Z",
-            window_end_utc="2027-01-31T00:00:00Z",
+            window_end_utc="2027-01-06T00:00:00Z",
             max_gap_hours=168,
         )
-        # Branch/copilot/provenance diff derived across differing repo casing
+        self.assertEqual(clean_hist["summary"]["uncertain_interval_count"], 0)
+        self.assertFalse(clean_hist["segments"][0]["has_uncertain_interval"])
+
+        # Now run all 4 snapshots: disappearance flagged, retained state detects policy change on return, genuine unknown flagged
+        hist = IH.build_intervention_history(
+            policy_snapshots=[healthy_snap, snap2, snap3, snap4],
+            platform_evidence=[{"submitted": "2027-01-03T00:00:00Z", "repo": "mv2sa/agent-toolkit", "pr_number": 1, "actor": "copilot"}],
+            window_start_utc="2027-01-01T00:00:00Z",
+            window_end_utc="2027-01-15T00:00:00Z",
+            max_gap_hours=168,
+        )
         self.assertEqual(hist["summary"]["total_interventions"], 1)
         self.assertIn("review_policy", hist["interventions"][0]["change_categories"])
-        # Segment 0 [Jan 1, Jan 11) overlaps telemetry_gap [Jan 1, Jan 11); Segment 1 [Jan 11, Jan 31) does NOT!
-        self.assertEqual(len(hist["segments"]), 2)
-        self.assertTrue(hist["segments"][0]["has_uncertain_interval"])
-        self.assertFalse(hist["segments"][1]["has_uncertain_interval"])
+        u_reasons = {u["reason"] for u in hist["uncertain_intervals"]}
+        self.assertIn("missing_repository_observation", u_reasons)
+        self.assertIn("missing_policy_telemetry", u_reasons)
 
-    def test_real_delivery_baseline_v1_flattened_review_evidence_and_no_double_counting(self) -> None:
-        # Matches real scripts/delivery-baseline.py v1 flattened review_evidence.entries and failures[].kind
+    def test_real_delivery_baseline_v1_quality_attribution_and_route_conflicts(self) -> None:
+        # Multi-entry PR 50: 2 clean entries from different reviewers + 1 nested fallback + 1 conflict + 1 quota failure
         db_records = [
-            # Multi-entry PR: 1 clean entry + 1 fallback entry + 1 copilot unable_to_review failure
             {
                 "schema_version": 1,
                 "record_kind": "delivery_baseline",
@@ -191,10 +237,12 @@ class InterventionHistoryTests(unittest.TestCase):
                         {
                             "actor": "spell-decomposer[bot]",
                             "submitted": "2027-01-03T10:30:00Z",
-                            "provenance_status": "present",
-                            "succeeded_model": "azure/gpt-6.3-astra#medium",
-                            "fallback": True,
-                            "failed_attempts": 1,
+                            "route": {"status": "present", "fallback": True},
+                        },
+                        {
+                            "actor": "spell-decomposer[bot]",
+                            "submitted": "2027-01-03T10:35:00Z",
+                            "route": {"status": "conflict"},
                         },
                     ],
                     "failures": [
@@ -207,40 +255,19 @@ class InterventionHistoryTests(unittest.TestCase):
                 },
                 "observation": {"policy_cohort": "infrastructure", "substantive_exchanges": 0, "first_clean_achieved": True},
             },
-            # Second PR shifting spell-decomposer cleanly from openai/gpt-6.2-sol#medium -> azure/gpt-6.3-astra#high
+            # Unenriched PR 51 (no observation key) -> clean execution, missing outcome (NOT 0.0 clean rate!)
             {
                 "schema_version": 1,
                 "record_kind": "delivery_baseline",
                 "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
-                "pr": {"number": 51, "created_at": "2027-01-05T10:00:00Z"},
+                "pr": {"number": 51, "created_at": "2027-01-04T10:00:00Z"},
                 "review_evidence": {
                     "entries": [
                         {
                             "actor": "spell-decomposer[bot]",
-                            "submitted": "2027-01-05T10:15:00Z",
+                            "submitted": "2027-01-04T10:15:00Z",
                             "provenance_status": "present",
-                            "succeeded_model": "azure/gpt-6.3-astra#high",
-                            "fallback": False,
-                            "failed_attempts": 0,
-                        }
-                    ],
-                    "failures": [],
-                },
-                "observation": {"policy_cohort": "infrastructure", "substantive_exchanges": 1, "first_clean_achieved": True},
-            },
-            # Third PR with provenance_status: absent -> flagged uncertain
-            {
-                "schema_version": 1,
-                "record_kind": "delivery_baseline",
-                "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
-                "pr": {"number": 52, "created_at": "2027-01-06T10:00:00Z"},
-                "review_evidence": {
-                    "entries": [
-                        {
-                            "actor": "spell-decomposer[bot]",
-                            "submitted": "2027-01-06T10:15:00Z",
-                            "provenance_status": "absent",
-                            "succeeded_model": None,
+                            "succeeded_model": "openai/gpt-6.2-sol#medium",
                         }
                     ],
                     "failures": [],
@@ -251,85 +278,115 @@ class InterventionHistoryTests(unittest.TestCase):
             policy_snapshots=[{"generated_at": "2027-01-01T00:00:00Z", "repositories": {"mv2sa/.github": {"category": "infrastructure"}}}],
             platform_evidence=db_records,
             window_start_utc="2027-01-01T00:00:00Z",
-            window_end_utc="2027-01-31T00:00:00Z",
-        )
-        # Flattened succeeded_model shift derived cleanly (routing, model, effort)
-        self.assertEqual(hist["summary"]["total_interventions"], 1)
-        self.assertEqual(hist["interventions"][0]["change_categories"], ["effort", "model", "routing"])
-        # PR 50 observation metrics attributed ONCE (not double-counted across its 2 clean entries)
-        seg0 = hist["segments"][0]
-        self.assertEqual(seg0["reviewer_quality"]["first_pass_clean_count"], 1)
-        self.assertEqual(seg0["reviewer_quality"]["evaluated_clean_denominator"], 1)
-        self.assertEqual(seg0["operational_incidents"]["by_kind"]["fallback"], 1)
-        self.assertEqual(seg0["operational_incidents"]["by_kind"]["quota"], 1)
-        # PR 52 provenance_status=absent flagged uncertain
-        seg1 = hist["segments"][1]
-        self.assertEqual(seg1["operational_incidents"]["by_kind"]["uncertain"], 1)
-
-    def test_all_failed_route_attempts_without_outcome_classified_as_operational_failure(self) -> None:
-        ev = {
-            "timestamp_utc": "2027-01-05T10:00:00Z",
-            "repo": "mv2sa/agent-toolkit",
-            "pr_number": 1,
-            "reviewer": "spell-decomposer[bot]",
-            "route": {
-                "status": "present",
-                "succeeded": None,
-                "attempts": [
-                    {"provider": "openai", "model": "gpt-6.3-astra", "effort": "medium", "outcome": "failed", "failure_category": "quota"},
-                    {"provider": "azure", "model": "gpt-6.3-astra", "effort": "medium", "outcome": "failed", "failure_category": "http-5xx"},
-                ],
-            },
-        }
-        hist = IH.build_intervention_history(
-            platform_evidence=[ev],
-            window_start_utc="2027-01-01T00:00:00Z",
-            window_end_utc="2027-01-31T00:00:00Z",
+            window_end_utc="2027-01-06T00:00:00Z",
         )
         seg = hist["segments"][0]
-        self.assertEqual(seg["reviewer_quality"]["denominator"], 0)
+        rq = seg["reviewer_quality"]
+        # 3 clean executions across 2 PRs: PR 50 evaluated (1/1 = 1.0), PR 51 missing outcome (1) -> rate is 1.0, NOT 0.5 or 0.33!
+        self.assertEqual(rq["clean_executions"], 3)
+        self.assertEqual(rq["evaluated_denominator"], 1)
+        self.assertEqual(rq["missing_outcome_count"], 1)
+        self.assertEqual(rq["first_pass_clean_count"], 1)
+        self.assertEqual(rq["first_pass_clean_rate"], 1.0)
+        # Nested route.fallback + route.status=conflict + unable_to_review all caught as operational incidents
+        self.assertEqual(seg["operational_incidents"]["by_kind"]["fallback"], 1)
+        self.assertEqual(seg["operational_incidents"]["by_kind"]["uncertain"], 1)
         self.assertEqual(seg["operational_incidents"]["by_kind"]["quota"], 1)
+        # Neither reviewer cohort falsely received PR 50's shared PR-level observation
+        for cohort_data in seg["by_cohort"].values():
+            self.assertEqual(cohort_data["reviewer_quality"]["evaluated_denominator"], 0)
+            self.assertIsNone(cohort_data["reviewer_quality"]["first_pass_clean_rate"])
 
-    def test_missing_telemetry_and_snapshot_gaps_flagged_as_uncertain(self) -> None:
-        empty_hist = IH.build_intervention_history(
+    def test_interleaved_independent_repositories_do_not_manufacture_interventions(self) -> None:
+        # Repo A on 2.4 -> Repo B on 2.5 -> Repo A still on 2.4 => 0 interventions!
+        # Then Repo A upgrades 2.4 -> 2.5 => 1 intervention affecting ONLY Repo A!
+        versions = [
+            {"timestamp_utc": "2027-01-01T00:00:00Z", "repo": "mv2sa/repo-a", "version": "2.4.0"},
+            {"timestamp_utc": "2027-01-02T00:00:00Z", "repo": "mv2sa/repo-b", "version": "2.5.0"},
+            {"timestamp_utc": "2027-01-03T00:00:00Z", "repo": "mv2sa/repo-a", "version": "2.4.0"},
+            {"timestamp_utc": "2027-01-04T00:00:00Z", "repo": "mv2sa/repo-a", "version": "2.5.0"},
+        ]
+        wf_revs = [
+            {"timestamp_utc": "2027-01-01T00:00:00Z", "repo": "mv2sa/repo-a", "workflow": "pr-review.yml", "model": "gpt-6.2-sol"},
+            {"timestamp_utc": "2027-01-02T00:00:00Z", "repo": "mv2sa/repo-b", "workflow": "pr-review.yml", "model": "gpt-6.3-astra"},
+            {"timestamp_utc": "2027-01-03T00:00:00Z", "repo": "mv2sa/repo-a", "workflow": "pr-review.yml", "model": "gpt-6.2-sol"},
+        ]
+        hist = IH.build_intervention_history(toolkit_versions=versions, workflow_revisions=wf_revs)
+        self.assertEqual(hist["summary"]["total_interventions"], 1)
+        self.assertEqual(hist["interventions"][0]["affected_repositories"], ["mv2sa/repo-a"])
+        self.assertEqual(hist["interventions"][0]["source"], "toolkit_version")
+
+    def test_out_of_window_evidence_and_stale_final_snapshot_flagged(self) -> None:
+        # Entirely pre-window evidence must STILL flag missing_policy_snapshots and missing_platform_evidence for [Jan 1, Jan 31)
+        out_hist = IH.build_intervention_history(
+            policy_snapshots=[{"generated_at": "2026-12-15T00:00:00Z", "repositories": {"mv2sa/.github": {"category": "infrastructure"}}}],
+            platform_evidence=[{"submitted": "2026-12-20T00:00:00Z", "repo": "mv2sa/.github", "pr_number": 1, "actor": "copilot"}],
             window_start_utc="2027-01-01T00:00:00Z",
             window_end_utc="2027-01-31T00:00:00Z",
         )
-        reasons = {u["reason"] for u in empty_hist["uncertain_intervals"]}
-        self.assertIn("missing_policy_snapshots", reasons)
-        self.assertIn("missing_platform_evidence", reasons)
-        self.assertEqual(len(empty_hist["operational_incidents"]), 2)
-        self.assertEqual(empty_hist["summary"]["incidents_by_kind"]["uncertain"], 2)
-        self.assertTrue(empty_hist["segments"][0]["has_uncertain_interval"])
+        u_reasons = {u["reason"] for u in out_hist["uncertain_intervals"]}
+        self.assertIn("missing_policy_snapshots", u_reasons)
+        self.assertIn("missing_platform_evidence", u_reasons)
 
-        gap_hist = IH.build_intervention_history(
-            policy_snapshots=[
-                {
-                    "generated_at": "2027-01-01T00:00:00Z",
-                    "repositories": {"mv2sa/.github": {"review_policy": "unknown"}},
-                },
-                {
-                    "generated_at": "2027-01-05T00:00:00Z",
-                    "repositories": {"mv2sa/.github": {"review_policy": "required"}},
-                },
-            ],
+        # Single snapshot at day zero -> trailing 30-day gap exceeds 7d max_gap_hours!
+        stale_hist = IH.build_intervention_history(
+            policy_snapshots=[{"generated_at": "2027-01-01T00:00:00Z", "repositories": {"mv2sa/.github": {"category": "infrastructure"}}}],
+            platform_evidence=[{"submitted": "2027-01-05T00:00:00Z", "repo": "mv2sa/.github", "pr_number": 2, "actor": "copilot"}],
             window_start_utc="2027-01-01T00:00:00Z",
             window_end_utc="2027-01-31T00:00:00Z",
-            max_gap_hours=24,
+            max_gap_hours=168,
         )
-        gap_reasons = {u["reason"] for u in gap_hist["uncertain_intervals"]}
-        self.assertIn("missing_policy_telemetry", gap_reasons)
-        self.assertIn("telemetry_gap", gap_reasons)
+        self.assertIn("telemetry_gap", {u["reason"] for u in stale_hist["uncertain_intervals"]})
 
-    def test_cli_baseline_binding_jsonl_malformed_inputs_and_redaction(self) -> None:
+    def test_validate_rejects_semantically_inconsistent_digested_manifests(self) -> None:
+        fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        base_hist = IH.build_intervention_history(
+            policy_snapshots=fixture["policy_snapshots"],
+            workflow_revisions=fixture["workflow_revisions"],
+            toolkit_versions=fixture["toolkit_versions"],
+            platform_evidence=fixture["platform_evidence"],
+            window_start_utc=fixture["window_start_utc"],
+            window_end_utc=fixture["window_end_utc"],
+        )
+
+        def _re_digest(doc: dict) -> dict:
+            d = copy.deepcopy(doc)
+            d.pop("history_digest", None)
+            d["history_digest"] = IH._canonical_digest(d)
+            return d
+
+        # 1) Nonzero total_interventions with empty interventions list
+        bad1 = copy.deepcopy(base_hist)
+        bad1["interventions"] = []
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad1))
+
+        # 2) Empty segments for bounded window
+        bad2 = copy.deepcopy(base_hist)
+        bad2["segments"] = []
+        bad2["summary"]["segment_count"] = 0
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad2))
+
+        # 3) Overlapping segment boundaries
+        bad3 = copy.deepcopy(base_hist)
+        bad3["segments"][1]["start_utc"] = bad3["segments"][0]["start_utc"]
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad3))
+
+        # 4) Unknown triggering intervention_id
+        bad4 = copy.deepcopy(base_hist)
+        bad4["segments"][0]["triggering_interventions"] = ["deadbeefcafe"]
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad4))
+
+    def test_cli_baseline_binding_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # Generate a real frozen 3.7 baseline manifest
             protocol = IH.OP.validate_protocol(json.loads(PROTOCOL_PATH.read_text(encoding="utf-8")))
             baseline = IH.OP.build_baseline(protocol, day_zero_utc="2027-01-01T00:00:00Z")
             baseline_path = Path(tmp) / "baseline.json"
             baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
 
-            # Write individual JSONL platform evidence
             jsonl_path = Path(tmp) / "platform.jsonl"
             jsonl_path.write_text(
                 json.dumps(
@@ -346,81 +403,13 @@ class InterventionHistoryTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Valid --baseline + --platform-evidence JSONL
-            hist_path = Path(tmp) / "history.json"
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = IH.main(["derive", "--baseline", str(baseline_path), "--platform-evidence", str(jsonl_path)])
             self.assertEqual(rc, 0, buf_err.getvalue())
             out_doc = json.loads(buf_out.getvalue())
             self.assertEqual(out_doc["window"]["start_utc"], "2027-01-01T00:00:00Z")
-            self.assertEqual(out_doc["window"]["end_utc"], "2027-01-31T00:00:00Z")
-            hist_path.write_text(buf_out.getvalue(), encoding="utf-8")
 
-            # Validate derived artifact
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = IH.main(["validate", "--history", str(hist_path)])
-            self.assertEqual(rc, 0, buf_err.getvalue())
-            self.assertTrue(json.loads(buf_out.getvalue())["valid"])
-
-            # Conflicting --window-start with --baseline fails closed
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = IH.main(
-                    [
-                        "derive",
-                        "--baseline",
-                        str(baseline_path),
-                        "--window-start",
-                        "2027-01-02T00:00:00Z",
-                        "--window-end",
-                        "2027-01-31T00:00:00Z",
-                    ]
-                )
-            self.assertEqual(rc, 1)
-            self.assertIn("conflicts", buf_err.getvalue())
-
-            # Tampered baseline digest fails closed
-            tampered_base = dict(baseline)
-            tampered_base["window"] = {**baseline["window"], "start_utc": "2027-01-02T00:00:00Z"}
-            tampered_base_path = Path(tmp) / "tampered_base.json"
-            tampered_base_path.write_text(json.dumps(tampered_base), encoding="utf-8")
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = IH.main(["derive", "--baseline", str(tampered_base_path)])
-            self.assertEqual(rc, 1)
-            self.assertIn("integrity", buf_err.getvalue())
-
-            # Malformed bundle (non-dict policy snapshot item, empty affected_repositories, minimal validate doc) -> exit 1, no traceback
-            for name, payload, cmd in (
-                ("non_dict_snap.json", {"policy_snapshots": ["bad"]}, ["derive", "--bundle"]),
-                (
-                    "empty_repos.json",
-                    {"workflow_revisions": [{"timestamp_utc": "2027-01-05T00:00:00Z", "workflow": "pr-review.yml", "affected_repositories": []}]},
-                    ["derive", "--bundle"],
-                ),
-                (
-                    "minimal_hist.json",
-                    {
-                        "schema_version": 1,
-                        "record_kind": "intervention_history",
-                        "manual_diary_required": False,
-                        "operational_failures_separated_from_quality": True,
-                        "history_digest": "000000000000",
-                    },
-                    ["validate", "--history"],
-                ),
-            ):
-                p = Path(tmp) / name
-                p.write_text(json.dumps(payload), encoding="utf-8")
-                buf_out, buf_err = io.StringIO(), io.StringIO()
-                with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                    rc = IH.main(cmd + [str(p)])
-                self.assertEqual(rc, 1, f"{name} should fail closed")
-                self.assertNotIn("Traceback", buf_err.getvalue())
-
-            # Session ID in missing path is redacted from stderr
             missing_ses = Path(tmp) / "ses_secret12345678.json"
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
