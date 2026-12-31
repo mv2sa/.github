@@ -13,18 +13,23 @@ into the explicit policy input; this script only evaluates the declared policy.
 ## Usage
 
 ```sh
+# Materialize explicit policy from category defaults and exceptions
+policy_file="$(mktemp)"
+trap 'rm -f "$policy_file"' EXIT
+python3 scripts/resolve-policy.py --catalog policy/catalog.json > "$policy_file"
+
 # Live read-only collection plus intended policy
-python3 scripts/report-drift.py --policy intended-policy.json --scope public-participating --format markdown
-python3 scripts/report-drift.py --policy intended-policy.json --scope participating --format json
+python3 scripts/report-drift.py --policy "$policy_file" --scope public-participating --format markdown
+python3 scripts/report-drift.py --policy "$policy_file" --scope participating --format json
 
 # Reuse an existing inventory-rules.py JSON snapshot (no GitHub API calls)
-python3 scripts/report-drift.py --policy intended-policy.json --inventory inventory.json --format markdown
+python3 scripts/report-drift.py --policy "$policy_file" --inventory inventory.json --format markdown
 
 # Offline replay from a raw API snapshot fixture
-python3 scripts/report-drift.py --policy intended-policy.json --stdin-snapshot --owner mv2sa
+python3 scripts/report-drift.py --policy "$policy_file" --stdin-snapshot --owner mv2sa
 
 # Optional CI gate: default exits 0 after reporting; --fail-on-drift exits 1 on drift
-python3 scripts/report-drift.py --policy intended-policy.json --inventory inventory.json --fail-on-drift
+python3 scripts/report-drift.py --policy "$policy_file" --inventory inventory.json --fail-on-drift
 ```
 
 Input files must reside inside the working directory or system temporary
@@ -174,8 +179,9 @@ modes, and the absence of mutation or alerting behavior.
 
 ## Known Limits
 
-- Production policy content is intentionally supplied externally so item 1.2
-  owns repository categories, defaults, and explicit exceptions.
+- Category defaults and explicit exceptions live in `policy/catalog.json` and
+  materialize through `scripts/resolve-policy.py` (see [`POLICY.md`](POLICY.md));
+  this reporter evaluates only the resulting explicit policy input.
 - Central GitHub App installation state remains `unknown` under a user token
   in the underlying inventory, so central-review expectations compare policy
   eligibility rather than installation.
