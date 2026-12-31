@@ -276,7 +276,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         status = "historical_feasibility"
     elif when and when >= end:
         status = "post_window"
-    elif when and prior and prior["start_at"] == first and prior["eligibility"] in {
+    elif when and status != "draft_never_ready" and prior and prior["start_at"] == first and prior["eligibility"] in {
         "eligible", "observed_non_primary", "non_default_base", "bot_authored",
         "trivial_zero_diff", "pilot_or_synthetic",
     }:
@@ -365,7 +365,9 @@ def due_for_refresh(entry, window, now, *, lifecycle_pending):
 def inventory_source_failed(projection):
     for item in projection["inventory_unknowns"]:
         reason, field = item["reason"], item["field"]
-        if reason in {"api_error", "parse_error"}:
+        # Inventory already consumes confirmed absence (for example, no workflow directory).
+        # A 404 still present in its unknowns is a failed read, not a known empty source.
+        if reason in {"api_error", "parse_error", "not_found", "file_too_large"}:
             return True
         if (reason in {"forbidden", "unauthorized"} and field not in ADMIN_INVENTORY_FIELDS
                 and not field.startswith("workflows.activation.")):

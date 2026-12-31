@@ -1060,9 +1060,10 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         created_at_raw = pr_sec.get("created_at")
         created_at = _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].pr.created_at")) if created_at_raw is not None else None
         ready_at, start_ambiguous, ready_upper_bound = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
+        opened_ready = pr_sec.get("review_start_kind") == "opened_ready"
+        draft_never_ready = draft and not opened_ready and ready_at is None and not start_ambiguous
         start_rule = protocol["window"]["eligible_start_timestamp_rule"]
         if start_rule == "ready_for_review_or_created_at_utc":
-            opened_ready = pr_sec.get("review_start_kind") == "opened_ready"
             eligible_start_at = ready_at or (created_at if not start_ambiguous and (opened_ready or not draft) else None)
         else:
             eligible_start_at = created_at
@@ -1155,7 +1156,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "pr_number": pr_number,
             "state": state,
             "draft": draft,
-            "draft_never_ready": draft and eligible_start_at is None and not start_ambiguous,
+            "draft_never_ready": draft_never_ready,
             "start_ambiguous": start_ambiguous,
             "ready_upper_bound_at": ready_upper_bound,
             "collection_evidence": raw.get("collection_evidence"),
@@ -1269,7 +1270,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         "draft_never_ready": _optional_bool(
             raw.get("draft_never_ready"),
             f"records[{idx}].draft_never_ready",
-            default=(draft and ready_at_raw is None and eligible_start_raw is None),
+            default=(draft and ready_at_raw is None and raw.get("eligible_start_at") is None),
         ),
         "start_ambiguous": False,
         "ready_upper_bound_at": None,
@@ -1666,7 +1667,8 @@ def build_report(
         frozen = facts.get("start") or {}
         if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
             status = frozen.get("eligibility")
-            if status in {"eligible", "observed_non_primary"}:
+            never_ready = elig_cfg["require_non_draft_start_in_window"] and rec["draft_never_ready"]
+            if status in {"eligible", "observed_non_primary"} and not never_ready:
                 eligible.append(rec)
                 continue
             if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:

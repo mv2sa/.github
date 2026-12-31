@@ -157,13 +157,25 @@ class CollectorTests(unittest.TestCase):
         bucket = state["repositories"][REPO]
         self.assertIsNone(bucket["scanned_through"])
         self.assertIsNone(bucket["pulls"]["1"]["follow_up"]["7"]["captured_at"])
-        unknowns = [{"field": "branch_rules.effective_rules", "reason": "api_error"}]
+        for field, reason in (
+            ("branch_rules.effective_rules", "api_error"),
+            ("workflows.listed.yml", "not_found"),
+            ("workflows.listed.yml", "file_too_large"),
+            ("branch_rules.effective_rules", "not_found"),
+            ("branch_rules.rulesets", "not_found"),
+            ("branch_rules.rulesets.1", "not_found"),
+            ("branch_rules.classic_protection", "not_found"),
+        ):
+            with self.subTest(field=field, reason=reason):
+                self.inventory["repositories"][0]["unknowns"] = [{"field": field, "reason": reason}]
+                run(self.inventory)
+                self.assertTrue(bucket["failed"])
+                self.assertIsNone(bucket["scanned_through"])
+                self.assertIsNone(bucket.get("last_success_at"))
+                self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
+        unknowns = [{"field": "workflows.actions_permissions", "reason": "forbidden"},
+                    {"field": "branch_rules.classic_protection", "reason": "forbidden"}]
         self.inventory["repositories"][0]["unknowns"] = unknowns
-        run(self.inventory)
-        self.assertIsNone(bucket["scanned_through"])
-        self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
-        unknowns[:] = [{"field": "workflows.actions_permissions", "reason": "forbidden"},
-                       {"field": "branch_rules.classic_protection", "reason": "forbidden"}]
         run(self.inventory)
         self.assertEqual(bucket["scanned_through"], C.fmt_ts(due))
         self.assertTrue(C.valid_capture(bucket["pulls"]["1"], "7"))
@@ -188,6 +200,7 @@ class CollectorTests(unittest.TestCase):
 
     def test_retargeting_does_not_hide_known_exclusions_or_override_protocol(self):
         self.protocol["eligible_starts"]["require_non_zero_diff"] = False
+        self.protocol = C.OBS.validate_protocol(self.protocol)
         self.window = C._window(self.protocol, START)
         later = C.parse_ts(self.window["end"]) + timedelta(days=1)
         changes = [event("base_ref_changed")]
@@ -198,6 +211,24 @@ class CollectorTests(unittest.TestCase):
         report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(later), records=rows)
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["exclusions"]["by_reason"], {"bot_authored": 1, "pilot_or_synthetic": 1})
+
+    def test_creation_time_rule_still_excludes_never_ready_drafts(self):
+        self.protocol["window"]["eligible_start_timestamp_rule"] = "created_at_utc"
+        self.protocol = C.OBS.validate_protocol(self.protocol)
+        self.window = C._window(self.protocol, START)
+        never_ready = self.observe(record(draft=True))
+        opened_ready = self.observe(record(2, draft=True, events=[event("convert_to_draft")]))
+        lightweight = {"repo": REPO, "pr_number": 3, "created_at": START, "draft": True, "state": "open"}
+        self.assertEqual(never_ready["eligibility"], "draft_never_ready")
+        self.assertEqual(opened_ready["eligibility"], "eligible")
+        older = json.loads(json.dumps(never_ready))
+        older["eligibility"] = "eligible"
+        older["record"]["collection_evidence"]["start"]["eligibility"] = "eligible"
+        self.assertEqual(self.observe(record(draft=True), previous=older)["eligibility"], "draft_never_ready")
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(NOW),
+                                    records=[older["record"], opened_ready["record"], lightweight])
+        self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
+        self.assertEqual(report["exclusions"]["by_reason"]["draft_never_ready"], 2)
 
     def test_paginated_restart_backfill_preserves_older_observations(self):
         state = C.new_state(self.window, [REPO])
