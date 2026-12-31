@@ -32,10 +32,11 @@ A successful provenance status at merge must also have a finalized witness
 (`witnessFinalized: true`) with no unfinalized witness gap; otherwise it is
 unexplained. Label/gate mismatches compare asserted positive blockers,
 `Code approved; ...` approval claims, `unverified review:approved`,
-`unverified human:tradeoff-approved`, ` (trade-off approved)` suffix claims, and
-negative `missing ...` claims against merge labels and are explained only when
-matching label removal/change events occurred after the gate timestamp and
-before merge; otherwise they remain unexplained. `needs:issue` is reconstructed
+`unverified human:tradeoff-approved`, ` (trade-off approved)` suffix claims,
+`conflicting review labels (...)` / `conflicting trade-off labels (...)`
+assertions, and negative `missing ...` claims against merge labels and are
+explained only when matching label removal/change events occurred after the
+gate timestamp and before merge; otherwise they remain unexplained. `needs:issue` is reconstructed
 from live label events (and offline events when supplied), and live collection
 records complete label history so its absence is known; its assertion is skipped
 only when offline state is unavailable. Conflicting review-state labels (more
@@ -83,9 +84,11 @@ fields ignored) plus optional `status_history`, `label_events`, and
 `label_history_complete` (boolean; asserts complete label history so absent
 labels are known). Offline windows also require `window_complete` as an object
 with `start`, `end`, and non-empty `repositories` whose interval covers the
-requested window and whose repository list covers the requested scope; replay
-bundles without that attestation remain usable for reporting but cannot satisfy
-window eligibility. Live collection requires at least one explicit `--repo` and
+requested window and whose repository list covers the evaluated scope; when
+`--repo` is omitted, scope defaults to all enrolled policy repositories for
+mode reconciliation, attestation coverage, and eligibility. Replay bundles
+without that attestation remain usable for reporting but cannot satisfy window
+eligibility. Live collection requires at least one explicit `--repo` and
 enumerates merged PRs itself. Live windows must close before collection starts,
 and malformed listing rows fail closed. Inputs must stay inside the working
 directory or system temporary directory, are bounded to 50 MiB, and reject

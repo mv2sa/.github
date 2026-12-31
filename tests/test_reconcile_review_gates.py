@@ -536,6 +536,25 @@ class EvidenceAccountingTests(unittest.TestCase):
             gate=_failure_gate(18, "#18@main | Blocked by: review:needed (trade-off approved)"))
         self.assertNotIn("review_label_gate_mismatch",
                          [d["code"] for d in _evaluate([rec._evidence_entry(failure_suffix_present, 0)])["pull_requests"][0]["discrepancies"]])
+        conflict_review = _raw_entry(19, labels=["review:needed"], gate=_failure_gate(
+            19, "#19@main | Blocked by: conflicting review labels (review:needed, review:approved)"))
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(conflict_review, 0)]), 19))
+        conflict_review_removed = copy.deepcopy(conflict_review)
+        conflict_review_removed["label_events"] = [
+            _label_event("unlabeled", "review:approved", "2026-01-01T23:30:00Z", id=4)]
+        self.assertIn(("review_label_gate_mismatch", True, "gate_status_predates_review_label_change"),
+                      _codes(_evaluate([rec._evidence_entry(conflict_review_removed, 0)]), 19))
+        conflict_tradeoff = _raw_entry(
+            20, labels=["review:approved", "human:tradeoff-review"],
+            gate=_failure_gate(20, "#20@main | Blocked by: conflicting trade-off labels (human:tradeoff-review, human:tradeoff-approved)"))
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(conflict_tradeoff, 0)]), 20))
+        conflict_tradeoff_removed = copy.deepcopy(conflict_tradeoff)
+        conflict_tradeoff_removed["label_events"] = [
+            _label_event("unlabeled", "human:tradeoff-approved", "2026-01-01T23:30:00Z", id=5)]
+        self.assertIn(("review_label_gate_mismatch", True, "gate_status_predates_review_label_change"),
+                      _codes(_evaluate([rec._evidence_entry(conflict_tradeoff_removed, 0)]), 20))
 
     def test_same_second_ids_order_statuses_and_labels(self):
         advisory = _status("mv2sa/pr-provenance", "success",
@@ -688,6 +707,33 @@ class ObservationWindowTests(unittest.TestCase):
                                        "repositories": ["mv2sa/agent-toolkit"]},
                           evaluated_at=self.AFTER)
         self.assertTrue(wider["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
+
+    def test_offline_scope_defaults_to_all_enrolled_repositories(self):
+        policy = _policy("mv2sa/agent-toolkit")
+        policy["repositories"]["mv2sa/second"] = copy.deepcopy(
+            policy["repositories"]["mv2sa/agent-toolkit"])
+        inventory = _inventory(_inventory_record("mv2sa/agent-toolkit"))
+        inventory["repositories"].append(_inventory_record("mv2sa/second", gate="required"))
+        entry = _entry(1)
+        attestation = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-03T00:00:00Z",
+                       "repositories": ["mv2sa/agent-toolkit", "mv2sa/second"]}
+        report = rec.evaluate_reconciliation(
+            policy, inventory, [entry], evidence_source="offline_bundle", requested_repos=None,
+            window_start=self.START, window_end=self.END, window_attestation=attestation,
+            evaluated_at=self.AFTER)
+        self.assertEqual(report["summary"]["repositories_evaluated"], 2)
+        self.assertIn("mv2sa/second", report["observation_window"]["unreconciled_repositories"])
+        self.assertIn("mode_reconciliation_not_clean",
+                      report["stricter_enforcement"]["blocking_reasons"])
+        self.assertFalse(report["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
+        narrow_attestation = {**attestation, "repositories": ["mv2sa/agent-toolkit"]}
+        narrow = rec.evaluate_reconciliation(
+            policy, inventory, [entry], evidence_source="offline_bundle", requested_repos=None,
+            window_start=self.START, window_end=self.END, window_attestation=narrow_attestation,
+            evaluated_at=self.AFTER)
+        self.assertIn("offline_window_repositories_not_covered",
+                      narrow["observation_window"]["completeness_reasons"])
+        self.assertFalse(narrow["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
 
     def test_window_must_close_before_collection_starts(self):
         report = _evaluate([_entry(1)], window_start=self.START, window_end=self.END,

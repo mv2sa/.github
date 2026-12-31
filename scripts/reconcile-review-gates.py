@@ -49,6 +49,7 @@ REVIEW_STATE_LABELS = frozenset({"review:approved", "review:needed", "review:nee
 TRADEOFF_LABELS = frozenset({"human:tradeoff-review", "human:tradeoff-approved"})
 POSITIVE_BLOCKERS = ("review:needed", "review:needs-changes", "human:tradeoff-review", "needs:issue")
 NEGATIVE_BLOCKER_RE = re.compile(r"\bmissing\s+([a-z]+:[A-Za-z0-9_.-]{1,80})\b")
+CONFLICT_LABELS_RE = re.compile(r"conflicting\s+(?:review|trade-off)\s+labels\s+\(([^)]*)\)")
 REVIEW_LABEL_RE = re.compile(r"^(?:review|human):[A-Za-z0-9_.-]{1,80}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_STATUS_HISTORY = 10000
@@ -654,6 +655,10 @@ def _gate_label_conditions(
             add("asserted_label_absent", "human:tradeoff-approved")
         if " (trade-off approved)" in description and "human:tradeoff-approved" not in labels:
             add("asserted_label_absent", "human:tradeoff-approved")
+        for raw_labels in CONFLICT_LABELS_RE.findall(description):
+            for token in (part.strip() for part in raw_labels.split(",")):
+                if token and _tracked_label(token) and token not in labels:
+                    add("asserted_label_absent", token)
     if gate["state"] == "failure":
         if "Code approved; blocked by:" in description and "review:approved" not in labels:
             conditions.append(("asserted_code_approved_missing_approval", "review:approved"))
@@ -903,8 +908,7 @@ def evaluate_reconciliation(
         all_disps.extend(disps)
 
     inside = [p for p in pr_results if p["in_window"]]
-    scope_lowers = (sorted(requested_lower) if requested_repos else
-                    sorted({p["repo"].lower() for p in (inside if declared else pr_results)}))
+    scope_lowers = sorted(requested_lower) if requested_repos else sorted(policy["repositories"])
     scope_repos = [repo_by_lower[s]["repo"] for s in scope_lowers if s in repo_by_lower]
     scope_mode_disps = [d for d in mode_disps if d["scope"].lower() in set(scope_lowers)]
     mode_unexplained_scope = sum(1 for d in scope_mode_disps if not d["explained"])
