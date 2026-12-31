@@ -185,10 +185,51 @@ class ReviewExchanges(unittest.TestCase):
         self.assertTrue(pair["conflicting_duplicate_evidence"])
         self.assertTrue(pair["censored"])
         self.assertEqual(pair["review_rounds_observed"], 0)
+        self.assertEqual(pair["provider_retry_status"], "unknown")
         self.assertEqual(
             report["unresolved_by_observed_review_round"]["rounds"]["1"]["unknown_by_round"],
             1,
         )
+
+    def test_excluded_copies_conflict_with_eligible_event_ids(self):
+        def custom_row(base_sha="c" * 40, **updates):
+            return {
+                "source": "comment",
+                "id": 1,
+                "actor": "custom",
+                "head": "b" * 40,
+                "submitted": "2026-03-20T10:00:00Z",
+                "state": "approved",
+                "base": "main",
+                "baseSha": base_sha,
+                "benchmark": False,
+                "advisory": False,
+                **updates,
+            }
+
+        exclusion_copies = {
+            "benchmark": custom_row(benchmark=True),
+            "advisory": custom_row(advisory=True),
+            "scope": custom_row(base_sha="d" * 40),
+        }
+        for reason, excluded_copy in exclusion_copies.items():
+            with self.subTest(reason=reason):
+                record = {
+                    "repo": "mv2sa/example",
+                    "number": 107,
+                    "head": "b" * 40,
+                    "baseRef": "main",
+                    "baseSha": "c" * 40,
+                    "state": "open",
+                    "evidence": [custom_row(), excluded_copy],
+                }
+                report = analyze([record])
+                pair = report["pairs"][0]
+                self.assertTrue(pair["conflicting_duplicate_evidence"])
+                self.assertIsNone(pair["first_pass_clean"])
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertIsNone(pair["correction_exchange_count"])
+                self.assertEqual(pair["final_coverage"], "unknown")
 
     def test_ambiguous_order_does_not_choose_a_first_verdict(self):
         record = {
@@ -448,6 +489,98 @@ class ReviewExchanges(unittest.TestCase):
         self.assertEqual(pair["outcome"], "censored")
         self.assertEqual(pair["correction_exchange_count"], 1)
         self.assertEqual(pair["exchange_count_status"], "censored_lower_bound")
+
+    def test_malformed_review_heads_are_unknown_and_invalid_record_heads_rejected(self):
+        for index, bad_head in enumerate(("unknown", "a" * 39), start=1):
+            with self.subTest(bad_head=bad_head):
+                record = {
+                    "repo": "mv2sa/example",
+                    "number": 108 + index,
+                    "head": "b" * 40,
+                    "baseRef": "main",
+                    "baseSha": "c" * 40,
+                    "state": "open",
+                    "evidence": [
+                        {
+                            "source": "comment",
+                            "id": index,
+                            "actor": "custom",
+                            "head": bad_head,
+                            "submitted": "2026-03-21T10:00:00Z",
+                            "state": "approved",
+                            "base": "main",
+                            "baseSha": "c" * 40,
+                            "benchmark": False,
+                            "advisory": False,
+                        }
+                    ],
+                }
+                pair = analyze([record])["pairs"][0]
+                self.assertIsNone(pair["first_pass_clean"])
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertIsNone(pair["correction_exchange_count"])
+                self.assertEqual(pair["final_coverage"], "unknown")
+                self.assertIn("invalid_review_head", pair["evidence_gaps"])
+
+        with self.assertRaisesRegex(ValueError, "full 40-character current commit SHA"):
+            analyze(
+                [
+                    {
+                        "repo": "mv2sa/example",
+                        "number": 110,
+                        "head": "unknown",
+                        "state": "open",
+                        "evidence": [],
+                    }
+                ]
+            )
+
+    def test_empty_or_unavailable_attempt_evidence_is_not_zero_retries(self):
+        empty_attempts = {
+            "repo": "mv2sa/example",
+            "number": 111,
+            "head": "b" * 40,
+            "baseRef": "main",
+            "baseSha": "c" * 40,
+            "state": "open",
+            "evidence": [
+                {
+                    "source": "review",
+                    "id": 1,
+                    "actor": "reviewer-a[bot]",
+                    "head": "b" * 40,
+                    "submitted": "2026-03-22T10:00:00Z",
+                    "state": "APPROVED",
+                    "route": {"status": "present", "attempts": []},
+                }
+            ],
+        }
+        dismissed_only = {
+            "repo": "mv2sa/example",
+            "number": 112,
+            "head": "c" * 40,
+            "baseRef": "main",
+            "baseSha": "d" * 40,
+            "state": "open",
+            "evidence": [],
+            "dismissedReviews": [
+                {
+                    "source": "review",
+                    "id": 2,
+                    "actor": "reviewer-b[bot]",
+                    "head": "c" * 40,
+                    "submitted": "2026-03-22T11:00:00Z",
+                    "state": "DISMISSED",
+                }
+            ],
+        }
+        report = analyze([empty_attempts, dismissed_only])
+        pairs = {pair["number"]: pair for pair in report["pairs"]}
+        self.assertEqual(pairs[111]["provider_retry_attempts"], 0)
+        self.assertEqual(pairs[111]["provider_retry_status"], "unknown")
+        self.assertEqual(pairs[112]["provider_retry_attempts"], 0)
+        self.assertEqual(pairs[112]["provider_retry_status"], "unknown")
+        self.assertEqual(report["summary"]["provider_retry_unknown_pairs"], 2)
 
     def test_missing_head_and_dismissal_do_not_receive_clean_coverage(self):
         missing_head_record = {

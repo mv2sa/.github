@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 
 SCHEMA_VERSION = 1
+COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 CLEAN_STATES = {"APPROVED", "APPROVE"}
 BLOCKING_STATES = {
     "CHANGES_REQUESTED",
@@ -34,6 +36,16 @@ def _timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _valid_commit_sha(value: Any) -> bool:
+    return isinstance(value, str) and COMMIT_SHA_RE.fullmatch(value) is not None
+
+
+def _event_identity(source: str, event_id: Any) -> tuple[str, str, str] | None:
+    if isinstance(event_id, (str, int)) and not isinstance(event_id, bool) and str(event_id):
+        return source, type(event_id).__name__, str(event_id)
+    return None
 
 
 def _decision(state: Any) -> str:
@@ -84,22 +96,29 @@ def _scope_status(row: dict[str, Any], record: dict[str, Any], actor: str) -> st
         if (
             isinstance(row_ref, str)
             and row_ref
-            and isinstance(row_sha, str)
-            and row_sha
+            and _valid_commit_sha(row_sha)
             and isinstance(base_ref, str)
             and base_ref
-            and isinstance(merge_base_sha, str)
-            and merge_base_sha
+            and _valid_commit_sha(merge_base_sha)
         ):
-            return "verified" if (row_ref, row_sha) == (base_ref, merge_base_sha) else "out_of_scope"
+            return (
+                "verified"
+                if (row_ref, row_sha.lower()) == (base_ref, merge_base_sha.lower())
+                else "out_of_scope"
+            )
         return "unknown"
-    if isinstance(row_ref, str) and row_ref and isinstance(row_sha, str) and row_sha:
-        if not isinstance(base_ref, str) or not isinstance(base_sha, str):
+    if isinstance(row_ref, str) and row_ref and _valid_commit_sha(row_sha):
+        if not isinstance(base_ref, str) or not base_ref or not _valid_commit_sha(base_sha):
             return "unknown"
-        return "verified" if (row_ref, row_sha) == (base_ref, base_sha) else "out_of_scope"
+        return "verified" if (row_ref, row_sha.lower()) == (base_ref, base_sha.lower()) else "out_of_scope"
     # delivery-baseline v1 retains only this derived flag. It can establish current
     # coverage, but cannot establish the base scope of an older custom review.
-    if row.get("current") is True and isinstance(base_ref, str) and isinstance(base_sha, str):
+    if (
+        row.get("current") is True
+        and isinstance(base_ref, str)
+        and base_ref
+        and _valid_commit_sha(base_sha)
+    ):
         return "verified"
     return "unknown"
 
@@ -135,10 +154,12 @@ def _event(
             scope_status = "unknown"
             unknown_reason = "benchmark_status_unknown"
 
-    head = row.get("head") if isinstance(row.get("head"), str) and row.get("head") else None
+    raw_head = row.get("head")
+    head = raw_head.lower() if _valid_commit_sha(raw_head) else None
     if head is None:
-        scope_status = "unknown"
-        unknown_reason = "missing_review_head"
+        if scope_status != "out_of_scope":
+            scope_status = "unknown"
+            unknown_reason = "missing_review_head" if raw_head in (None, "") else "invalid_review_head"
     elif scope_status == "unknown" and unknown_reason is None:
         unknown_reason = "review_scope_unverified"
     return {
@@ -166,6 +187,47 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
     }
     events: list[dict[str, Any]] = []
 
+    eligibility_by_id: dict[tuple[str, str, str], list[tuple[str, bool]]] = {}
+    raw_rows: list[tuple[dict[str, Any], str, str]] = []
+    for row in record.get("evidence") or []:
+        if isinstance(row, dict):
+            raw_rows.append((row, str(row.get("source") or "review"), "review"))
+    for row in record.get("failures") or []:
+        if isinstance(row, dict):
+            raw_rows.append((row, "failure", "failure"))
+    for row in record.get("dismissedReviews") or []:
+        if isinstance(row, dict):
+            raw_rows.append((row, "review", "dismissed"))
+
+    for row, source, kind in raw_rows:
+        actor = row.get("actor")
+        identity = _event_identity(source, row.get("id"))
+        if identity is None or not isinstance(actor, str) or not actor:
+            continue
+        excluded = False
+        if kind == "review":
+            excluded = (
+                row.get("advisory") is True
+                or row.get("benchmark") is True
+                or _scope_status(row, record, actor) == "out_of_scope"
+            )
+        elif kind == "dismissed":
+            excluded = _scope_status(row, record, actor) == "out_of_scope"
+        eligibility_by_id.setdefault(identity, []).append((actor, excluded))
+
+    disputed_eligible_ids: set[tuple[str, str, str, str]] = set()
+    for identity, copies in eligibility_by_id.items():
+        if any(excluded for _, excluded in copies) and any(not excluded for _, excluded in copies):
+            disputed_eligible_ids.update(
+                (*identity, actor) for actor, excluded in copies if not excluded
+            )
+
+    def append_event(event: dict[str, Any]) -> None:
+        identity = _event_identity(event["source"], event.get("id"))
+        if identity is not None and (*identity, event["actor"]) in disputed_eligible_ids:
+            event["_eligibility_conflict"] = True
+        events.append(event)
+
     for row in record.get("evidence") or []:
         if not isinstance(row, dict):
             counts["unattributed"] += 1
@@ -183,7 +245,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if ev["scope_status"] == "out_of_scope":
             counts["out_of_scope"] += 1
             continue
-        events.append(ev)
+        append_event(ev)
 
     for row in record.get("failures") or []:
         if not isinstance(row, dict):
@@ -193,7 +255,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if ev is None:
             counts["unattributed"] += 1
             continue
-        events.append(ev)
+        append_event(ev)
 
     for row in record.get("dismissedReviews") or []:
         if not isinstance(row, dict):
@@ -206,7 +268,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if ev["scope_status"] == "out_of_scope":
             counts["out_of_scope"] += 1
             continue
-        events.append(ev)
+        append_event(ev)
     return events, counts
 
 
@@ -232,14 +294,22 @@ def _dedupe_events(
     for event in events:
         pair = (event["_repo"], event["_number"], event["actor"])
         event_id = event.get("id")
-        if isinstance(event_id, (str, int)) and not isinstance(event_id, bool) and str(event_id):
-            key = (event["source"], type(event_id).__name__, str(event_id))
+        identity = _event_identity(event["source"], event_id)
+        if identity is not None:
+            key = identity
         else:
             # The producer normally supplies stable review/comment IDs. Exact
             # id-less replays can still be collapsed, but remain visible as unknown.
             key = ("idless", event["source"], _event_fingerprint(event))
             event["unknown_reason"] = event["unknown_reason"] or "missing_event_id"
             event["scope_status"] = "unknown"
+        if event.pop("_eligibility_conflict", False):
+            if key not in conflicts:
+                conflicts.add(key)
+                selected.pop(key, None)
+                conflict_count += 1
+            conflict_pairs.add(pair)
+            continue
         if key in conflicts:
             conflict_pairs.add(pair)
             continue
@@ -310,6 +380,8 @@ def _route_counts(event: dict[str, Any]) -> tuple[int, int, bool]:
     if isinstance(route, dict) and route.get("status") == "present":
         attempts = route.get("attempts")
         if isinstance(attempts, list):
+            if not attempts:
+                return 0, 0, True
             failed = 0
             retries = 0
             attempted = 0
@@ -437,7 +509,7 @@ def _analyze_pair(
     failed_review_attempts = sum(1 for event in ordered if event["decision"] == "failure")
     failed_provider_attempts = 0
     provider_retries = 0
-    route_counts_unknown = False
+    route_counts_unknown = not any(event["decision"] != "dismissed" for event in ordered)
     declared_rounds = set()
     for event in ordered:
         if event["decision"] == "dismissed":
@@ -841,8 +913,9 @@ def _validate_record(record: Any) -> dict[str, Any]:
     head = record.get("head")
     if not isinstance(repo, str) or not repo or not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise ValueError("Evidence record must include a repository and positive PR number.")
-    if not isinstance(head, str) or not head:
-        raise ValueError(f"{repo}#{number} is missing its verified current head.")
+    if not _valid_commit_sha(head):
+        raise ValueError(f"{repo}#{number} must include a full 40-character current commit SHA.")
+    record["head"] = head.lower()
     for key in ("evidence", "failures", "dismissedReviews"):
         if key in record and not isinstance(record[key], list):
             raise ValueError(f"{repo}#{number} field {key} must be a list.")

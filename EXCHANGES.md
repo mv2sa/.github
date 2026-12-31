@@ -5,10 +5,16 @@ from `scripts/review-evidence.py`. It makes no GitHub requests, dispatches no
 reviewers, changes no policy, and does not run a benchmark.
 
 ```sh
-python3 scripts/review-evidence.py mv2sa/REPO NUMBER --at-merge > evidence.json
+python3 scripts/review-evidence.py mv2sa/REPO NUMBER --at-merge \
+  --review-bot 'spell-decomposer[bot]' > evidence.json
 python3 scripts/review-exchanges.py evidence.json --format json
 python3 scripts/review-exchanges.py evidence.json --format markdown
 ```
+
+For the current `mv2sa/.github` central-review installation,
+`spell-decomposer[bot]` is resolved from a successful main-branch workflow run
+bound to the configured App client ID. Re-verify the login if that installation
+changes; do not infer it from PR comments.
 
 The input may be one `review-evidence.py` record, an array of records, or JSONL.
 Conflicting snapshots for the same PR are rejected rather than silently
@@ -20,7 +26,10 @@ selecting one. Review and failure bodies are neither read nor emitted.
   review or failure is its observed start. The evidence collector currently
   returns bot review evidence only. Known benchmark and advisory rows are
   excluded. Exact replays with the same source and event ID are removed; a
-  conflicting duplicate ID makes that pair's result unknown.
+  conflicting duplicate ID, including copies that disagree on benchmark,
+  advisory, or scope eligibility, makes that pair's result unknown. Current and
+  reviewed heads must be full 40-character commit SHAs; malformed review heads
+  remain unknown and an invalid current head rejects the record.
 - A first-pass clean is an explicit `APPROVED` / `approved` review as the first
   observed event. It has zero correction exchanges. A comment-only review is
   not a clean verdict.
@@ -38,7 +47,8 @@ selecting one. Review and failure bodies are neither read nor emitted.
   clean leaves both eventual-clean credit and elapsed time unknown.
 - Provider retry attempts and failed review attempts are separate from
   correction exchanges. Failures do not count as clean verdicts. Retry counts
-  require explicit route attempts; a missing route is unknown, not zero.
+  require explicit route attempts; a missing route or empty attempts list is
+  unknown, not zero. Skipped attempts count as neither retries nor failures.
 - `unresolved_by_observed_review_round` uses the ordinal count of recorded
   review results, not a policy cap or a hosted model's declared round.
   It is cumulative by round: a pair still unresolved after rounds one and two
