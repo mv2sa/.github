@@ -1544,6 +1544,115 @@ class ReportDriftTests(unittest.TestCase):
                             checked += 1
         self.assertEqual(checked, len(mutations) * len(approval_maps) * 2 * 2)
 
+    def test_underscore_workflow_filenames_remain_observable_and_report_drift(self):
+        unpinned_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/underscore-workflows",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [
+                            {
+                                "caller_file": ".github/workflows/_build.yml",
+                                "job": "build",
+                                "target_workflow": "_build.yml",
+                                "ref_kind": "tag_or_branch",
+                                "ref": "main",
+                                "pin_status": "unpinned",
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/underscore-workflows": {
+                    "pins": {"allow_local": False}
+                }
+            },
+        }
+        report = dr.evaluate_drift(unpinned_inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        item = report["repositories"][0]
+        self.assertEqual(item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in item["drift"]],
+            [("pins.reusable_callers", "unpinned")],
+        )
+        self.assertEqual(item["drift"][0]["details"]["target_workflow"], "_build.yml")
+        self.assertEqual(item["indeterminate"], [])
+
+        stale_inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/underscore-stale",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "reusable_callers": [
+                            {
+                                "caller_file": ".github/workflows/_build.yml",
+                                "job": "build",
+                                "target_workflow": "_build.yml",
+                                "ref_kind": "sha",
+                                "ref": STALE_SHA,
+                                "pin_status": "stale",
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        stale_policy = {
+            "schema_version": 1,
+            "repositories": {
+                "acme/underscore-stale": {
+                    "pins": {
+                        "approved_workflow_revisions": {
+                            "issue-triage.yml": [STALE_SHA],
+                        }
+                    }
+                }
+            },
+        }
+        stale_report = dr.evaluate_drift(
+            stale_inventory, stale_policy, evaluated_at="2026-12-30T00:00:00Z"
+        )
+        stale_item = stale_report["repositories"][0]
+        self.assertEqual(stale_item["status"], "drift")
+        self.assertEqual(
+            [(entry["field"], entry["actual"]) for entry in stale_item["drift"]],
+            [("pins.reusable_callers", "stale")],
+        )
+        self.assertEqual(stale_item["drift"][0]["details"]["target_workflow"], "_build.yml")
+        self.assertEqual(stale_item["indeterminate"], [])
+
+        base_caller = {
+            "caller_file": ".github/workflows/_build.yml",
+            "job": "build",
+            "target_workflow": "_build.yml",
+            "pin_status": "stale",
+            "ref_kind": "sha",
+            "ref": STALE_SHA,
+        }
+        self.assertEqual(
+            dr._classify_caller(
+                base_caller,
+                approved_revisions=None,
+                allow_local=False,
+                complete=True,
+                incomplete_reason=None,
+                source_head_unknown=False,
+            )["outcome"],
+            "drift",
+        )
+
     def test_missing_effective_protection_field_is_indeterminate_not_false_drift(self):
         inventory = {
             "schema_version": 1,

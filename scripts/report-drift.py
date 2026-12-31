@@ -36,6 +36,7 @@ MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 MISSING = object()
 
 WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.ya?ml$")
+OBSERVED_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,200}\.ya?ml$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\[\]-]{0,79}$")
 CONTEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,120}$")
@@ -590,7 +591,9 @@ def _classify_caller(
 ) -> dict[str, Any]:
     details = _caller_details(caller)
     target = caller.get("target_workflow")
-    identity_valid = isinstance(target, str) and WORKFLOW_NAME_RE.fullmatch(target) is not None
+    identity_valid = (
+        isinstance(target, str) and OBSERVED_WORKFLOW_NAME_RE.fullmatch(target) is not None
+    )
     if not identity_valid:
         reason = (
             "missing_observation"
@@ -698,7 +701,7 @@ def _eval_pins(
             continue
         callers.append(entry)
         target = entry.get("target_workflow")
-        if isinstance(target, str) and WORKFLOW_NAME_RE.fullmatch(target) is not None:
+        if isinstance(target, str) and OBSERVED_WORKFLOW_NAME_RE.fullmatch(target) is not None:
             valid_identities.add(target)
         else:
             missing_identity_count += 1
