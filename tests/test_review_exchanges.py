@@ -457,6 +457,60 @@ class ReviewExchanges(unittest.TestCase):
         self.assertNotIn(103, pairs)
         self.assertEqual(report["summary"]["out_of_scope_reviews_excluded"], 1)
 
+    def test_conflicting_merged_scope_entries_are_unknown_in_either_order(self):
+        for current_first in (True, False):
+            with self.subTest(current_first=current_first):
+                record = {
+                    "repo": "mv2sa/example",
+                    "number": 113,
+                    "head": "b" * 40,
+                    "baseRef": "main",
+                    "baseSha": "d" * 40,
+                    "mergeBaseSha": "c" * 40,
+                    "state": "closed",
+                    "merged": True,
+                    "mergedAt": "2026-03-23T12:00:00Z",
+                    "evidence": [
+                        {
+                            "source": "comment",
+                            "id": 10,
+                            "actor": "custom",
+                            "head": "b" * 40,
+                            "submitted": "2026-03-23T11:00:00Z",
+                            "state": "approved",
+                            "base": "main",
+                            "baseSha": base_sha,
+                            "benchmark": False,
+                            "advisory": False,
+                        }
+                        for base_sha in ("c" * 40, "d" * 40)
+                    ],
+                    "reconstruction": {
+                        "merged": True,
+                        "finalHead": "b" * 40,
+                        "missing": [],
+                        "atMerge": {
+                            "finalRevision": [
+                                {
+                                    "source": "comment",
+                                    "id": 10,
+                                    "actor": "custom",
+                                    "state": "approved",
+                                    "current": current,
+                                }
+                                for current in (
+                                    (True, False) if current_first else (False, True)
+                                )
+                            ],
+                            "priorRevisions": [],
+                        },
+                    },
+                }
+                pair = analyze([record])["pairs"][0]
+                self.assertIsNone(pair["first_pass_clean"])
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertEqual(pair["final_coverage"], "unknown")
+
     def test_open_unresolved_pair_retains_censored_exchange_lower_bound(self):
         record = {
             "repo": "mv2sa/example",

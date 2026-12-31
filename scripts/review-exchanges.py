@@ -77,18 +77,23 @@ def _scope_status(row: dict[str, Any], record: dict[str, Any], actor: str) -> st
         at_merge = reconstruction.get("atMerge")
         if not isinstance(at_merge, dict):
             return "unknown"
-        for evidence in at_merge.get("finalRevision") or []:
+        matching_evidence = [
+            evidence
+            for evidence in at_merge.get("finalRevision") or []
             if (
                 isinstance(evidence, dict)
                 and evidence.get("source") == row.get("source")
                 and str(evidence.get("id")) == str(row.get("id"))
                 and evidence.get("actor") == actor
-            ):
-                if evidence.get("current") is True:
-                    return "verified"
-                if evidence.get("current") is False:
-                    return "out_of_scope"
-                return "unknown"
+            )
+        ]
+        if matching_evidence:
+            current_values = [evidence.get("current") for evidence in matching_evidence]
+            if all(value is True for value in current_values):
+                return "verified"
+            if all(value is False for value in current_values):
+                return "out_of_scope"
+            return "unknown"
         missing = reconstruction.get("missing")
         if not isinstance(missing, list) or "merge_base_unverified" in missing:
             return "unknown"
