@@ -2768,8 +2768,8 @@ jobs:
               if (text.includes(`${SPELL_BANNER_BASE}/`)) return text;
               const asset = verdict === "approved" ? "approved.svg" : "needs-changes.svg";
               const alt = verdict === "approved"
-                ? "Spell Decomposer — Seal intact, zero blockers"
-                : "Spell Decomposer — Blockers found";
+                ? "Spell Decomposer — Seal Pristine, approved, zero blockers"
+                : "Spell Decomposer — Seal Corrupted, blockers found";
               const banner = `<p><img src="${SPELL_BANNER_BASE}/${asset}" alt="${alt}" width="760" /></p>`;
               const heading = "<h3>Code Review Summary</h3>";
               if (text.startsWith(heading)) {
