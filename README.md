@@ -35,6 +35,18 @@ python3 scripts/inventory-rules.py --repo mv2sa/agent-toolkit --format markdown
 
 Inaccessible settings are recorded explicitly as `unknown` with a reason code (for example, `plan_restricted` for private repository rulesets on free plans, `requires_github_app_auth` for GitHub App repository installations under a user token, `not_exposed_by_api` for per-workflow `pull_request_target` event policies and Copilot quota, and `dynamic_expression` for non-literal workflow inputs). Use `--scope public-participating` whenever sharing output publicly so private repository metadata stays local.
 
+## Repository rules drift report
+
+Compare the read-only inventory with an explicit intended per-repository policy to report drift in checks, branch protection, workflow pins, and reviewer activation without mutating repository settings or generating routine alerts:
+
+```sh
+python3 scripts/report-drift.py --policy intended-policy.json --scope public-participating --format markdown
+python3 scripts/report-drift.py --policy intended-policy.json --inventory inventory.json --format json
+python3 scripts/report-drift.py --policy intended-policy.json --stdin-snapshot --format json
+```
+
+Unlisted repositories remain unmanaged, unknown or incomplete observations stay `indeterminate` instead of becoming false drift, and `--fail-on-drift` is optional (default exit 0 after reporting). See [`DRIFT.md`](DRIFT.md) for the policy contract, output semantics, and fixture-backed tests.
+
 ## Delivery baseline records and timing
 
 Collect versioned PR delivery baseline records (`schema_version: 1`) joining repository, PR, revisions, inventory policy, authorship provenance, hosted review evidence, verification checks, merge state, follow-up references, and timer-free timing/overhead breakdowns without emitting raw PR or comment text:
