@@ -854,54 +854,54 @@ def _extract_delivery_baseline_ready_at(
     timing: dict[str, Any],
     idx: int,
 ) -> tuple[str | None, bool]:
-    """Extract first-ready timestamp from delivery_baseline v1 evidence.
+    """Extract authoritative first-ready timestamp from delivery_baseline v1 evidence.
 
-    Returns (ready_at_utc, ambiguous_draft_start).
+    Returns (ready_at_utc, ambiguous_draft_start). Never infers first-ready from
+    accounting gaps or review triggers alone; if draft transitions are evidenced
+    without an explicit ready_for_review_at timestamp, marks the start ambiguous.
     """
     for src, key in ((pr_sec, "ready_for_review_at"), (obs, "ready_for_review_at")):
         val = src.get(key)
         if val is not None:
             return _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}")), False
 
-    # Check timing.per_review_overhead for ready_for_review trigger timestamps
-    ready_candidates: list[datetime] = []
+    saw_draft_evidence = False
+
     pro = timing.get("per_review_overhead")
-    if isinstance(pro, dict):
-        rows = pro.get("reviews") if isinstance(pro.get("reviews"), list) else pro.get("per_review")
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict) and row.get("trigger_source") == "ready_for_review":
-                    trig = row.get("trigger_at")
-                    if isinstance(trig, str) and trig:
-                        ready_candidates.append(_parse_utc_ts(trig, f"records[{idx}].timing.trigger_at"))
+    if pro is not None:
+        if not isinstance(pro, dict):
+            raise ProtocolError(f"records[{idx}].timing.per_review_overhead must be a JSON object")
+        rows = pro.get("reviews") if "reviews" in pro else pro.get("per_review")
+        if rows is not None:
+            if not isinstance(rows, list):
+                raise ProtocolError(f"records[{idx}].timing.per_review_overhead reviews must be a JSON array")
+            for r_idx, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    raise ProtocolError(f"records[{idx}].timing.per_review_overhead[{r_idx}] must be a JSON object")
+                trig_src = row.get("trigger_source")
+                if trig_src is not None and not isinstance(trig_src, str):
+                    raise ProtocolError(f"records[{idx}].timing.per_review_overhead[{r_idx}].trigger_source must be a string")
+                if trig_src == "ready_for_review":
+                    saw_draft_evidence = True
 
-    # Check timing.unknown_accounting.unknown_intervals for draft intervals
-    draft_intervals: list[tuple[datetime, datetime]] = []
     ua = timing.get("unknown_accounting")
-    if isinstance(ua, dict) and isinstance(ua.get("unknown_intervals"), list):
-        for iv in ua["unknown_intervals"]:
-            if isinstance(iv, dict) and iv.get("reason") in DRAFT_UNKNOWN_REASONS:
-                s_raw, e_raw = iv.get("start"), iv.get("end")
-                if isinstance(s_raw, str) and isinstance(e_raw, str):
-                    draft_intervals.append(
-                        (
-                            _parse_utc_ts(s_raw, f"records[{idx}].timing.draft_start"),
-                            _parse_utc_ts(e_raw, f"records[{idx}].timing.draft_end"),
-                        )
-                    )
+    if ua is not None:
+        if not isinstance(ua, dict):
+            raise ProtocolError(f"records[{idx}].timing.unknown_accounting must be a JSON object")
+        intervals = ua.get("unknown_intervals")
+        if intervals is not None:
+            if not isinstance(intervals, list):
+                raise ProtocolError(f"records[{idx}].timing.unknown_accounting.unknown_intervals must be a JSON array")
+            for iv_idx, iv in enumerate(intervals):
+                if not isinstance(iv, dict):
+                    raise ProtocolError(f"records[{idx}].timing.unknown_accounting.unknown_intervals[{iv_idx}] must be a JSON object")
+                reason = iv.get("reason")
+                if reason is not None and not isinstance(reason, str):
+                    raise ProtocolError(f"records[{idx}].timing.unknown_accounting.unknown_intervals[{iv_idx}].reason must be a string")
+                if isinstance(reason, str) and reason in DRAFT_UNKNOWN_REASONS:
+                    saw_draft_evidence = True
 
-    if ready_candidates:
-        return _fmt_utc_ts(min(ready_candidates)), False
-
-    created_raw = pr_sec.get("created_at")
-    created_dt = _parse_utc_ts(created_raw, f"records[{idx}].pr.created_at") if isinstance(created_raw, str) and created_raw else None
-    if draft_intervals:
-        draft_intervals.sort(key=lambda pair: pair[0])
-        if created_dt is not None and draft_intervals[0][0] == created_dt:
-            if pr_sec.get("draft") is False:
-                return _fmt_utc_ts(draft_intervals[0][1]), False
-            return None, False
-        # Draft intervals observed without an anchored initial ready transition
+    if saw_draft_evidence:
         return None, True
 
     return None, False
@@ -939,7 +939,7 @@ def _normalize_reviewer_observations(raw: Any, path: str) -> list[dict[str, Any]
         if head_sha is not None and (not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha)):
             raise ProtocolError(f"{ep}.head_sha must be a 40-hex SHA or null")
         model_cohort = _require_safe_token(item.get("model_cohort") or UNKNOWN, f"{ep}.model_cohort")
-        scope_verified = _optional_bool(item.get("scope_verified"), f"{ep}.scope_verified", default=True)
+        scope_verified = _optional_bool(item.get("scope_verified"), f"{ep}.scope_verified", default=False)
         exchanges = _optional_non_neg_int(item.get("substantive_exchanges"), f"{ep}.substantive_exchanges")
         first_clean = item.get("first_clean_achieved")
         if first_clean is not None and not isinstance(first_clean, bool):
@@ -965,22 +965,19 @@ def _normalize_reviewer_observations(raw: Any, path: str) -> list[dict[str, Any]
 
 def _derive_same_revision_pair(
     head_sha: str | None,
-    claimed_same_rev: bool,
     compromised_pair: bool,
     reviewer_observations: list[dict[str, Any]],
 ) -> bool:
-    """Derive exact-revision pair status from verified revision evidence."""
-    if compromised_pair:
+    """Derive exact-revision pair status from two distinct reviewer observations
+    with affirmative scope verification matching the nominated PR head_sha."""
+    if compromised_pair or head_sha is None or not reviewer_observations:
         return False
-    if reviewer_observations:
-        by_sha: dict[str, set[str]] = {}
-        for obs in reviewer_observations:
-            sha = obs["head_sha"]
-            if sha is not None and obs["scope_verified"]:
-                by_sha.setdefault(sha, set()).add(obs["reviewer"].lower())
-        return any(len(reviewers) >= 2 for reviewers in by_sha.values())
-    # Without explicit reviewer_observations, require a valid 40-hex head_sha
-    return claimed_same_rev and head_sha is not None
+    matched_reviewers = {
+        obs["reviewer"].lower()
+        for obs in reviewer_observations
+        if obs["scope_verified"] is True and obs["head_sha"] == head_sha
+    }
+    return len(matched_reviewers) >= 2
 
 
 def _validate_scope_and_risk(
@@ -1122,14 +1119,11 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         head_sha_raw = pr_sec.get("head_sha")
         head_sha = head_sha_raw if isinstance(head_sha_raw, str) and SHA_RE.fullmatch(head_sha_raw) else None
         compromised_pair = _optional_bool(obs.get("compromised_pair"), f"records[{idx}].observation.compromised_pair", default=False)
-        claimed_same_rev = _optional_bool(obs.get("same_revision_pair"), f"records[{idx}].observation.same_revision_pair", default=False)
-        same_rev_pair = _derive_same_revision_pair(head_sha, claimed_same_rev, compromised_pair, reviewer_observations)
+        _optional_bool(obs.get("same_revision_pair"), f"records[{idx}].observation.same_revision_pair", default=False)
+        same_rev_pair = _derive_same_revision_pair(head_sha, compromised_pair, reviewer_observations)
 
-        # Primary exchange evidence is required for completed records (enrichment cannot override missing coverage)
-        has_primary_evidence = (substantive_exchanges is not None and first_clean is not None) or any(
-            ro["substantive_exchanges"] is not None and ro["first_clean_achieved"] is not None
-            for ro in reviewer_observations
-        )
+        # PR-level primary exchange evidence is required for completed records (enrichment cannot override missing coverage)
+        has_primary_evidence = substantive_exchanges is not None and first_clean is not None
         base_complete = (
             (not incomplete_flag or open_only_incomplete)
             and not base_branch_unknown
@@ -1232,8 +1226,8 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         raw.get("reviewer_observations"), f"records[{idx}].reviewer_observations"
     )
     compromised_pair = _optional_bool(raw.get("compromised_pair"), f"records[{idx}].compromised_pair", default=False)
-    claimed_same_rev = _optional_bool(raw.get("same_revision_pair"), f"records[{idx}].same_revision_pair", default=False)
-    same_rev_pair = _derive_same_revision_pair(head_sha, claimed_same_rev, compromised_pair, reviewer_observations)
+    _optional_bool(raw.get("same_revision_pair"), f"records[{idx}].same_revision_pair", default=False)
+    same_rev_pair = _derive_same_revision_pair(head_sha, compromised_pair, reviewer_observations)
 
     default_cat = enrolled_by_lower.get(repo.lower(), {}).get("category", UNKNOWN)
     policy_cohort = _require_safe_token(raw.get("policy_cohort") or default_cat, f"records[{idx}].policy_cohort")
@@ -1242,10 +1236,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
     author_raw = raw.get("author_type")
     author_type = _require_str(author_raw, f"records[{idx}].author_type", max_len=40).lower() if author_raw is not None else "human"
 
-    has_primary_evidence = (exchanges is not None and first_clean is not None) or any(
-        ro["substantive_exchanges"] is not None and ro["first_clean_achieved"] is not None
-        for ro in reviewer_observations
-    )
+    has_primary_evidence = exchanges is not None and first_clean is not None
     raw_complete = _optional_bool(raw.get("complete"), f"records[{idx}].complete", default=False)
     effective_complete = raw_complete and (state == "open" or has_primary_evidence)
 
@@ -1658,12 +1649,23 @@ def build_report(
     )
     final_coverage_invalidated_count = sum(1 for r in eligible if r["final_coverage_invalidated"])
 
-    exchange_values = sorted(
-        r["substantive_exchanges"]
+    included_in_percentiles_keys = {
+        (r["repo"].lower(), r["pr_number"])
         for r in eligible
         if clean_by_key[(r["repo"].lower(), r["pr_number"])]
         and r["substantive_exchanges"] is not None
         and r["complete"]
+    }
+    exchange_values = sorted(
+        r["substantive_exchanges"]
+        for r in eligible
+        if (r["repo"].lower(), r["pr_number"]) in included_in_percentiles_keys
+    )
+    censored_excluded_from_percentiles = sum(
+        1 for r in open_censored if (r["repo"].lower(), r["pr_number"]) not in included_in_percentiles_keys
+    )
+    closed_before_clean_excluded_from_percentiles = sum(
+        1 for r in closed_before_clean if (r["repo"].lower(), r["pr_number"]) not in included_in_percentiles_keys
     )
     unresolved_by_round: Counter[str] = Counter()
     for r in eligible:
@@ -1921,8 +1923,8 @@ def build_report(
             "metric_id": protocol["primary_exchange_metric"]["metric_id"],
             "eligible_denominator": n_eligible,
             "evaluated_clean_denominator": len(exchange_values),
-            "censored_excluded_from_percentiles": len(open_censored),
-            "closed_before_clean_excluded_from_percentiles": len(closed_before_clean),
+            "censored_excluded_from_percentiles": censored_excluded_from_percentiles,
+            "closed_before_clean_excluded_from_percentiles": closed_before_clean_excluded_from_percentiles,
             "first_pass_clean_count": first_pass_clean_count,
             "first_pass_clean_rate": _rate(first_pass_clean_count, n_eligible),
             "eventual_clean_count": eventual_clean_count,
@@ -2150,20 +2152,28 @@ def main(argv: list[str] | None = None) -> int:
                         raise ProtocolError("--day-zero conflicts with baseline.window.start_utc")
                 day_zero = base_day_zero
                 baseline_digest = base_doc.get("baseline_digest")
-                readiness = base_doc.get("pre_day_zero_readiness")
-                if isinstance(readiness, dict) and readiness.get("ready_to_start_clock") is True:
-                    required_ids = {req["id"] for req in protocol["pre_day_zero_prerequisites"]}
-                    verified_ids = {
-                        item["id"]
-                        for item in (readiness.get("verified") or [])
-                        if isinstance(item, dict) and item.get("verified") is True and isinstance(item.get("id"), str)
-                    }
-                    unverified_list = readiness.get("unverified")
-                    if required_ids.issubset(verified_ids) and isinstance(unverified_list, list) and len(unverified_list) == 0:
-                        prerequisites_verified = True
+                readiness = _require_dict(base_doc.get("pre_day_zero_readiness"), "baseline.pre_day_zero_readiness")
+                ready_flag = _require_bool(readiness.get("ready_to_start_clock"), "baseline.pre_day_zero_readiness.ready_to_start_clock")
+                verified_list = _require_list(readiness.get("verified"), "baseline.pre_day_zero_readiness.verified")
+                unverified_list = _require_list(readiness.get("unverified"), "baseline.pre_day_zero_readiness.unverified")
+                verified_ids: set[str] = set()
+                for v_idx, item in enumerate(verified_list):
+                    v_obj = _require_dict(item, f"baseline.pre_day_zero_readiness.verified[{v_idx}]")
+                    if _require_bool(v_obj.get("verified"), f"baseline.pre_day_zero_readiness.verified[{v_idx}].verified"):
+                        verified_ids.add(_require_str(v_obj.get("id"), f"baseline.pre_day_zero_readiness.verified[{v_idx}].id", max_len=32))
+                for u_idx, item in enumerate(unverified_list):
+                    _require_dict(item, f"baseline.pre_day_zero_readiness.unverified[{u_idx}]")
+                required_ids = {req["id"] for req in protocol["pre_day_zero_prerequisites"]}
+                prerequisites_verified = ready_flag and required_ids.issubset(verified_ids) and len(unverified_list) == 0
             if args.prerequisites:
                 prereqs = _read_json(args.prerequisites, "prerequisites")
-                prerequisites_verified, _, _ = _evaluate_prerequisites(protocol, prereqs)
+                supplemental_verified, _, _ = _evaluate_prerequisites(protocol, prereqs)
+                if args.baseline:
+                    if not prerequisites_verified and supplemental_verified:
+                        raise ProtocolError("cannot override unverified baseline prerequisites with --prerequisites")
+                    prerequisites_verified = prerequisites_verified and supplemental_verified
+                else:
+                    prerequisites_verified = supplemental_verified
             if not day_zero:
                 raise ProtocolError("Either --day-zero or --baseline must be provided")
 
