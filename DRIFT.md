@@ -108,9 +108,11 @@ leak through stderr.
   contradictory combinations are reported individually as indeterminate
   (`missing_observation` or `malformed_observation`) without invalidating the
   inventory or sibling findings, and malformed values never satisfy an
-  approval. Collected workflow basenames use a separate observation validator
-  that accepts valid filenames such as `_build.yml` even when policy enrollment
-  keeps its own stricter filename constraints.
+  approval. Collected workflow basenames use a separate structural observation
+  validator that rejects path separators, control characters, empty stems, and
+  missing `.yml`/`.yaml` extensions while accepting punctuation and non-ASCII
+  names such as `_build.yml`, `build+test.yml`, or `构建.yml`, even when policy
+  enrollment keeps its own stricter filename constraints.
 - `reviewers` compares Copilot rules, review-gate and provenance effective
   modes, per-repository review mode, and central-review policy eligibility.
 - `central_review.policy_eligible: false` may include an expected

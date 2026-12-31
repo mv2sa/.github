@@ -36,7 +36,6 @@ MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 MISSING = object()
 
 WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.ya?ml$")
-OBSERVED_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,200}\.ya?ml$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\[\]-]{0,79}$")
 CONTEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,120}$")
@@ -571,6 +570,20 @@ def _mode_value_is_unknown(value: Any) -> bool:
     return any(part == "unknown" for part in value.split("+"))
 
 
+def _is_observed_workflow_name(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    if "/" in value or "\\" in value:
+        return False
+    for suffix in (".yaml", ".yml"):
+        if value.endswith(suffix):
+            stem = value[: -len(suffix)]
+            return bool(stem) and stem not in (".", "..")
+    return False
+
+
 def _approved_sha_present(approved_revisions: Any, ref: Any) -> bool:
     if not isinstance(approved_revisions, dict) or not isinstance(ref, str):
         return False
@@ -591,9 +604,7 @@ def _classify_caller(
 ) -> dict[str, Any]:
     details = _caller_details(caller)
     target = caller.get("target_workflow")
-    identity_valid = (
-        isinstance(target, str) and OBSERVED_WORKFLOW_NAME_RE.fullmatch(target) is not None
-    )
+    identity_valid = _is_observed_workflow_name(target)
     if not identity_valid:
         reason = (
             "missing_observation"
@@ -701,7 +712,7 @@ def _eval_pins(
             continue
         callers.append(entry)
         target = entry.get("target_workflow")
-        if isinstance(target, str) and OBSERVED_WORKFLOW_NAME_RE.fullmatch(target) is not None:
+        if _is_observed_workflow_name(target):
             valid_identities.add(target)
         else:
             missing_identity_count += 1
