@@ -853,19 +853,23 @@ def _extract_delivery_baseline_ready_at(
     obs: dict[str, Any],
     timing: dict[str, Any],
     idx: int,
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, bool, str | None]:
     """Extract authoritative first-ready timestamp from delivery_baseline v1 evidence.
 
-    Returns (ready_at_utc, ambiguous_draft_start). Never infers first-ready from
-    accounting gaps or review triggers alone; if draft transitions are evidenced
-    without an explicit ready_for_review_at timestamp, marks the start ambiguous.
+    Returns (ready_at_utc, ambiguous_draft_start, ready_upper_bound_utc).
+    Never infers first-ready from accounting gaps or review triggers alone; if draft
+    transitions are evidenced without an explicit ready_for_review_at timestamp, marks
+    the start ambiguous while preserving the earliest validated ready_for_review
+    trigger timestamp as an upper bound on first-ready time.
     """
     for src, key in ((pr_sec, "ready_for_review_at"), (obs, "ready_for_review_at")):
         val = src.get(key)
         if val is not None:
-            return _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}")), False
+            ts = _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}"))
+            return ts, False, ts
 
     saw_ready_trigger = False
+    ready_trigger_dts: list[datetime] = []
     saw_draft_interval = False
 
     pro = timing.get("per_review_overhead")
@@ -884,6 +888,11 @@ def _extract_delivery_baseline_ready_at(
                     raise ProtocolError(f"records[{idx}].timing.per_review_overhead[{r_idx}].trigger_source must be a string")
                 if trig_src == "ready_for_review":
                     saw_ready_trigger = True
+                    trig_at = row.get("trigger_at")
+                    if trig_at is not None:
+                        ready_trigger_dts.append(
+                            _parse_utc_ts(trig_at, f"records[{idx}].timing.per_review_overhead[{r_idx}].trigger_at")
+                        )
 
     ua = timing.get("unknown_accounting")
     if ua is not None:
@@ -902,10 +911,11 @@ def _extract_delivery_baseline_ready_at(
                 if isinstance(reason, str) and reason in DRAFT_UNKNOWN_REASONS:
                     saw_draft_interval = True
 
+    upper_bound = _fmt_utc_ts(min(ready_trigger_dts)) if ready_trigger_dts else None
     if saw_ready_trigger or (saw_draft_interval and pr_sec.get("draft") is not True):
-        return None, True
+        return None, True, upper_bound
 
-    return None, False
+    return None, False, None
 
 
 def _normalize_reviewer_observations(raw: Any, path: str) -> list[dict[str, Any]]:
@@ -1045,7 +1055,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
 
         created_at_raw = pr_sec.get("created_at")
         created_at = _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].pr.created_at")) if created_at_raw is not None else None
-        ready_at, start_ambiguous = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
+        ready_at, start_ambiguous, ready_upper_bound = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
         start_rule = protocol["window"]["eligible_start_timestamp_rule"]
         if start_rule == "ready_for_review_or_created_at_utc":
             eligible_start_at = ready_at if ready_at is not None else (None if (draft or start_ambiguous) else created_at)
@@ -1142,6 +1152,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "draft": draft,
             "draft_never_ready": draft and ready_at is None and not start_ambiguous,
             "start_ambiguous": start_ambiguous,
+            "ready_upper_bound_at": ready_upper_bound,
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
             "merged_at": merged_at,
@@ -1253,6 +1264,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             default=(draft and ready_at_raw is None and eligible_start_raw is None),
         ),
         "start_ambiguous": False,
+        "ready_upper_bound_at": None,
         "created_at": _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].created_at")) if created_at_raw is not None else None,
         "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw is not None else None,
         "merged_at": merged_at,
@@ -1363,8 +1375,9 @@ def _summarize_historical(records: list[dict[str, Any]], *, separated_from_input
 
 
 def _is_demonstrably_historical(rec: dict[str, Any], start_dt: datetime) -> bool:
-    """Return True if a PR's terminal timestamp proves it completed strictly before day_zero_utc."""
-    for field in ("merged_at", "closed_at"):
+    """Return True if terminal timestamps or a ready-trigger upper bound prove
+    the PR's first-ready transition occurred strictly before day_zero_utc."""
+    for field in ("merged_at", "closed_at", "ready_upper_bound_at"):
         ts_raw = rec.get(field)
         if ts_raw is not None:
             if _parse_utc_ts(ts_raw, f"record.{field}") < start_dt:

@@ -995,6 +995,36 @@ class ObservationReportTests(unittest.TestCase):
             "incomplete": False,
             "observation": {"substantive_exchanges": 0, "first_clean_achieved": True},
         }
+        # 6) Still-open PR returned to draft after a pre-day-zero ready_for_review trigger
+        #    -> ready_upper_bound_at < day_zero_utc proves it is demonstrably historical
+        pre_day_zero_open_reverted_draft = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
+            "pr": {
+                "number": 104,
+                "state": "open",
+                "draft": True,
+                "created_at": "2026-12-28T10:00:00Z",
+                "head_sha": "2" * 40,
+                "base_ref": "main",
+                "author_type": "User",
+                "changed_files": 2,
+                "additions": 20,
+                "deletions": 5,
+            },
+            "review_evidence": {"entries": [{"reviewer": "copilot"}]},
+            "timing": {
+                "window": {"censored": True},
+                "per_review_overhead": {
+                    "reviews": [
+                        {"trigger_source": "ready_for_review", "trigger_at": "2026-12-30T12:00:00Z"}
+                    ]
+                },
+            },
+            "missing_data": [],
+            "incomplete": True,
+        }
         cross_report = OP.build_report(
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
@@ -1005,29 +1035,31 @@ class ObservationReportTests(unittest.TestCase):
                 re_ready_trigger_only,
                 reverted_to_draft,
                 demonstrably_historical,
+                pre_day_zero_open_reverted_draft,
             ],
             prerequisites_verified=True,
         )
-        # PR 99 (complete), PR 100/101/102 (incomplete ambiguous starts) -> 4 eligible; PR 103 -> historical_feasibility
+        # PR 99 (complete), PR 100/101/102 (incomplete ambiguous starts) -> 4 eligible; PR 103 & 104 -> historical_feasibility
         self.assertEqual(cross_report["sample_and_completeness"]["eligible_starts"], 4)
         self.assertEqual(cross_report["sample_and_completeness"]["complete_records"], 1)
         self.assertEqual(cross_report["sample_and_completeness"]["incomplete_records"], 3)
         self.assertEqual(cross_report["sample_and_completeness"]["ambiguous_draft_starts"], 3)
         self.assertEqual(cross_report["exclusions"]["total"], 0)
-        self.assertEqual(cross_report["historical_feasibility"]["total_records"], 1)
+        self.assertEqual(cross_report["historical_feasibility"]["total_records"], 2)
 
-        # Standalone check: demonstrably historical PR produces zero prospective starts, merges, and clean outcomes
+        # Standalone check: demonstrably historical PRs (pre-day-zero merge OR pre-day-zero ready trigger on open reverted draft)
         hist_only_report = OP.build_report(
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
-            records=[demonstrably_historical],
+            records=[demonstrably_historical, pre_day_zero_open_reverted_draft],
             prerequisites_verified=True,
         )
         self.assertEqual(hist_only_report["sample_and_completeness"]["eligible_starts"], 0)
+        self.assertEqual(hist_only_report["sample_and_completeness"]["incomplete_records"], 0)
         self.assertEqual(hist_only_report["censoring"]["merged_in_window"], 0)
         self.assertEqual(hist_only_report["primary_exchange_metric"]["eventual_clean_count"], 0)
-        self.assertEqual(hist_only_report["historical_feasibility"]["total_records"], 1)
+        self.assertEqual(hist_only_report["historical_feasibility"]["total_records"], 2)
 
         # Historical input validation rejects ambiguous crossing starts, but accepts demonstrably historical ones
         with self.assertRaises(OP.ProtocolError):
@@ -1047,9 +1079,18 @@ class ObservationReportTests(unittest.TestCase):
         ok_baseline = OP.build_baseline(
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
-            historical_records=[demonstrably_historical],
+            historical_records=[demonstrably_historical, pre_day_zero_open_reverted_draft],
         )
-        self.assertEqual(ok_baseline["historical_feasibility"]["total_records"], 1)
+        self.assertEqual(ok_baseline["historical_feasibility"]["total_records"], 2)
+        ok_hist_report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=[],
+            historical_records=[pre_day_zero_open_reverted_draft],
+            prerequisites_verified=True,
+        )
+        self.assertEqual(ok_hist_report["historical_feasibility"]["total_records"], 1)
 
     def test_deduplication_case_insensitive_and_conflict_rejection(self) -> None:
         pr_a = _make_eligible_pr(10, repo="mv2sa/agent-toolkit")
