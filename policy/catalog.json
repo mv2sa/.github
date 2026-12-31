@@ -1,0 +1,267 @@
+{
+  "schema_version": 1,
+  "policy_id": "mv2sa-intended-policy",
+  "categories": {
+    "infrastructure": {
+      "description": "Shared account defaults, reusable workflows, and cross-repository tooling.",
+      "enrollment": "active",
+      "defaults": {
+        "checks": {
+          "required_contexts": ["mv2sa/review-gate"],
+          "strict_policy": false
+        },
+        "protection": {
+          "protected": true,
+          "deletion_blocked": true,
+          "non_fast_forward_blocked": true,
+          "pull_request_required": true,
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "required_review_thread_resolution": true
+        },
+        "pins": {
+          "required_workflows": ["pr-intake.yml", "pr-review.yml"],
+          "allow_local": false,
+          "require_step_action_pins": true,
+          "sha_pinning_required": true
+        },
+        "reviewers": {
+          "copilot": {
+            "enabled": true,
+            "review_on_push": false,
+            "review_draft_pull_requests": false
+          },
+          "review_gate": {"effective_mode": "required"},
+          "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+          "per_repo_review": {"mode": "disabled"},
+          "central_review": {"policy_eligible": true}
+        }
+      }
+    },
+    "applications": {
+      "description": "Owned user-facing applications with production review and CI gates.",
+      "enrollment": "active",
+      "defaults": {
+        "checks": {
+          "required_contexts": ["mv2sa/review-gate"],
+          "strict_policy": false
+        },
+        "protection": {
+          "protected": true,
+          "deletion_blocked": true,
+          "non_fast_forward_blocked": true,
+          "pull_request_required": true,
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "required_review_thread_resolution": true
+        },
+        "pins": {
+          "required_workflows": ["pr-intake.yml", "pr-review.yml"],
+          "allow_local": false,
+          "require_step_action_pins": true,
+          "sha_pinning_required": true
+        },
+        "reviewers": {
+          "copilot": {
+            "enabled": true,
+            "review_on_push": false,
+            "review_draft_pull_requests": false
+          },
+          "review_gate": {"effective_mode": "required"},
+          "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+          "per_repo_review": {"mode": "disabled"},
+          "central_review": {"policy_eligible": true}
+        }
+      }
+    },
+    "extensions": {
+      "description": "OpenChamber extensions and companion integrations using central review.",
+      "enrollment": "active",
+      "defaults": {
+        "checks": {
+          "required_contexts": [],
+          "strict_policy": false
+        },
+        "protection": {
+          "protected": true,
+          "deletion_blocked": true,
+          "non_fast_forward_blocked": true,
+          "pull_request_required": true,
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "required_review_thread_resolution": true
+        },
+        "pins": {
+          "required_workflows": ["pr-intake.yml"],
+          "allow_local": false,
+          "require_step_action_pins": true,
+          "sha_pinning_required": true
+        },
+        "reviewers": {
+          "copilot": {
+            "enabled": true,
+            "review_on_push": false,
+            "review_draft_pull_requests": false
+          },
+          "review_gate": {"effective_mode": "disabled"},
+          "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+          "per_repo_review": {"mode": "disabled"},
+          "central_review": {"policy_eligible": true}
+        }
+      }
+    },
+    "research": {
+      "description": "Private or exploratory research repositories with lighter advisory enforcement.",
+      "enrollment": "active",
+      "defaults": {
+        "checks": {
+          "required_contexts": [],
+          "strict_policy": false
+        },
+        "protection": {
+          "protected": true,
+          "deletion_blocked": true,
+          "non_fast_forward_blocked": true,
+          "pull_request_required": true,
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "required_review_thread_resolution": false
+        },
+        "pins": {
+          "required_workflows": ["pr-intake.yml"],
+          "allow_local": false,
+          "require_step_action_pins": true,
+          "sha_pinning_required": true
+        },
+        "reviewers": {
+          "copilot": {"enabled": false},
+          "review_gate": {"effective_mode": "advisory"},
+          "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+          "per_repo_review": {"mode": "disabled"},
+          "central_review": {"policy_eligible": false}
+        }
+      }
+    },
+    "profile": {
+      "description": "Account profile repository with minimal protection and provenance only.",
+      "enrollment": "active",
+      "defaults": {
+        "checks": {
+          "required_contexts": [],
+          "strict_policy": false
+        },
+        "protection": {
+          "protected": true,
+          "deletion_blocked": true,
+          "non_fast_forward_blocked": true,
+          "pull_request_required": false
+        },
+        "pins": {
+          "required_workflows": ["pr-intake.yml"],
+          "allow_local": false,
+          "require_step_action_pins": true,
+          "sha_pinning_required": true
+        },
+        "reviewers": {
+          "copilot": {"enabled": false},
+          "review_gate": {"effective_mode": "disabled"},
+          "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
+          "per_repo_review": {"mode": "disabled"},
+          "central_review": {"policy_eligible": true}
+        }
+      }
+    },
+    "retired": {
+      "description": "Archived or explicitly retired repositories represented for ownership but never enrolled.",
+      "enrollment": "excluded"
+    }
+  },
+  "repositories": {
+    "mv2sa/.github": {
+      "category": "infrastructure",
+      "exceptions": {
+        "checks": {"required_contexts": ["Validate"]},
+        "pins": {"allow_local": true},
+        "reviewers": {
+          "review_gate": {"effective_mode": "disabled"},
+          "per_repo_review": {"mode": "rotation_caller"}
+        }
+      }
+    },
+    "mv2sa/agent-toolkit": {
+      "category": "infrastructure",
+      "exceptions": {
+        "checks": {"required_contexts": ["validate"]},
+        "pins": {"required_workflows": ["pr-intake.yml"]},
+        "reviewers": {"review_gate": {"effective_mode": "advisory"}}
+      }
+    },
+    "mv2sa/agent-toolkit-companion": {
+      "category": "extensions"
+    },
+    "mv2sa/gaia-terrarium-tracker": {
+      "category": "applications",
+      "exceptions": {
+        "checks": {
+          "required_contexts": ["Public PR feedback (advisory)", "mv2sa/review-gate"]
+        },
+        "reviewers": {"per_repo_review": {"mode": "manual_caller"}}
+      }
+    },
+    "mv2sa/mv2sa": {
+      "category": "profile"
+    },
+    "mv2sa/omos-queues": {
+      "category": "extensions",
+      "exceptions": {
+        "checks": {"required_contexts": ["Check"]}
+      }
+    },
+    "mv2sa/openchamber-agent-task-timeline": {
+      "category": "extensions",
+      "exceptions": {
+        "checks": {"required_contexts": ["Check"]}
+      }
+    },
+    "mv2sa/openchamber-codex-reset-forecast": {
+      "category": "extensions",
+      "exceptions": {
+        "checks": {"required_contexts": ["Check"]}
+      }
+    }
+  },
+  "retired_repositories": {
+    "mv2sa/bolhufasLaw": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/farmersMarketFinder": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/iceSlider": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/knowWeb": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/mv2saBareBones": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/placeFinder": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/projectFood": {
+      "category": "retired",
+      "reason": "archived"
+    },
+    "mv2sa/requireJSAngularJSBootstrap": {
+      "category": "retired",
+      "reason": "archived"
+    }
+  }
+}

@@ -47,6 +47,19 @@ python3 scripts/report-drift.py --policy intended-policy.json --stdin-snapshot -
 
 Unlisted repositories remain unmanaged, unknown or incomplete observations stay `indeterminate` instead of becoming false drift, and `--fail-on-drift` is optional (default exit 0 after reporting). See [`DRIFT.md`](DRIFT.md) for the policy contract, output semantics, and fixture-backed tests.
 
+## Intended policy categories and exceptions
+
+Define intended defaults for infrastructure, applications, extensions, research, profile, and retired repositories, with explicit per-repository exceptions, without enrolling repositories implicitly:
+
+```sh
+policy_file="$(mktemp)"
+trap 'rm -f "$policy_file"' EXIT
+python3 scripts/resolve-policy.py --catalog policy/catalog.json > "$policy_file"
+python3 scripts/report-drift.py --policy "$policy_file" --scope public-participating --format markdown
+```
+
+The committed catalog enrolls public repositories only and represents retired repositories without activating them; private participating repositories belong in a local catalog copy kept out of version control inside the checkout or a secure temporary directory. See [`POLICY.md`](POLICY.md) for the category defaults, merge semantics, schema validation, and tests.
+
 ## Delivery baseline records and timing
 
 Collect versioned PR delivery baseline records (`schema_version: 1`) joining repository, PR, revisions, inventory policy, authorship provenance, hosted review evidence, verification checks, merge state, follow-up references, and timer-free timing/overhead breakdowns without emitting raw PR or comment text:
