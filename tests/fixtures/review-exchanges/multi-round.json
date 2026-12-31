@@ -1,0 +1,200 @@
+[
+  {
+    "repo": "mv2sa/example",
+    "number": 71,
+    "head": "3333333333333333333333333333333333333333",
+    "baseRef": "main",
+    "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "mergeBaseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "closed",
+    "merged": true,
+    "mergedAt": "2026-03-01T14:00:00Z",
+    "evidence": [
+      {
+        "source": "review",
+        "id": 1,
+        "actor": "reviewer-a[bot]",
+        "head": "1111111111111111111111111111111111111111",
+        "submitted": "2026-03-01T10:00:00Z",
+        "state": "CHANGES_REQUESTED"
+      },
+      {
+        "source": "review",
+        "id": 2,
+        "actor": "reviewer-a[bot]",
+        "head": "1111111111111111111111111111111111111111",
+        "submitted": "2026-03-01T10:30:00Z",
+        "state": "CHANGES_REQUESTED"
+      },
+      {
+        "source": "review",
+        "id": 2,
+        "actor": "reviewer-a[bot]",
+        "head": "1111111111111111111111111111111111111111",
+        "submitted": "2026-03-01T10:30:00Z",
+        "state": "CHANGES_REQUESTED"
+      },
+      {
+        "source": "review",
+        "id": 3,
+        "actor": "reviewer-a[bot]",
+        "head": "2222222222222222222222222222222222222222",
+        "submitted": "2026-03-01T11:00:00Z",
+        "state": "CHANGES_REQUESTED"
+      },
+      {
+        "source": "review",
+        "id": 4,
+        "actor": "reviewer-a[bot]",
+        "head": "3333333333333333333333333333333333333333",
+        "submitted": "2026-03-01T12:00:00Z",
+        "state": "APPROVED"
+      },
+      {
+        "source": "comment",
+        "id": 5,
+        "actor": "custom",
+        "head": "3333333333333333333333333333333333333333",
+        "submitted": "2026-03-01T12:30:00Z",
+        "state": "approved",
+        "base": "main",
+        "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "benchmark": false,
+        "advisory": false,
+        "round": 2,
+        "route": {
+          "status": "present",
+          "attempts": [
+            {"outcome": "failed"},
+            {"outcome": "succeeded"}
+          ]
+        }
+      },
+      {
+        "source": "review",
+        "id": 6,
+        "actor": "reviewer-a[bot]",
+        "head": "4444444444444444444444444444444444444444",
+        "submitted": "2026-03-01T15:00:00Z",
+        "state": "CHANGES_REQUESTED"
+      }
+    ],
+    "failures": [],
+    "dismissedReviews": [],
+    "invalid": [],
+    "reconstruction": {
+      "merged": true,
+      "finalHead": "3333333333333333333333333333333333333333",
+      "missing": [],
+      "atMerge": {
+        "finalRevision": [
+          {
+            "source": "review",
+            "id": 4,
+            "actor": "reviewer-a[bot]",
+            "state": "APPROVED",
+            "current": true
+          },
+          {
+            "source": "comment",
+            "id": 5,
+            "actor": "custom",
+            "state": "approved",
+            "current": true
+          }
+        ],
+        "priorRevisions": []
+      }
+    }
+  },
+  {
+    "repo": "mv2sa/example",
+    "number": 72,
+    "head": "5555555555555555555555555555555555555555",
+    "baseRef": "main",
+    "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "open",
+    "merged": false,
+    "evidence": [],
+    "failures": [
+      {
+        "id": 10,
+        "actor": "reviewer-a[bot]",
+        "head": "5555555555555555555555555555555555555555",
+        "submitted": "2026-03-02T10:00:00Z",
+        "kind": "unable_to_review"
+      }
+    ],
+    "dismissedReviews": [],
+    "invalid": []
+  },
+  {
+    "repo": "mv2sa/example",
+    "number": 73,
+    "head": "6666666666666666666666666666666666666666",
+    "baseRef": "main",
+    "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "closed",
+    "closedAt": "2026-03-03T11:00:00Z",
+    "merged": false,
+    "evidence": [
+      {
+        "source": "review",
+        "id": 20,
+        "actor": "reviewer-a[bot]",
+        "head": "6666666666666666666666666666666666666666",
+        "submitted": "2026-03-03T10:00:00Z",
+        "state": "CHANGES_REQUESTED"
+      }
+    ],
+    "failures": [],
+    "dismissedReviews": [],
+    "invalid": []
+  },
+  {
+    "repo": "mv2sa/example",
+    "number": 74,
+    "head": "8888888888888888888888888888888888888888",
+    "baseRef": "main",
+    "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "open",
+    "merged": false,
+    "evidence": [
+      {
+        "source": "review",
+        "id": 30,
+        "actor": "reviewer-a[bot]",
+        "head": "7777777777777777777777777777777777777777",
+        "submitted": "2026-03-04T10:00:00Z",
+        "state": "APPROVED"
+      }
+    ],
+    "failures": [],
+    "dismissedReviews": [],
+    "invalid": []
+  },
+  {
+    "repo": "mv2sa/example",
+    "number": 75,
+    "head": "9999999999999999999999999999999999999999",
+    "baseRef": "main",
+    "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "state": "open",
+    "merged": false,
+    "evidence": [
+      {
+        "source": "comment",
+        "id": 40,
+        "actor": "custom",
+        "head": "9999999999999999999999999999999999999999",
+        "submitted": "2026-03-05T10:00:00Z",
+        "state": "approved",
+        "benchmark": null,
+        "advisory": false
+      }
+    ],
+    "failures": [],
+    "dismissedReviews": [],
+    "invalid": []
+  }
+]
