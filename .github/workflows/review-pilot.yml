@@ -15,6 +15,7 @@ jobs:
   pilot:
     if: >-
       github.repository == 'mv2sa/.github' &&
+      vars.CENTRAL_REVIEW_ROTATION_POLICY == '' &&
       github.event.issue.pull_request &&
       github.event.comment.user.id == github.event.repository.owner.id &&
       github.event.comment.body == '/review' &&

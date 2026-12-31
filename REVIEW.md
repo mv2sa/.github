@@ -23,7 +23,8 @@ on the expected commit, independence from peer comments, cost and free plan.
   checking every workflow with comment permissions. No Autopilot.
 * Sourcery: verify automated runs are suppressed with the command label
   `sourcery-review` still functional. Keep `reviewer:sourcery` after execution.
-* CodeAnt: verify manual-only operation and bot acceptance of `@codeant-ai: review`.
+* CodeAnt stays excluded. The Actions-triggered canary did not start the review
+  that an owner comment started; unsolicited pushes also started CodeAnt reviews.
 * Custom: validate dedicated, hard-capped credentials. Use a free-only OpenRouter
   account without paid fallback. Check GLM alias support on the pinned CLI.
   The catalog guard rejects missing, ambiguous or nonzero prices. The alias is
@@ -44,7 +45,8 @@ on the expected commit, independence from peer comments, cost and free plan.
    failure. Verify the actual assessment and revision separately.
 
 If delivery is uncertain, preserve the receipt and inspect vendor activity.
-Remove this pilot caller before installing the regular rotation caller.
+The pilot is dormant unless both of its variables are configured. It is
+disabled when the central rotation policy variable is present.
 
 ### Verify a hosted pilot run
 
@@ -70,68 +72,136 @@ time. A skip posted before the command only describes the earlier event.
 silent, record the observation window and leave coverage unconfirmed. Check
 the vendor's bot permissions and activity before considering another request.
 
-## Activation
+## Central rotation activation
 
-Use [the caller](examples/review-rotation.yml) in place of any existing `/review`
-caller, preserving stricter local guards. Pin the intake and review workflows
-to the same reviewed SHA. Allow the trusted `pull_request_target` caller in the
-Actions event policy. Never run a PR checkout there. Audit the base branch's
-OpenCode configuration and plugin sources before granting inference credentials.
-Remove unused secrets and `actions: write` where intake dispatch is disabled
-(the reusable workflow must also have matching job permissions).
+The implementation is inert until `CENTRAL_REVIEW_ROTATION_POLICY` is configured
+in `mv2sa/.github`. It uses the existing central schedule and authenticated
+discovery, with no extra per-repository caller. The central reviewer on the
+protected default branch owns the cohort's initial assignment and `/review`
+requests. It scans ready PRs, including draft-to-ready, and pins the head, base
+SHA, and base branch it observed. The existing legacy reviewer still owns
+unassigned PRs outside the cohort. Do not install the [standalone
+caller](examples/review-rotation.yml), pilot or watcher alongside central
+rotation. Audit existing default-branch callers and their immutable pins before
+enrollment; disable and drain overlapping callers before cutover.
 
-Set the repository Actions variable `REVIEW_POLICY` to JSON. This example is inert:
+Use an explicitly approved public, non-retired repository with an **advisory**
+secondary review. Check live rules, effective branch protection, mandatory
+technical or human gates, native Copilot allowance, and independent SonarCloud
+and CI. A repository requiring an exact technical review from a particular
+integration is ineligible for advisory rotation. Sensitive changes need exact
+technical review and separate current-revision human approval. While [#56](https://github.com/mv2sa/.github/issues/56)
+is open, keep enrollment to approved low-risk canaries wherever that coverage
+cannot be preserved. The router checks effective Copilot and reviewer-check
+rules and holds sensitive changes rather than automatically sending them to a vendor.
+
+The variable is an object keyed by lowercase repository name. This example is inert:
 
 ```json
 {
-  "enabled": false,
-  "start": "2026-01-01T00:00:00Z",
-  "coveredUntil": {},
-  "creditExpiry": {},
-  "weights": {"custom":40,"coderabbit":20,"heydeer":20,"sourcery":10,"codeant":10},
-  "inference": {
-    "low":{"azure":25,"openai":25,"openrouter":50},
-    "medium":{"azure":35,"openai":35,"openrouter":30},
-    "high":{"azure":50,"openai":50,"openrouter":0}
+  ".github": {
+    "enabled": false,
+    "reviewMode": "advisory",
+    "start": "2026-01-01T00:00:00Z",
+    "qualified": {},
+    "coveredUntil": {}
   }
 }
 ```
 
-Set `start` to rollout time, then enable. Use UTC expirations in `coveredUntil`
-for validated `azure`, `openai`, `openrouter`, `coderabbit`, `heydeer`, `sourcery`
-and `codeant` capacity. Remove an entry when exhausted. Leave at least 30 minutes
-of headroom. These are operator attestations. They cannot enforce shared budgets.
-Only grant capacity with account-level hard stops and reconciled repository allocations.
-`creditExpiry` prioritizes credits expiring within seven days. Optional `authorFamily`
-maps verified commit SHAs to `gpt` or `glm`. Set `frontier: true` for a stricter
-repository. High-risk routes require Azure Sol xhigh or OpenAI Astra medium.
+1. Choose the UTC cutover `start` before creating the canary draft, then set
+   `canaryPr` to that draft's number before marking it ready. PRs created before
+   `start` and at or after an optional exclusive `end` are outside the cohort.
+   Clearly identify the PR as qualification evidence, outside the prospective
+   observation cohort. Use one vendor with confirmed headroom per initial canary.
+2. Set `qualified` entries for vendors with verified activation **and** silence
+   from the actual sender on this repository. The sender is `github-actions[bot]`
+   on `mv2sa/.github`; other repositories use the central App. One identity's
+   success does not qualify another. CodeAnt is ineligible regardless of weights.
+   Use `coveredUntil` UTC expirations for independently confirmed, hard-capped
+   `azure`, `openai`, `openrouter`, `coderabbit`, `heydeer`, and `sourcery`
+   allowances. Leave at least 30 minutes of headroom. Remove expired or exhausted
+   allowances. These are operator attestations, not billing controls.
+3. Confirm the current variables, installed App, effective permissions and no
+   overlapping jobs. Enable the bounded cohort and mark the draft ready. Verify
+   native Copilot and the selected vendor independently on the expected revision.
+   Check unassigned activity and a later push before explicitly requesting any
+   re-review. Confirm billable usage did not increase and CI/approval gates held.
+4. Expand only with evidence for the production actor, a qualified route for
+   each enrolled risk class, and continuing budget coverage. Do not remove
+   `canaryPr` to silently adopt earlier work; set a fresh future `start`.
+   A candidate unable to preserve mandatory coverage stays on its existing lane.
+
+Default eligible weights are custom 40, CodeRabbit 20, HeyDeer 20 and Sourcery 10.
+`weights` can adjust them. Weighted selection is stable for a repository/PR and
+the first assignment receipt records the eligible weights. Custom has one
+identity across providers. Its existing low/medium/high `inference` weights,
+credential checks, `creditExpiry` priority and optional verified `authorFamily`
+are preserved. High-risk routes exclude hosted vendors and the free OpenRouter
+alias; configured frontier routes use Azure Sol xhigh or OpenAI Astra medium
+only if that route is actually covered. Verify deployment, effort, price and
+hard budget before attesting each provider. The existing free-only OpenRouter
+guard does not authorize adding an account or a paid fallback.
+
+### Qualification evidence
+
+| Integration | Verified evidence and enrollment boundary |
+| --- | --- |
+| Copilot | First-round-only rules are active on `.github` and Toolkit. [.github #21](https://github.com/mv2sa/.github/pull/21#pullrequestreview-6539832202) shows a same-head historical assessment. No request or submitted Copilot review was visible on the sampled current `.github` #64–67 or Toolkit #75 heads. Current allowance must be confirmed before a canary. |
+| Sourcery | [.github #21](https://github.com/mv2sa/.github/pull/21#pullrequestreview-6539835394) completed from the [Actions trigger](https://github.com/mv2sa/.github/actions/runs/52445234962); Sourcery removed `sourcery-review`, leaving the assignment intact. Recent unassigned checks skipped for lack of the trigger. [Free public coverage](https://docs.sourcery.ai/admin/plans) has per-author limits. Verify remaining allowance and no paid seat/top-up. Recommended first canary on `.github`. |
+| HeyDeer | [.github #28](https://github.com/mv2sa/.github/pull/28#pullrequestreview-6540536756) completed from [`github-actions[bot]`](https://github.com/mv2sa/.github/pull/28#issuecomment-8175601696). Toolkit #74 used an owner command; its results do not qualify the Toolkit App sender. Preserve [Manual only and Standard](https://heydeer.ai/docs/commands), verify the current bot allowlist and free balance, and leave auto-reload, paid fallback and Autopilot off. |
+| CodeRabbit | `.github` #60 and Toolkit #65 have exact-head review evidence after owner labels/commands. Neither proves automated free OSS coverage. [.github #24](https://github.com/mv2sa/.github/pull/24) recorded an under-10-stars automatic skip and no reply to the Actions follow-up. Both repositories had zero stars at inspection. Keep `reviewer:coderabbit` and incremental review off. Exclude until current [OSS](https://docs.coderabbit.ai/management/plans), accepted automated trigger and suppression are demonstrated without Advanced trial, Carrots or overages. |
+| CodeAnt | [#14 qualification record](https://github.com/mv2sa/.github/issues/14#issuecomment-8214911716) and PRs #51–54 show unsolicited reviews or accepted owner commands with absent Actions-triggered results. Excluded. |
+| Custom | [Central `.github` #65](https://github.com/mv2sa/.github/pull/65#issuecomment-8266778591) records Azure Astra medium after an OpenAI attempt. That does not establish hard caps or current availability of rotation's configured routes. No new provider enrollment based on historical success alone. |
 
 ## Operations and rollback
 
-The first ready event reserves one secondary in a bot comment before dispatch.
-Persistent labels show identity. Never manually apply trigger labels. Treat all
-other Actions writers as trusted; an out-of-band command can bypass orchestration.
-Existing PRs pre-dating rollout require manual reconciliation. External submissions
-need a maintainer `/review`. Request `/review` after substantial revisions. No
-automatic push reruns. A dispatch receipt suppresses repeated requests for the same
-head, base SHA and target branch. A recorded trigger does not prove completion.
-If dispatch failed, inspect the Actions run and vendor activity first. Only a
-maintainer or admin should use `/review retry` to explicitly request another attempt
-after confirming no work remains in flight. Replaying a job is blocked. PR labels
-and comment APIs cannot atomically bind to a commit; the workflow checks revisions
-around dispatch and flags changes for reconciliation. No third reviewer.
-Custom clean results remain advisory; resolve
-owner holds and apply authorized approval separately.
+* **Draft, ready and assignment:** GitHub owns PR state and native Copilot. For
+  eligible same-repo maintainer PRs, central rotation reserves one secondary on
+  its first ready observation. Native Copilot may have reviewed an earlier head
+  if a push preceded discovery; do not credit a pair on those two revisions.
+  External contributors and forks need an authorized maintainer `/review`.
+* **Dispatch:** The bot keeps the `reviewer:copilot` and `reviewer:<secondary>`
+  labels and exact PR-bound receipt markers. A pending receipt plus an
+  interrupted run means the outcome is unknown. Only a reservation with no
+  trigger receipt may resume automatically, and only on its original revision.
+  Do not manually apply trigger labels or bypass the caller with vendor commands.
+* **Push and re-review:** Pushes do not trigger another review or a fallback in
+  rotation. Request `/review` after the intended revision is visible. The same
+  reviewer is retained through changes, failure, missing capacity, and rollback.
+  Explicit `/review retry` is limited to maintain/admin and a recorded failure of
+  the assigned custom reviewer on that revision. Investigate vendor failures or
+  silence before any exceptional retry. Jobs and requests are deduplicated; a
+  GitHub label or comment cannot atomically bind the vendor to a SHA, so check
+  the resulting vendor revision separately.
+* **Completion and disposition:** Use the review actor, genuine assessment,
+  reviewed SHA, run timeline and, where exposed, scope/provenance. Assignment
+  without a receipt is assigned only. An acknowledged or running request is
+  not completed. Vendor failure and quota reports are failures, a successful
+  trigger with no activity is expected-but-absent after the observation window,
+  and check-only evidence without an assessment stays unverified. An unassigned
+  skip or intentional Copilot suppression on pushes is not a failure. Reviews
+  on earlier revisions stay in history without clearing the current head.
+  Intake continues to own label/check reconciliation; an authorized human owns
+  decisions and current-revision approval. GitHub owns merge and closure.
+
+To pause, set `enabled: false` for the cohort, cancel outstanding owned jobs
+and inspect already delivered vendor requests. Verify the next central discovery
+no longer targets the cohort, including through forced legacy dispatch. To
+return future PRs to the previous caller, set an exclusive `end` while paused
+and verify the old lane only owns new PRs outside the cohort. Keep existing
+assignments, history, required checks and holds. Reconcile affected open PRs
+within their original reviewer identity before changing pins or clearing config.
 
 `python3 scripts/review-evidence.py mv2sa/REPO NUMBER` collects bot review IDs and
 custom review metadata for comparison, excluding Copilot quota/error stubs and
 tagging automated Copilot-fallback custom reviews with `trigger: "copilot_fallback"`.
-When native Copilot fails to review a same-repo maintainer PR (for example due to
-exhausted quota), the zero-permission [`examples/copilot-review-watcher.yml`](examples/copilot-review-watcher.yml)
-sentinel wakes the default-branch `pr-review.yml` caller via `workflow_run` to run a
-per-revision deduplicated custom fallback; fork PRs still require an explicit
-maintainer `/review`. Verify the actual reviews, not merely labels,
-checks or bot comments. For custom reports `current: null` means missing base evidence.
+Custom rotation reports use `trigger: "rotation"` and include handled comment IDs
+for central manual requests. Legacy Copilot fallback still applies outside
+rotation. Silent fallback requires evidence of the initial ready head
+from branch activity in central discovery, or a matching open/ready event in the
+[legacy watcher](examples/copilot-review-watcher.yml). A later push alone is not
+evidence of a missed review. For custom reports `current: null` means missing base evidence.
 Hosted review rows only attest the head. Exclude stale, skipped, throttled or non-independent reviews.
 
 Custom rows also carry the normalized hosted route (`route`: configured models, ordered
@@ -188,7 +258,3 @@ For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns
 explicit. Stop on unexpected spend, unselected activity or mismatched coverage.
-
-To pause, set `enabled: false` and cancel active jobs; inspect pending vendor work.
-Restore previous caller pins only for new PRs or after reconciling existing assignments.
-Keep review history, labels, mandatory checks and manual holds intact.

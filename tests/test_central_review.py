@@ -36,6 +36,10 @@ class CentralReviewTests(unittest.TestCase):
         const intakeByRepo = data.intakeByRepo ?? {};
         const perms = data.perms ?? { mv2sa: 'admin' };
         const github = {
+          request: async (_route, {ref}) => {
+            if (data.activityError) throw Error('activity unavailable');
+            return {data: data.activityByRef?.[ref] ?? []};
+          },
           paginate: async (fn, params) => fn(params),
           rest: {
             apps: {
@@ -59,10 +63,6 @@ class CentralReviewTests(unittest.TestCase):
               getContent: async ({ repo }) => {
                 if (!(repo in intakeByRepo)) throw Error('404');
                 return { data: { content: Buffer.from(intakeByRepo[repo], 'utf8').toString('base64') } };
-              },
-              getCommit: async ({ ref }) => {
-                const commits = data.commitsBySha ?? {};
-                return { data: { commit: { committer: { date: commits[ref] ?? '2026-01-01T00:00:00Z' } } } };
               },
             },
           },
@@ -94,6 +94,7 @@ class CentralReviewTests(unittest.TestCase):
             ASTRA_PROD_LINES=str(case.get("astraProdLines", 800)),
             ASTRA_PROD_FILES=str(case.get("astraProdFiles", 10)),
             BENCHMARK_PCT=str(case.get("benchmarkPct", 0)),
+            ROTATION_POLICIES=json.dumps(case.get("rotationPolicies", {})),
             INPUT_REPO=case.get("inputRepo", ""),
             INPUT_PR=str(case.get("inputPr", 0)),
             INPUT_COMMENT_BODY=case.get("inputCommentBody", "/review"),
@@ -113,7 +114,7 @@ class CentralReviewTests(unittest.TestCase):
             "state": "open",
             "draft": draft,
             "created_at": created_at,
-            "head": {"sha": head, "repo": {"full_name": repo_full}},
+            "head": {"sha": head, "ref": "feature", "repo": {"full_name": repo_full}},
             "base": {"sha": base_sha, "ref": base_ref},
             "user": {"login": author, "type": "User"},
             "labels": [{"name": l} for l in (labels or [])],
@@ -207,17 +208,27 @@ class CentralReviewTests(unittest.TestCase):
         self.assertEqual(t["trigger"], "copilot_fallback")
         self.assertFalse(t["enable_review_gate"])
 
-        # Silent skip (>90s old, no Copilot request/review/event) triggers copilot_fallback,
-        # even if an OLDER head had Copilot activity prior to the current head's commit timestamp.
+        # A later push does not make first-round Copilot activity disappear.
         silent = self.run_scan(
             prsByRepo={"agent-toolkit": [pr]},
-            commitsBySha={pr["head"]["sha"]: "2026-01-01T01:00:00Z"},
             eventsByPr={"agent-toolkit#58": [
                 {"event": "copilot_work_started", "created_at": "2026-01-01T00:02:00Z"},
             ]},
         )["outputs"]
-        self.assertEqual(silent["has_targets"], "true")
-        self.assertEqual(json.loads(silent["targets"])[0]["trigger"], "copilot_fallback")
+        self.assertEqual(silent["has_targets"], "false")
+
+        # An old commit can be pushed after ready. Compare GitHub's push time,
+        # and preserve the existing first-round fallback when it is witnessed.
+        for pushed, expected in (("2025-12-31T23:59:59Z", "true"), ("2026-01-01T00:00:10Z", "false")):
+            with self.subTest(pushed=pushed):
+                out = self.run_scan(
+                    prsByRepo={"agent-toolkit": [pr]},
+                    activityByRef={"refs/heads/feature": [{"after": pr["head"]["sha"], "timestamp": pushed}]},
+                )["outputs"]
+                self.assertEqual(out["has_targets"], expected)
+        self.assertEqual(self.run_scan(
+            prsByRepo={"agent-toolkit": [pr]}, activityError=True,
+        )["outputs"]["has_targets"], "false")
 
         # Fork PR, approved PR, Copilot active, or substantive Copilot review -> all skipped.
         for label, overrides in [
@@ -237,6 +248,71 @@ class CentralReviewTests(unittest.TestCase):
             with self.subTest(case=label):
                 out = self.run_scan(**overrides)["outputs"]
                 self.assertEqual(out["has_targets"], "false")
+
+    def test_rotation_owns_new_ready_pr_without_using_legacy_fallback(self):
+        repo = {"id": 42, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
+                "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
+        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory"}
+        pr = self.make_pr(number=57)
+        for native in ("absent", "requested", "completed", "quota"):
+            with self.subTest(native=native):
+                ready = {**pr, "requested_reviewers": [{"login": "Copilot"}] if native == "requested" else []}
+                native_review = {"user": {"login": "copilot-pull-request-reviewer[bot]"},
+                                 "commit_id": pr["head"]["sha"], "state": "COMMENTED",
+                                 "body": "Copilot was unable to review this pull request: quota." if native == "quota"
+                                 else "Substantive assessment"}
+                outputs = self.run_scan(
+                    repos=[repo], prsByRepo={"agent-toolkit": [ready]}, benchmarkPct=100,
+                    rotationPolicies={"agent-toolkit": policy},
+                    reviewsByPr={"agent-toolkit#57": [native_review] if native in ("quota", "completed") else []},
+                )["outputs"]
+                [target] = json.loads(outputs["targets"])
+                self.assertEqual(target["trigger"], "rotation")
+                self.assertEqual(target["head_sha"], pr["head"]["sha"])
+                self.assertEqual(target["base_sha"], pr["base"]["sha"])
+                self.assertFalse(target["enable_review_gate"])
+
+        for case, ready, settings in (
+            ("draft", {**pr, "draft": True}, policy),
+            ("paused", pr, {**policy, "enabled": False}),
+            ("mandatory", pr, {**policy, "reviewMode": "required"}),
+            ("pre-existing", {**pr, "created_at": "2025-12-31T23:59:59Z"}, policy),
+            ("fork", self.make_pr(repo_full="external/agent-toolkit"), policy),
+        ):
+            with self.subTest(case=case):
+                outputs = self.run_scan(
+                    repos=[repo], prsByRepo={"agent-toolkit": [ready]}, benchmarkPct=100,
+                    rotationPolicies={"agent-toolkit": settings},
+                    reviewsByPr={"agent-toolkit#57": [{"commit_id": pr["head"]["sha"],
+                                                     "state": "COMMENTED", "user": {"login": "Copilot"}}]},
+                    eventsByPr={"agent-toolkit#57": [{"event": "copilot_work_started"}]},
+                )["outputs"]
+                self.assertEqual(outputs["has_targets"], "false")
+
+    def test_rotation_receipts_prevent_legacy_force_and_later_automatic_review(self):
+        repo = {"id": 42, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
+                "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
+        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory"}
+        pr = self.make_pr(labels=["reviewer:copilot", "reviewer:sourcery"])
+        dispatch = {"id": 22, "user": {"login": "github-actions[bot]"},
+                    "body": "<!-- mv2sa-dispatch:42:57:v1:sourcery:" + "a" * 64 + " -->\nDispatch recorded."}
+        old = {"id": 21, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"}
+        arguments = dict(repos=[repo], prsByRepo={"agent-toolkit": [pr]},
+                         commentsByPr={"agent-toolkit#57": [old, dispatch]}, benchmarkPct=100)
+        self.assertEqual(self.run_scan(
+            **arguments, rotationPolicies={"agent-toolkit": policy},
+        )["outputs"]["has_targets"], "false")
+        # Pause or rollback cannot hand previous assignments to force, benchmark or fallback.
+        self.assertEqual(self.run_scan(
+            **arguments, inputForce=True, inputRepo="agent-toolkit", inputPr=57, eventName="workflow_dispatch",
+        )["outputs"]["has_targets"], "false")
+        fresh = {**old, "id": 23}
+        arguments["commentsByPr"]["agent-toolkit#57"].append(fresh)
+        [target] = json.loads(self.run_scan(
+            **arguments, rotationPolicies={"agent-toolkit": policy},
+        )["outputs"]["targets"])
+        self.assertEqual(target["trigger"], "rotation")
+        self.assertEqual(target["comment_id"], 23)
 
     def test_discover_rotates_round1_and_delta_models_deterministically_per_pr(self):
         seen_routine_round1 = set()
@@ -577,6 +653,9 @@ class CentralReviewTests(unittest.TestCase):
             ROTATE="false",
             TARGET_REPO="agent-toolkit",
             CENTRAL_TRIGGER="copilot_fallback",
+            EXPECTED_HEAD="abc",
+            EXPECTED_BASE_SHA="def",
+            EXPECTED_BASE_REF="main",
             REVIEW_BOT_LOGIN="mv2sa-pr-reviewer[bot]",
             GITHUB_RUN_ATTEMPT="1",
         )

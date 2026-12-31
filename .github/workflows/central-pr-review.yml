@@ -53,14 +53,14 @@ jobs:
       - name: Check central reviewer configuration
         id: config
         env:
-          ENABLED: ${{ vars.CENTRAL_REVIEW_ENABLED != 'false' }}
+          ENABLED: ${{ vars.CENTRAL_REVIEW_ENABLED != 'false' && (github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
           HAS_CLIENT_ID: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID != '' }}
           HAS_PRIVATE_KEY: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY != '' }}
         run: |
           if [ "$ENABLED" = "true" ] && [ "$HAS_CLIENT_ID" = "true" ] && [ "$HAS_PRIVATE_KEY" = "true" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Central PR review inactive (set CENTRAL_REVIEW_APP_CLIENT_ID variable and CENTRAL_REVIEW_APP_PRIVATE_KEY secret in mv2sa/.github to enable)."
+              echo "::notice::Central PR review requires the default branch, an enabled reviewer and a configured GitHub App."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -86,6 +86,7 @@ jobs:
           EXCLUDE_REPOS: ${{ vars.CENTRAL_REVIEW_EXCLUDE_REPOS }}
           ALLOW_PRIVATE_REPOS: ${{ vars.CENTRAL_REVIEW_ALLOW_PRIVATE }}
           ENABLE_GATE_DISPATCH: ${{ vars.CENTRAL_REVIEW_ENABLE_GATE }}
+          ROTATION_POLICIES: ${{ vars.CENTRAL_REVIEW_ROTATION_POLICY }}
           PR_REVIEW_ROUTINE_MODELS: ${{ vars.PR_REVIEW_ROUTINE_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium' }}
           PR_REVIEW_HIGH_MODELS: ${{ vars.PR_REVIEW_HIGH_MODELS || vars.PR_REVIEW_MODELS || 'openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium' }}
           ASTRA_PROD_LINES: ${{ vars.CENTRAL_REVIEW_ASTRA_PROD_LINES || '800' }}
@@ -263,6 +264,18 @@ jobs:
             );
             const allowSet = parseRepoList(process.env.ALLOW_REPOS);
             const excludeSet = parseRepoList(process.env.EXCLUDE_REPOS);
+            const rotationPolicies = JSON.parse(process.env.ROTATION_POLICIES || '{}');
+            if (!rotationPolicies || typeof rotationPolicies !== 'object' || Array.isArray(rotationPolicies)) {
+              throw Error('CENTRAL_REVIEW_ROTATION_POLICY must be an object keyed by repository name.');
+            }
+            for (const [name, policy] of Object.entries(rotationPolicies)) {
+              const start = Date.parse(policy?.start);
+              if (name !== name.toLowerCase() || !Number.isFinite(start) ||
+                  (policy.end !== undefined && !(Date.parse(policy.end) > start)) ||
+                  (policy.canaryPr !== undefined && (!Number.isSafeInteger(policy.canaryPr) || policy.canaryPr < 1))) {
+                throw Error('Invalid rotation cohort. Check repository name, start, end and canaryPr.');
+              }
+            }
 
             const normalizeRepoName = (raw) => {
               const trimmed = String(raw || '').trim();
@@ -385,6 +398,70 @@ jobs:
                 if (targets.length >= MAX_TARGETS) break;
                 if (pr.draft || pr.state !== 'open') continue;
 
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo: repoName,
+                  issue_number: pr.number,
+                  per_page: 100,
+                });
+                const seed = `${r.id}:${pr.number}:v1`;
+                const assignmentPrefix = `<!-- mv2sa-assignment:${seed}:`;
+                const dispatchPrefix = `<!-- mv2sa-dispatch:${seed}:`;
+                const blockedMarker = `<!-- mv2sa-rotation-blocked:${seed} -->`;
+                const rotationNotes = comments.filter((c) => trustedBots.has(c.user?.login) &&
+                  [assignmentPrefix, dispatchPrefix, blockedMarker].some(prefix => c.body?.startsWith(prefix)));
+                const vendorAssigned = (pr.labels || []).some(({name}) =>
+                  name.startsWith('reviewer:') && !['reviewer:copilot', 'reviewer:custom'].includes(name));
+                const policy = Object.hasOwn(rotationPolicies, repoName.toLowerCase())
+                  ? rotationPolicies[repoName.toLowerCase()] : null;
+                const created = Date.parse(pr.created_at);
+                const ownsRotation = policy && r.private === false &&
+                  created >= Date.parse(policy.start) && (!policy.end || created < Date.parse(policy.end)) &&
+                  (!policy.canaryPr || pr.number === policy.canaryPr);
+
+                // The cutover reserves a cohort even when paused. Persisted assignments also
+                // fence legacy dispatch after rollback, including a forced manual run.
+                if (ownsRotation || rotationNotes.length || vendorAssigned) {
+                  if (!ownsRotation || policy.enabled !== true || policy.reviewMode !== 'advisory' ||
+                      pr.base.ref !== r.default_branch || forceDispatch ||
+                      await hasActiveReviewGate(repoName)) continue;
+                  const lastAction = rotationNotes.reduce((last, c) => Math.max(last, c.id), 0);
+                  const manual = comments.filter(c => c.id > lastAction &&
+                      /^\/review(?: |$)/.test((c.body || '').split(/\r?\n/, 1)[0]))
+                    .sort((a, b) => b.id - a.id);
+                  let request;
+                  for (const c of manual) {
+                    if (await isMaintainer(repoName, c.user?.login, c.user?.type)) {
+                      request = c;
+                      break;
+                    }
+                  }
+                  const digest = createHash('sha256')
+                    .update(JSON.stringify([pr.head.sha, pr.base.sha, pr.base.ref])).digest('hex');
+                  const dispatched = rotationNotes.some(c => c.body.startsWith(dispatchPrefix));
+                  const dispatchedHere = rotationNotes.some(c =>
+                    c.body.split('\n', 1)[0].endsWith(`:${digest} -->`));
+                  const reservedHere = rotationNotes.some(c => c.body.startsWith(assignmentPrefix) &&
+                    c.body.split('\n').includes(`Initial revision: ${digest}`));
+                  const blocked = rotationNotes.some(c => c.body.startsWith(blockedMarker));
+                  if (request) {
+                    if (dispatchedHere && request.body.trim() !== '/review retry') continue;
+                  } else if (blocked || dispatched || (rotationNotes.length && !reservedHere) ||
+                      (vendorAssigned && !reservedHere) ||
+                      String(pr.head?.repo?.full_name || '').toLowerCase() !== repoSlug ||
+                      !await isMaintainer(repoName, pr.user?.login, pr.user?.type)) {
+                    continue;
+                  }
+                  targets.push({
+                    repo: repoName, pr_number: pr.number, trigger: 'rotation',
+                    commenter: request?.user.login || pr.user.login,
+                    comment_body: request ? request.body.split(/\r?\n/, 1)[0].slice(0, 500) : '/review',
+                    comment_id: request?.id || 0, enable_review_gate: false,
+                    head_sha: pr.head.sha, base_sha: pr.base.sha, base_ref: pr.base.ref,
+                  });
+                  continue;
+                }
+
                 // Explicit forced manual dispatch by repository owner/maintainer via workflow_dispatch
                 if (forceDispatch && requestedRepo && requestedPr === pr.number) {
                   if (await isMaintainer(repoName, process.env.ACTOR, 'User')) {
@@ -402,13 +479,6 @@ jobs:
                   }
                   continue;
                 }
-
-                const comments = await github.paginate(github.rest.issues.listComments, {
-                  owner,
-                  repo: repoName,
-                  issue_number: pr.number,
-                  per_page: 100,
-                });
 
                 let latestUnhandledByIdWatermark = 0;
                 let maxHandledCommentId = 0;
@@ -553,6 +623,9 @@ jobs:
 
                 let needsFallback = copilotOnHead.some(isCopilotFailure);
                 if (!needsFallback) {
+                  // A previous reviewed revision or request is evidence of the first round,
+                  // even if there is no native activity on this later head.
+                  if (reviews.some(rev => isCopilotUser(rev.user))) continue;
                   if (Array.isArray(pr.requested_reviewers) && pr.requested_reviewers.some(isCopilotUser)) {
                     continue;
                   }
@@ -569,29 +642,22 @@ jobs:
                       if (Number.isFinite(t) && (!Number.isFinite(readyAtMs) || t > readyAtMs)) readyAtMs = t;
                     }
                   }
-                  let headAvailableMs = readyAtMs;
+                  if (!Number.isFinite(readyAtMs) || Date.now() - readyAtMs < SILENT_SKIP_WAIT_MS) continue;
+                  const copilotActive = events.some(e =>
+                    (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
+                    e.event === 'copilot_work_started');
+                  if (copilotActive || !pr.head.ref) continue;
+                  // A commit's author/committer date is not its push time. Only infer a
+                  // silent first round when GitHub confirms this branch head predated ready.
                   try {
-                    const { data: commitData } = await github.rest.repos.getCommit({
-                      owner,
-                      repo: repoName,
-                      ref: pr.head.sha,
+                    const { data: activity } = await github.request('GET /repos/{owner}/{repo}/activity', {
+                      owner, repo: repoName, ref: `refs/heads/${pr.head.ref}`, direction: 'desc', per_page: 1,
                     });
-                    const commitMs = Date.parse(commitData.commit?.committer?.date || commitData.commit?.author?.date || '');
-                    if (Number.isFinite(commitMs) && (!Number.isFinite(headAvailableMs) || commitMs > headAvailableMs)) {
-                      headAvailableMs = commitMs;
-                    }
+                    const [latest] = activity;
+                    needsFallback = latest?.after === pr.head.sha && Date.parse(latest.timestamp) < readyAtMs;
                   } catch {
-                    // Fall back to readyAtMs when commit metadata cannot be read.
+                    core.notice('Branch activity unavailable; no silent-skip fallback without initial-head evidence.');
                   }
-                  if (!Number.isFinite(headAvailableMs) || Date.now() - headAvailableMs < SILENT_SKIP_WAIT_MS) continue;
-                  const copilotActive = events.some((e) => {
-                    const relevant = (e.event === 'review_requested' && isCopilotUser(e.requested_reviewer)) ||
-                      e.event === 'copilot_work_started';
-                    if (!relevant) return false;
-                    const evMs = Date.parse(e.created_at || '');
-                    return !Number.isFinite(evMs) || evMs >= headAvailableMs - 60_000;
-                  });
-                  if (!copilotActive) needsFallback = true;
                 }
 
                 if (needsFallback) {
@@ -599,6 +665,9 @@ jobs:
                     repo: repoName,
                     pr_number: pr.number,
                     trigger: 'copilot_fallback',
+                    head_sha: pr.head.sha,
+                    base_sha: pr.base.sha,
+                    base_ref: pr.base.ref,
                     commenter: pr.user.login,
                     comment_body: '/review',
                     comment_id: 0,
@@ -624,7 +693,10 @@ jobs:
         target: ${{ fromJSON(needs.discover.outputs.targets) }}
     uses: ./.github/workflows/pr-review.yml
     with:
-      target-repo: ${{ matrix.target.repo }}
+      rotate: ${{ matrix.target.trigger == 'rotation' }}
+      # The existing pilot qualified github-actions[bot] on this repository.
+      # Cross-repository rotation writes with the separately qualified App identity.
+      target-repo: ${{ (matrix.target.trigger != 'rotation' || github.repository != format('{0}/{1}', github.repository_owner, matrix.target.repo)) && matrix.target.repo || '' }}
       pr-number: ${{ matrix.target.pr_number }}
       commenter: ${{ matrix.target.commenter }}
       comment-body: ${{ matrix.target.comment_body }}
@@ -635,8 +707,10 @@ jobs:
       review-tier: ${{ matrix.target.tier }}
       blind-context: ${{ matrix.target.trigger == 'benchmark' }}
       expected-head: ${{ matrix.target.head_sha || '' }}
-      models: ${{ matrix.target.models }}
-      delta-models: ${{ matrix.target.delta_models }}
+      expected-base-sha: ${{ matrix.target.base_sha || '' }}
+      expected-base-ref: ${{ matrix.target.base_ref || '' }}
+      models: ${{ matrix.target.models || '' }}
+      delta-models: ${{ matrix.target.delta_models || '' }}
       convergence-cap: 4
       enable-review-gate: ${{ matrix.target.enable_review_gate }}
       sensitive-path-regex: "(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$|^(CONTRIBUTING\\.md$|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.github/copilot-instructions\\.md$|\\.github/instructions/|\\.github/skills/|\\.github/local-merge-policy\\.json$|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/review-convergence\\.md$|docs/agent/label-workflow\\.md$|scripts/check-local-ci-parity\\.js$|scripts/local-ci/public-pr-workflow-guard\\.js$|tools/check_pr\\.py$|test_governance\\.py$)"
@@ -646,6 +720,7 @@ jobs:
       AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
       AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     permissions:
       contents: read
       issues: read

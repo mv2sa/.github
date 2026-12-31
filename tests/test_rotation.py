@@ -30,19 +30,29 @@ NOTICE = """<!-- coderabbit-ai-generated:v1 -->
 HARNESS = r"""
 const data = JSON.parse(process.env.CASE);
 const calls = [], outputs = {};
-const user = {login:"owner"};
-const payload = {repository:{id:42,private:false,default_branch:'main'},
-  sender:user,action:'opened',pull_request:{number:Number(process.env.NUMBER)}};
-const context = {payload,repo:data.repo||{owner:'owner',repo:'repo'},eventName:'pull_request_target'};
+const user = {login:"owner",type:"User"};
+const repo = data.repo || {owner:'owner',repo:'repo'};
+const fullName = repo.owner + '/' + (process.env.TARGET_REPO || repo.repo);
+const number = Number(process.env.NUMBER);
+const payload = {repository:{id:42,private:false,default_branch:'main',full_name:fullName},
+  sender:user,action:data.action || 'opened',pull_request:{number,draft:false,
+    head:{sha:data.eventHead || 'abc'},base:{sha:'def',ref:'main'}}};
+const context = {payload,repo,eventName:'pull_request_target',runId:19};
 if (data.manual) {
   context.eventName = 'issue_comment';
-  Object.assign(payload,{action:'created',issue:{number:1,pull_request:{}},comment:{user,body:data.command||'/review'}});
+  Object.assign(payload,{action:'created',issue:{number,pull_request:{}},comment:{user,id:data.commandId,body:data.command||'/review'}});
 }
-const pr = {created_at:'2026-01-01',draft:data.draft,state:'open',head:{sha:'abc'},
+const pr = {created_at:'2026-01-01',draft:Boolean(data.draft),state:data.state || 'open',
+  head:{sha:data.head || 'abc',repo:{full_name:data.fork ? 'fork/repo' : fullName}},
+  user:{login:data.author || 'owner',type:data.authorType || 'User'},
   base:{sha:'def',ref:'main'},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
+if (data.holdTrigger) pr.labels.push({name:'sourcery-review'});
 let count = 0, reads = 0, reviewReads = 0;
-const github = {paginate:async fn=>fn(),rest:{
-  repos:{getCollaboratorPermissionLevel:async()=>({data:{permission:data.role||'write'}})},
+const github = {paginate:async fn=>typeof fn === 'function' ? fn() : data.rules ?? [{
+  type:'copilot_code_review',parameters:{review_on_push:false,review_draft_pull_requests:false},
+}],rest:{
+  repos:{get:async()=>({data:payload.repository}),
+    getCollaboratorPermissionLevel:async({username})=>({data:{permission:data.roles?.[username] || data.role || 'write'}})},
   pulls:{get:async()=>{
     ++count;
     if (count === data.editAt) {
@@ -68,7 +78,7 @@ const github = {paginate:async fn=>fn(),rest:{
     updateComment:async arg=>{calls[arg.comment_id-1]=arg.body}
   }
 }};
-const core = {setOutput:(k,v)=>outputs[k]=v};
+const core = {setOutput:(k,v)=>outputs[k]=v,notice:()=>{}};
 (async()=>{
 """
 
@@ -104,13 +114,27 @@ class Rotation(unittest.TestCase):
 
     def run_route(self, *keys, policy=None, **case):
         settings = dict(enabled=True, start="2025-01-01",
-                        coveredUntil={k: FUTURE for k in keys})
+                        coveredUntil={k: FUTURE for k in keys},
+                        qualified={k: "github-actions[bot]" for k in keys},
+                        reviewMode="advisory")
         settings.update(policy or {})
         script = HARNESS + ROUTE["with"]["script"] + """
         })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
         """
         env = dict(CASE=json.dumps(case), POLICY=json.dumps(settings), NUMBER=str(case.get("number",1)),
                    OPENAI="true", OPENROUTER="true", AZURE="true", PATH=os.environ["PATH"])
+        if case.get("central"):
+            target = case.get("targetRepo", "")
+            env.update(
+                CENTRAL_TRIGGER="rotation", CENTRAL_COMMENT_ID=str(case.get("commandId", 0)),
+                COMMENTER="owner", COMMENT_BODY=case.get("command", "/review"),
+                TARGET_REPO=target, APP_SLUG=case.get("appSlug", ""),
+                ROTATION_POLICIES=json.dumps({target or "repo": settings}),
+                EXPECTED_HEAD=case.get("expectedHead", "abc"), EXPECTED_BASE_SHA="def", EXPECTED_BASE_REF="main",
+                ENABLE_REVIEW_GATE="true" if case.get("required") else "false",
+                SENSITIVE_PATH_REGEX=r"^(\.github/workflows/|CONTRIBUTING\.md$)",
+                GITHUB_RUN_ATTEMPT=str(case.get("attempt", 1)),
+            )
         res = subprocess.run(["node", "-e", script], env=env, capture_output=True,
                              text=True, check=True)
         data = json.loads(res.stdout)
@@ -118,13 +142,16 @@ class Rotation(unittest.TestCase):
 
     def test_one_adapter_at_a_time(self):
         for name, trigger in (("coderabbit", None), ("heydeer", "@heydeer review standard"),
-                              ("sourcery", "sourcery-review"), ("codeant", "@codeant-ai: review")):
+                              ("sourcery", "sourcery-review")):
             calls, out = self.run_route(name)
             self.assertEqual(out, {})
             self.assertEqual(calls[0], "reviewer:copilot")
             self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:"))
             self.assertIn("Dispatch recorded.",calls[2])
             self.assertEqual(calls[3:], ["reviewer:"+name] + ([trigger] if trigger else []))
+        calls, out = self.run_route("codeant")
+        self.assertEqual(calls, [])
+        self.assertIn("unavailable", out["error"])
 
     def test_revision_dispatch_receipt(self):
         calls, _ = self.run_route("heydeer", comments=[{"user":None}])
@@ -139,7 +166,7 @@ class Rotation(unittest.TestCase):
         self.assertNotIn("@heydeer review standard",calls)
 
     def test_assignment_changes_stop_dispatch(self):
-        for provider in ("sourcery","heydeer","codeant","azure","coderabbit"):
+        for provider in ("sourcery","heydeer","azure","coderabbit"):
             name = "reviewer:" + ("custom" if provider == "azure" else provider)
             for edit in (dict(editAt=3,insert="reviewer:other"),
                          dict(editAt=4,remove="reviewer:copilot"),
@@ -359,6 +386,85 @@ class Rotation(unittest.TestCase):
         self.assertEqual(low["models"], "openrouter/~z-ai/glm-latest:free,azure/gpt-6.2-sol#xhigh")
         self.assertEqual(self.run_route("azure","openai"),self.run_route("azure","openai"))
 
+    def test_central_resumes_only_before_a_dispatch_claim_on_initial_revision(self):
+        calls, _ = self.run_route("sourcery", central=True)
+        self.assertEqual(calls.count("sourcery-review"), 1)
+        assignment = {"id": 10, "user": {"login": "github-actions[bot]"}, "body": calls[1]}
+        receipt = {**assignment, "id": 11, "body": calls[2]}
+        # A duplicate worker gets the persisted PR state after the serialized assignment step.
+        calls, _ = self.run_route("sourcery", central=True, prior="sourcery", comments=[assignment, receipt])
+        self.assertEqual(calls, ["reviewer:copilot"])
+        # A successful GitHub mutation with no subsequent vendor review is still not retried.
+        uncertain = {**receipt, "body": receipt["body"].replace("Dispatch recorded.", "Dispatch pending.")}
+        calls, out = self.run_route("sourcery", central=True, prior="sourcery", comments=[assignment, uncertain])
+        self.assertNotIn("sourcery-review", calls)
+        self.assertIn("Dispatch unconfirmed", calls[-1])
+        self.assertNotIn("models", out)
+        calls, _ = self.run_route("sourcery", central=True, comments=[assignment])
+        self.assertEqual(calls.count("sourcery-review"), 1)
+        self.assertEqual(sum(c.startswith("<!-- mv2sa-assignment") for c in calls), 0)
+        calls, _ = self.run_route("sourcery", central=True, comments=[assignment], expectedHead="new", head="new")
+        self.assertNotIn("sourcery-review", calls)
+
+    def test_rotation_rejects_delayed_events_forks_and_unauthorized_authors(self):
+        for case in ({"expectedHead": "old"}, {"state": "closed"}, {"draft": True}, {"fork": True},
+                     {"author": "outsider", "roles": {"outsider": "read"}}, {"attempt": 2}, {"required": True}):
+            with self.subTest(case=case):
+                calls, out = self.run_route("sourcery", central=True, **case)
+                self.assertFalse(calls)
+                self.assertNotIn("models", out)
+        self.assertFalse(self.run_route("sourcery", eventHead="old", action="ready_for_review")[0])
+        self.assertIn("sourcery-review", self.run_route("sourcery", action="ready_for_review")[0])
+        calls, _ = self.run_route("sourcery", central=True, fork=True, commandId=50)
+        self.assertIn("sourcery-review", calls)
+
+    def test_rotation_rerequest_keeps_vendor_and_bounds_ambiguous_failures(self):
+        calls, _ = self.run_route("sourcery", central=True)
+        actor = {"login": "github-actions[bot]"}
+        comments = [{"id": 10, "user": actor, "body": calls[1]}, {"id": 11, "user": actor, "body": calls[2]}]
+        calls, out = self.run_route(
+            "azure", "sourcery", central=True, commandId=50, head="new", expectedHead="new",
+            prior="sourcery", comments=comments,
+        )
+        self.assertIn("sourcery-review", calls)
+        self.assertNotIn("models", out)
+        replay = comments + [{"id": 51, "user": actor, "body": next(c for c in calls if c.startswith("<!-- mv2sa-dispatch"))}]
+        self.assertFalse(self.run_route(
+            "sourcery", central=True, commandId=50, head="another", expectedHead="another",
+            prior="sourcery", comments=replay,
+        )[0])
+        for case in ({"holdTrigger": True, "commandId": 50, "head": "new", "expectedHead": "new"},
+                     {"commandId": 50, "command": "/review retry", "role": "admin"}):
+            calls, out = self.run_route("sourcery", central=True, prior="sourcery", comments=comments, **case)
+            self.assertNotIn("sourcery-review", calls)
+            self.assertTrue(calls[-1].startswith("<!-- mv2sa-rotation-blocked:"))
+            self.assertNotIn("models", out)
+
+    def test_rotation_requires_verified_sender_capacity_and_scope(self):
+        for case in (
+            {"policy": {"qualified": {}}}, {"policy": {"coveredUntil": {"sourcery": "2020-01-01"}}},
+            {"targetRepo": "remote", "appSlug": "spell-decomposer"},
+            {"path": ".github/workflows/ci.yml"}, {"path": "CONTRIBUTING.md"},
+            {"path": "policy/catalog.json"},
+        ):
+            calls, out = self.run_route("sourcery", central=True, **case)
+            self.assertEqual(calls[0], "reviewer:copilot")
+            self.assertTrue(calls[-1].startswith("<!-- mv2sa-rotation-blocked:"))
+            self.assertNotIn("sourcery-review", calls)
+            self.assertNotIn("models", out)
+        calls, _ = self.run_route("sourcery", central=True, targetRepo="remote", appSlug="spell-decomposer",
+                                  policy={"qualified": {"sourcery": "spell-decomposer[bot]"}})
+        self.assertIn("sourcery-review", calls)
+        native = {"type": "copilot_code_review",
+                  "parameters": {"review_on_push": False, "review_draft_pull_requests": False}}
+        required = {"type": "required_status_checks",
+                    "parameters": {"required_status_checks": [{"context": "mv2sa/review-gate"}]}}
+        for rules in ([], [native, required], [{**native, "parameters": {"review_on_push": True}}]):
+            calls, out = self.run_route("sourcery", central=True, rules=rules)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0].startswith("<!-- mv2sa-rotation-blocked:"))
+            self.assertNotIn("models", out)
+
     def test_model_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "output"
@@ -571,27 +677,9 @@ cat response"""
                 self.assertEqual(out, {}, f"{label} unexpectedly produced outputs: {out}")
 
     def test_copilot_fallback_rotation_and_access_integration(self):
-        policy = dict(enabled=True, start="2025-01-01", coveredUntil=dict(azure=FUTURE, openai=FUTURE))
-        res = self.run_fallback(rotate=True, policy=policy)
-        self.assertEqual(res["outputs"]["allowed"], "true")
-        self.assertEqual(set(res["outputs"]["models"].split(",")),
-                         {"azure/gpt-6.2-sol#xhigh", "openai/gpt-6.3-astra#medium"})
+        self.assertIn("!inputs.rotate", FALLBACK["if"])
 
-        # Pre-rollout PR and disabled policy are skipped even in rotate mode.
-        self.assertEqual(self.run_fallback(rotate=True, policy=policy, createdAt="2024-01-01")["outputs"], {})
-        self.assertEqual(self.run_fallback(rotate=True, policy={**policy, "enabled": False})["outputs"], {})
-
-        # Skips if rotation already dispatched custom for this revision.
-        revision = hashlib.sha256(b'["abc","def","main"]').hexdigest()
-        dup = self.run_fallback(
-            rotate=True,
-            policy=policy,
-            comments=[dict(user=dict(login="github-actions[bot]"),
-                           body=f"<!-- mv2sa-dispatch:42:1:v1:custom:{revision} -->\nDispatch recorded.")],
-        )
-        self.assertEqual(dup["outputs"], {})
-
-        # Access step accepts COPILOT_FALLBACK=true in both direct and rotation modes.
+        # Access step still authorizes the existing non-rotation fallback.
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "output"
             env = dict(
@@ -613,8 +701,8 @@ cat response"""
             self.assertIn("resolved_models=azure/gpt-6.2-sol", txt)
             self.assertIn("resolved_delta_models=azure/gpt-6.2-sol", txt)
 
-        # Rotation verifyActivity exempts workflow-signed copilot_fallback custom reviews (including CRLF),
-        # skips duplicate custom dispatch when already covered by fallback, and still blocks non-fallback custom.
+        # Legacy fallback used the custom identity. Do not add a hosted vendor or
+        # try to adopt the PR into rotation without reconciling its earlier evidence.
         fallback_comment = dict(
             user=dict(login="github-actions[bot]"),
             body='<h3>Code Review Summary</h3>\r\nReviewed HEAD: `abc`\r\n'
@@ -622,11 +710,11 @@ cat response"""
                  '<!-- pr-review-advisory {"head":"abc","base":"main","baseSha":"def","verdict":"approved"} -->',
         )
         calls, out = self.run_route("sourcery", comments=[fallback_comment])
-        self.assertEqual(out, {})
-        self.assert_sourcery_dispatch(calls)
+        self.assertIn("Unscheduled reviewer activity", out["error"])
+        self.assertFalse(calls)
 
         _, custom_out = self.run_route("azure", comments=[fallback_comment])
-        self.assertEqual(custom_out, {})
+        self.assertIn("Unscheduled reviewer activity", custom_out["error"])
 
         normal_custom = dict(
             user=dict(login="github-actions[bot]"),
@@ -658,7 +746,10 @@ cat response"""
             ("approved_pr", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [{"name": "review:approved"}], [copilot_fail], [], "true"),
             ("copilot_succeeded_before_review", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail, copilot_ok], [], "true"),
             ("already_reviewed", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [dict(user=dict(login="github-actions[bot]"),
-                body='<h3>Code Review Summary</h3>\n<!-- pr-review-meta {"head":"abc","base":"main","baseSha":"def","verdict":"needs-changes"} -->')], "true"),
+                 body='<h3>Code Review Summary</h3>\n<!-- pr-review-meta {"head":"abc","base":"main","baseSha":"def","verdict":"needs-changes"} -->')], "true"),
+            ("vendor_already_assigned", dict(CENTRAL_TRIGGER="manual"), [{"name": "reviewer:heydeer"}], [], [], "true"),
+            ("vendor_on_earlier_revision", dict(CENTRAL_TRIGGER="manual"), [], [
+                {"user": {"login": "heydeer[bot]"}, "commit_id": "old", "state": "COMMENTED"}], [], "true"),
             ("clean_fallback", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [], "false"),
             ("ordinary_rotation_covered_by_fallback", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="false"), [], [], [fallback_comment], "true"),
             ("explicit_rotation_retry_allowed", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="true"), [], [], [fallback_comment], "false"),
@@ -674,7 +765,7 @@ cat response"""
                   paginate: async fn => fn(),
                   rest: {{
                     pulls: {{get: async () => ({{data: pr}}), listReviews: async () => reviews}},
-                    issues: {{listComments: async () => comments}},
+                    issues: {{listComments: async () => comments, listEvents: async () => []}},
                     actions: {{createWorkflowDispatch: async () => dispatches.push('dispatch')}},
                   }},
                 }};
