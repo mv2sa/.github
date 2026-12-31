@@ -23,8 +23,6 @@ on the expected commit, independence from peer comments, cost and free plan.
   checking every workflow with comment permissions. No Autopilot.
 * Sourcery: verify automated runs are suppressed with the command label
   `sourcery-review` still functional. Keep `reviewer:sourcery` after execution.
-* CodeAnt stays excluded. The Actions-triggered canary did not start the review
-  that an owner comment started; unsolicited pushes also started CodeAnt reviews.
 * Custom: validate dedicated, hard-capped credentials. Use a free-only OpenRouter
   account without paid fallback. Check GLM alias support on the pinned CLI.
   The catalog guard rejects missing, ambiguous or nonzero prices. The alias is
@@ -37,7 +35,7 @@ on the expected commit, independence from peer comments, cost and free plan.
 
 1. Leave `REVIEW_PILOT_PR` unset. Before opening the PR, configure `REVIEW_POLICY`
    as below with `enabled: true`, a UTC `start` at the beginning of this test
-   and only the tested service covered.
+   and only the tested service covered and qualified for `github-actions[bot]`.
 2. Once `start` has passed, open a new low-risk PR targeting the default branch.
    Confirm native Copilot was requested and no secondary reviewer started.
 3. Set `REVIEW_PILOT_PR` to the decimal PR number. Post `/review` once.
@@ -62,9 +60,8 @@ labels remain. Count the review only after verifying the submitted assessment.
 
 ### Verify a command from GitHub Actions
 
-For HeyDeer or CodeAnt, open the command comment and verify its author is
-`github-actions[bot]`. Check the exact comment text: `@heydeer review standard`
-for HeyDeer or `@codeant-ai: review` for CodeAnt.
+For HeyDeer, open the command comment and verify its author is
+`github-actions[bot]` and the text is `@heydeer review standard`.
 
 Compare the command time with the vendor's check start time and comment edit
 time. A skip posted before the command only describes the earlier event.
@@ -117,7 +114,7 @@ The variable is an object keyed by lowercase repository name. This example is in
 2. Set `qualified` entries for vendors with verified activation **and** silence
    from the actual sender on this repository. The sender is `github-actions[bot]`
    on `mv2sa/.github`; other repositories use the central App. One identity's
-   success does not qualify another. CodeAnt is ineligible regardless of weights.
+   success does not qualify another.
    Use `coveredUntil` UTC expirations for independently confirmed, hard-capped
    `azure`, `openai`, `openrouter`, `coderabbit`, `heydeer`, and `sourcery`
    allowances. Leave at least 30 minutes of headroom. Remove expired or exhausted
@@ -151,7 +148,7 @@ guard does not authorize adding an account or a paid fallback.
 | Sourcery | [.github #21](https://github.com/mv2sa/.github/pull/21#pullrequestreview-6539835394) completed from the [Actions trigger](https://github.com/mv2sa/.github/actions/runs/52445234962); Sourcery removed `sourcery-review`, leaving the assignment intact. Recent unassigned checks skipped for lack of the trigger. [Free public coverage](https://docs.sourcery.ai/admin/plans) has per-author limits. Verify remaining allowance and no paid seat/top-up. Recommended first canary on `.github`. |
 | HeyDeer | [.github #28](https://github.com/mv2sa/.github/pull/28#pullrequestreview-6540536756) completed from [`github-actions[bot]`](https://github.com/mv2sa/.github/pull/28#issuecomment-8175601696). Toolkit #74 used an owner command; its results do not qualify the Toolkit App sender. Preserve [Manual only and Standard](https://heydeer.ai/docs/commands), verify the current bot allowlist and free balance, and leave auto-reload, paid fallback and Autopilot off. |
 | CodeRabbit | `.github` #60 and Toolkit #65 have exact-head review evidence after owner labels/commands. Neither proves automated free OSS coverage. [.github #24](https://github.com/mv2sa/.github/pull/24) recorded an under-10-stars automatic skip and no reply to the Actions follow-up. Both repositories had zero stars at inspection. Keep `reviewer:coderabbit` and incremental review off. Exclude until current [OSS](https://docs.coderabbit.ai/management/plans), accepted automated trigger and suppression are demonstrated without Advanced trial, Carrots or overages. |
-| CodeAnt | [#14 qualification record](https://github.com/mv2sa/.github/issues/14#issuecomment-8214911716) and PRs #51–54 show unsolicited reviews or accepted owner commands with absent Actions-triggered results. Excluded. |
+| CodeAnt | Retired after the [#14 qualification record](https://github.com/mv2sa/.github/issues/14#issuecomment-8214911716) and PRs #51–54 showed unsolicited reviews and no review after the Actions command that worked for the owner. The workflow cannot select it. Preserve historical `reviewer:codeant` assignments and any existing `no-ants-allowed` exclusions, as described in [LABELS.md](LABELS.md). |
 | Custom | [Central `.github` #65](https://github.com/mv2sa/.github/pull/65#issuecomment-8266778591) records Azure Astra medium after an OpenAI attempt. That does not establish hard caps or current availability of rotation's configured routes. No new provider enrollment based on historical success alone. |
 
 ## Operations and rollback

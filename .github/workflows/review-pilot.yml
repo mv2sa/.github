@@ -4,7 +4,7 @@ on:
   issue_comment:
     types: [created]
 
-# Match the pinned reusable workflow. Only its gate runs without model secrets.
+# Match the local reusable workflow. Only its gate runs without model secrets.
 permissions:
   contents: read
   issues: read
@@ -20,7 +20,9 @@ jobs:
       github.event.comment.user.id == github.event.repository.owner.id &&
       github.event.comment.body == '/review' &&
       vars.REVIEW_PILOT_PR == format('{0}', github.event.issue.number)
-    uses: mv2sa/.github/.github/workflows/pr-review.yml@bf94af0362a5b7b37f4799f9b3c3c5b398581373
+    # GitHub runs issue_comment from the default branch. Resolve the router at
+    # that same commit so this caller cannot retain retired adapters.
+    uses: ./.github/workflows/pr-review.yml
     with:
       rotate: true
       pr-number: ${{ github.event.issue.number }}

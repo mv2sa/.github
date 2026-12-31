@@ -77,6 +77,11 @@ jobs:
                               and jname == 'review'
                               and job['uses'] == './.github/workflows/pr-review.yml'
                           )
+                          or (
+                              p == root / '.github/workflows/review-pilot.yml'
+                              and jname == 'pilot'
+                              and job['uses'] == './.github/workflows/pr-review.yml'
+                          )
                       )
                       assert local_reusable or sha_re.search(job['uses']), f'Unpinned reusable workflow in {p} ({jname}): {job["uses"]}'
                   for i, step in enumerate(job.get('steps') or []):

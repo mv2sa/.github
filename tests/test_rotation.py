@@ -153,6 +153,20 @@ class Rotation(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("unavailable", out["error"])
 
+    def test_retired_codeant_is_not_provisioned_or_dispatched_by_the_pilot(self):
+        catalog = json.loads(Path("labels.json").read_text())
+        self.assertTrue({"reviewer:codeant", "no-ants-allowed"}.isdisjoint(
+            entry["name"] for entry in catalog["labels"]
+        ))
+        pilot = yaml.safe_load(Path(".github/workflows/review-pilot.yml").read_text())
+        self.assertEqual(pilot["jobs"]["pilot"]["uses"], "./.github/workflows/pr-review.yml")
+        # An earlier assignment must prevent a replacement, even if a now
+        # eligible provider or a stale CodeAnt weight is present.
+        calls, out = self.run_route("sourcery", "codeant", prior="codeant", manual=True,
+                                    policy={"weights": {"codeant": 100}})
+        self.assertEqual(calls, [])
+        self.assertIn("error", out)
+
     def test_revision_dispatch_receipt(self):
         calls, _ = self.run_route("heydeer", comments=[{"user":None}])
         comments = [dict(user=dict(login="github-actions[bot]"),body=c) for c in calls[1:3]]

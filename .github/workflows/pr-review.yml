@@ -319,10 +319,10 @@ jobs:
               .sort((a,b) => expiry(a)-expiry(b) ||
                 Number(family(a) === policy.authorFamily?.[pr.head.sha]) -
                 Number(family(b) === policy.authorFamily?.[pr.head.sha]));
-            const pool = {custom:40,coderabbit:20,heydeer:20,sourcery:10,codeant:10};
+            const pool = {custom:40,coderabbit:20,heydeer:20,sourcery:10};
             for (const k of Object.keys(pool)) {
               const eligible = k === 'custom' ? providers.length > 0
-                : k !== 'codeant' && !frontier && covered(k) && policy.qualified?.[k] === sender;
+                : !frontier && covered(k) && policy.qualified?.[k] === sender;
               pool[k] = eligible ? (policy.weights?.[k] ?? pool[k]) : 0;
             }
             const listComments = () => github.paginate(github.rest.issues.listComments,{...issue,per_page:100});
@@ -345,6 +345,7 @@ jobs:
             const selected = records.length ? records[0].body.slice(prefix.length).split(' ')[0] : order(pool,'reviewer')[0];
             if (records.length && (!Object.hasOwn(pool,selected) || previous.some(e => e.label.name !== `reviewer:${selected}`)))
               throw Error('Conflicting reviewer history');
+            // Retired CodeAnt activity still counts when checking for prior reviewers.
             const apps = new Map([['coderabbitai[bot]','coderabbit'],['heydeer[bot]','heydeer'],
               ['sourcery-ai[bot]','sourcery'],['codeant-ai[bot]','codeant']]);
             // Exclude only known issue notices. Actual PR reviews always count.
