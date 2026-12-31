@@ -45,7 +45,13 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertFalse(history["manual_diary_required"])
         self.assertTrue(history["operational_failures_separated_from_quality"])
         self.assertTrue(history["window"]["window_segmented"])
-        self.assertEqual(history["window"]["mid_window_intervention_count"], 4)
+        # 3 corroborating config interventions split the window (Jan 12 policy/pin, Jan 15T12 workflow, Jan 20 toolkit);
+        # the Jan 16 platform_evidence route transition is recorded descriptively (splits_window=False)
+        self.assertEqual(history["window"]["mid_window_intervention_count"], 3)
+        self.assertEqual(history["summary"]["total_interventions"], 4)
+        plat_its = [it for it in history["interventions"] if it["source"] == "platform_evidence"]
+        self.assertEqual(len(plat_its), 1)
+        self.assertFalse(plat_its[0]["splits_window"])
 
         cats = set(history["summary"]["interventions_by_category"])
         self.assertTrue(
@@ -71,7 +77,8 @@ class InterventionHistoryTests(unittest.TestCase):
             inc["uncertain"],
         )
 
-        self.assertEqual(len(history["segments"]), 5)
+        # 4 segments: [Jan 1..Jan 12), [Jan 12..Jan 15T12), [Jan 15T12..Jan 20), [Jan 20..Jan 31)
+        self.assertEqual(len(history["segments"]), 4)
         seg0 = history["segments"][0]
         self.assertEqual(seg0["total_observations"], 3)
         self.assertEqual(seg0["reviewer_quality"]["clean_executions"], 1)
@@ -82,12 +89,12 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertEqual(seg0["operational_incidents"]["by_kind"]["quota"], 1)
         self.assertEqual(seg0["operational_incidents"]["by_kind"]["fallback"], 1)
 
-        seg3 = history["segments"][3]
-        self.assertEqual(seg3["reviewer_quality"]["evaluated_denominator"], 1)
-        self.assertEqual(seg3["reviewer_quality"]["first_pass_clean_count"], 1)
-        self.assertEqual(seg3["reviewer_quality"]["first_pass_clean_rate"], 1.0)
-        self.assertEqual(seg3["reviewer_quality"]["median_exchanges"], 0.0)
-        self.assertEqual(seg3["operational_incidents"]["by_kind"]["outage"], 1)
+        seg2 = history["segments"][2]
+        self.assertEqual(seg2["reviewer_quality"]["evaluated_denominator"], 1)
+        self.assertEqual(seg2["reviewer_quality"]["first_pass_clean_count"], 1)
+        self.assertEqual(seg2["reviewer_quality"]["first_pass_clean_rate"], 1.0)
+        self.assertEqual(seg2["reviewer_quality"]["median_exchanges"], 0.0)
+        self.assertEqual(seg2["operational_incidents"]["by_kind"]["outage"], 1)
 
         IH.verify_history_manifest(history)
 

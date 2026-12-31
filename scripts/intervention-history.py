@@ -1373,16 +1373,18 @@ def build_intervention_history(
     )
 
     in_window_interventions: list[dict[str, Any]] = []
-    strictly_mid_window: list[dict[str, Any]] = []
+    strictly_mid_window_splitting: list[dict[str, Any]] = []
     for item in interventions:
+        splits_window = item["source"] != "platform_evidence"
+        item["splits_window"] = splits_window
         ts = _parse_utc(item["timestamp_utc"], "intervention.timestamp_utc")
         if start_dt is not None and end_dt is not None:
             in_win = start_dt <= ts < end_dt
             item["in_window"] = in_win
             if in_win:
                 in_window_interventions.append(item)
-                if ts > start_dt:
-                    strictly_mid_window.append(item)
+                if ts > start_dt and splits_window:
+                    strictly_mid_window_splitting.append(item)
         else:
             item["in_window"] = None
 
@@ -1423,7 +1425,7 @@ def build_intervention_history(
 
     segments: list[dict[str, Any]] = []
     if start_dt is not None and end_dt is not None:
-        cut_points = sorted({_parse_utc(it["timestamp_utc"], "cut") for it in strictly_mid_window})
+        cut_points = sorted({_parse_utc(it["timestamp_utc"], "cut") for it in strictly_mid_window_splitting})
         boundaries = [start_dt] + cut_points + [end_dt]
         for seg_idx in range(len(boundaries) - 1):
             seg_s, seg_e = boundaries[seg_idx], boundaries[seg_idx + 1]
@@ -1431,7 +1433,7 @@ def build_intervention_history(
             triggering = [
                 it["intervention_id"]
                 for it in in_window_interventions
-                if _parse_utc(it["timestamp_utc"], "trig") == seg_s
+                if it["splits_window"] and _parse_utc(it["timestamp_utc"], "trig") == seg_s
             ]
             overlapping_uncertain = [
                 ui["reason"]
@@ -1478,7 +1480,7 @@ def build_intervention_history(
             "end_utc": _fmt_utc(end_dt) if end_dt else None,
             "timezone": "UTC",
             "boundary_semantics": "half_open_utc",
-            "mid_window_intervention_count": len(strictly_mid_window),
+            "mid_window_intervention_count": len(strictly_mid_window_splitting),
             "window_segmented": len(segments) > 1,
         },
         "sources_ingested": {

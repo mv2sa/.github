@@ -27,10 +27,14 @@ paths, tokens, or session IDs.
 
 - **Mid-window segmentation:** When an observation window (`--window-start` /
   `--window-end` or `--baseline`) is provided, the half-open UTC interval
-  `[start_utc, end_utc)` is automatically partitioned at every in-window
-  intervention timestamp into contiguous regime segments so comparisons never
-  silently pool across mid-window routing, model, effort, prompt, severity, or
-  review-policy changes.
+  `[start_utc, end_utc)` is automatically partitioned at every corroborated
+  in-window configuration intervention (`policy_snapshot`, `workflow_pin`,
+  `toolkit_version`; `splits_window: true`) into contiguous regime segments so
+  comparisons never silently pool across mid-window policy, prompt, severity,
+  workflow, or Toolkit changes. Observed `platform_evidence` route transitions
+  are recorded as descriptive evidence (`splits_window: false`) and stratified
+  via `model_cohort` without fragmenting stable windows under complexity-based
+  routing.
 - **Operational failures separated from reviewer quality:** For every segment
   and cohort, `reviewer_quality` aggregates only clean-execution observations,
   while `operational_incidents` (`outage`, `quota`, `fallback`, `uncertain`)
