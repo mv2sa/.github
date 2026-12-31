@@ -1,0 +1,260 @@
+{
+  "schema_version": 1,
+  "protocol_id": "mv2sa-30d-observation-protocol",
+  "protocol_version": "1.0.0",
+  "status": "pre_day_zero",
+  "parent_issue": "mv2sa/.github#39",
+  "tracking_issue": "mv2sa/.github#61",
+  "coordinated_issues": [
+    "mv2sa/.github#43",
+    "mv2sa/.github#44",
+    "mv2sa/.github#45",
+    "mv2sa/.github#46",
+    "mv2sa/.github#62",
+    "mv2sa/.github#63"
+  ],
+  "pre_day_zero_prerequisites": [
+    {
+      "id": "1.7",
+      "issue": "mv2sa/.github#63",
+      "description": "Verify reviewer assignment, execution, and coverage integrity before starting the clock."
+    },
+    {
+      "id": "2.7",
+      "issue": "mv2sa/.github#62",
+      "description": "Verify automated prospective delivery evidence collection and retention before day zero."
+    },
+    {
+      "id": "2.8",
+      "issue": "mv2sa/.github#62",
+      "description": "Verify pre-day-zero, weekly, and window-close collection health checks."
+    }
+  ],
+  "window": {
+    "duration_days": 30,
+    "timezone": "UTC",
+    "boundary_semantics": "half_open_utc",
+    "eligible_start_timestamp_rule": "ready_for_review_or_created_at_utc",
+    "day_zero_utc": null,
+    "require_complete_days": true,
+    "follow_up_windows_days": [7, 30, 90]
+  },
+  "enrolled_repositories": {
+    "catalog_ref": "policy/catalog.json",
+    "implicit_enrollment": false,
+    "excluded_categories": ["retired"],
+    "private_overlay_allowed": true,
+    "repositories": {
+      "mv2sa/.github": {
+        "category": "infrastructure",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/agent-toolkit": {
+        "category": "infrastructure",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/agent-toolkit-companion": {
+        "category": "extensions",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/gaia-terrarium-tracker": {
+        "category": "applications",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/mv2sa": {
+        "category": "profile",
+        "primary_exchange_cohort": false,
+        "notes": "Profile repository observed for delivery coverage; excluded from primary review-exchange cohorts because Copilot and PR gates are disabled."
+      },
+      "mv2sa/omos-queues": {
+        "category": "extensions",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/openchamber-agent-task-timeline": {
+        "category": "extensions",
+        "primary_exchange_cohort": true
+      },
+      "mv2sa/openchamber-codex-reset-forecast": {
+        "category": "extensions",
+        "primary_exchange_cohort": true
+      }
+    }
+  },
+  "eligible_starts": {
+    "require_enrolled_repository": true,
+    "require_primary_exchange_cohort": true,
+    "require_default_base_branch": true,
+    "require_non_draft_start_in_window": true,
+    "require_non_zero_diff": true,
+    "allowed_author_types": ["human", "maintainer", "ai_assisted", "external_human", "unknown"]
+  },
+  "exclusions": {
+    "rules": [
+      {
+        "code": "unenrolled_repository",
+        "description": "Repository is not explicitly listed in enrolled_repositories (including retired, unlisted, and fork repositories)."
+      },
+      {
+        "code": "non_primary_exchange_cohort",
+        "description": "Enrolled repository is marked primary_exchange_cohort: false (for example, profile repositories without review gates)."
+      },
+      {
+        "code": "historical_feasibility",
+        "description": "Pull request eligible start occurred before day_zero_utc; kept strictly in historical_feasibility and never mixed into prospective cohorts."
+      },
+      {
+        "code": "post_window",
+        "description": "Pull request eligible start occurred at or after window end_utc."
+      },
+      {
+        "code": "draft_never_ready",
+        "description": "Pull request remained a draft without becoming ready for review inside the observation window."
+      },
+      {
+        "code": "bot_authored",
+        "description": "Pull request authored by an automated bot account."
+      },
+      {
+        "code": "non_default_base",
+        "description": "Pull request targets a branch other than the repository default branch."
+      },
+      {
+        "code": "trivial_zero_diff",
+        "description": "Pull request has zero changed files or zero diff lines."
+      },
+      {
+        "code": "pilot_or_synthetic",
+        "description": "Pull request is a synthetic smoke test, fixture, or pilot probe."
+      },
+      {
+        "code": "compromised_pair",
+        "description": "Matched reviewer pair was compromised by route leakage or invalidation (excluded from paired comparison cohorts)."
+      }
+    ],
+    "excluded_labels": ["pilot:synthetic", "test:smoke"],
+    "preserve_in_attrition_accounting": true
+  },
+  "matching": {
+    "revision_key": "exact_head_sha",
+    "require_same_revision_for_pairs": true,
+    "scope_buckets": {
+      "small": ["size:XS", "size:S"],
+      "medium": ["size:M", "size:L"],
+      "large": ["size:XL", "size:XXL"]
+    },
+    "scope_line_thresholds": {
+      "small_max_lines": 100,
+      "medium_max_lines": 1000
+    },
+    "risk_tiers": {
+      "low": {
+        "description": "Docs-only or tests-only changes without sensitive paths or trade-off holds."
+      },
+      "standard": {
+        "description": "Normal code changes without sensitive paths or trade-off escalations."
+      },
+      "high": {
+        "description": "Changes touching workflows, policy, security/auth/trust boundaries, or carrying human:tradeoff-review or needs:split."
+      }
+    },
+    "high_risk_labels": ["human:tradeoff-review", "needs:split"],
+    "high_risk_path_prefixes": [".github/workflows/", "policy/"],
+    "cohort_dimensions": [
+      "policy_cohort",
+      "scope_bucket",
+      "risk_tier",
+      "model_cohort"
+    ],
+    "treat_alias_changes_as_new_cohort": true
+  },
+  "completeness_and_sample_size": {
+    "min_record_completeness_rate": 0.9,
+    "min_reviewer_attribution_rate": 0.9,
+    "min_same_revision_pair_rate": 0.8,
+    "min_eligible_starts_total": 30,
+    "exploratory_target_range": [30, 50],
+    "min_eligible_starts_per_cohort": 10,
+    "max_attrition_rate": 0.25,
+    "missing_coverage_stays_incomplete": true
+  },
+  "censoring": {
+    "open_at_window_close": "right_censored_in_denominator",
+    "closed_without_merge_before_clean": "distinct_non_clean_outcome",
+    "convergence_cap_rounds": 4,
+    "keep_immature_follow_up_windows_open": true,
+    "never_coerce_immature_to_zero": true
+  },
+  "primary_exchange_metric": {
+    "metric_id": "substantive_correction_and_re_review_exchanges",
+    "coordinated_item": "3.1",
+    "definition": "Count of substantive correction and re-review exchanges by PR and reviewer through the first explicit no-findings verdict on the verified revision and scope.",
+    "first_pass_clean_exchanges": 0,
+    "excluded_event_classes": [
+      "repeat_without_fix",
+      "duplicate_event",
+      "infrastructure_retry",
+      "fallback_reroute"
+    ],
+    "preserve_first_clean_history": true,
+    "invalidate_final_coverage_on_uncovered_change": true,
+    "reported_statistics": [
+      "first_pass_clean_rate",
+      "eventual_clean_rate",
+      "median_exchanges",
+      "p90_exchanges",
+      "unresolved_by_round",
+      "censored_rate"
+    ]
+  },
+  "hypothesis": {
+    "id": "H1_exchange_reduction_25pct",
+    "statement": "Convergence interventions reduce substantive correction and re-review exchanges by at least 25% relative to the prospective baseline without reducing defect detection, final-revision coverage, or increasing post-merge defect escapes.",
+    "target_relative_reduction": 0.25,
+    "status": "hypothesis_untested",
+    "requires_prospective_baseline_readiness": true,
+    "historical_data_role": "feasibility_only"
+  },
+  "quality_safeguards": {
+    "no_coverage_decline": true,
+    "no_escape_increase": true,
+    "preserve_convergence_checkpoint_rounds": 4,
+    "preserve_required_checks_and_gates": true,
+    "require_zero_unexplained_mode_discrepancies": true,
+    "separate_operational_failures_from_reviewer_quality": true,
+    "missing_coverage_stays_incomplete": true
+  },
+  "inconclusive_criteria": [
+    {
+      "code": "window_incomplete",
+      "description": "Fewer than 30 complete UTC days have elapsed between day_zero_utc and evaluated_at_utc."
+    },
+    {
+      "code": "insufficient_sample_size",
+      "description": "Eligible prospective starts are below min_eligible_starts_total."
+    },
+    {
+      "code": "completeness_below_threshold",
+      "description": "Complete primary record rate among eligible starts is below min_record_completeness_rate."
+    },
+    {
+      "code": "attribution_below_threshold",
+      "description": "Reviewer attribution rate among eligible starts is below min_reviewer_attribution_rate."
+    },
+    {
+      "code": "excessive_attrition_or_censoring",
+      "description": "Combined censoring and incomplete-record attrition rate exceeds max_attrition_rate."
+    },
+    {
+      "code": "unexplained_mode_discrepancies",
+      "description": "One or more unexplained review-mode discrepancies occurred inside the observation window."
+    },
+    {
+      "code": "unverified_prerequisites",
+      "description": "Required pre-day-zero prerequisites (1.7, 2.7, 2.8) were not verified before starting the clock."
+    },
+    {
+      "code": "safeguard_breach",
+      "description": "A quality safeguard failed (for example, final-revision coverage decline or elevated defect escape rate)."
+    }
+  ]
+}
