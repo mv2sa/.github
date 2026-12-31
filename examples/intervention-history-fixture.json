@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "description": "Sanitized 30-day intervention history fixture demonstrating mid-window routing/model/effort/prompt/severity/review-policy/Toolkit changes, outages/quotas/fallbacks/uncertain intervals, and segmented comparisons without treating operational failures as reviewer quality.",
+  "window_start_utc": "2027-01-01T00:00:00Z",
+  "window_end_utc": "2027-01-31T00:00:00Z",
+  "policy_snapshots": [
+    {
+      "generated_at": "2027-01-01T00:00:00Z",
+      "repositories": {
+        "mv2sa/agent-toolkit": {
+          "category": "infrastructure",
+          "reviewers": {"review_gate": {"effective_mode": "advisory"}},
+          "workflow_pins": {"pr-intake.yml": "1111111111111111111111111111111111111111"}
+        }
+      }
+    },
+    {
+      "generated_at": "2027-01-12T00:00:00Z",
+      "repositories": {
+        "mv2sa/agent-toolkit": {
+          "category": "infrastructure",
+          "reviewers": {"review_gate": {"effective_mode": "required"}},
+          "workflow_pins": {"pr-intake.yml": "2222222222222222222222222222222222222222"}
+        }
+      }
+    },
+    {
+      "generated_at": "2027-01-25T00:00:00Z",
+      "repositories": {
+        "mv2sa/agent-toolkit": {
+          "category": "infrastructure",
+          "reviewers": {"review_gate": {"effective_mode": "required"}},
+          "workflow_pins": {"pr-intake.yml": "2222222222222222222222222222222222222222"}
+        }
+      }
+    }
+  ],
+  "workflow_revisions": [
+    {
+      "timestamp_utc": "2027-01-01T00:00:00Z",
+      "workflow": ".github/workflows/pr-review.yml",
+      "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "affected_repositories": ["*"],
+      "affected_cohorts": ["policy:infrastructure", "policy:applications"],
+      "routing": "complexity_tier_v1",
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "prompt_digest": "prompt-v1-a1b2c3",
+      "severity_policy": "p0_p1_blockers"
+    },
+    {
+      "timestamp_utc": "2027-01-15T12:00:00Z",
+      "workflow": ".github/workflows/pr-review.yml",
+      "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "affected_repositories": ["*"],
+      "affected_cohorts": ["policy:infrastructure", "policy:applications"],
+      "routing": "complexity_tier_v2",
+      "model": "gpt-6.3-astra",
+      "effort": "high",
+      "prompt_digest": "prompt-v2-d4e5f6",
+      "severity_policy": "p0_p1_strict_no_nits"
+    }
+  ],
+  "toolkit_versions": [
+    {
+      "timestamp_utc": "2027-01-01T00:00:00Z",
+      "version": "2.4.0",
+      "affected_repositories": ["*"],
+      "affected_cohorts": ["toolkit:all"]
+    },
+    {
+      "timestamp_utc": "2027-01-20T00:00:00Z",
+      "version": "2.5.0",
+      "affected_repositories": ["*"],
+      "affected_cohorts": ["toolkit:all"]
+    }
+  ],
+  "platform_evidence": [
+    {
+      "timestamp_utc": "2027-01-04T10:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 101,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "route": {
+        "status": "present",
+        "succeeded": {"provider": "openai", "model": "gpt-6.2-sol", "effort": "medium"},
+        "attempts": [{"provider": "openai", "model": "gpt-6.2-sol", "effort": "medium", "outcome": "succeeded"}]
+      },
+      "substantive_exchanges": 2,
+      "first_clean_achieved": true
+    },
+    {
+      "timestamp_utc": "2027-01-06T11:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 102,
+      "reviewer": "copilot-pull-request-reviewer[bot]",
+      "policy_cohort": "infrastructure",
+      "failure_category": "copilot_unable",
+      "outcome": "failed"
+    },
+    {
+      "timestamp_utc": "2027-01-08T14:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 103,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "route": {
+        "status": "present",
+        "succeeded": {"provider": "azure", "model": "gpt-6.2-sol", "effort": "medium"},
+        "attempts": [
+          {"provider": "openai", "model": "gpt-6.2-sol", "effort": "medium", "outcome": "failed", "failure_category": "quota"},
+          {"provider": "azure", "model": "gpt-6.2-sol", "effort": "medium", "outcome": "succeeded"}
+        ]
+      },
+      "substantive_exchanges": 1,
+      "first_clean_achieved": true
+    },
+    {
+      "timestamp_utc": "2027-01-16T09:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 104,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "route": {
+        "status": "present",
+        "succeeded": {"provider": "azure", "model": "gpt-6.3-astra", "effort": "high"},
+        "attempts": [{"provider": "azure", "model": "gpt-6.3-astra", "effort": "high", "outcome": "succeeded"}]
+      },
+      "substantive_exchanges": 0,
+      "first_clean_achieved": true
+    },
+    {
+      "timestamp_utc": "2027-01-18T15:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 105,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "failure_category": "http-5xx",
+      "http_status": 503,
+      "outcome": "failed"
+    },
+    {
+      "timestamp_utc": "2027-01-22T12:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 106,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "route": {
+        "status": "present",
+        "succeeded": {"provider": "azure", "model": "gpt-6.3-astra", "effort": "high"},
+        "attempts": [{"provider": "azure", "model": "gpt-6.3-astra", "effort": "high", "outcome": "succeeded"}]
+      },
+      "substantive_exchanges": 1,
+      "first_clean_achieved": true
+    },
+    {
+      "timestamp_utc": "2027-01-24T12:00:00Z",
+      "repo": "mv2sa/agent-toolkit",
+      "pr_number": 107,
+      "reviewer": "spell-decomposer[bot]",
+      "policy_cohort": "infrastructure",
+      "route": {"status": "absent"}
+    }
+  ]
+}
