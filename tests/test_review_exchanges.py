@@ -457,9 +457,26 @@ class ReviewExchanges(unittest.TestCase):
         self.assertNotIn(103, pairs)
         self.assertEqual(report["summary"]["out_of_scope_reviews_excluded"], 1)
 
-    def test_conflicting_merged_scope_entries_are_unknown_in_either_order(self):
+    def test_conflicting_merged_scope_entries_remain_conflicts_in_either_order(self):
         for current_first in (True, False):
             with self.subTest(current_first=current_first):
+                def custom_row(event_id, submitted, base_sha):
+                    return {
+                        "source": "comment",
+                        "id": event_id,
+                        "actor": "custom",
+                        "head": "b" * 40,
+                        "submitted": submitted,
+                        "state": "approved",
+                        "base": "main",
+                        "baseSha": base_sha,
+                        "benchmark": False,
+                        "advisory": False,
+                    }
+
+                disputed_current_values = (
+                    (True, False) if current_first else (False, True)
+                )
                 record = {
                     "repo": "mv2sa/example",
                     "number": 113,
@@ -471,19 +488,10 @@ class ReviewExchanges(unittest.TestCase):
                     "merged": True,
                     "mergedAt": "2026-03-23T12:00:00Z",
                     "evidence": [
-                        {
-                            "source": "comment",
-                            "id": 10,
-                            "actor": "custom",
-                            "head": "b" * 40,
-                            "submitted": "2026-03-23T11:00:00Z",
-                            "state": "approved",
-                            "base": "main",
-                            "baseSha": base_sha,
-                            "benchmark": False,
-                            "advisory": False,
-                        }
-                        for base_sha in ("c" * 40, "d" * 40)
+                        custom_row(9, "2026-03-23T10:00:00Z", "c" * 40),
+                        custom_row(10, "2026-03-23T11:00:00Z", "c" * 40),
+                        custom_row(10, "2026-03-23T11:00:00Z", "d" * 40),
+                        custom_row(11, "2026-03-23T11:30:00Z", "c" * 40),
                     ],
                     "reconstruction": {
                         "merged": True,
@@ -493,21 +501,40 @@ class ReviewExchanges(unittest.TestCase):
                             "finalRevision": [
                                 {
                                     "source": "comment",
+                                    "id": 9,
+                                    "actor": "custom",
+                                    "state": "approved",
+                                    "current": True,
+                                }
+                            ]
+                            + [
+                                {
+                                    "source": "comment",
                                     "id": 10,
                                     "actor": "custom",
                                     "state": "approved",
                                     "current": current,
                                 }
-                                for current in (
-                                    (True, False) if current_first else (False, True)
-                                )
+                                for current in disputed_current_values
+                            ]
+                            + [
+                                {
+                                    "source": "comment",
+                                    "id": 11,
+                                    "actor": "custom",
+                                    "state": "approved",
+                                    "current": True,
+                                }
                             ],
                             "priorRevisions": [],
                         },
                     },
                 }
                 pair = analyze([record])["pairs"][0]
+                self.assertTrue(pair["conflicting_duplicate_evidence"])
                 self.assertIsNone(pair["first_pass_clean"])
+                self.assertIsNone(pair["first_clean"])
+                self.assertEqual(pair["first_clean_history_status"], "incomplete")
                 self.assertIsNone(pair["eventual_clean"])
                 self.assertEqual(pair["final_coverage"], "unknown")
 

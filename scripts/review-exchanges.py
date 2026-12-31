@@ -89,6 +89,10 @@ def _scope_status(row: dict[str, Any], record: dict[str, Any], actor: str) -> st
         ]
         if matching_evidence:
             current_values = [evidence.get("current") for evidence in matching_evidence]
+            if any(value is True for value in current_values) and any(
+                value is False for value in current_values
+            ):
+                return "conflict"
             if all(value is True for value in current_values):
                 return "verified"
             if all(value is False for value in current_values):
@@ -140,12 +144,14 @@ def _event(
         return None
 
     unknown_reason = None
+    scope_conflict = False
     if kind == "failure":
         decision = "failure"
         scope_status = "verified"
     elif kind == "dismissed":
         decision = "dismissed"
         scope_status = _scope_status(row, record, actor)
+        scope_conflict = scope_status == "conflict"
         unknown_reason = "dismissed_review_state_unknown"
     else:
         if row.get("advisory") is True:
@@ -154,6 +160,7 @@ def _event(
             return None
         decision = _decision(row.get("state"))
         scope_status = _scope_status(row, record, actor)
+        scope_conflict = scope_status == "conflict"
         unknown_reason = None
         if actor == "custom" and row.get("benchmark") is None and scope_status != "out_of_scope":
             scope_status = "unknown"
@@ -180,6 +187,7 @@ def _event(
         "route": row.get("route"),
         "failed_attempts": row.get("failed_attempts"),
         "declared_round": row.get("round"),
+        "_scope_conflict": scope_conflict,
     }
 
 
@@ -229,7 +237,10 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
 
     def append_event(event: dict[str, Any]) -> None:
         identity = _event_identity(event["source"], event.get("id"))
-        if identity is not None and (*identity, event["actor"]) in disputed_eligible_ids:
+        scope_conflict = event.pop("_scope_conflict", False)
+        if scope_conflict or (
+            identity is not None and (*identity, event["actor"]) in disputed_eligible_ids
+        ):
             event["_eligibility_conflict"] = True
         events.append(event)
 
