@@ -96,6 +96,16 @@ python3 scripts/observation-protocol.py report --protocol policy/observation-pro
 
 See [`OBSERVATION_PROTOCOL.md`](OBSERVATION_PROTOCOL.md) for enrolled repositories, eligible starts, exclusions, matching strata, completeness and sample-size thresholds, censoring, immature 7/30/90-day follow-up handling, quality safeguards, and inconclusive criteria.
 
+## Derived intervention history
+
+Derive a dated intervention history from policy snapshots, workflow pins, Toolkit versions, and platform evidence, flag observable outages/quotas/fallbacks/uncertain intervals, and segment cohort comparisons without treating operational failures as reviewer quality or requiring a manual diary:
+
+```sh
+python3 scripts/intervention-history.py derive --bundle examples/intervention-history-fixture.json --format markdown
+```
+
+See [`INTERVENTION_HISTORY.md`](INTERVENTION_HISTORY.md) for input sources, mid-window segmentation, operational-failure separation, and verification tests.
+
 ## Reusable workflows
 
 ### `pr-intake.yml`
