@@ -40,6 +40,7 @@ Illustrative fragment from the catalog schema:
   "mv2sa/.github": {
     "category": "infrastructure",
     "exceptions": {
+      "checks": {"required_contexts": ["Validate"]},
       "pins": {"allow_local": true},
       "reviewers": {"review_gate": {"effective_mode": "disabled"}}
     }
