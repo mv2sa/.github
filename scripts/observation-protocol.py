@@ -1166,6 +1166,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "closed_at": closed_at,
             "head_sha": head_sha,
             "is_default_base": is_default_base,
+            "base_branch_unknown": base_branch_unknown,
             "author_type": author_type,
             "labels": labels,
             "changed_files": changed_files,
@@ -1502,6 +1503,23 @@ def _within_cutoff(ts: datetime, *, end_dt: datetime, eval_dt: datetime, window_
     return ts < end_dt and ts <= eval_dt
 
 
+def start_exclusion(record, eligibility, excluded_labels):
+    """Apply the same start exclusions when collecting and when reporting."""
+    if record["pilot_or_synthetic"] or any(label in excluded_labels for label in record["labels"]):
+        return "pilot_or_synthetic"
+    if record["author_type"] == "bot" or record["author_type"] not in eligibility["allowed_author_types"]:
+        return "bot_authored"
+    if eligibility["require_non_draft_start_in_window"] and not record["start_ambiguous"] and (
+        record["draft_never_ready"] or record["eligible_start_at"] is None
+    ):
+        return "draft_never_ready"
+    if eligibility["require_default_base_branch"] and record["is_default_base"] is False:
+        return "non_default_base"
+    if eligibility["require_non_zero_diff"] and (record["changed_files"] == 0 or record["total_lines"] == 0):
+        return "trivial_zero_diff"
+    return None
+
+
 def collection_outcome_at(pr, facts, observed_at, cutoff, *, inclusive=False):
     """Read a collector's terminal outcome at the cutoff, independent of the latest PR state."""
     unknown = {"state": UNKNOWN, "at": None, "detail": UNKNOWN}
@@ -1648,33 +1666,19 @@ def build_report(
         frozen = facts.get("start") or {}
         if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
             status = frozen.get("eligibility")
-            if status in {"eligible", "observed_non_primary", "unknown_start", "unknown_base"}:
-                if status.startswith("unknown"):
-                    rec["complete"] = False
+            if status in {"eligible", "observed_non_primary"}:
                 eligible.append(rec)
                 continue
             if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
                 exclusions_by_reason[status] += 1
                 continue
-        if rec["pilot_or_synthetic"] or any(lbl in excluded_labels for lbl in rec["labels"]):
-            exclusions_by_reason["pilot_or_synthetic"] += 1
-            continue
-        if rec["author_type"] == "bot" or rec["author_type"] not in elig_cfg["allowed_author_types"]:
-            exclusions_by_reason["bot_authored"] += 1
-            continue
-        if elig_cfg["require_non_draft_start_in_window"] and not rec["start_ambiguous"] and (
-            rec["draft_never_ready"] or rec["eligible_start_at"] is None
-        ):
-            exclusions_by_reason["draft_never_ready"] += 1
-            continue
-        if elig_cfg["require_default_base_branch"] and not rec["is_default_base"]:
-            exclusions_by_reason["non_default_base"] += 1
-            continue
-        if elig_cfg["require_non_zero_diff"] and (
-            (rec["changed_files"] is not None and rec["changed_files"] == 0)
-            or (rec["total_lines"] is not None and rec["total_lines"] == 0)
-        ):
-            exclusions_by_reason["trivial_zero_diff"] += 1
+            if status in {"unknown_start", "unknown_base"}:
+                rec["complete"] = False
+                if status == "unknown_base":
+                    rec["is_default_base"] = None
+        exclusion = start_exclusion(rec, elig_cfg, excluded_labels)
+        if exclusion:
+            exclusions_by_reason[exclusion] += 1
             continue
 
         eligible.append(rec)

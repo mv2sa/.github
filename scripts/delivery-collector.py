@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections import Counter
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -35,6 +36,10 @@ OVERLAP = timedelta(days=2)
 LIFECYCLE_GRACE = timedelta(days=90)
 RETENTION_GRACE = timedelta(days=7)
 PAGE_SIZE = 100
+ADMIN_INVENTORY_FIELDS = {
+    "branch_rules.classic_protection", "reviewers.repo_variables", "workflows.activation_states",
+    "workflows.actions_permissions", "workflows.actions_workflow_permissions",
+}
 
 
 class CollectionError(RuntimeError):
@@ -228,59 +233,62 @@ def preserve_history(previous, record):
     return latest
 
 
-def _eligible_status(start, kind, record, repo_config, excluded):
-    pr = record["pr"]
-    if kind == "unknown":
-        return "unknown_start"
-    if not start:
-        return kind
-    if set(pr["labels"]) & excluded:
-        return "pilot_or_synthetic"
-    if pr["author_type"].lower() in {"bot", "mannequin"}:
-        return "bot_authored"
-    default = record["repository"]["default_branch"]
-    if default == "unknown" or pr["base_ref"] == "unknown":
-        return "unknown_base"
-    if default != pr["base_ref"]:
-        return "non_default_base"
-    if pr["changed_files"] == 0 or pr["additions"] == pr["deletions"] == 0:
-        return "trivial_zero_diff"
-    return "eligible" if repo_config["primary_exchange_cohort"] else "observed_non_primary"
+def valid_capture(entry, milestone):
+    metadata = entry.get("follow_up", {}).get(milestone, {})
+    snapshot = entry.get("captures", {}).get(milestone)
+    at = parse_ts(metadata.get("captured_at"))
+    due = parse_ts(metadata.get("due_at"))
+    return bool(snapshot and at and due and at >= due and snapshot.get("last_observed_at") == metadata["captured_at"]
+                and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
 
 
-def save_observation(prior, record, window, repo_config, excluded, now):
+def save_observation(prior, record, window, protocol, excluded, now, *, policy_available):
     if prior is not None:
         record = preserve_history(prior["record"], record)
-    first, kind = review_start(record)
+    ready_at, kind = review_start(record)
+    if prior and kind == "unknown" and prior["start_at"] is not None:
+        ready_at = prior["record"]["pr"].get("ready_for_review_at")
+        kind = prior["start_kind"]
+    pr, facts = record["pr"], record["collection_evidence"]
+    if ready_at and kind == "ready_for_review":
+        pr["ready_for_review_at"] = ready_at
+    pr["review_start_kind"] = kind
+    norm = OBS._normalize_record(record, protocol, 0)
+    first = norm["eligible_start_at"]
+    start, end = parse_ts(window["start"]), parse_ts(window["end"])
+    when = parse_ts(first)
     if prior is None:
-        created = parse_ts(record["pr"]["created_at"])
-        start, end = parse_ts(window["start"]), parse_ts(window["end"])
-        if first and not start <= parse_ts(first) < end:
+        created = parse_ts(pr["created_at"])
+        if when and not start <= when < end:
             return None
-        if not first and created and (created >= end or (created < start and kind == "draft_never_ready")):
+        if not when and created and (created >= end or (created < start and kind == "draft_never_ready")):
             return None
-    else:
-        if kind == "unknown" and prior["start_at"] is not None:
-            first, kind = prior["start_at"], prior["start_kind"]
 
-    pr = record["pr"]
-    status = _eligible_status(first, kind, record, repo_config, excluded)
-    if first and parse_ts(first) < parse_ts(window["start"]):
+    eligibility = protocol["eligible_starts"]
+    base_uncertain = eligibility["require_default_base_branch"] and (norm["base_branch_unknown"] or any(
+        when and event["kind"] == "base_ref_changed" and event["at"] and parse_ts(event["at"]) >= when
+        for event in facts["lifecycle"]
+    ))
+    if base_uncertain:
+        norm["is_default_base"] = None
+    status = OBS.start_exclusion(norm, eligibility, excluded)
+    if when and when < start:
         status = "historical_feasibility"
-    elif first and parse_ts(first) >= parse_ts(window["end"]):
+    elif when and when >= end:
         status = "post_window"
-    elif prior and prior["start_at"] == first and prior["eligibility"] in {
+    elif when and prior and prior["start_at"] == first and prior["eligibility"] in {
         "eligible", "observed_non_primary", "non_default_base", "bot_authored",
         "trivial_zero_diff", "pilot_or_synthetic",
     }:
         status = prior["eligibility"]
-    elif first and any(event["kind"] == "base_ref_changed" and event["at"] and event["at"] >= first
-                       for event in record["collection_evidence"]["lifecycle"]):
-        status = "unknown_base"
-    if first and kind == "ready_for_review":
-        pr["ready_for_review_at"] = first
-    pr["review_start_kind"] = kind
-    facts = record["collection_evidence"]
+    elif status is None:
+        repo_config = protocol["enrolled_repositories"]["repositories"][norm["repo"]]
+        if kind == "unknown":
+            status = "unknown_start"
+        elif base_uncertain:
+            status = "unknown_base"
+        else:
+            status = "eligible" if repo_config["primary_exchange_cohort"] else "observed_non_primary"
     facts["start"] = {
         "eligibility": status, "at": first, "protocol_digest": window["protocol_digest"],
         "window_start": window["start"],
@@ -314,23 +322,18 @@ def save_observation(prior, record, window, repo_config, excluded, now):
         observations.append(dict(outcome, observed_at=fmt_ts(now)))
 
     follow_up, captures = {}, {}
-    old_captures = (prior or {}).get("captures", {})
+    capture_ready = policy_available and not source_failed(record)
     if pr["merged"] and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"]):
         for days in window["follow_up_days"]:
+            key = str(days)
             due = parse_ts(pr["merged_at"]) + timedelta(days=days)
-            old = (prior or {}).get("follow_up", {}).get(str(days), {})
-            digest = old.get("record_digest")
-            at = old.get("captured_at") if digest in old_captures else None
-            if at:
-                captures[digest] = old_captures[digest]
-            if not at and now >= due and not source_failed(record):
-                at = fmt_ts(now)
-                digest = record["record_digest"]
-                captures[digest] = record
-            follow_up[str(days)] = {
-                "due_at": fmt_ts(due), "captured_at": at,
-                "record_digest": digest if at else None,
-            }
+            follow_up[key] = {"due_at": fmt_ts(due), "captured_at": None, "record_digest": None}
+            if prior and valid_capture(prior, key):
+                follow_up[key] = prior["follow_up"][key]
+                captures[key] = prior["captures"][key]
+            elif now >= due and capture_ready:
+                follow_up[key].update(captured_at=fmt_ts(now), record_digest=record["record_digest"])
+                captures[key] = deepcopy(record)
     as_of = {key: OBS.collection_outcome_at(pr, facts, record["collected_at"], parse_ts(window[key]),
                                            inclusive=key == "lifecycle_until")
              for key in ("end", "lifecycle_until") if now >= parse_ts(window[key])}
@@ -348,10 +351,26 @@ def save_observation(prior, record, window, repo_config, excluded, now):
     }
 
 
-def due_for_refresh(entry, now, *, lifecycle_pending):
-    if lifecycle_pending and (entry["source_failed"] or entry["record"]["pr"]["state"] == "open"):
-        return True
-    return any(not item["captured_at"] and parse_ts(item["due_at"]) <= now for item in entry["follow_up"].values())
+def due_for_refresh(entry, window, now, *, lifecycle_pending):
+    if lifecycle_pending:
+        if entry["source_failed"] or entry["record"]["pr"]["state"] == "open":
+            return True
+        if any(key not in entry.get("outcomes_at_cutoff", {}) and now >= parse_ts(window[key])
+               for key in ("end", "lifecycle_until")):
+            return True
+    return any(parse_ts(item["due_at"]) <= now and not valid_capture(entry, key)
+               for key, item in entry["follow_up"].items())
+
+
+def inventory_source_failed(projection):
+    for item in projection["inventory_unknowns"]:
+        reason, field = item["reason"], item["field"]
+        if reason in {"api_error", "parse_error"}:
+            return True
+        if (reason in {"forbidden", "unauthorized"} and field not in ADMIN_INVENTORY_FIELDS
+                and not field.startswith("workflows.activation.")):
+            return True
+    return False
 
 
 def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, *, backfill=False):
@@ -365,7 +384,6 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     available_policy = {row["repo"].lower(): row for row in inventory["repositories"]}
     for repo, bucket in state["repositories"].items():
         policy = available_policy.get(repo.lower())
-        failed = False
         if policy is not None:
             # Reuse the baseline's bounded policy projection, including the original inventory digest.
             joined = BASE.join_policy_reference(repo, {"base": {"ref": policy["default_branch"]}}, {}, inventory, [])
@@ -373,13 +391,13 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             history = bucket["policy"]
             if not history or history[-1]["ref"]["digest"] != joined["ref"]["digest"]:
                 history.append(sanitize(joined))
-            if any(item["reason"] in {"api_error", "parse_error", "forbidden", "unauthorized"}
-                   for item in joined["inventory_unknowns"]):
-                failed = True
+            policy_available = not inventory_source_failed(joined)
+            if not policy_available:
                 counts["repositories_with_partial_inventory"] += 1
         else:
-            failed = True
+            policy_available = False
             counts["repositories_without_inventory"] += 1
+        failed = not policy_available
 
         checkpoint = parse_ts(bucket["scanned_through"])
         if checkpoint and checkpoint > now:
@@ -388,7 +406,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or backfill)
-        numbers = {number for number, item in pulls.items() if due_for_refresh(item, now, lifecycle_pending=should_scan)}
+        numbers = {number for number, item in pulls.items()
+                   if due_for_refresh(item, window, now, lifecycle_pending=should_scan)}
         if should_scan:
             floor = start if backfill or checkpoint is None else max(start, checkpoint - OVERLAP)
             try:
@@ -414,7 +433,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 counts["stale_pulls"] += 1
                 continue
             observed = parse_ts(record["collected_at"]) or now
-            observation = save_observation(prior, record, window, enrolled[repo], excluded, observed)
+            observation = save_observation(prior, record, window, protocol, excluded, observed,
+                                           policy_available=policy_available)
             if source_failed(record):
                 failed = True
                 counts["partial_pulls"] += 1

@@ -61,8 +61,10 @@ class CollectorTests(unittest.TestCase):
         }
 
     def observe(self, value, *, previous=None, now=NOW):
-        private = C.private_record(value, {REPO}, {"size:S"})
-        return C.save_observation(previous, private, self.window, self.config, set(), now)
+        excluded = set(self.protocol["exclusions"]["excluded_labels"])
+        private = C.private_record(value, {REPO}, {"size:S"} | excluded)
+        return C.save_observation(previous, private, self.window, self.protocol, excluded, now,
+                                  policy_available=True)
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
@@ -117,23 +119,55 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.observe(record(head=H2), previous=revised), revised)
 
     def test_follow_up_checkpoints_preserve_evidence_without_certifying_regressions(self):
-        merged = record(state="closed", merged_at=READY)
+        merged = record(state="closed", closed_at=READY, merged_at=READY, updated_at=READY)
         entry = self.observe(merged)
         self.assertIsNone(entry["follow_up"]["7"]["captured_at"])
         for days in (7, 30, 90):
             evaluated = C.parse_ts(READY) + timedelta(days=days)
-            self.assertTrue(C.due_for_refresh(entry, evaluated, lifecycle_pending=True))
-            refreshed = record(at=evaluated, state="closed", merged_at=READY, additions=days)
+            self.assertTrue(C.due_for_refresh(entry, self.window, evaluated, lifecycle_pending=True))
+            refreshed = record(at=evaluated, state="closed", closed_at=READY, merged_at=READY, updated_at=READY)
             entry = self.observe(refreshed, previous=json.loads(json.dumps(entry)), now=evaluated)
             self.assertEqual(entry["follow_up"][str(days)]["captured_at"], C.fmt_ts(evaluated))
             self.assertEqual(entry["record"]["follow_up"]["observation_windows"][f"d{days}"]["status"],
                              "not_evaluated")
         self.assertEqual(len(entry["captures"]), 3)
+        self.assertEqual(len({capture["record_digest"] for capture in entry["captures"].values()}), 1)
         for days in (7, 30, 90):
-            digest = entry["follow_up"][str(days)]["record_digest"]
-            captured = entry["captures"][digest]
-            self.assertEqual(C.BASE.record_digest(captured), digest)
-            self.assertEqual(captured["pr"]["additions"], days)
+            key = str(days)
+            self.assertTrue(C.valid_capture(entry, key))
+            self.assertEqual(entry["captures"][key]["collected_at"], entry["follow_up"][key]["due_at"])
+        retry_at = C.parse_ts(READY) + timedelta(days=91)
+        saved_30 = entry["captures"]["30"]
+        saved_90 = entry["captures"]["90"]
+        del entry["captures"]["7"]
+        self.assertTrue(C.due_for_refresh(entry, self.window, retry_at, lifecycle_pending=False))
+        refreshed = record(at=retry_at, state="closed", closed_at=READY, merged_at=READY, updated_at=READY)
+        recovered = self.observe(refreshed, previous=json.loads(json.dumps(entry)), now=retry_at)
+        self.assertEqual(recovered["captures"]["7"]["collected_at"], C.fmt_ts(retry_at))
+        self.assertEqual(recovered["captures"]["30"], saved_30)
+        self.assertEqual(recovered["captures"]["90"], saved_90)
+
+    def test_due_capture_waits_for_required_policy_but_accepts_expected_admin_unknowns(self):
+        state = C.new_state(self.window, [REPO])
+        due = C.parse_ts(READY) + timedelta(days=7)
+        snapshot = record(at=due, state="closed", closed_at=READY, merged_at=READY)
+        run = lambda inv: C.collect(state, self.protocol, inv, set(), due, lambda *_: snapshot,
+                                    lambda *_: {"1": {}}, lambda _: None)
+        run(dict(self.inventory, repositories=[]))
+        bucket = state["repositories"][REPO]
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertIsNone(bucket["pulls"]["1"]["follow_up"]["7"]["captured_at"])
+        unknowns = [{"field": "branch_rules.effective_rules", "reason": "api_error"}]
+        self.inventory["repositories"][0]["unknowns"] = unknowns
+        run(self.inventory)
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
+        unknowns[:] = [{"field": "workflows.actions_permissions", "reason": "forbidden"},
+                       {"field": "branch_rules.classic_protection", "reason": "forbidden"}]
+        run(self.inventory)
+        self.assertEqual(bucket["scanned_through"], C.fmt_ts(due))
+        self.assertTrue(C.valid_capture(bucket["pulls"]["1"], "7"))
+        self.assertEqual(bucket["policy"][-1]["inventory_unknowns"], unknowns)
 
     def test_reports_preserve_observed_start_and_replay_close_before_late_reopen(self):
         final = C.parse_ts(self.window["end"]) + timedelta(days=2)
@@ -151,6 +185,19 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["censoring"]["closed_without_merge_before_clean"], 1)
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["exclusions"]["by_reason"]["draft_never_ready"], 1)
+
+    def test_retargeting_does_not_hide_known_exclusions_or_override_protocol(self):
+        self.protocol["eligible_starts"]["require_non_zero_diff"] = False
+        self.window = C._window(self.protocol, START)
+        later = C.parse_ts(self.window["end"]) + timedelta(days=1)
+        changes = [event("base_ref_changed")]
+        bot = self.observe(record(1, at=later, events=changes, user={"type": "Bot"}), now=later)
+        synthetic = self.observe(record(2, at=later, events=changes, labels=[{"name": "pilot:synthetic"}]), now=later)
+        no_diff = self.observe(record(3, at=later, changed_files=0, additions=0, deletions=0), now=later)
+        rows = [item["record"] for item in (bot, synthetic, no_diff)]
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(later), records=rows)
+        self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
+        self.assertEqual(report["exclusions"]["by_reason"], {"bot_authored": 1, "pilot_or_synthetic": 1})
 
     def test_paginated_restart_backfill_preserves_older_observations(self):
         state = C.new_state(self.window, [REPO])
@@ -239,6 +286,21 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(latest["observations"][-1]["state"], "closed")
         self.assertEqual(latest["outcomes_at_cutoff"]["lifecycle_until"]["state"], "open")
         self.assertIsNone(latest["outcomes_at_cutoff"]["lifecycle_until"]["at"])
+
+    def test_window_cutoff_refreshes_quiet_closed_pr_absent_from_listing(self):
+        state = C.new_state(self.window, [REPO])
+        closed = record(state="closed", closed_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: closed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        later = C.parse_ts(self.window["end"]) + timedelta(days=1)
+        refreshed = record(at=later, state="closed", closed_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), later, lambda *_: refreshed,
+                  lambda *_: {}, lambda _: None)
+        observed = state["repositories"][REPO]["pulls"]["1"]
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(later),
+                                    records=[observed["record"]])
+        self.assertEqual(observed["outcomes_at_cutoff"]["end"]["state"], "closed")
+        self.assertEqual(report["censoring"]["closed_without_merge_before_clean"], 1)
 
     def test_live_merge_commit_read_failure_is_recorded(self):
         merge_sha = "f" * 40

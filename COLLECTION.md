@@ -52,9 +52,10 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   GitHub does not expose every intermediate head
   or historical scope, and a deleted or unwitnessed event cannot be reconstructed from today's head.
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
-  follow-up captures for in-window starts that merge by the lifecycle cutoff. Each capture references
-  an immutable sanitized snapshot retained alongside the latest record. Those captures leave
-  regression attribution to item 4.4.
+  follow-up captures for in-window starts that merge by the lifecycle cutoff. Each milestone owns
+  an immutable sanitized snapshot, even when two captures have identical baseline digests.
+  If required policy or PR evidence is unavailable, the capture remains pending and is retried.
+  Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
   later runs replay the overlap or catch up from the last successful scan. Other repositories still
