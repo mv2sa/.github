@@ -1158,6 +1158,8 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "draft_never_ready": draft and eligible_start_at is None and not start_ambiguous,
             "start_ambiguous": start_ambiguous,
             "ready_upper_bound_at": ready_upper_bound,
+            "collection_evidence": raw.get("collection_evidence"),
+            "collected_at": raw.get("collected_at"),
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
             "merged_at": merged_at,
@@ -1500,6 +1502,42 @@ def _within_cutoff(ts: datetime, *, end_dt: datetime, eval_dt: datetime, window_
     return ts < end_dt and ts <= eval_dt
 
 
+def collection_outcome_at(pr, facts, observed_at, cutoff, *, inclusive=False):
+    """Read a collector's terminal outcome at the cutoff, independent of the latest PR state."""
+    unknown = {"state": UNKNOWN, "at": None, "detail": UNKNOWN}
+    def within(at):
+        return at < cutoff or (inclusive and at == cutoff)
+
+    merged = pr.get("merged_at")
+    if merged and within(_parse_utc_ts(merged, "merge timestamp")):
+        return {"state": "merged", "at": merged, "detail": "merged"}
+    observed = _parse_utc_ts(observed_at, "collected_at") if observed_at else None
+    if observed is None or observed < cutoff or not facts.get("timeline_available"):
+        return unknown
+    transitions = []
+    for event in facts.get("lifecycle", []):
+        if event["kind"] not in {"closed", "reopened", "merged"}:
+            continue
+        if not event["at"]:
+            return unknown
+        at = _parse_utc_ts(event["at"], "lifecycle timestamp")
+        transitions.append((at, event.get("id") or 0, event["kind"], event.get("abandoned")))
+    if pr.get("closed_at"):
+        at = _parse_utc_ts(pr["closed_at"], "close timestamp")
+        if not any(item[0] == at and item[2] in {"closed", "merged"} for item in transitions):
+            transitions.append((at, 0, "closed", facts.get("abandoned")))
+    latest = max(transitions, default=None)
+    if pr["state"] == "open" and latest and latest[2] in {"closed", "merged"} and within(latest[0]):
+        # There was a reopen, but its timestamp is missing; don't infer which state applied.
+        return unknown
+    event = max((item for item in transitions if within(item[0])), default=None)
+    if event is None or event[2] == "reopened":
+        return {"state": "open", "at": None, "detail": "open"}
+    at, _, kind, abandoned = event
+    return {"state": kind, "at": _fmt_utc_ts(at),
+            "detail": ("abandoned" if abandoned else "closed_unmerged") if kind == "closed" else kind}
+
+
 def _is_clean_by_cutoff(
     first_clean: bool | None,
     first_clean_at: str | None,
@@ -1606,6 +1644,18 @@ def build_report(
         if elig_cfg["require_primary_exchange_cohort"] and repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]:
             exclusions_by_reason["non_primary_exchange_cohort"] += 1
             continue
+        facts = rec.get("collection_evidence") or {}
+        frozen = facts.get("start") or {}
+        if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
+            status = frozen.get("eligibility")
+            if status in {"eligible", "observed_non_primary", "unknown_start", "unknown_base"}:
+                if status.startswith("unknown"):
+                    rec["complete"] = False
+                eligible.append(rec)
+                continue
+            if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
+                exclusions_by_reason[status] += 1
+                continue
         if rec["pilot_or_synthetic"] or any(lbl in excluded_labels for lbl in rec["labels"]):
             exclusions_by_reason["pilot_or_synthetic"] += 1
             continue
@@ -1632,8 +1682,6 @@ def build_report(
     all_historical, cross_hist_dupes = _dedupe_records(norm_hist + separated_historical)
 
     n_eligible = len(eligible)
-    complete_count = sum(1 for r in eligible if r["complete"])
-    incomplete_count = n_eligible - complete_count
     ambiguous_draft_starts_count = sum(1 for r in eligible if r["start_ambiguous"])
     attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
     unattributed_count = n_eligible - attributed_count
@@ -1644,6 +1692,7 @@ def build_report(
     merged_prs: list[dict[str, Any]] = []
     cap_reached_count = 0
     clean_by_key: dict[tuple[str, int], bool] = {}
+    unknown_outcomes = 0
 
     for r in eligible:
         key = (r["repo"].lower(), r["pr_number"])
@@ -1656,7 +1705,24 @@ def build_report(
             closed_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
         )
 
-        is_censored = r["state"] == "open" or (not merged_in_cutoff and not closed_in_cutoff)
+        state = r["state"]
+        facts = r.get("collection_evidence")
+        if facts is not None:
+            cutoff = end_dt if window_complete else eval_dt
+            outcome = collection_outcome_at(r, facts, r.get("collected_at"), cutoff, inclusive=not window_complete)
+            state = outcome["state"]
+            merged_in_cutoff = state == "merged"
+            closed_in_cutoff = state == "closed"
+            if state == UNKNOWN:
+                unknown_outcomes += 1
+                r["complete"] = False
+            capped = any(item["at"] and _within_cutoff(
+                _parse_utc_ts(item["at"], "checkpoint timestamp"),
+                end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
+            ) for item in facts.get("checkpoints", []))
+        else:
+            capped = r["convergence_cap_reached"]
+        is_censored = state == "open" or (not merged_in_cutoff and not closed_in_cutoff)
         effective_clean = _is_clean_by_cutoff(
             r["first_clean_achieved"],
             r["first_clean_at"],
@@ -1674,9 +1740,11 @@ def build_report(
         else:
             if not effective_clean:
                 closed_before_clean.append(r)
-        if r["convergence_cap_reached"]:
+        if capped:
             cap_reached_count += 1
 
+    complete_count = sum(1 for r in eligible if r["complete"])
+    incomplete_count = n_eligible - complete_count
     censored_keys = {(r["repo"].lower(), r["pr_number"]) for r in open_censored}
     attrition_count = sum(
         1 for r in eligible if (not r["complete"]) or ((r["repo"].lower(), r["pr_number"]) in censored_keys)
@@ -1974,7 +2042,8 @@ def build_report(
             "by_reason": dict(sorted(exclusions_by_reason.items())),
         },
         "censoring": {
-            "open_at_window_close": len(open_censored),
+            "open_at_window_close": len(open_censored) - unknown_outcomes,
+            "outcome_unknown_at_cutoff": unknown_outcomes,
             "censored_rate": _rate(len(open_censored), n_eligible),
             "closed_without_merge_before_clean": len(closed_before_clean),
             "merged_in_window": len(merged_prs),

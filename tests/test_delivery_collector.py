@@ -23,7 +23,8 @@ NOW = C.parse_ts("2027-01-02T02:00:00Z")
 CAP = {
     "id": 81, "user": {"login": "github-actions[bot]"}, "created_at": READY,
     "body": '<h3>Code Review Summary</h3>\n#### Convergence checkpoint (round 4 of 4)\n'
-            f'<!-- pr-review-meta {{"head":"{H1}","verdict":"needs-changes","round":4,"tradeoff":true}} -->',
+            f'<!-- pr-review-meta {{"head":"{H1}","base":"main","baseSha":"{BASE}",'
+            '"verdict":"needs-changes","round":4,"tradeoff":true} -->',
 }
 
 
@@ -73,7 +74,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(normalized["eligible_start_at"], READY)
 
     def test_draft_detection_and_half_open_boundary(self):
-        self.assertIsNone(self.observe(record(draft=True)))
+        self.assertEqual(self.observe(record(draft=True))["eligibility"], "draft_never_ready")
         self.assertIsNone(self.observe(record(created=self.window["end"])))
         self.assertIsNone(self.observe(record(created="2026-12-31T23:59:59Z")))
         entry = self.observe(record(draft=True, events=[event("convert_to_draft")]))
@@ -96,6 +97,9 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.observe(record(state="closed"))["observations"][-1]["detail"], "closed_unmerged")
         spoof = dict(CAP, user={"login": "untrusted-user"})
         self.assertEqual(self.observe(record(comments=[spoof]))["observations"][-1]["detail"], "open")
+        moved_base = self.observe(record(base={"ref": "main", "sha": H2}), previous=capped)
+        self.assertEqual(moved_base["observations"][-1]["detail"], "open")
+        self.assertEqual(len(moved_base["record"]["collection_evidence"]["checkpoints"]), 1)
 
     def test_revision_refs_survive_restarts_without_remaining_current(self):
         review = {"id": 77, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
@@ -118,11 +122,35 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(entry["follow_up"]["7"]["captured_at"])
         for days in (7, 30, 90):
             evaluated = C.parse_ts(READY) + timedelta(days=days)
-            self.assertTrue(C.due_for_refresh(entry, self.window, evaluated))
-            entry = self.observe(merged, previous=entry, now=evaluated)
+            self.assertTrue(C.due_for_refresh(entry, evaluated, lifecycle_pending=True))
+            refreshed = record(at=evaluated, state="closed", merged_at=READY, additions=days)
+            entry = self.observe(refreshed, previous=json.loads(json.dumps(entry)), now=evaluated)
             self.assertEqual(entry["follow_up"][str(days)]["captured_at"], C.fmt_ts(evaluated))
             self.assertEqual(entry["record"]["follow_up"]["observation_windows"][f"d{days}"]["status"],
                              "not_evaluated")
+        self.assertEqual(len(entry["captures"]), 3)
+        for days in (7, 30, 90):
+            digest = entry["follow_up"][str(days)]["record_digest"]
+            captured = entry["captures"][digest]
+            self.assertEqual(C.BASE.record_digest(captured), digest)
+            self.assertEqual(captured["pr"]["additions"], days)
+
+    def test_reports_preserve_observed_start_and_replay_close_before_late_reopen(self):
+        final = C.parse_ts(self.window["end"]) + timedelta(days=2)
+        close = C.fmt_ts(C.parse_ts(self.window["end"]) - timedelta(days=1))
+        initial = self.observe(record())
+        retargeted = self.observe(record(
+            at=final, base={"ref": "maintenance", "sha": H2},
+            events=[event("closed", close), event("reopened", C.fmt_ts(final), 6)],
+        ), previous=initial, now=final)
+        draft = self.observe(record(2, draft=True, at=final), now=final)
+        self.assertEqual(retargeted["outcomes_at_cutoff"]["end"]["state"], "closed")
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(final),
+                                    records=[retargeted["record"], draft["record"]])
+        self.assertEqual(report["censoring"]["open_at_window_close"], 0)
+        self.assertEqual(report["censoring"]["closed_without_merge_before_clean"], 1)
+        self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
+        self.assertEqual(report["exclusions"]["by_reason"]["draft_never_ready"], 1)
 
     def test_paginated_restart_backfill_preserves_older_observations(self):
         state = C.new_state(self.window, [REPO])
@@ -176,6 +204,65 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(bucket["scanned_through"], C.fmt_ts(NOW))
         self.assertFalse(bucket["failed"])
 
+    def test_failed_policy_and_prior_checks_do_not_advance_other_repo_cursors(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        state = C.new_state(C._window(self.protocol, START), [REPO, other])
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        flaky = record()
+        flaky["missing_data"].append({"reason": "api_timeout", "section": "verification", "field": "check_runs:1111111"})
+        C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: flaky,
+                  lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None)
+        bucket = state["repositories"][REPO]
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertEqual(state["repositories"][other]["scanned_through"], C.fmt_ts(NOW))
+        flaky["missing_data"][-1]["reason"] = "not_found"
+        self.assertFalse(C.source_failed(flaky))
+        only_other = dict(self.inventory, repositories=self.inventory["repositories"][1:])
+        C.collect(state, self.protocol, only_other, set(), NOW, lambda *_: flaky,
+                  lambda *_: {}, lambda _: None)
+        self.assertTrue(bucket["failed"])
+        self.assertIsNone(bucket["scanned_through"])
+        C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: flaky,
+                  lambda *_: {}, lambda _: None)
+        self.assertEqual(bucket["scanned_through"], C.fmt_ts(NOW))
+
+    def test_final_catch_up_refreshes_quiet_open_pr_and_keeps_late_close_outside_cutoff(self):
+        state = C.new_state(self.window, [REPO])
+        C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: record(),
+                  lambda *_: {"1": {}}, lambda _: None)
+        late = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=2)
+        closed = record(at=late, state="closed", events=[event("closed", C.fmt_ts(late))])
+        C.collect(state, self.protocol, self.inventory, set(), late, lambda *_: closed,
+                  lambda *_: {}, lambda _: None)
+        latest = state["repositories"][REPO]["pulls"]["1"]
+        self.assertEqual(latest["observations"][-1]["state"], "closed")
+        self.assertEqual(latest["outcomes_at_cutoff"]["lifecycle_until"]["state"], "open")
+        self.assertIsNone(latest["outcomes_at_cutoff"]["lifecycle_until"]["at"])
+
+    def test_live_merge_commit_read_failure_is_recorded(self):
+        merge_sha = "f" * 40
+        raw = {
+            "created_at": START, "updated_at": READY, "closed_at": READY, "draft": False,
+            "state": "closed", "merged_at": READY, "merge_commit_sha": merge_sha,
+            "head": {"sha": H1}, "base": {"ref": "main", "sha": BASE},
+        }
+
+        def request(path, **_kwargs):
+            if path.endswith(f"/commits/{merge_sha}"):
+                return None, {"reason": "api_timeout"}
+            if path.endswith("/pulls/1"):
+                return raw, None
+            if path == f"repos/{REPO}":
+                return {"default_branch": "main"}, None
+            return [], None
+
+        with patch.object(C.BASE, "_gh_api_json", side_effect=request):
+            collected = C.BASE.collect_pr_live(REPO, 1, central_reviewer={}, observed_at=NOW,
+                                               include_collection_evidence=True)
+        self.assertIn(("merge_commit", "api_timeout"), [(gap["field"], gap["reason"]) for gap in collected["missing_data"]])
+        self.assertTrue(C.source_failed(collected))
+
     def test_policy_snapshots_keep_earlier_digests_without_repeat_rows(self):
         state = C.new_state(self.window, [REPO])
         for protected in (True, True, False):
@@ -199,6 +286,16 @@ class CollectorTests(unittest.TestCase):
                 (path / "state.json").symlink_to("/dev/null")
                 with self.assertRaises(OSError):
                     C.read_state(fd)
+                (path / "inventory.json").symlink_to("/dev/null")
+                with self.assertRaises(OSError):
+                    C.read_private_json(fd, "inventory.json")
+                catalog = path / "catalog.json"
+                catalog.write_text("{}")
+                catalog.chmod(0o644)
+                with self.assertRaisesRegex(C.CollectionError, "not_private"):
+                    C.read_private_json(fd, "catalog.json")
+                catalog.chmod(0o600)
+                self.assertEqual(C.read_private_json(fd, "catalog.json"), {})
 
     def test_scrub_free_form_labels_diagnostics_and_unenrolled_links(self):
         raw = record(body="SECRET_SENTENCE Fixes mv2sa/unlisted#8\nFixes #9",
@@ -214,9 +311,7 @@ class CollectorTests(unittest.TestCase):
     def test_expired_window_purges_without_contacting_github(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "state"
-            protocol = Path(temporary) / "protocol.json"
-            protocol.write_text((ROOT / "policy/observation-protocol.json").read_text())
-            original = C.OBS.validate_protocol(json.loads(protocol.read_text()))
+            original = C.OBS.validate_protocol(json.loads((ROOT / "policy/observation-protocol.json").read_text()))
             state = C.new_state(C._window(original, "2020-01-01T00:00:00Z"),
                                 original["enrolled_repositories"]["repositories"])
             with C.locked_directory(path) as fd:

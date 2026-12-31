@@ -4127,11 +4127,14 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
             # Only the trusted hosted marker and its matching checkpoint heading count.
             match = re.search(r"^#### Convergence checkpoint \(round ([0-9]{1,5}) of ([0-9]{1,5})\)\s*$", body, re.M)
             head = meta["head"]
+            base, base_sha = meta.get("base"), meta.get("baseSha")
             if (match and int(match[1]) == meta.get("round") and 0 < int(match[2]) <= int(match[1])
                     and SHA_RE.fullmatch(head) and _is_int(comment.get("id"))):
                 checkpoints.append({
                     "id": comment["id"], "head": head, "round": int(match[1]), "cap": int(match[2]),
                     "at": fmt_ts(parse_ts(comment.get("created_at"))),
+                    "base_ref": base if isinstance(base, str) else None,
+                    "base_sha": base_sha if isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha) else None,
                 })
     return {
         "timeline_available": timeline_available,
@@ -4569,6 +4572,11 @@ def collect_pr_live(
         mc_data, mc_err = _gh_api_json(f"repos/{repo}/commits/{msha}")
         if mc_err is None and isinstance(mc_data, dict):
             merge_commit_obj = mc_data
+        else:
+            endpoint_errors.append({
+                "section": "merge", "field": "merge_commit",
+                **(mc_err or {"reason": "invalid_json"}),
+            })
 
     return build_delivery_record(
         repo,

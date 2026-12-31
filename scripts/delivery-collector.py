@@ -85,16 +85,27 @@ def locked_directory(path):
         os.close(fd)
 
 
-def read_state(directory_fd):
+def read_private_json(directory_fd, filename, *, max_bytes=None):
     try:
-        fd = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
     except FileNotFoundError:
         return None
     with os.fdopen(fd) as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise CollectionError("state_file_not_private")
+            raise CollectionError("input_file_not_private")
+        if max_bytes is not None:
+            if info.st_size > max_bytes:
+                raise CollectionError("input_file_too_large")
+            text = file.read(max_bytes + 1)
+            if len(text) > max_bytes:
+                raise CollectionError("input_file_too_large")
+            return json.loads(text)
         return json.load(file)
+
+
+def read_state(directory_fd):
+    return read_private_json(directory_fd, "state.json")
 
 
 def save_state(path, directory_fd, state):
@@ -190,9 +201,13 @@ def private_record(record, repos, labels):
 
 def source_failed(record):
     """Retry source failures; expected attribution/coverage gaps are reported by 2.8."""
-    return any(gap["reason"] in {"api_error", "gh_exec_error", "api_timeout", "invalid_json", "forbidden", "not_found"}
-               and not str(gap["field"]).startswith("check_runs:")
-               for gap in record["missing_data"]) or not record["collection_evidence"]["timeline_available"]
+    for gap in record["missing_data"]:
+        if gap["reason"] == "not_found" and str(gap["field"]).startswith("check_runs:"):
+            # GitHub can no longer resolve an old force-pushed revision; retain the explicit gap.
+            continue
+        if gap["reason"] in {"api_error", "gh_exec_error", "api_timeout", "invalid_json", "forbidden", "not_found"}:
+            return True
+    return not record["collection_evidence"]["timeline_available"]
 
 
 def preserve_history(previous, record):
@@ -242,8 +257,7 @@ def save_observation(prior, record, window, repo_config, excluded, now):
         start, end = parse_ts(window["start"]), parse_ts(window["end"])
         if first and not start <= parse_ts(first) < end:
             return None
-        if not first and ((created and created >= end) or kind == "draft_never_ready"):
-            # The paginated update scan picks the draft up if it is later marked ready.
+        if not first and created and (created >= end or (created < start and kind == "draft_never_ready")):
             return None
     else:
         if kind == "unknown" and prior["start_at"] is not None:
@@ -255,17 +269,31 @@ def save_observation(prior, record, window, repo_config, excluded, now):
         status = "historical_feasibility"
     elif first and parse_ts(first) >= parse_ts(window["end"]):
         status = "post_window"
-    elif prior and prior["eligibility"] in {"eligible", "observed_non_primary"}:
+    elif prior and prior["start_at"] == first and prior["eligibility"] in {
+        "eligible", "observed_non_primary", "non_default_base", "bot_authored",
+        "trivial_zero_diff", "pilot_or_synthetic",
+    }:
         status = prior["eligibility"]
+    elif first and any(event["kind"] == "base_ref_changed" and event["at"] and event["at"] >= first
+                       for event in record["collection_evidence"]["lifecycle"]):
+        status = "unknown_base"
     if first and kind == "ready_for_review":
         pr["ready_for_review_at"] = first
     pr["review_start_kind"] = kind
     facts = record["collection_evidence"]
+    facts["start"] = {
+        "eligibility": status, "at": first, "protocol_digest": window["protocol_digest"],
+        "window_start": window["start"],
+    }
     checkpoints = facts["checkpoints"]
     latest_approval = max((entry["submitted"] or "" for entry in record["review_evidence"]["entries"]
                            if entry["actor"] == "custom" and entry["state"] == "approved"
                            and entry["current"] is True and not entry["advisory"]), default="")
-    capped = any(item["head"] == pr["head_sha"] and (item["at"] or "") > latest_approval for item in checkpoints)
+    capped = any(
+        item["head"] == pr["head_sha"] and item["base_ref"] == pr["base_ref"]
+        and item["base_sha"] is not None and item["base_sha"] == pr["base_sha"]
+        and (item["at"] or "") > latest_approval for item in checkpoints
+    )
     abandoned = facts["abandoned"] or any(
         event["abandoned"] and event["at"] == pr["closed_at"] for event in facts["lifecycle"]
     )
@@ -285,33 +313,43 @@ def save_observation(prior, record, window, repo_config, excluded, now):
     if not observations or any(observations[-1][key] != value for key, value in outcome.items()):
         observations.append(dict(outcome, observed_at=fmt_ts(now)))
 
-    follow_up = {}
+    follow_up, captures = {}, {}
+    old_captures = (prior or {}).get("captures", {})
     if pr["merged"] and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"]):
         for days in window["follow_up_days"]:
             due = parse_ts(pr["merged_at"]) + timedelta(days=days)
             old = (prior or {}).get("follow_up", {}).get(str(days), {})
-            at = old.get("captured_at")
+            digest = old.get("record_digest")
+            at = old.get("captured_at") if digest in old_captures else None
+            if at:
+                captures[digest] = old_captures[digest]
             if not at and now >= due and not source_failed(record):
                 at = fmt_ts(now)
+                digest = record["record_digest"]
+                captures[digest] = record
             follow_up[str(days)] = {
                 "due_at": fmt_ts(due), "captured_at": at,
-                "record_digest": (old.get("record_digest") or record["record_digest"]) if at else None,
+                "record_digest": digest if at else None,
             }
+    as_of = {key: OBS.collection_outcome_at(pr, facts, record["collected_at"], parse_ts(window[key]),
+                                           inclusive=key == "lifecycle_until")
+             for key in ("end", "lifecycle_until") if now >= parse_ts(window[key])}
     return {
         "start_at": first,
         "start_kind": kind,
         "eligibility": status,
         "observations": observations,
+        "outcomes_at_cutoff": as_of,
         "follow_up": follow_up,
+        "captures": captures,
         "last_attempt_at": fmt_ts(now),
         "source_failed": source_failed(record),
         "record": record,
     }
 
 
-def due_for_refresh(entry, window, now):
-    lifecycle_until = parse_ts(window["lifecycle_until"])
-    if now <= lifecycle_until and (entry["source_failed"] or entry["record"]["pr"]["state"] == "open"):
+def due_for_refresh(entry, now, *, lifecycle_pending):
+    if lifecycle_pending and (entry["source_failed"] or entry["record"]["pr"]["state"] == "open"):
         return True
     return any(not item["captured_at"] and parse_ts(item["due_at"]) <= now for item in entry["follow_up"].values())
 
@@ -327,6 +365,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     available_policy = {row["repo"].lower(): row for row in inventory["repositories"]}
     for repo, bucket in state["repositories"].items():
         policy = available_policy.get(repo.lower())
+        failed = False
         if policy is not None:
             # Reuse the baseline's bounded policy projection, including the original inventory digest.
             joined = BASE.join_policy_reference(repo, {"base": {"ref": policy["default_branch"]}}, {}, inventory, [])
@@ -334,18 +373,22 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             history = bucket["policy"]
             if not history or history[-1]["ref"]["digest"] != joined["ref"]["digest"]:
                 history.append(sanitize(joined))
+            if any(item["reason"] in {"api_error", "parse_error", "forbidden", "unauthorized"}
+                   for item in joined["inventory_unknowns"]):
+                failed = True
+                counts["repositories_with_partial_inventory"] += 1
         else:
+            failed = True
             counts["repositories_without_inventory"] += 1
 
         checkpoint = parse_ts(bucket["scanned_through"])
         if checkpoint and checkpoint > now:
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
-        numbers = {number for number, item in pulls.items() if due_for_refresh(item, window, now)}
-        failed = False
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or backfill)
+        numbers = {number for number, item in pulls.items() if due_for_refresh(item, now, lifecycle_pending=should_scan)}
         if should_scan:
             floor = start if backfill or checkpoint is None else max(start, checkpoint - OVERLAP)
             try:
@@ -390,21 +433,25 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--protocol", type=Path, default=ROOT / "policy/observation-protocol.json")
-    parser.add_argument("--catalog", type=Path, default=ROOT / "policy/catalog.json")
     parser.add_argument("--day-zero", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
-    parser.add_argument("--inventory", type=Path, help="Reuse an existing private inventory snapshot instead of refreshing it.")
     parser.add_argument("--backfill", action="store_true", help="Rescan updates from day zero.")
     parser.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
     args = parser.parse_args(argv)
     try:
-        protocol = OBS.validate_protocol(json.loads(args.protocol.read_text()), catalog=json.loads(args.catalog.read_text()))
-        repos = protocol["enrolled_repositories"]["repositories"]
-        window = _window(protocol, args.day_zero)
         labels = {item["name"] for item in json.loads((ROOT / "labels.json").read_text())["labels"]}
         path = args.state_dir.absolute()
         with locked_directory(path) as fd:
+            local_protocol = read_private_json(fd, "protocol.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
+            local_catalog = read_private_json(fd, "catalog.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
+            protocol = OBS.validate_protocol(
+                local_protocol if local_protocol is not None
+                else json.loads((ROOT / "policy/observation-protocol.json").read_text()),
+                catalog=local_catalog if local_catalog is not None
+                else json.loads((ROOT / "policy/catalog.json").read_text()),
+            )
+            repos = protocol["enrolled_repositories"]["repositories"]
+            window = _window(protocol, args.day_zero)
             state = read_state(fd) or new_state(window, repos)
             if state.get("schema_version") != 1 or state.get("window") != window:
                 raise CollectionError("state_window_or_version_mismatch")
@@ -419,9 +466,9 @@ def main(argv=None):
                 print(json.dumps([item["record"] for repo in state["repositories"].values()
                                   for item in repo["pulls"].values()], sort_keys=True))
                 return 0
-            inventory = json.loads(args.inventory.read_text()) if args.inventory else INV.collect_inventory(
-                INV.GhApiClient(), owner=next(iter(repos)).split("/")[0], repos=sorted(repos)
-            )
+            inventory = read_private_json(fd, "inventory.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
+            if inventory is None:
+                inventory = INV.collect_inventory(INV.GhApiClient(), owner=next(iter(repos)).split("/")[0], repos=sorted(repos))
             central = {}
 
             def fetch(repo, number):
@@ -433,8 +480,7 @@ def main(argv=None):
             counts = collect(state, protocol, inventory, labels, now, fetch, updated_pulls,
                              lambda current: save_state(path, fd, current), backfill=args.backfill)
             print(json.dumps(dict(counts), sort_keys=True))
-            return 2 if any(counts[key] for key in ("failed_listings", "failed_pulls", "partial_pulls", "stale_pulls",
-                                                    "repositories_without_inventory")) else 0
+            return 2 if any(bucket["failed"] for bucket in state["repositories"].values()) else 0
     except CollectionError as exc:
         print(str(exc), file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, OBS.ProtocolError):

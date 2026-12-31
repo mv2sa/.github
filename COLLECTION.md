@@ -27,9 +27,13 @@ belongs to one fixed window and protocol digest:
 python3 -B scripts/delivery-collector.py --day-zero "$DAY_ZERO_UTC" --state-dir "$STATE_DIR"
 ```
 
-Use `--inventory` to reuse an existing `inventory-rules.py` snapshot in place of fetching current
-policy. Snapshots are stored as bounded baseline policy projections, with their original digest and
-capture time, on the first observation and when that digest changes. A snapshot collected after a
+Place an approved private `protocol.json` and/or `catalog.json` in the state directory to override
+the corresponding version in the checkout. A private `inventory.json` in the same directory can
+reuse an existing `inventory-rules.py` snapshot in place of fetching current policy. These inputs
+must be regular files owned by the collector user with mode `0600`; symlinks and paths supplied as
+individual file arguments are not accepted. Remove any operator-supplied inventory copy according
+to its own retention policy. The ledger stores bounded baseline policy projections with their
+original digest and capture time, on the first observation and when that digest changes. A snapshot collected after a
 PR event is evidence of when policy was **observed**; policy at the earlier event remains unknown.
 
 ## Recovery and retention
@@ -43,11 +47,14 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   convergence checkpoint references, and abandonment when GitHub explicitly records `not_planned`.
   Open work stays open. Earlier revision, review, and verification references survive retries and
   subsequent changes; historical evidence cannot satisfy the current revision. The timeline also
-  retains GitHub events recovered between visits. GitHub does not expose every intermediate head
+  retains GitHub events recovered between visits. Reports use the frozen start classification and
+  replay terminal events at the reporting cutoff instead of substituting today's PR state.
+  GitHub does not expose every intermediate head
   or historical scope, and a deleted or unwitnessed event cannot be reconstructed from today's head.
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
-  follow-up captures for in-window starts that merge by the lifecycle cutoff, and retains those
-  references. Those captures leave regression attribution to item 4.4.
+  follow-up captures for in-window starts that merge by the lifecycle cutoff. Each capture references
+  an immutable sanitized snapshot retained alongside the latest record. Those captures leave
+  regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
   later runs replay the overlap or catch up from the last successful scan. Other repositories still
@@ -62,6 +69,6 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   responses, or unenrolled issue links. Do not publish the ledger or keep copies beyond its
   retention window.
 
-For private reporting, `--export-records` outputs an array accepted by `observation-protocol.py
-report --records`. Export only to a private destination and apply the same retention. This is not
-needed for routine collection.
+For private reporting, `--export-records` outputs an array accepted by
+`observation-protocol.py report --records`. Export only to a private destination and apply the same
+retention. This is not needed for routine collection.
