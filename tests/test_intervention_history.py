@@ -437,6 +437,25 @@ class InterventionHistoryTests(unittest.TestCase):
         with self.assertRaises(IH.HistoryError):
             IH.verify_history_manifest(_re_digest(bad11))
 
+        # 12) Cancelling negative incident counts at cohort and segment scope
+        bad12 = copy.deepcopy(base_hist)
+        seg0_oi = bad12["segments"][0]["operational_incidents"]
+        seg0_oi["by_kind"] = {"quota": seg0_oi["total"] + 1, "outage": -1, "fallback": 0, "uncertain": 0}
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad12))
+
+        bad13 = copy.deepcopy(base_hist)
+        c0_oi = next(iter(bad13["segments"][0]["by_cohort"].values()))["operational_incidents"]
+        c0_oi["by_kind"] = {"quota": c0_oi["total"] + 1, "outage": -1}
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad13))
+
+        # 13) Non-integer incident entry in by_kind
+        bad14 = copy.deepcopy(base_hist)
+        bad14["segments"][0]["operational_incidents"]["by_kind"]["outage"] = "bad"
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad14))
+
     def test_cross_regime_pr_missing_exchanges_and_omitted_hosted_provenance(self) -> None:
         # 1) One PR with clean reviews before AND after a mid-window config intervention (Jan 10)
         #    -> shared PR outcome must NOT be counted in either regime (cross_regime_excluded_count == 1)

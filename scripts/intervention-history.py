@@ -1551,6 +1551,19 @@ def build_intervention_history(
     return verify_history_manifest(history)
 
 
+def _validate_incident_by_kind(by_kind: Any, expected_total: int, path: str) -> None:
+    mapping = _require_dict(by_kind, path)
+    total = 0
+    for k, v in mapping.items():
+        if not isinstance(k, str) or k not in INCIDENT_KINDS:
+            raise HistoryError(f"{path} contains unsupported incident kind")
+        if not _is_int(v) or v < 0:
+            raise HistoryError(f"{path}.{k} must be a non-negative integer")
+        total += v
+    if total != expected_total:
+        raise HistoryError(f"{path} does not sum to total")
+
+
 def verify_history_manifest(doc: Any) -> dict[str, Any]:
     """Verify schema version, structural/semantic invariants, privacy, and history_digest."""
     mapping = _require_dict(doc, "history")
@@ -1703,9 +1716,13 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
             c_oi_tot = coi.get("total")
             if not all(_is_int(v) and v >= 0 for v in (c_tot, c_clean_ex, c_eval, c_fp_den, c_miss, c_clean_den, c_fp_cnt, c_ev_cnt, c_oi_tot)):
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} has invalid counts")
-            coi_bk = _require_dict(coi.get("by_kind"), f"history.segments[{idx}].by_cohort.{ckey}.operational_incidents.by_kind")
-            if c_tot != c_clean_ex + c_oi_tot or sum(v for v in coi_bk.values() if _is_int(v)) != c_oi_tot:
+            if c_tot != c_clean_ex + c_oi_tot:
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} observation/incident totals do not reconcile")
+            _validate_incident_by_kind(
+                coi.get("by_kind"),
+                c_oi_tot,
+                f"history.segments[{idx}].by_cohort.{ckey}.operational_incidents.by_kind",
+            )
             if not (
                 c_eval <= c_clean_ex
                 and c_miss == c_clean_ex - c_eval
@@ -1717,9 +1734,11 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} reviewer_quality bounds are inconsistent")
             if crq.get("first_pass_clean_rate") != _rate(c_fp_cnt, c_fp_den) or crq.get("eventual_clean_rate") != _rate(c_ev_cnt, c_eval):
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} rates do not match counts")
-        oi_bk = _require_dict(oi.get("by_kind"), f"history.segments[{idx}].operational_incidents.by_kind")
-        if sum(v for v in oi_bk.values() if _is_int(v)) != oi_tot:
-            raise HistoryError(f"history.segments[{idx}] incident by_kind does not sum to total")
+        _validate_incident_by_kind(
+            oi.get("by_kind"),
+            oi_tot,
+            f"history.segments[{idx}].operational_incidents.by_kind",
+        )
 
         if bounded:
             seg_s = _parse_utc(s_obj.get("start_utc"), f"history.segments[{idx}].start_utc")
