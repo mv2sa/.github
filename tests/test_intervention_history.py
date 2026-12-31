@@ -413,6 +413,21 @@ class InterventionHistoryTests(unittest.TestCase):
             with self.assertRaises(IH.HistoryError):
                 IH.verify_history_manifest(_re_digest(bad8))
 
+        # 9) Splitting intervention source tampered to platform_evidence (contradicts splits_window=True)
+        bad9 = copy.deepcopy(base_hist)
+        for it in bad9["interventions"]:
+            if it["splits_window"]:
+                it["source"] = "platform_evidence"
+                break
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad9))
+
+        # 10) Contradictory first_pass_clean_rate (0/1 claiming 1.0)
+        bad10 = copy.deepcopy(base_hist)
+        bad10["segments"][0]["reviewer_quality"]["first_pass_clean_rate"] = 1.0
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad10))
+
     def test_cross_regime_pr_missing_exchanges_and_omitted_hosted_provenance(self) -> None:
         # 1) One PR with clean reviews before AND after a mid-window config intervention (Jan 10)
         #    -> shared PR outcome must NOT be counted in either regime (cross_regime_excluded_count == 1)
@@ -449,13 +464,14 @@ class InterventionHistoryTests(unittest.TestCase):
             "first_clean_achieved": True,
             "substantive_exchanges": None,
         }
-        # 3) Hosted source=comment, actor=custom review with OMITTED route & provenance_status -> uncertain (NOT clean!)
+        # 3) Hosted source=comment, actor=custom review with OMITTED route & provenance_status (including http_status: 200!) -> uncertain
         omitted_hosted_light = {
             "submitted": "2027-01-04T11:00:00Z",
             "repo": "mv2sa/.github",
             "pr_number": 90,
             "source": "comment",
             "actor": "custom",
+            "http_status": 200,
         }
         omitted_hosted_db = {
             "schema_version": 1,
@@ -464,48 +480,81 @@ class InterventionHistoryTests(unittest.TestCase):
             "pr": {"number": 91, "created_at": "2027-01-04T12:00:00Z"},
             "review_evidence": {
                 "entries": [
-                    {"source": "comment", "actor": "custom", "submitted": "2027-01-04T12:05:00Z", "provenance_status": None}
+                    {"source": "comment", "actor": "custom", "submitted": "2027-01-04T12:05:00Z", "provenance_status": None, "http_status": 200}
                 ],
                 "failures": [],
             },
+        }
+        # 4) Cross-regime PR with entry-specific first_clean_achieved=True but NO entry-specific exchanges (only shared PR-level 0)
+        #    -> neither regime may inherit shared pr_level_exchanges=0; first_pass_clean_rate must stay None in both!
+        cross_pr_mixed = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
+            "pr": {"number": 92, "created_at": "2027-01-05T10:00:00Z"},
+            "review_evidence": {
+                "entries": [
+                    {
+                        "actor": "spell-decomposer[bot]",
+                        "submitted": "2027-01-07T10:00:00Z",
+                        "provenance_status": "present",
+                        "succeeded_model": "openai/gpt-6.2-sol#medium",
+                        "first_clean_achieved": True,
+                    },
+                    {
+                        "actor": "spell-decomposer[bot]",
+                        "submitted": "2027-01-13T10:00:00Z",
+                        "provenance_status": "present",
+                        "succeeded_model": "openai/gpt-6.2-sol#medium",
+                        "first_clean_achieved": True,
+                    },
+                ],
+                "failures": [],
+            },
+            "observation": {"policy_cohort": "infrastructure", "substantive_exchanges": 0, "first_clean_achieved": True},
         }
         hist = IH.build_intervention_history(
             toolkit_versions=[
                 {"timestamp_utc": "2027-01-01T00:00:00Z", "version": "2.4.0"},
                 {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.5.0"},
             ],
-            platform_evidence=[cross_pr, missing_ex_ev, omitted_hosted_light, omitted_hosted_db],
+            platform_evidence=[cross_pr, missing_ex_ev, omitted_hosted_light, omitted_hosted_db, cross_pr_mixed],
             window_start_utc="2027-01-01T00:00:00Z",
             window_end_utc="2027-01-20T00:00:00Z",
         )
         self.assertEqual(len(hist["segments"]), 2)
         seg0, seg1 = hist["segments"][0], hist["segments"][1]
-        # PR 88 excluded from both segments' evaluated denominators; PR 89 gives eventual_clean_rate=1.0, first_pass=None
+        # Seg0: PR 88 excluded; PR 89 + PR 92 give eventual_clean_rate=1.0, first_pass_clean_rate=None
         self.assertEqual(seg0["reviewer_quality"]["cross_regime_excluded_count"], 1)
-        self.assertEqual(seg0["reviewer_quality"]["evaluated_denominator"], 1)
+        self.assertEqual(seg0["reviewer_quality"]["evaluated_denominator"], 2)
         self.assertEqual(seg0["reviewer_quality"]["eventual_clean_rate"], 1.0)
         self.assertEqual(seg0["reviewer_quality"]["evaluated_first_pass_denominator"], 0)
         self.assertIsNone(seg0["reviewer_quality"]["first_pass_clean_rate"])
+        # Seg1: PR 88 excluded; PR 92 gives eventual_clean_rate=1.0, first_pass_clean_rate=None (did NOT leak PR-level 0!)
         self.assertEqual(seg1["reviewer_quality"]["cross_regime_excluded_count"], 1)
-        self.assertEqual(seg1["reviewer_quality"]["evaluated_denominator"], 0)
-        # Both omitted/null hosted reviews flagged as uncertain (NOT clean)
+        self.assertEqual(seg1["reviewer_quality"]["evaluated_denominator"], 1)
+        self.assertEqual(seg1["reviewer_quality"]["eventual_clean_rate"], 1.0)
+        self.assertEqual(seg1["reviewer_quality"]["evaluated_first_pass_denominator"], 0)
+        self.assertIsNone(seg1["reviewer_quality"]["first_pass_clean_rate"])
+        # Both omitted/null hosted reviews (with http_status: 200) flagged as uncertain (NOT clean)
         self.assertEqual(seg0["operational_incidents"]["by_kind"]["uncertain"], 2)
 
     def test_wildcard_rollout_both_directions_and_per_repo_snapshot_gaps(self) -> None:
-        # Both wildcard rollout directions for Toolkit and workflows:
-        # Global 2.4 -> repo-a 2.5 (1 intervention on repo-a) -> Global 2.6 (1 intervention on *)
-        tk = [
+        # Wildcard rollback to original baseline: Global 2.4 -> repo-a 2.5 -> Global 2.4 MUST record repo-a's rollback!
+        tk_rollback = [
             {"timestamp_utc": "2027-01-01T00:00:00Z", "version": "2.4.0"},
             {"timestamp_utc": "2027-01-05T00:00:00Z", "repo": "mv2sa/repo-a", "version": "2.5.0"},
-            {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.6.0"},
+            {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.4.0"},
         ]
-        wf = [
+        wf_rollback = [
             {"timestamp_utc": "2027-01-01T00:00:00Z", "workflow": "pr-review.yml", "model": "gpt-6.2-sol"},
             {"timestamp_utc": "2027-01-06T00:00:00Z", "repo": "mv2sa/repo-a", "workflow": "pr-review.yml", "model": "gpt-6.3-astra"},
-            {"timestamp_utc": "2027-01-11T00:00:00Z", "workflow": "pr-review.yml", "model": "gpt-6.4-nova"},
+            {"timestamp_utc": "2027-01-11T00:00:00Z", "workflow": "pr-review.yml", "model": "gpt-6.2-sol"},
         ]
-        roll_hist = IH.build_intervention_history(toolkit_versions=tk, workflow_revisions=wf)
+        roll_hist = IH.build_intervention_history(toolkit_versions=tk_rollback, workflow_revisions=wf_rollback)
         self.assertEqual(roll_hist["summary"]["total_interventions"], 4)
+        for it in roll_hist["interventions"]:
+            self.assertEqual(it["affected_repositories"], ["mv2sa/repo-a"])
 
         # Per-repo gap detection: repo-b snapshotted frequently while repo-a is absent Jan 1..Jan 20 (across a Jan 10 split)
         # Also include a pre-window snapshot (Dec 20) + exact window-start snapshot (Jan 1) -> NO zero-duration leading gap!

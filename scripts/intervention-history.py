@@ -71,6 +71,7 @@ CHANGE_CATEGORIES = frozenset(
 )
 
 INCIDENT_KINDS = frozenset({"outage", "quota", "fallback", "uncertain"})
+INTERVENTION_SOURCES = frozenset({"policy_snapshot", "workflow_pin", "toolkit_version", "platform_evidence"})
 
 QUOTA_CATEGORIES = frozenset({"quota", "copilot_unable", "unable_to_review", "budget_exhausted"})
 OUTAGE_CATEGORIES = frozenset(
@@ -610,6 +611,7 @@ def _diff_scoped_revisions(
     """Diff chronological config revisions per concrete deployment scope without cross-repo leakage."""
     interventions: list[dict[str, Any]] = []
     last_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
+    slug_by_scope: dict[tuple[str, str], str] = {}
 
     for rec in normalized:
         prefix = scope_prefix_fn(rec)
@@ -653,18 +655,19 @@ def _diff_scoped_revisions(
                 prev_wild = last_by_scope.get((prefix, "*"))
                 if prev_wild is not None:
                     _record_diff(prev_wild, "*")
-                # Also propagate global wildcard rollout to any previously tracked concrete scopes under this prefix
+                # Compare every overridden concrete scope against the incoming global rollout before updating
                 known_concrete = [k for k in list(last_by_scope) if k[0] == prefix and k[1] != "*"]
                 for ck in known_concrete:
-                    if prev_wild is None:
-                        _record_diff(last_by_scope[ck], "*")
+                    prev_c = last_by_scope[ck]
+                    if prev_wild is None or prev_c["state"] != prev_wild["state"]:
+                        _record_diff(prev_c, slug_by_scope.get(ck, ck[1]))
                     last_by_scope[ck] = rec
                 last_by_scope[(prefix, "*")] = rec
             else:
                 scope_key = (prefix, low)
+                slug_by_scope[scope_key] = slug
                 prev = last_by_scope.get(scope_key)
                 if prev is None:
-                    # Inherit current global wildcard baseline for newly observed concrete scopes
                     prev = last_by_scope.get((prefix, "*"))
                 if prev is not None:
                     _record_diff(prev, slug)
@@ -871,13 +874,15 @@ def _parse_route_and_model(
     route_status = route_obj.get("status") if "status" in route_obj else container.get("provenance_status")
     if route_status is not None and not isinstance(route_status, str):
         raise HistoryError(f"{path}.provenance_status must be a string")
+    http_val = container.get("http_status")
+    is_http_error = _is_int(http_val) and (http_val == 429 or http_val >= 500)
     if route_status is None and (
         route_raw is not None
         or (
             _requires_hosted_provenance(container, reviewer)
             and container.get("failure_category") is None
             and container.get("kind") is None
-            and container.get("http_status") is None
+            and not is_http_error
             and container.get("outcome") != "failed"
         )
     ):
@@ -1259,18 +1264,25 @@ def _summarize_segment_events(
     cross_regime_excluded = 0
     seen_cross: set[tuple[str, int]] = set()
     for e in quality_events:
-        fc = e["first_clean_achieved"] if e["first_clean_achieved"] is not None else e["pr_level_first_clean"]
-        ex = e["substantive_exchanges"] if e["substantive_exchanges"] is not None else e["pr_level_exchanges"]
         if e["pr_number"] is not None:
             pk = (e["repo"].lower(), e["pr_number"])
-            if pk in cross_prs and e["first_clean_achieved"] is None:
-                if pk not in seen_cross:
-                    seen_cross.add(pk)
-                    cross_regime_excluded += 1
-                continue
+            if pk in cross_prs:
+                # Suppress shared PR-level fallback independently for each metric on cross-regime PRs
+                fc = e["first_clean_achieved"]
+                ex = e["substantive_exchanges"]
+                if fc is None:
+                    if pk not in seen_cross:
+                        seen_cross.add(pk)
+                        cross_regime_excluded += 1
+                    continue
+            else:
+                fc = e["first_clean_achieved"] if e["first_clean_achieved"] is not None else e["pr_level_first_clean"]
+                ex = e["substantive_exchanges"] if e["substantive_exchanges"] is not None else e["pr_level_exchanges"]
             if pk not in pr_outcomes or (pr_outcomes[pk][0] is None and fc is not None):
                 pr_outcomes[pk] = (fc, ex)
         else:
+            fc = e["first_clean_achieved"] if e["first_clean_achieved"] is not None else e["pr_level_first_clean"]
+            ex = e["substantive_exchanges"] if e["substantive_exchanges"] is not None else e["pr_level_exchanges"]
             anon_outcomes.append((fc, ex))
 
     all_outcomes = list(pr_outcomes.values()) + anon_outcomes
@@ -1572,14 +1584,18 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     uncertain = mapping["uncertain_intervals"]
     segments = mapping["segments"]
 
-    # Reconcile intervention schemas and counts
+    # Reconcile intervention schemas, sources, and splitting flags
     interventions_by_id: dict[str, dict[str, Any]] = {}
     for i, it in enumerate(interventions):
         obj = _require_dict(it, f"history.interventions[{i}]")
         iid = _require_str(obj.get("intervention_id"), f"history.interventions[{i}].intervention_id", max_len=32)
         _parse_utc(obj.get("timestamp_utc"), f"history.interventions[{i}].timestamp_utc")
-        if not isinstance(obj.get("splits_window"), bool):
-            raise HistoryError(f"history.interventions[{i}].splits_window must be a boolean")
+        src = _require_str(obj.get("source"), f"history.interventions[{i}].source", max_len=40)
+        if src not in INTERVENTION_SOURCES:
+            raise HistoryError(f"history.interventions[{i}].source is unsupported")
+        expected_splits = src != "platform_evidence"
+        if obj.get("splits_window") is not expected_splits:
+            raise HistoryError(f"history.interventions[{i}].splits_window disagrees with source")
         interventions_by_id[iid] = obj
     if not _is_int(summary.get("total_interventions")) or summary["total_interventions"] != len(interventions):
         raise HistoryError("history.summary.total_interventions does not match interventions length")
@@ -1665,6 +1681,24 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
             raise HistoryError(f"history.segments[{idx}] observation totals do not reconcile")
         if not (eval_den <= clean_ex and fp_den <= eval_den and fp_cnt <= fp_den and fp_cnt <= ev_cnt <= eval_den and clean_den <= ev_cnt):
             raise HistoryError(f"history.segments[{idx}] reviewer_quality denominators/numerators are inconsistent")
+        if rq.get("first_pass_clean_rate") != _rate(fp_cnt, fp_den):
+            raise HistoryError(f"history.segments[{idx}].reviewer_quality.first_pass_clean_rate does not match counts")
+        if rq.get("eventual_clean_rate") != _rate(ev_cnt, eval_den):
+            raise HistoryError(f"history.segments[{idx}].reviewer_quality.eventual_clean_rate does not match counts")
+        if oi.get("incident_rate") != _rate(oi_tot, tot_obs):
+            raise HistoryError(f"history.segments[{idx}].operational_incidents.incident_rate does not match counts")
+        by_cohort = _require_dict(s_obj.get("by_cohort"), f"history.segments[{idx}].by_cohort")
+        for ckey, cval in by_cohort.items():
+            c_obj = _require_dict(cval, f"history.segments[{idx}].by_cohort.{ckey}")
+            crq = _require_dict(c_obj.get("reviewer_quality"), f"history.segments[{idx}].by_cohort.{ckey}.reviewer_quality")
+            c_eval = crq.get("evaluated_denominator")
+            c_fp_den = crq.get("evaluated_first_pass_denominator")
+            c_fp_cnt = crq.get("first_pass_clean_count")
+            c_ev_cnt = crq.get("eventual_clean_count")
+            if not all(_is_int(v) and v >= 0 for v in (c_eval, c_fp_den, c_fp_cnt, c_ev_cnt)):
+                raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} has invalid counts")
+            if crq.get("first_pass_clean_rate") != _rate(c_fp_cnt, c_fp_den) or crq.get("eventual_clean_rate") != _rate(c_ev_cnt, c_eval):
+                raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} rates do not match counts")
         oi_bk = _require_dict(oi.get("by_kind"), f"history.segments[{idx}].operational_incidents.by_kind")
         if sum(v for v in oi_bk.values() if _is_int(v)) != oi_tot:
             raise HistoryError(f"history.segments[{idx}] incident by_kind does not sum to total")
