@@ -865,7 +865,8 @@ def _extract_delivery_baseline_ready_at(
         if val is not None:
             return _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}")), False
 
-    saw_draft_evidence = False
+    saw_ready_trigger = False
+    saw_draft_interval = False
 
     pro = timing.get("per_review_overhead")
     if pro is not None:
@@ -882,7 +883,7 @@ def _extract_delivery_baseline_ready_at(
                 if trig_src is not None and not isinstance(trig_src, str):
                     raise ProtocolError(f"records[{idx}].timing.per_review_overhead[{r_idx}].trigger_source must be a string")
                 if trig_src == "ready_for_review":
-                    saw_draft_evidence = True
+                    saw_ready_trigger = True
 
     ua = timing.get("unknown_accounting")
     if ua is not None:
@@ -899,9 +900,9 @@ def _extract_delivery_baseline_ready_at(
                 if reason is not None and not isinstance(reason, str):
                     raise ProtocolError(f"records[{idx}].timing.unknown_accounting.unknown_intervals[{iv_idx}].reason must be a string")
                 if isinstance(reason, str) and reason in DRAFT_UNKNOWN_REASONS:
-                    saw_draft_evidence = True
+                    saw_draft_interval = True
 
-    if saw_draft_evidence and pr_sec.get("draft") is not True:
+    if saw_ready_trigger or (saw_draft_interval and pr_sec.get("draft") is not True):
         return None, True
 
     return None, False
@@ -1139,7 +1140,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "pr_number": pr_number,
             "state": state,
             "draft": draft,
-            "draft_never_ready": draft and ready_at is None,
+            "draft_never_ready": draft and ready_at is None and not start_ambiguous,
             "start_ambiguous": start_ambiguous,
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
@@ -1361,6 +1362,16 @@ def _summarize_historical(records: list[dict[str, Any]], *, separated_from_input
     }
 
 
+def _is_demonstrably_historical(rec: dict[str, Any], start_dt: datetime) -> bool:
+    """Return True if a PR's terminal timestamp proves it completed strictly before day_zero_utc."""
+    for field in ("merged_at", "closed_at"):
+        ts_raw = rec.get(field)
+        if ts_raw is not None:
+            if _parse_utc_ts(ts_raw, f"record.{field}") < start_dt:
+                return True
+    return False
+
+
 def build_baseline(
     protocol: dict[str, Any],
     *,
@@ -1381,16 +1392,18 @@ def build_baseline(
     for idx, raw in enumerate(historical_records or []):
         rec = _normalize_record(raw, protocol, idx)
         if rec["start_ambiguous"]:
-            raise ProtocolError(
-                f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
-            )
-        ts_raw = rec["eligible_start_at"] or rec["created_at"]
-        if ts_raw is not None:
-            rec_dt = _parse_utc_ts(ts_raw, f"historical[{idx}].eligible_start_at")
-            if rec_dt >= start_dt:
+            if not _is_demonstrably_historical(rec, start_dt):
                 raise ProtocolError(
-                    f"historical[{idx}] timestamp is on or after day_zero_utc; keep prospective records out of historical feasibility data"
+                    f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
                 )
+        else:
+            ts_raw = rec["eligible_start_at"] or rec["created_at"]
+            if ts_raw is not None:
+                rec_dt = _parse_utc_ts(ts_raw, f"historical[{idx}].eligible_start_at")
+                if rec_dt >= start_dt:
+                    raise ProtocolError(
+                        f"historical[{idx}] timestamp is on or after day_zero_utc; keep prospective records out of historical feasibility data"
+                    )
         normalized_hist.append(rec)
     normalized_hist, hist_dupes = _dedupe_records(normalized_hist)
 
@@ -1523,12 +1536,14 @@ def build_report(
     norm_hist, hist_dupes = _dedupe_records(norm_hist)
     for idx, rec in enumerate(norm_hist):
         if rec["start_ambiguous"]:
-            raise ProtocolError(
-                f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
-            )
-        ts_raw = rec["eligible_start_at"] or rec["created_at"]
-        if ts_raw is not None and _parse_utc_ts(ts_raw, f"historical[{idx}]") >= start_dt:
-            raise ProtocolError("historical input contains a record on or after day_zero_utc")
+            if not _is_demonstrably_historical(rec, start_dt):
+                raise ProtocolError(
+                    f"historical[{idx}] has an ambiguous draft-to-ready start; provide an explicit ready_for_review_at timestamp"
+                )
+        else:
+            ts_raw = rec["eligible_start_at"] or rec["created_at"]
+            if ts_raw is not None and _parse_utc_ts(ts_raw, f"historical[{idx}]") >= start_dt:
+                raise ProtocolError("historical input contains a record on or after day_zero_utc")
 
     enrolled_map = {slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()}
     excluded_labels = set(protocol["exclusions"]["excluded_labels"])
@@ -1540,6 +1555,10 @@ def build_report(
 
     for rec in norm_input:
         if rec["start_ambiguous"]:
+            # If terminated strictly before day_zero_utc, the start is demonstrably historical.
+            if _is_demonstrably_historical(rec, start_dt):
+                separated_historical.append(rec)
+                continue
             # Cannot claim historical or draft_never_ready without an authoritative first-ready timestamp.
             # Only exclude as post_window if created_at itself is already outside the cutoff.
             created_dt = _parse_utc_ts(rec["created_at"], "record.created_at") if rec["created_at"] else None
