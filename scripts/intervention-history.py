@@ -593,54 +593,24 @@ def _derive_policy_snapshot_interventions(
     return interventions, uncertain, in_window_count
 
 
-def _derive_workflow_revision_interventions(
-    revisions: list[dict[str, Any]],
+def _diff_scoped_revisions(
+    normalized: list[dict[str, Any]],
+    *,
+    source: str,
+    field_to_cat: tuple[tuple[str, str], ...],
+    default_cohort_fn,
+    scope_prefix_fn,
+    extra_entry_fields_fn,
 ) -> list[dict[str, Any]]:
-    """Diff chronological workflow revisions per concrete deployment scope without cross-repo leakage."""
-    normalized: list[dict[str, Any]] = []
-    for idx, raw in enumerate(revisions):
-        obj = _require_dict(raw, f"workflow_revisions[{idx}]")
-        ts = _parse_utc(obj.get("timestamp_utc") or obj.get("committed_at"), f"workflow_revisions[{idx}].timestamp_utc")
-        workflow = _require_str(obj.get("workflow"), f"workflow_revisions[{idx}].workflow", max_len=120)
-        if not WORKFLOW_NAME_RE.fullmatch(workflow) or ".." in workflow:
-            raise HistoryError(f"workflow_revisions[{idx}].workflow contains invalid characters")
-        repos = _extract_affected_repos(obj, f"workflow_revisions[{idx}]")
-        cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"workflow_revisions[{idx}].affected_cohorts")
-
-        commit_sha = obj.get("commit_sha") if "commit_sha" in obj else obj.get("workflow_pin")
-        if commit_sha is not None:
-            commit_sha = _require_str(commit_sha, f"workflow_revisions[{idx}].commit_sha", max_len=80)
-            if not SAFE_DIGEST_RE.fullmatch(commit_sha):
-                raise HistoryError(f"workflow_revisions[{idx}].commit_sha has invalid format")
-
-        state: dict[str, Any] = {}
-        for field in ("commit_sha", "routing", "model", "effort", "prompt_digest", "severity_policy", "review_policy"):
-            val = commit_sha if field == "commit_sha" else obj.get(field)
-            if val is not None:
-                state[field] = _sanitize_value(val, f"workflow_revisions[{idx}].{field}")
-
-        normalized.append({"ts": ts, "workflow": workflow, "repos": repos, "cohorts": cohorts, "state": state})
-
-    normalized.sort(key=lambda item: (item["workflow"], item["ts"]))
+    """Diff chronological config revisions per concrete deployment scope without cross-repo leakage."""
     interventions: list[dict[str, Any]] = []
-    # Track last state per (workflow, repo_low) so interleaved independent repos never manufacture diffs
     last_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
 
-    field_to_cat = (
-        ("commit_sha", "workflow_pin"),
-        ("routing", "routing"),
-        ("model", "model"),
-        ("effort", "effort"),
-        ("prompt_digest", "prompt"),
-        ("severity_policy", "severity"),
-        ("review_policy", "review_policy"),
-    )
-
     for rec in normalized:
-        wf = rec["workflow"]
+        prefix = scope_prefix_fn(rec)
         grouped_diffs: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
         for slug in rec["repos"]:
-            scope_key = (wf, slug.lower())
+            scope_key = (prefix, slug.lower())
             prev = last_by_scope.get(scope_key)
             if prev is not None:
                 changed_cats: list[str] = []
@@ -676,11 +646,11 @@ def _derive_workflow_revision_interventions(
             last_by_scope[scope_key] = rec
 
         for grp in grouped_diffs.values():
-            cohorts = sorted(grp["cohorts"]) or [f"workflow:{wf}"]
+            cohorts = sorted(grp["cohorts"]) or [default_cohort_fn(rec)]
             entry = {
                 "timestamp_utc": _fmt_utc(rec["ts"]),
-                "source": "workflow_pin",
-                "workflow": wf,
+                "source": source,
+                **extra_entry_fields_fn(rec),
                 "change_categories": grp["cats"],
                 "affected_repositories": sorted(grp["repos"]),
                 "affected_cohorts": cohorts,
@@ -691,6 +661,53 @@ def _derive_workflow_revision_interventions(
             interventions.append(entry)
 
     return interventions
+
+
+def _derive_workflow_revision_interventions(
+    revisions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Diff chronological workflow revisions per concrete deployment scope without cross-repo leakage."""
+    normalized: list[dict[str, Any]] = []
+    for idx, raw in enumerate(revisions):
+        obj = _require_dict(raw, f"workflow_revisions[{idx}]")
+        ts = _parse_utc(obj.get("timestamp_utc") or obj.get("committed_at"), f"workflow_revisions[{idx}].timestamp_utc")
+        workflow = _require_str(obj.get("workflow"), f"workflow_revisions[{idx}].workflow", max_len=120)
+        if not WORKFLOW_NAME_RE.fullmatch(workflow) or ".." in workflow:
+            raise HistoryError(f"workflow_revisions[{idx}].workflow contains invalid characters")
+        repos = _extract_affected_repos(obj, f"workflow_revisions[{idx}]")
+        cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"workflow_revisions[{idx}].affected_cohorts")
+
+        commit_sha = obj.get("commit_sha") if "commit_sha" in obj else obj.get("workflow_pin")
+        if commit_sha is not None:
+            commit_sha = _require_str(commit_sha, f"workflow_revisions[{idx}].commit_sha", max_len=80)
+            if not SAFE_DIGEST_RE.fullmatch(commit_sha):
+                raise HistoryError(f"workflow_revisions[{idx}].commit_sha has invalid format")
+
+        state: dict[str, Any] = {}
+        for field in ("commit_sha", "routing", "model", "effort", "prompt_digest", "severity_policy", "review_policy"):
+            val = commit_sha if field == "commit_sha" else obj.get(field)
+            if val is not None:
+                state[field] = _sanitize_value(val, f"workflow_revisions[{idx}].{field}")
+
+        normalized.append({"ts": ts, "workflow": workflow, "repos": repos, "cohorts": cohorts, "state": state})
+
+    normalized.sort(key=lambda item: (item["workflow"], item["ts"]))
+    return _diff_scoped_revisions(
+        normalized,
+        source="workflow_pin",
+        field_to_cat=(
+            ("commit_sha", "workflow_pin"),
+            ("routing", "routing"),
+            ("model", "model"),
+            ("effort", "effort"),
+            ("prompt_digest", "prompt"),
+            ("severity_policy", "severity"),
+            ("review_policy", "review_policy"),
+        ),
+        default_cohort_fn=lambda rec: f"workflow:{rec['workflow']}",
+        scope_prefix_fn=lambda rec: rec["workflow"],
+        extra_entry_fields_fn=lambda rec: {"workflow": rec["workflow"]},
+    )
 
 
 def _derive_toolkit_version_interventions(
@@ -718,73 +735,23 @@ def _derive_toolkit_version_interventions(
         normalized.append({"ts": ts, "repos": repos, "cohorts": cohorts, "state": state})
 
     normalized.sort(key=lambda item: item["ts"])
-    interventions: list[dict[str, Any]] = []
-    last_by_repo: dict[str, dict[str, Any]] = {}
-
-    field_to_cat = (
-        ("version", "toolkit_version"),
-        ("commit_sha", "toolkit_version"),
-        ("routing", "routing"),
-        ("model", "model"),
-        ("effort", "effort"),
-        ("prompt_digest", "prompt"),
-        ("severity_policy", "severity"),
-        ("review_policy", "review_policy"),
+    return _diff_scoped_revisions(
+        normalized,
+        source="toolkit_version",
+        field_to_cat=(
+            ("version", "toolkit_version"),
+            ("commit_sha", "toolkit_version"),
+            ("routing", "routing"),
+            ("model", "model"),
+            ("effort", "effort"),
+            ("prompt_digest", "prompt"),
+            ("severity_policy", "severity"),
+            ("review_policy", "review_policy"),
+        ),
+        default_cohort_fn=lambda _rec: "toolkit:all",
+        scope_prefix_fn=lambda _rec: "toolkit",
+        extra_entry_fields_fn=lambda _rec: {},
     )
-
-    for rec in normalized:
-        grouped_diffs: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
-        for slug in rec["repos"]:
-            scope_key = slug.lower()
-            prev = last_by_repo.get(scope_key)
-            if prev is not None:
-                changed_cats: list[str] = []
-                diff_before: dict[str, Any] = {}
-                diff_after: dict[str, Any] = {}
-                for field, cat in field_to_cat:
-                    b_val = prev["state"].get(field)
-                    a_val = rec["state"].get(field)
-                    if b_val != a_val:
-                        changed_cats.append(cat)
-                        diff_before[field] = b_val
-                        diff_after[field] = a_val
-                if changed_cats:
-                    cats_tuple = tuple(sorted(set(changed_cats)))
-                    gkey = (
-                        cats_tuple,
-                        json.dumps(diff_before, sort_keys=True),
-                        json.dumps(diff_after, sort_keys=True),
-                    )
-                    grp = grouped_diffs.setdefault(
-                        gkey,
-                        {
-                            "cats": list(cats_tuple),
-                            "before": diff_before,
-                            "after": diff_after,
-                            "repos": set(),
-                            "cohorts": set(),
-                        },
-                    )
-                    grp["repos"].add(slug)
-                    grp["cohorts"].update(prev["cohorts"])
-                    grp["cohorts"].update(rec["cohorts"])
-            last_by_repo[scope_key] = rec
-
-        for grp in grouped_diffs.values():
-            cohorts = sorted(grp["cohorts"]) or ["toolkit:all"]
-            entry = {
-                "timestamp_utc": _fmt_utc(rec["ts"]),
-                "source": "toolkit_version",
-                "change_categories": grp["cats"],
-                "affected_repositories": sorted(grp["repos"]),
-                "affected_cohorts": cohorts,
-                "before": grp["before"],
-                "after": grp["after"],
-            }
-            entry["intervention_id"] = _canonical_digest(entry)
-            interventions.append(entry)
-
-    return interventions
 
 
 def _classify_operational_status(
@@ -853,6 +820,62 @@ def _classify_operational_status(
     return None, None
 
 
+def _parse_route_and_model(
+    container: dict[str, Any],
+    path: str,
+    *,
+    allow_top_level_model_fields: bool = False,
+) -> tuple[str | None, list[dict[str, Any]], dict[str, Any] | None, str, str, str, bool | None, int | None]:
+    """Extract and validate route status, attempts, succeeded model, fallback, and failed_attempts."""
+    route_raw = container.get("route")
+    if route_raw is not None and not isinstance(route_raw, dict):
+        raise HistoryError(f"{path}.route must be a JSON object")
+    route_obj = route_raw or {}
+    route_status = route_obj.get("status") if "status" in route_obj else container.get("provenance_status")
+    if route_status is not None and not isinstance(route_status, str):
+        raise HistoryError(f"{path}.provenance_status must be a string")
+    if route_raw is not None and route_status is None:
+        route_status = "absent"
+
+    attempts_raw = route_obj.get("attempts")
+    if attempts_raw is not None and not isinstance(attempts_raw, list):
+        raise HistoryError(f"{path}.route.attempts must be a JSON array")
+    attempts: list[dict[str, Any]] = []
+    for a_idx, att in enumerate(attempts_raw or []):
+        if not isinstance(att, dict):
+            raise HistoryError(f"{path}.route.attempts[{a_idx}] must be a JSON object")
+        attempts.append(att)
+
+    succeeded_raw = route_obj.get("succeeded")
+    if succeeded_raw is not None and not isinstance(succeeded_raw, dict):
+        raise HistoryError(f"{path}.route.succeeded must be a JSON object")
+    succeeded = succeeded_raw
+
+    fallback_flag = route_obj.get("fallback") if "fallback" in route_obj else container.get("fallback")
+    if fallback_flag is not None and not isinstance(fallback_flag, bool):
+        raise HistoryError(f"{path}.fallback must be a boolean or null")
+    failed_attempts = container.get("failed_attempts")
+    if failed_attempts is not None and (not _is_int(failed_attempts) or failed_attempts < 0):
+        raise HistoryError(f"{path}.failed_attempts must be a non-negative integer or null")
+
+    if isinstance(succeeded, dict):
+        provider = _require_str(succeeded["provider"], f"{path}.route.succeeded.provider", max_len=64) if succeeded.get("provider") is not None else UNKNOWN
+        model = _require_str(succeeded["model"], f"{path}.route.succeeded.model", max_len=80) if succeeded.get("model") is not None else UNKNOWN
+        effort = _require_str(succeeded["effort"], f"{path}.route.succeeded.effort", max_len=32) if succeeded.get("effort") is not None else UNKNOWN
+    elif container.get("succeeded_model") is not None:
+        sm = _require_str(container["succeeded_model"], f"{path}.succeeded_model", max_len=120)
+        provider, model, effort = _parse_succeeded_model_str(sm)
+        succeeded = {"provider": provider, "model": model, "effort": effort}
+    elif allow_top_level_model_fields:
+        provider = _require_str(container["provider"], f"{path}.provider", max_len=64) if container.get("provider") is not None else UNKNOWN
+        model = _require_str(container["model"], f"{path}.model", max_len=80) if container.get("model") is not None else UNKNOWN
+        effort = _require_str(container["effort"], f"{path}.effort", max_len=32) if container.get("effort") is not None else UNKNOWN
+    else:
+        provider, model, effort = UNKNOWN, UNKNOWN, UNKNOWN
+
+    return route_status, attempts, succeeded, provider, model, effort, fallback_flag, failed_attempts
+
+
 def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize delivery_baseline v1 or review-evidence platform records."""
     events: list[dict[str, Any]] = []
@@ -898,49 +921,19 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                 e_ts = _parse_utc(e_ts_raw, f"platform_evidence[{idx}].review_evidence.entries[{e_idx}].submitted_at")
                 reviewer = _require_str(entry.get("actor") or entry.get("reviewer") or UNKNOWN, f"platform_evidence[{idx}].entries[{e_idx}].reviewer", max_len=80)
 
-                route_raw = entry.get("route")
-                if route_raw is not None and not isinstance(route_raw, dict):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route must be a JSON object")
-                route_obj = route_raw or {}
-                route_status = route_obj.get("status") if "status" in route_obj else entry.get("provenance_status")
-                if route_status is not None and not isinstance(route_status, str):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].provenance_status must be a string")
-
-                attempts_raw = route_obj.get("attempts")
-                if attempts_raw is not None and not isinstance(attempts_raw, list):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route.attempts must be a JSON array")
-                attempts = []
-                for a_idx, att in enumerate(attempts_raw or []):
-                    if not isinstance(att, dict):
-                        raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route.attempts[{a_idx}] must be a JSON object")
-                    attempts.append(att)
-
-                succeeded_raw = route_obj.get("succeeded")
-                if succeeded_raw is not None and not isinstance(succeeded_raw, dict):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].route.succeeded must be a JSON object")
-                succeeded = succeeded_raw
-
-                fallback_flag = route_obj.get("fallback") if "fallback" in route_obj else entry.get("fallback")
-                if fallback_flag is not None and not isinstance(fallback_flag, bool):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].fallback must be a boolean or null")
-                failed_attempts = entry.get("failed_attempts")
-                if failed_attempts is not None and (not _is_int(failed_attempts) or failed_attempts < 0):
-                    raise HistoryError(f"platform_evidence[{idx}].entries[{e_idx}].failed_attempts must be a non-negative integer or null")
-
+                (
+                    route_status,
+                    attempts,
+                    succeeded,
+                    provider,
+                    model,
+                    effort,
+                    fallback_flag,
+                    failed_attempts,
+                ) = _parse_route_and_model(entry, f"platform_evidence[{idx}].entries[{e_idx}]")
                 fc_raw = entry.get("failure_category")
                 if fc_raw is not None:
                     _require_str(fc_raw, f"platform_evidence[{idx}].entries[{e_idx}].failure_category", max_len=120)
-
-                if isinstance(succeeded, dict):
-                    provider = _require_str(succeeded["provider"], "route.provider", max_len=64) if succeeded.get("provider") is not None else UNKNOWN
-                    model = _require_str(succeeded["model"], "route.model", max_len=80) if succeeded.get("model") is not None else UNKNOWN
-                    effort = _require_str(succeeded["effort"], "route.effort", max_len=32) if succeeded.get("effort") is not None else UNKNOWN
-                elif entry.get("succeeded_model") is not None:
-                    sm = _require_str(entry["succeeded_model"], f"platform_evidence[{idx}].entries[{e_idx}].succeeded_model", max_len=120)
-                    provider, model, effort = _parse_succeeded_model_str(sm)
-                    succeeded = {"provider": provider, "model": model, "effort": effort}
-                else:
-                    provider, model, effort = UNKNOWN, UNKNOWN, UNKNOWN
 
                 inc_kind, inc_reason = _classify_operational_status(
                     route_status=route_status,
@@ -1065,42 +1058,16 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
         reviewer = _require_str(obj.get("reviewer") or obj.get("actor") or UNKNOWN, f"platform_evidence[{idx}].reviewer", max_len=80)
         policy_cohort = _require_str(obj.get("policy_cohort") or UNKNOWN, f"platform_evidence[{idx}].policy_cohort", max_len=80)
 
-        route_raw = obj.get("route")
-        if route_raw is not None and not isinstance(route_raw, dict):
-            raise HistoryError(f"platform_evidence[{idx}].route must be a JSON object")
-        route_obj = route_raw or {}
-        route_status_raw = route_obj.get("status") if "status" in route_obj else obj.get("provenance_status")
-        if route_status_raw is not None and not isinstance(route_status_raw, str):
-            raise HistoryError(f"platform_evidence[{idx}].route.status must be a string")
-        # Hosted review record with explicit route object lacking a status is missing hosted provenance
-        if route_raw is not None and route_status_raw is None:
-            route_status_raw = "absent"
-
-        attempts_raw = route_obj.get("attempts")
-        if attempts_raw is not None and not isinstance(attempts_raw, list):
-            raise HistoryError(f"platform_evidence[{idx}].route.attempts must be a JSON array")
-        attempts = []
-        for a_idx, att in enumerate(attempts_raw or []):
-            if not isinstance(att, dict):
-                raise HistoryError(f"platform_evidence[{idx}].route.attempts[{a_idx}] must be a JSON object")
-            attempts.append(att)
-        succeeded_raw = route_obj.get("succeeded")
-        if succeeded_raw is not None and not isinstance(succeeded_raw, dict):
-            raise HistoryError(f"platform_evidence[{idx}].route.succeeded must be a JSON object")
-        succeeded = succeeded_raw
-
-        if isinstance(succeeded, dict):
-            provider = _require_str(succeeded["provider"], f"platform_evidence[{idx}].route.succeeded.provider", max_len=64) if succeeded.get("provider") is not None else UNKNOWN
-            model = _require_str(succeeded["model"], f"platform_evidence[{idx}].route.succeeded.model", max_len=80) if succeeded.get("model") is not None else UNKNOWN
-            effort = _require_str(succeeded["effort"], f"platform_evidence[{idx}].route.succeeded.effort", max_len=32) if succeeded.get("effort") is not None else UNKNOWN
-        elif obj.get("succeeded_model") is not None:
-            sm = _require_str(obj["succeeded_model"], f"platform_evidence[{idx}].succeeded_model", max_len=120)
-            provider, model, effort = _parse_succeeded_model_str(sm)
-            succeeded = {"provider": provider, "model": model, "effort": effort}
-        else:
-            provider = _require_str(obj["provider"], f"platform_evidence[{idx}].provider", max_len=64) if obj.get("provider") is not None else UNKNOWN
-            model = _require_str(obj["model"], f"platform_evidence[{idx}].model", max_len=80) if obj.get("model") is not None else UNKNOWN
-            effort = _require_str(obj["effort"], f"platform_evidence[{idx}].effort", max_len=32) if obj.get("effort") is not None else UNKNOWN
+        (
+            route_status_raw,
+            attempts,
+            succeeded,
+            provider,
+            model,
+            effort,
+            fallback_flag,
+            failed_attempts,
+        ) = _parse_route_and_model(obj, f"platform_evidence[{idx}]", allow_top_level_model_fields=True)
 
         model_cohort_raw = obj.get("model_cohort")
         if model_cohort_raw is not None:
@@ -1122,12 +1089,6 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
         out_raw = obj.get("outcome")
         if out_raw is not None and not isinstance(out_raw, str):
             raise HistoryError(f"platform_evidence[{idx}].outcome must be a string")
-        fallback_flag = route_obj.get("fallback") if "fallback" in route_obj else obj.get("fallback")
-        if fallback_flag is not None and not isinstance(fallback_flag, bool):
-            raise HistoryError(f"platform_evidence[{idx}].fallback must be a boolean or null")
-        failed_attempts = obj.get("failed_attempts")
-        if failed_attempts is not None and (not _is_int(failed_attempts) or failed_attempts < 0):
-            raise HistoryError(f"platform_evidence[{idx}].failed_attempts must be a non-negative integer or null")
 
         exchanges = obj.get("substantive_exchanges")
         if exchanges is not None and (not _is_int(exchanges) or exchanges < 0):
