@@ -84,6 +84,18 @@ python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory 
 
 See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, explicit unknown-time rules, and deferred items (`4.3` cost accounting and `4.4` 7/30/90-day regression linkage).
 
+## 30-day observation protocol
+
+Validate the versioned pre-day-zero observation protocol, generate a frozen day-zero baseline manifest with exact UTC boundaries, and generate 30-day observation reports without mutating settings or mixing historical feasibility data into prospective cohorts:
+
+```sh
+python3 scripts/observation-protocol.py validate --protocol policy/observation-protocol.json --catalog policy/catalog.json --format markdown
+python3 scripts/observation-protocol.py baseline --protocol policy/observation-protocol.json --day-zero 2027-01-01T00:00:00Z --format markdown
+python3 scripts/observation-protocol.py report --protocol policy/observation-protocol.json --day-zero 2027-01-01T00:00:00Z --evaluated-at 2027-01-31T00:00:00Z --records examples/observation-protocol-30d-fixture.json --format markdown
+```
+
+See [`OBSERVATION_PROTOCOL.md`](OBSERVATION_PROTOCOL.md) for enrolled repositories, eligible starts, exclusions, matching strata, completeness and sample-size thresholds, censoring, immature 7/30/90-day follow-up handling, quality safeguards, and inconclusive criteria.
+
 ## Reusable workflows
 
 ### `pr-intake.yml`

@@ -1,0 +1,1798 @@
+#!/usr/bin/env python3
+"""Versioned 30-day observation protocol, day-zero baseline, and report (item 3.7).
+
+Implements mv2sa/.github#61 item 3.7:
+- Validates the versioned pre-day-zero protocol (`policy/observation-protocol.json`)
+  and optionally cross-checks enrolled repositories against `policy/catalog.json`.
+- Generates a frozen day-zero baseline manifest with exact UTC boundaries
+  (`[day_zero_utc, day_zero_utc + 30 days)`) while tracking pre-day-zero
+  prerequisites (1.7, 2.7, 2.8) and keeping historical feasibility data separate.
+- Generates a 30-day observation report over sanitized PR delivery records
+  (including `scripts/delivery-baseline.py` v1 JSON/JSONL records), evaluating
+  eligible starts, exclusions, matching strata, completeness, sample size,
+  censoring, primary exchange metrics (aligned with 3.1), 7/30/90-day follow-up
+  maturity, quality safeguards, and inconclusive criteria.
+
+Strictly read-only and offline: never calls GitHub, never mutates repository
+settings or policy, never emits raw PR/comment text, local paths, tokens, or
+session IDs, and never coerces missing or immature data to 0 or false.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+
+def _load_sibling(module_name: str, filename: str):
+    script_path = Path(__file__).resolve().parent / filename
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load sibling module {filename}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+RP = _load_sibling("_mv2sa_resolve_policy_for_observation", "resolve-policy.py")
+DR = RP.DR
+INV = DR.INV
+
+SCHEMA_VERSION = 1
+BASELINE_KIND = "observation_baseline"
+REPORT_KIND = "observation_report"
+UNKNOWN = "unknown"
+
+SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$")
+ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+#[1-9]\d*$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
+COHORT_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:#/+ -]{0,99}$")
+
+TOKEN_LEAK_RE = re.compile(
+    r"(?:\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
+)
+PATH_LEAK_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\)[^\s\"']+")
+SESSION_LEAK_RE = re.compile(r"\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b")
+
+ALLOWED_PROTOCOL_STATUSES = frozenset({"pre_day_zero", "frozen"})
+ALLOWED_BOUNDARY_SEMANTICS = frozenset({"half_open_utc"})
+ALLOWED_START_RULES = frozenset({"ready_for_review_or_created_at_utc", "created_at_utc"})
+ALLOWED_SCOPE_BUCKETS = frozenset({"small", "medium", "large", UNKNOWN})
+ALLOWED_RISK_TIERS = frozenset({"low", "standard", "high", UNKNOWN})
+REQUIRED_FOLLOW_UP_WINDOWS = (7, 30, 90)
+NON_SUBSTANTIVE_EVENT_CLASSES = (
+    "repeat_without_fix",
+    "duplicate_event",
+    "infrastructure_retry",
+    "fallback_reroute",
+)
+
+PROTOCOL_TOP_KEYS = frozenset(
+    {
+        "schema_version",
+        "protocol_id",
+        "protocol_version",
+        "status",
+        "parent_issue",
+        "tracking_issue",
+        "coordinated_issues",
+        "pre_day_zero_prerequisites",
+        "window",
+        "enrolled_repositories",
+        "eligible_starts",
+        "exclusions",
+        "matching",
+        "completeness_and_sample_size",
+        "censoring",
+        "primary_exchange_metric",
+        "hypothesis",
+        "quality_safeguards",
+        "inconclusive_criteria",
+    }
+)
+
+EXCLUSION_CODES = frozenset(
+    {
+        "unenrolled_repository",
+        "non_primary_exchange_cohort",
+        "historical_feasibility",
+        "post_window",
+        "draft_never_ready",
+        "bot_authored",
+        "non_default_base",
+        "trivial_zero_diff",
+        "pilot_or_synthetic",
+        "compromised_pair",
+    }
+)
+
+INCONCLUSIVE_CODES = frozenset(
+    {
+        "window_incomplete",
+        "insufficient_sample_size",
+        "completeness_below_threshold",
+        "attribution_below_threshold",
+        "excessive_attrition_or_censoring",
+        "unexplained_mode_discrepancies",
+        "unverified_prerequisites",
+        "safeguard_breach",
+    }
+)
+
+
+class ProtocolError(ValueError):
+    """Raised when an observation protocol, baseline, or input violates the contract."""
+
+
+def _canonical_digest(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
+
+
+def _has_privacy_leak(text: str) -> bool:
+    return bool(TOKEN_LEAK_RE.search(text) or PATH_LEAK_RE.search(text) or SESSION_LEAK_RE.search(text))
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _read_json(path: str, label: str) -> Any:
+    raw_text = DR._read_input_text(path)
+    try:
+        return DR._decode_json_no_duplicates(raw_text, label=label)
+    except DR.DuplicateKeyError as exc:
+        raise ProtocolError(f"{label} contains a duplicate JSON key") from exc
+    except Exception as exc:
+        raise ProtocolError(f"{label} is not valid JSON") from exc
+
+
+def _read_records_file(path: str, label: str) -> list[dict[str, Any]]:
+    """Read sanitized PR records from JSON array, envelope object, or JSONL."""
+    raw_text = DR._read_input_text(path)
+    stripped = raw_text.strip()
+    if not stripped:
+        return []
+
+    if stripped[0] in "[{":
+        try:
+            data = DR._decode_json_no_duplicates(stripped, label=label)
+        except DR.DuplicateKeyError as exc:
+            raise ProtocolError(f"{label} contains a duplicate JSON key") from exc
+        except Exception:
+            data = None
+        if data is not None:
+            if isinstance(data, list):
+                records = data
+            elif isinstance(data, dict):
+                if "records" in data and isinstance(data["records"], list):
+                    records = data["records"]
+                elif "prs" in data and isinstance(data["prs"], list):
+                    records = data["prs"]
+                elif data.get("record_kind") == "delivery_baseline" or "pr_number" in data:
+                    records = [data]
+                else:
+                    raise ProtocolError(f"{label} JSON object must contain a 'records' or 'prs' list")
+            else:
+                raise ProtocolError(f"{label} must be a JSON array, envelope object, or JSONL")
+            for idx, item in enumerate(records):
+                if not isinstance(item, dict):
+                    raise ProtocolError(f"{label}[{idx}] must be a JSON object")
+            return records
+
+    records = []
+    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+        entry = line.strip()
+        if not entry:
+            continue
+        try:
+            obj = DR._decode_json_no_duplicates(entry, label=f"{label}:{line_no}")
+        except DR.DuplicateKeyError as exc:
+            raise ProtocolError(f"{label}:{line_no} contains a duplicate JSON key") from exc
+        except Exception as exc:
+            raise ProtocolError(f"{label}:{line_no} is not valid JSON") from exc
+        if not isinstance(obj, dict):
+            raise ProtocolError(f"{label}:{line_no} must be a JSON object")
+        records.append(obj)
+    return records
+
+
+def _require_dict(value: Any, path: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{path} must be a JSON object")
+    return value
+
+
+def _require_list(value: Any, path: str, *, min_len: int = 0) -> list[Any]:
+    if not isinstance(value, list) or len(value) < min_len:
+        raise ProtocolError(f"{path} must be a JSON array with at least {min_len} item(s)")
+    return value
+
+
+def _require_bool(value: Any, path: str) -> bool:
+    if not isinstance(value, bool):
+        raise ProtocolError(f"{path} must be a boolean")
+    return value
+
+
+def _optional_bool(value: Any, path: str, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ProtocolError(f"{path} must be a boolean")
+    return value
+
+
+def _require_int(value: Any, path: str, *, min_val: int = 0) -> int:
+    if not _is_int(value) or value < min_val:
+        raise ProtocolError(f"{path} must be an integer >= {min_val}")
+    return value
+
+
+def _optional_non_neg_int(value: Any, path: str) -> int | None:
+    if value is None:
+        return None
+    if not _is_int(value) or value < 0:
+        raise ProtocolError(f"{path} must be a non-negative integer or null")
+    return value
+
+
+def _optional_pos_int(value: Any, path: str) -> int | None:
+    if value is None:
+        return None
+    if not _is_int(value) or value < 1:
+        raise ProtocolError(f"{path} must be a positive integer or null")
+    return value
+
+
+def _require_rate(value: Any, path: str, *, allow_zero: bool = False) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        raise ProtocolError(f"{path} must be a finite number")
+    num = float(value)
+    if (num < 0.0 if allow_zero else num <= 0.0) or num > 1.0:
+        raise ProtocolError(f"{path} must be within (0, 1]" if not allow_zero else f"{path} must be within [0, 1]")
+    return num
+
+
+def _require_str(value: Any, path: str, *, max_len: int = 400) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > max_len
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ProtocolError(f"{path} must be a non-empty printable string")
+    return value
+
+
+def _require_safe_token(value: Any, path: str, *, max_len: int = 100) -> str:
+    text = _require_str(value, path, max_len=max_len)
+    if _has_privacy_leak(text) or not COHORT_TOKEN_RE.fullmatch(text):
+        raise ProtocolError(f"{path} contains unsupported or sensitive characters")
+    return text
+
+
+def _require_safe_ref(value: Any, path: str, *, max_len: int = 160) -> str:
+    text = _require_str(value, path, max_len=max_len)
+    if _has_privacy_leak(text):
+        raise ProtocolError(f"{path} contains sensitive token, path, or session identifier")
+    return text
+
+
+def _require_repo_slug(value: Any, path: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not INV.REPO_SLUG_RE.fullmatch(value)
+        or value.endswith(("/.", "/.."))
+        or "/.." in value
+    ):
+        raise ProtocolError(f"{path} must be a valid <owner>/<repo> slug")
+    return value
+
+
+def _parse_utc_ts(value: Any, path: str) -> datetime:
+    text = _require_str(value, path, max_len=64)
+    raw = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ProtocolError(f"{path} must be an ISO-8601 UTC timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ProtocolError(f"{path} must be an ISO-8601 timestamp in UTC")
+    return parsed.astimezone(timezone.utc)
+
+
+def _fmt_utc_ts(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _reject_unknown_keys(mapping: dict[str, Any], allowed: frozenset[str], path: str) -> None:
+    if any(key not in allowed for key in mapping):
+        raise ProtocolError(f"{path} contains unsupported key(s)")
+
+
+def _require_keys(mapping: dict[str, Any], required: frozenset[str], path: str) -> None:
+    missing = sorted(required - set(mapping))
+    if missing:
+        raise ProtocolError(f"{path} is missing required key(s): {', '.join(missing)}")
+
+
+def validate_protocol(raw: Any, *, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate an observation protocol document and return its normalized copy."""
+    doc = _require_dict(raw, "protocol")
+    _reject_unknown_keys(doc, PROTOCOL_TOP_KEYS, "protocol")
+    _require_keys(doc, PROTOCOL_TOP_KEYS, "protocol")
+
+    if not _is_int(doc["schema_version"]) or doc["schema_version"] != SCHEMA_VERSION:
+        raise ProtocolError(f"protocol.schema_version must be {SCHEMA_VERSION}")
+    protocol_id = _require_str(doc["protocol_id"], "protocol.protocol_id", max_len=80)
+    if not ID_TOKEN_RE.fullmatch(protocol_id):
+        raise ProtocolError("protocol.protocol_id contains invalid characters")
+    protocol_version = _require_str(doc["protocol_version"], "protocol.protocol_version", max_len=40)
+    if not SEMVER_RE.fullmatch(protocol_version):
+        raise ProtocolError("protocol.protocol_version must be a semantic version (e.g. 1.0.0)")
+    status = _require_str(doc["status"], "protocol.status", max_len=32)
+    if status not in ALLOWED_PROTOCOL_STATUSES:
+        raise ProtocolError(f"protocol.status must be one of {sorted(ALLOWED_PROTOCOL_STATUSES)}")
+
+    for issue_field in ("parent_issue", "tracking_issue"):
+        ref = _require_str(doc[issue_field], f"protocol.{issue_field}", max_len=120)
+        if not ISSUE_REF_RE.fullmatch(ref):
+            raise ProtocolError(f"protocol.{issue_field} must be an <owner>/<repo>#<number> reference")
+
+    coord_issues = _require_list(doc["coordinated_issues"], "protocol.coordinated_issues", min_len=1)
+    for idx, ref in enumerate(coord_issues):
+        val = _require_str(ref, f"protocol.coordinated_issues[{idx}]", max_len=120)
+        if not ISSUE_REF_RE.fullmatch(val):
+            raise ProtocolError(f"protocol.coordinated_issues[{idx}] must be an <owner>/<repo>#<number> reference")
+
+    # Pre-day-zero prerequisites
+    prereqs = _require_list(doc["pre_day_zero_prerequisites"], "protocol.pre_day_zero_prerequisites", min_len=1)
+    seen_prereqs: set[str] = set()
+    for idx, entry in enumerate(prereqs):
+        item = _require_dict(entry, f"protocol.pre_day_zero_prerequisites[{idx}]")
+        _reject_unknown_keys(item, frozenset({"id", "issue", "description"}), f"protocol.pre_day_zero_prerequisites[{idx}]")
+        _require_keys(item, frozenset({"id", "issue", "description"}), f"protocol.pre_day_zero_prerequisites[{idx}]")
+        pid = _require_str(item["id"], f"protocol.pre_day_zero_prerequisites[{idx}].id", max_len=32)
+        if pid in seen_prereqs:
+            raise ProtocolError("protocol.pre_day_zero_prerequisites contains a duplicate prerequisite id")
+        seen_prereqs.add(pid)
+        issue_ref = _require_str(item["issue"], f"protocol.pre_day_zero_prerequisites[{idx}].issue", max_len=120)
+        if not ISSUE_REF_RE.fullmatch(issue_ref):
+            raise ProtocolError(f"protocol.pre_day_zero_prerequisites[{idx}].issue must be an issue reference")
+        _require_str(item["description"], f"protocol.pre_day_zero_prerequisites[{idx}].description")
+
+    # Window definition
+    window = _require_dict(doc["window"], "protocol.window")
+    window_keys = frozenset(
+        {
+            "duration_days",
+            "timezone",
+            "boundary_semantics",
+            "eligible_start_timestamp_rule",
+            "day_zero_utc",
+            "require_complete_days",
+            "follow_up_windows_days",
+        }
+    )
+    _reject_unknown_keys(window, window_keys, "protocol.window")
+    _require_keys(window, window_keys, "protocol.window")
+    duration_days = _require_int(window["duration_days"], "protocol.window.duration_days", min_val=1)
+    if duration_days != 30:
+        raise ProtocolError("protocol.window.duration_days must be 30 for the 30-day observation protocol")
+    if window["timezone"] != "UTC":
+        raise ProtocolError("protocol.window.timezone must be 'UTC'")
+    if window["boundary_semantics"] not in ALLOWED_BOUNDARY_SEMANTICS:
+        raise ProtocolError("protocol.window.boundary_semantics must be 'half_open_utc'")
+    if window["eligible_start_timestamp_rule"] not in ALLOWED_START_RULES:
+        raise ProtocolError("protocol.window.eligible_start_timestamp_rule is unsupported")
+    if window["day_zero_utc"] is not None:
+        _parse_utc_ts(window["day_zero_utc"], "protocol.window.day_zero_utc")
+    if _require_bool(window["require_complete_days"], "protocol.window.require_complete_days") is not True:
+        raise ProtocolError("protocol.window.require_complete_days must be true")
+    follow_ups = _require_list(window["follow_up_windows_days"], "protocol.window.follow_up_windows_days", min_len=3)
+    follow_up_ints = tuple(_require_int(d, f"protocol.window.follow_up_windows_days[{i}]", min_val=1) for i, d in enumerate(follow_ups))
+    if follow_up_ints != REQUIRED_FOLLOW_UP_WINDOWS:
+        raise ProtocolError("protocol.window.follow_up_windows_days must be [7, 30, 90]")
+
+    # Enrolled repositories
+    enrolled = _require_dict(doc["enrolled_repositories"], "protocol.enrolled_repositories")
+    enrolled_keys = frozenset(
+        {"catalog_ref", "implicit_enrollment", "excluded_categories", "private_overlay_allowed", "repositories"}
+    )
+    _reject_unknown_keys(enrolled, enrolled_keys, "protocol.enrolled_repositories")
+    _require_keys(enrolled, enrolled_keys, "protocol.enrolled_repositories")
+    _require_str(enrolled["catalog_ref"], "protocol.enrolled_repositories.catalog_ref", max_len=200)
+    if _require_bool(enrolled["implicit_enrollment"], "protocol.enrolled_repositories.implicit_enrollment") is not False:
+        raise ProtocolError("protocol.enrolled_repositories.implicit_enrollment must be false")
+    excluded_cats = _require_list(enrolled["excluded_categories"], "protocol.enrolled_repositories.excluded_categories", min_len=1)
+    if "retired" not in excluded_cats:
+        raise ProtocolError("protocol.enrolled_repositories.excluded_categories must include 'retired'")
+    _require_bool(enrolled["private_overlay_allowed"], "protocol.enrolled_repositories.private_overlay_allowed")
+
+    repos_map = _require_dict(enrolled["repositories"], "protocol.enrolled_repositories.repositories")
+    if not repos_map:
+        raise ProtocolError("protocol.enrolled_repositories.repositories must list at least one repository")
+    seen_repos_lower: set[str] = set()
+    for slug, entry in repos_map.items():
+        _require_repo_slug(slug, "protocol.enrolled_repositories.repositories.<key>")
+        low = slug.lower()
+        if low in seen_repos_lower:
+            raise ProtocolError("protocol.enrolled_repositories.repositories contains duplicate repository key")
+        seen_repos_lower.add(low)
+        rec = _require_dict(entry, "protocol.enrolled_repositories.repositories.<entry>")
+        _reject_unknown_keys(rec, frozenset({"category", "primary_exchange_cohort", "notes"}), "protocol.enrolled_repositories.repositories.<entry>")
+        _require_keys(rec, frozenset({"category", "primary_exchange_cohort"}), "protocol.enrolled_repositories.repositories.<entry>")
+        cat = _require_str(rec["category"], "protocol.enrolled_repositories.repositories.<entry>.category", max_len=40)
+        if cat not in RP.ACTIVE_CATEGORIES or cat in excluded_cats:
+            raise ProtocolError("enrolled repository category must be an active, non-excluded category")
+        _require_bool(rec["primary_exchange_cohort"], "protocol.enrolled_repositories.repositories.<entry>.primary_exchange_cohort")
+        if "notes" in rec:
+            _require_str(rec["notes"], "protocol.enrolled_repositories.repositories.<entry>.notes")
+
+    # Validate and cross-check with policy catalog if supplied
+    if catalog is not None:
+        try:
+            RP.materialize_catalog(catalog)
+        except RP.CatalogError as exc:
+            raise ProtocolError(f"catalog validation failed: {exc}") from exc
+        cat_repos = catalog.get("repositories") or {}
+        cat_retired = catalog.get("retired_repositories") or {}
+        cat_repos_lower = {k.lower(): v for k, v in cat_repos.items()}
+        cat_retired_lower = {k.lower() for k in cat_retired}
+        for slug, entry in repos_map.items():
+            low = slug.lower()
+            if low in cat_retired_lower:
+                raise ProtocolError("enrolled repository is listed as retired in policy catalog")
+            if low not in cat_repos_lower:
+                raise ProtocolError("enrolled repository is not listed in active policy catalog")
+            cat_entry = cat_repos_lower[low]
+            if isinstance(cat_entry, dict) and cat_entry.get("category") != entry["category"]:
+                raise ProtocolError("enrolled repository category does not match policy catalog")
+
+    # Eligible starts
+    elig = _require_dict(doc["eligible_starts"], "protocol.eligible_starts")
+    elig_keys = frozenset(
+        {
+            "require_enrolled_repository",
+            "require_primary_exchange_cohort",
+            "require_default_base_branch",
+            "require_non_draft_start_in_window",
+            "require_non_zero_diff",
+            "allowed_author_types",
+        }
+    )
+    _reject_unknown_keys(elig, elig_keys, "protocol.eligible_starts")
+    _require_keys(elig, elig_keys, "protocol.eligible_starts")
+    for flag in (
+        "require_enrolled_repository",
+        "require_primary_exchange_cohort",
+        "require_default_base_branch",
+        "require_non_draft_start_in_window",
+        "require_non_zero_diff",
+    ):
+        _require_bool(elig[flag], f"protocol.eligible_starts.{flag}")
+    allowed_authors = _require_list(elig["allowed_author_types"], "protocol.eligible_starts.allowed_author_types", min_len=1)
+    for idx, author in enumerate(allowed_authors):
+        val = _require_str(author, f"protocol.eligible_starts.allowed_author_types[{idx}]", max_len=40)
+        if val == "bot":
+            raise ProtocolError("protocol.eligible_starts.allowed_author_types must not include 'bot'")
+
+    # Exclusions
+    excl = _require_dict(doc["exclusions"], "protocol.exclusions")
+    _reject_unknown_keys(excl, frozenset({"rules", "excluded_labels", "preserve_in_attrition_accounting"}), "protocol.exclusions")
+    _require_keys(excl, frozenset({"rules", "excluded_labels", "preserve_in_attrition_accounting"}), "protocol.exclusions")
+    rules = _require_list(excl["rules"], "protocol.exclusions.rules", min_len=1)
+    seen_excl: set[str] = set()
+    for idx, rule in enumerate(rules):
+        item = _require_dict(rule, f"protocol.exclusions.rules[{idx}]")
+        _reject_unknown_keys(item, frozenset({"code", "description"}), f"protocol.exclusions.rules[{idx}]")
+        _require_keys(item, frozenset({"code", "description"}), f"protocol.exclusions.rules[{idx}]")
+        code = _require_str(item["code"], f"protocol.exclusions.rules[{idx}].code", max_len=64)
+        if code not in EXCLUSION_CODES:
+            raise ProtocolError(f"protocol.exclusions.rules[{idx}].code is unsupported")
+        if code in seen_excl:
+            raise ProtocolError(f"protocol.exclusions.rules[{idx}].code is duplicated")
+        seen_excl.add(code)
+        _require_str(item["description"], f"protocol.exclusions.rules[{idx}].description")
+    if "historical_feasibility" not in seen_excl:
+        raise ProtocolError("protocol.exclusions.rules must include 'historical_feasibility'")
+    for idx, lbl in enumerate(_require_list(excl["excluded_labels"], "protocol.exclusions.excluded_labels")):
+        _require_str(lbl, f"protocol.exclusions.excluded_labels[{idx}]", max_len=80)
+    if _require_bool(excl["preserve_in_attrition_accounting"], "protocol.exclusions.preserve_in_attrition_accounting") is not True:
+        raise ProtocolError("protocol.exclusions.preserve_in_attrition_accounting must be true")
+
+    # Matching
+    matching = _require_dict(doc["matching"], "protocol.matching")
+    matching_keys = frozenset(
+        {
+            "revision_key",
+            "require_same_revision_for_pairs",
+            "scope_buckets",
+            "scope_line_thresholds",
+            "risk_tiers",
+            "high_risk_labels",
+            "high_risk_path_prefixes",
+            "cohort_dimensions",
+            "treat_alias_changes_as_new_cohort",
+        }
+    )
+    _reject_unknown_keys(matching, matching_keys, "protocol.matching")
+    _require_keys(matching, matching_keys, "protocol.matching")
+    if matching["revision_key"] != "exact_head_sha":
+        raise ProtocolError("protocol.matching.revision_key must be 'exact_head_sha'")
+    _require_bool(matching["require_same_revision_for_pairs"], "protocol.matching.require_same_revision_for_pairs")
+    scope_buckets = _require_dict(matching["scope_buckets"], "protocol.matching.scope_buckets")
+    if set(scope_buckets) != {"small", "medium", "large"}:
+        raise ProtocolError("protocol.matching.scope_buckets must define exactly small, medium, and large")
+    for bucket, labels in scope_buckets.items():
+        for idx, lbl in enumerate(_require_list(labels, f"protocol.matching.scope_buckets.{bucket}", min_len=1)):
+            _require_str(lbl, f"protocol.matching.scope_buckets.{bucket}[{idx}]", max_len=40)
+    thresholds = _require_dict(matching["scope_line_thresholds"], "protocol.matching.scope_line_thresholds")
+    _reject_unknown_keys(thresholds, frozenset({"small_max_lines", "medium_max_lines"}), "protocol.matching.scope_line_thresholds")
+    _require_keys(thresholds, frozenset({"small_max_lines", "medium_max_lines"}), "protocol.matching.scope_line_thresholds")
+    small_max = _require_int(thresholds["small_max_lines"], "protocol.matching.scope_line_thresholds.small_max_lines", min_val=1)
+    med_max = _require_int(thresholds["medium_max_lines"], "protocol.matching.scope_line_thresholds.medium_max_lines", min_val=small_max + 1)
+    if med_max <= small_max:
+        raise ProtocolError("medium_max_lines must be greater than small_max_lines")
+    risk_tiers = _require_dict(matching["risk_tiers"], "protocol.matching.risk_tiers")
+    if set(risk_tiers) != {"low", "standard", "high"}:
+        raise ProtocolError("protocol.matching.risk_tiers must define exactly low, standard, and high")
+    for tier, info in risk_tiers.items():
+        t_obj = _require_dict(info, f"protocol.matching.risk_tiers.{tier}")
+        _reject_unknown_keys(t_obj, frozenset({"description"}), f"protocol.matching.risk_tiers.{tier}")
+        _require_keys(t_obj, frozenset({"description"}), f"protocol.matching.risk_tiers.{tier}")
+        _require_str(t_obj["description"], f"protocol.matching.risk_tiers.{tier}.description")
+    for idx, lbl in enumerate(_require_list(matching["high_risk_labels"], "protocol.matching.high_risk_labels")):
+        _require_str(lbl, f"protocol.matching.high_risk_labels[{idx}]", max_len=80)
+    for idx, pfx in enumerate(_require_list(matching["high_risk_path_prefixes"], "protocol.matching.high_risk_path_prefixes")):
+        _require_str(pfx, f"protocol.matching.high_risk_path_prefixes[{idx}]", max_len=120)
+    dims = _require_list(matching["cohort_dimensions"], "protocol.matching.cohort_dimensions", min_len=1)
+    for idx, dim in enumerate(dims):
+        _require_str(dim, f"protocol.matching.cohort_dimensions[{idx}]", max_len=64)
+    _require_bool(matching["treat_alias_changes_as_new_cohort"], "protocol.matching.treat_alias_changes_as_new_cohort")
+
+    # Completeness and sample size
+    comp = _require_dict(doc["completeness_and_sample_size"], "protocol.completeness_and_sample_size")
+    comp_keys = frozenset(
+        {
+            "min_record_completeness_rate",
+            "min_reviewer_attribution_rate",
+            "min_same_revision_pair_rate",
+            "min_eligible_starts_total",
+            "exploratory_target_range",
+            "min_eligible_starts_per_cohort",
+            "max_attrition_rate",
+            "missing_coverage_stays_incomplete",
+        }
+    )
+    _reject_unknown_keys(comp, comp_keys, "protocol.completeness_and_sample_size")
+    _require_keys(comp, comp_keys, "protocol.completeness_and_sample_size")
+    _require_rate(comp["min_record_completeness_rate"], "protocol.completeness_and_sample_size.min_record_completeness_rate")
+    _require_rate(comp["min_reviewer_attribution_rate"], "protocol.completeness_and_sample_size.min_reviewer_attribution_rate")
+    _require_rate(comp["min_same_revision_pair_rate"], "protocol.completeness_and_sample_size.min_same_revision_pair_rate")
+    min_total = _require_int(comp["min_eligible_starts_total"], "protocol.completeness_and_sample_size.min_eligible_starts_total", min_val=1)
+    target_range = _require_list(comp["exploratory_target_range"], "protocol.completeness_and_sample_size.exploratory_target_range", min_len=2)
+    if len(target_range) != 2:
+        raise ProtocolError("protocol.completeness_and_sample_size.exploratory_target_range must have 2 elements")
+    low_t = _require_int(target_range[0], "protocol.completeness_and_sample_size.exploratory_target_range[0]", min_val=1)
+    high_t = _require_int(target_range[1], "protocol.completeness_and_sample_size.exploratory_target_range[1]", min_val=low_t)
+    if min_total > high_t:
+        raise ProtocolError("min_eligible_starts_total cannot exceed exploratory_target_range upper bound")
+    _require_int(comp["min_eligible_starts_per_cohort"], "protocol.completeness_and_sample_size.min_eligible_starts_per_cohort", min_val=1)
+    _require_rate(comp["max_attrition_rate"], "protocol.completeness_and_sample_size.max_attrition_rate")
+    if _require_bool(comp["missing_coverage_stays_incomplete"], "protocol.completeness_and_sample_size.missing_coverage_stays_incomplete") is not True:
+        raise ProtocolError("protocol.completeness_and_sample_size.missing_coverage_stays_incomplete must be true")
+
+    # Censoring
+    cens = _require_dict(doc["censoring"], "protocol.censoring")
+    cens_keys = frozenset(
+        {
+            "open_at_window_close",
+            "closed_without_merge_before_clean",
+            "convergence_cap_rounds",
+            "keep_immature_follow_up_windows_open",
+            "never_coerce_immature_to_zero",
+        }
+    )
+    _reject_unknown_keys(cens, cens_keys, "protocol.censoring")
+    _require_keys(cens, cens_keys, "protocol.censoring")
+    if cens["open_at_window_close"] != "right_censored_in_denominator":
+        raise ProtocolError("protocol.censoring.open_at_window_close must be 'right_censored_in_denominator'")
+    if cens["closed_without_merge_before_clean"] != "distinct_non_clean_outcome":
+        raise ProtocolError("protocol.censoring.closed_without_merge_before_clean must be 'distinct_non_clean_outcome'")
+    _require_int(cens["convergence_cap_rounds"], "protocol.censoring.convergence_cap_rounds", min_val=1)
+    if _require_bool(cens["keep_immature_follow_up_windows_open"], "protocol.censoring.keep_immature_follow_up_windows_open") is not True:
+        raise ProtocolError("protocol.censoring.keep_immature_follow_up_windows_open must be true")
+    if _require_bool(cens["never_coerce_immature_to_zero"], "protocol.censoring.never_coerce_immature_to_zero") is not True:
+        raise ProtocolError("protocol.censoring.never_coerce_immature_to_zero must be true")
+
+    # Primary exchange metric
+    metric = _require_dict(doc["primary_exchange_metric"], "protocol.primary_exchange_metric")
+    metric_keys = frozenset(
+        {
+            "metric_id",
+            "coordinated_item",
+            "definition",
+            "first_pass_clean_exchanges",
+            "excluded_event_classes",
+            "preserve_first_clean_history",
+            "invalidate_final_coverage_on_uncovered_change",
+            "reported_statistics",
+        }
+    )
+    _reject_unknown_keys(metric, metric_keys, "protocol.primary_exchange_metric")
+    _require_keys(metric, metric_keys, "protocol.primary_exchange_metric")
+    _require_str(metric["metric_id"], "protocol.primary_exchange_metric.metric_id", max_len=80)
+    _require_str(metric["coordinated_item"], "protocol.primary_exchange_metric.coordinated_item", max_len=20)
+    _require_str(metric["definition"], "protocol.primary_exchange_metric.definition")
+    if not _is_int(metric["first_pass_clean_exchanges"]) or metric["first_pass_clean_exchanges"] != 0:
+        raise ProtocolError("protocol.primary_exchange_metric.first_pass_clean_exchanges must be 0")
+    excl_classes = _require_list(metric["excluded_event_classes"], "protocol.primary_exchange_metric.excluded_event_classes", min_len=1)
+    for idx, cls in enumerate(excl_classes):
+        _require_str(cls, f"protocol.primary_exchange_metric.excluded_event_classes[{idx}]", max_len=64)
+    if _require_bool(metric["preserve_first_clean_history"], "protocol.primary_exchange_metric.preserve_first_clean_history") is not True:
+        raise ProtocolError("protocol.primary_exchange_metric.preserve_first_clean_history must be true")
+    if _require_bool(metric["invalidate_final_coverage_on_uncovered_change"], "protocol.primary_exchange_metric.invalidate_final_coverage_on_uncovered_change") is not True:
+        raise ProtocolError("protocol.primary_exchange_metric.invalidate_final_coverage_on_uncovered_change must be true")
+    for idx, stat in enumerate(_require_list(metric["reported_statistics"], "protocol.primary_exchange_metric.reported_statistics", min_len=1)):
+        _require_str(stat, f"protocol.primary_exchange_metric.reported_statistics[{idx}]", max_len=64)
+
+    # Hypothesis
+    hyp = _require_dict(doc["hypothesis"], "protocol.hypothesis")
+    hyp_keys = frozenset(
+        {
+            "id",
+            "statement",
+            "target_relative_reduction",
+            "status",
+            "requires_prospective_baseline_readiness",
+            "historical_data_role",
+        }
+    )
+    _reject_unknown_keys(hyp, hyp_keys, "protocol.hypothesis")
+    _require_keys(hyp, hyp_keys, "protocol.hypothesis")
+    _require_str(hyp["id"], "protocol.hypothesis.id", max_len=80)
+    _require_str(hyp["statement"], "protocol.hypothesis.statement")
+    _require_rate(hyp["target_relative_reduction"], "protocol.hypothesis.target_relative_reduction")
+    if hyp["status"] != "hypothesis_untested":
+        raise ProtocolError("protocol.hypothesis.status must be 'hypothesis_untested'")
+    if _require_bool(hyp["requires_prospective_baseline_readiness"], "protocol.hypothesis.requires_prospective_baseline_readiness") is not True:
+        raise ProtocolError("protocol.hypothesis.requires_prospective_baseline_readiness must be true")
+    if hyp["historical_data_role"] != "feasibility_only":
+        raise ProtocolError("protocol.hypothesis.historical_data_role must be 'feasibility_only'")
+
+    # Quality safeguards
+    safe = _require_dict(doc["quality_safeguards"], "protocol.quality_safeguards")
+    safe_keys = frozenset(
+        {
+            "no_coverage_decline",
+            "no_escape_increase",
+            "preserve_convergence_checkpoint_rounds",
+            "preserve_required_checks_and_gates",
+            "require_zero_unexplained_mode_discrepancies",
+            "separate_operational_failures_from_reviewer_quality",
+            "missing_coverage_stays_incomplete",
+        }
+    )
+    _reject_unknown_keys(safe, safe_keys, "protocol.quality_safeguards")
+    _require_keys(safe, safe_keys, "protocol.quality_safeguards")
+    for flag in (
+        "no_coverage_decline",
+        "no_escape_increase",
+        "preserve_required_checks_and_gates",
+        "require_zero_unexplained_mode_discrepancies",
+        "separate_operational_failures_from_reviewer_quality",
+        "missing_coverage_stays_incomplete",
+    ):
+        if _require_bool(safe[flag], f"protocol.quality_safeguards.{flag}") is not True:
+            raise ProtocolError(f"protocol.quality_safeguards.{flag} must be true")
+    _require_int(safe["preserve_convergence_checkpoint_rounds"], "protocol.quality_safeguards.preserve_convergence_checkpoint_rounds", min_val=1)
+
+    # Inconclusive criteria
+    inconc = _require_list(doc["inconclusive_criteria"], "protocol.inconclusive_criteria", min_len=1)
+    seen_inconc: set[str] = set()
+    for idx, entry in enumerate(inconc):
+        item = _require_dict(entry, f"protocol.inconclusive_criteria[{idx}]")
+        _reject_unknown_keys(item, frozenset({"code", "description"}), f"protocol.inconclusive_criteria[{idx}]")
+        _require_keys(item, frozenset({"code", "description"}), f"protocol.inconclusive_criteria[{idx}]")
+        code = _require_str(item["code"], f"protocol.inconclusive_criteria[{idx}].code", max_len=64)
+        if code not in INCONCLUSIVE_CODES:
+            raise ProtocolError(f"protocol.inconclusive_criteria[{idx}].code is unsupported")
+        if code in seen_inconc:
+            raise ProtocolError(f"protocol.inconclusive_criteria[{idx}].code is duplicated")
+        seen_inconc.add(code)
+        _require_str(item["description"], f"protocol.inconclusive_criteria[{idx}].description")
+    for required_code in ("window_incomplete", "insufficient_sample_size", "completeness_below_threshold"):
+        if required_code not in seen_inconc:
+            raise ProtocolError(f"protocol.inconclusive_criteria must include '{required_code}'")
+
+    return doc
+
+
+def _infer_scope_bucket(labels: list[str], total_lines: int | None, matching_cfg: dict[str, Any]) -> str:
+    label_set = set(labels)
+    for bucket, bucket_labels in matching_cfg["scope_buckets"].items():
+        if any(lbl in label_set for lbl in bucket_labels):
+            return bucket
+    if total_lines is None:
+        return UNKNOWN
+    thresholds = matching_cfg["scope_line_thresholds"]
+    if total_lines <= thresholds["small_max_lines"]:
+        return "small"
+    if total_lines <= thresholds["medium_max_lines"]:
+        return "medium"
+    return "large"
+
+
+def _infer_risk_tier(
+    labels: list[str],
+    changed_paths: list[str] | None,
+    docs_or_tests_only: bool | None,
+    matching_cfg: dict[str, Any],
+) -> str:
+    label_set = set(labels)
+    if any(lbl in label_set for lbl in matching_cfg["high_risk_labels"]):
+        return "high"
+    if changed_paths:
+        prefixes = tuple(matching_cfg["high_risk_path_prefixes"])
+        if any(path.startswith(prefixes) for path in changed_paths):
+            return "high"
+    if docs_or_tests_only is True:
+        return "low"
+    if docs_or_tests_only is False or changed_paths is not None:
+        return "standard"
+    return UNKNOWN
+
+
+def _validate_terminal_state_timestamps(
+    state: str,
+    merged_at: str | None,
+    closed_at: str | None,
+    idx: int,
+) -> None:
+    if state == "merged" and merged_at is None:
+        raise ProtocolError(f"records[{idx}] has state 'merged' without merged_at timestamp")
+    if state == "closed" and closed_at is None and merged_at is None:
+        raise ProtocolError(f"records[{idx}] has state 'closed' without closed_at timestamp")
+
+
+def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -> dict[str, Any]:
+    """Normalize either a delivery_baseline v1 record or a lightweight observation record."""
+    enrolled_by_lower = {
+        slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()
+    }
+
+    if raw.get("record_kind") == "delivery_baseline":
+        repo_sec = _require_dict(raw.get("repository"), f"records[{idx}].repository")
+        pr_sec = _require_dict(raw.get("pr"), f"records[{idx}].pr")
+        merge_sec = raw.get("merge") if isinstance(raw.get("merge"), dict) else {}
+        rev_ev = raw.get("review_evidence") if isinstance(raw.get("review_evidence"), dict) else {}
+        timing = raw.get("timing") if isinstance(raw.get("timing"), dict) else {}
+        timing_win = timing.get("window") if isinstance(timing.get("window"), dict) else {}
+
+        repo = _require_repo_slug(repo_sec.get("repo"), f"records[{idx}].repository.repo")
+        pr_number = _require_int(pr_sec.get("number"), f"records[{idx}].pr.number", min_val=1)
+
+        default_branch_raw = repo_sec.get("default_branch")
+        base_ref_raw = pr_sec.get("base_ref")
+        default_branch = default_branch_raw if isinstance(default_branch_raw, str) and default_branch_raw != UNKNOWN else None
+        base_ref = base_ref_raw if isinstance(base_ref_raw, str) and base_ref_raw != UNKNOWN else None
+        base_branch_unknown = default_branch is None or base_ref is None
+        is_default_base = (base_ref == default_branch) if not base_branch_unknown else True
+
+        raw_draft = pr_sec.get("draft")
+        if isinstance(raw_draft, bool):
+            draft = raw_draft
+            draft_unknown = False
+        elif raw_draft in (None, UNKNOWN):
+            draft = False
+            draft_unknown = True
+        else:
+            raise ProtocolError(f"records[{idx}].pr.draft must be a boolean or 'unknown'")
+
+        created_at = pr_sec.get("created_at")
+        ready_at = pr_sec.get("ready_for_review_at")
+        start_rule = protocol["window"]["eligible_start_timestamp_rule"]
+        if start_rule == "ready_for_review_or_created_at_utc":
+            eligible_start_raw = ready_at if isinstance(ready_at, str) and ready_at else (None if draft else created_at)
+        else:
+            eligible_start_raw = created_at
+
+        labels = [str(lbl) for lbl in (pr_sec.get("labels") or []) if isinstance(lbl, str)]
+        additions = _optional_non_neg_int(pr_sec.get("additions"), f"records[{idx}].pr.additions")
+        deletions = _optional_non_neg_int(pr_sec.get("deletions"), f"records[{idx}].pr.deletions")
+        changed_files = _optional_non_neg_int(pr_sec.get("changed_files"), f"records[{idx}].pr.changed_files")
+        total_lines = (additions + deletions) if (additions is not None and deletions is not None) else None
+
+        state = str(pr_sec.get("state") or UNKNOWN).lower()
+        merged_at_raw = merge_sec.get("merged_at") or pr_sec.get("merged_at")
+        closed_at_raw = pr_sec.get("closed_at")
+        if merged_at_raw:
+            state = "merged"
+        merged_at = _fmt_utc_ts(_parse_utc_ts(merged_at_raw, f"records[{idx}].merge.merged_at")) if merged_at_raw else None
+        closed_at = _fmt_utc_ts(_parse_utc_ts(closed_at_raw, f"records[{idx}].pr.closed_at")) if closed_at_raw else None
+        _validate_terminal_state_timestamps(state, merged_at, closed_at, idx)
+
+        missing_data = raw.get("missing_data") if isinstance(raw.get("missing_data"), list) else []
+        incomplete_flag = _optional_bool(raw.get("incomplete"), f"records[{idx}].incomplete", default=False) or bool(missing_data)
+        timing_censored = timing_win.get("censored") is True
+        open_only_incomplete = state == "open" and timing_censored and not missing_data
+        record_complete = (not incomplete_flag or open_only_incomplete) and not base_branch_unknown and not draft_unknown
+
+        entries = rev_ev.get("entries")
+        reviews_present = isinstance(entries, list) and len(entries) > 0
+        reviewer_attributed = reviews_present and not any(
+            isinstance(m, dict) and m.get("section") == "review_evidence" for m in missing_data
+        )
+
+        obs = raw.get("observation") if isinstance(raw.get("observation"), dict) else {}
+        scope_bucket = obs.get("scope_bucket") or _infer_scope_bucket(labels, total_lines, protocol["matching"])
+        risk_tier = obs.get("risk_tier") or _infer_risk_tier(
+            labels, obs.get("changed_paths"), obs.get("docs_or_tests_only"), protocol["matching"]
+        )
+        author_type = str(pr_sec.get("author_type") or UNKNOWN).lower()
+        if author_type == "user":
+            author_type = "human"
+
+        default_cat = enrolled_by_lower.get(repo.lower(), {}).get("category", UNKNOWN)
+        policy_cohort = _require_safe_token(obs.get("policy_cohort") or default_cat, f"records[{idx}].observation.policy_cohort")
+        model_cohort = _require_safe_token(obs.get("model_cohort") or UNKNOWN, f"records[{idx}].observation.model_cohort")
+
+        substantive_exchanges = _optional_non_neg_int(
+            obs.get("substantive_exchanges"), f"records[{idx}].observation.substantive_exchanges"
+        )
+        first_clean = obs.get("first_clean_achieved")
+        if first_clean is not None and not isinstance(first_clean, bool):
+            raise ProtocolError(f"records[{idx}].observation.first_clean_achieved must be a boolean or null")
+        unresolved_round = _optional_pos_int(obs.get("unresolved_round"), f"records[{idx}].observation.unresolved_round")
+
+        return {
+            "repo": repo,
+            "pr_number": pr_number,
+            "state": state,
+            "draft": draft,
+            "draft_never_ready": draft and not ready_at,
+            "created_at": _fmt_utc_ts(_parse_utc_ts(created_at, f"records[{idx}].pr.created_at")) if created_at else None,
+            "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw else None,
+            "merged_at": merged_at,
+            "closed_at": closed_at,
+            "head_sha": pr_sec.get("head_sha") if isinstance(pr_sec.get("head_sha"), str) and SHA_RE.fullmatch(pr_sec["head_sha"]) else None,
+            "is_default_base": is_default_base,
+            "author_type": author_type,
+            "labels": labels,
+            "changed_files": changed_files,
+            "total_lines": total_lines,
+            "pilot_or_synthetic": _optional_bool(obs.get("pilot_or_synthetic"), f"records[{idx}].observation.pilot_or_synthetic", default=False),
+            "scope_bucket": scope_bucket if scope_bucket in ALLOWED_SCOPE_BUCKETS else UNKNOWN,
+            "risk_tier": risk_tier if risk_tier in ALLOWED_RISK_TIERS else UNKNOWN,
+            "policy_cohort": policy_cohort,
+            "model_cohort": model_cohort,
+            "paired_eligible": _optional_bool(obs.get("paired_eligible"), f"records[{idx}].observation.paired_eligible", default=False),
+            "same_revision_pair": _optional_bool(obs.get("same_revision_pair"), f"records[{idx}].observation.same_revision_pair", default=False),
+            "compromised_pair": _optional_bool(obs.get("compromised_pair"), f"records[{idx}].observation.compromised_pair", default=False),
+            "complete": _optional_bool(obs.get("complete"), f"records[{idx}].observation.complete", default=record_complete),
+            "reviewer_attributed": _optional_bool(obs.get("reviewer_attributed"), f"records[{idx}].observation.reviewer_attributed", default=reviewer_attributed),
+            "substantive_exchanges": substantive_exchanges,
+            "first_clean_achieved": first_clean,
+            "final_coverage_invalidated": _optional_bool(obs.get("final_coverage_invalidated"), f"records[{idx}].observation.final_coverage_invalidated", default=False),
+            "convergence_cap_reached": _optional_bool(obs.get("convergence_cap_reached"), f"records[{idx}].observation.convergence_cap_reached", default=False),
+            "unresolved_round": unresolved_round,
+            "non_substantive_events": _normalize_non_substantive(obs.get("non_substantive_events")),
+            "follow_up_escapes": _normalize_follow_up_escapes(obs.get("follow_up_escapes")),
+        }
+
+    # Lightweight sanitized observation record
+    repo = _require_repo_slug(raw.get("repo"), f"records[{idx}].repo")
+    pr_number = _require_int(raw.get("pr_number"), f"records[{idx}].pr_number", min_val=1)
+    draft = _optional_bool(raw.get("draft"), f"records[{idx}].draft", default=False)
+    created_at_raw = raw.get("created_at")
+    ready_at_raw = raw.get("ready_for_review_at")
+    eligible_start_raw = raw.get("eligible_start_at")
+    if eligible_start_raw is None:
+        if protocol["window"]["eligible_start_timestamp_rule"] == "ready_for_review_or_created_at_utc":
+            eligible_start_raw = ready_at_raw if ready_at_raw else (None if draft else created_at_raw)
+        else:
+            eligible_start_raw = created_at_raw
+
+    state = str(raw.get("state") or UNKNOWN).lower()
+    merged_at_raw = raw.get("merged_at")
+    closed_at_raw = raw.get("closed_at")
+    if merged_at_raw:
+        state = "merged"
+    merged_at = _fmt_utc_ts(_parse_utc_ts(merged_at_raw, f"records[{idx}].merged_at")) if merged_at_raw else None
+    closed_at = _fmt_utc_ts(_parse_utc_ts(closed_at_raw, f"records[{idx}].closed_at")) if closed_at_raw else None
+    _validate_terminal_state_timestamps(state, merged_at, closed_at, idx)
+
+    labels = [str(lbl) for lbl in (raw.get("labels") or []) if isinstance(lbl, str)]
+    changed_files = _optional_non_neg_int(raw.get("changed_files"), f"records[{idx}].changed_files")
+    total_lines = _optional_non_neg_int(raw.get("total_lines"), f"records[{idx}].total_lines")
+
+    scope_bucket = raw.get("scope_bucket") or _infer_scope_bucket(labels, total_lines, protocol["matching"])
+    risk_tier = raw.get("risk_tier") or _infer_risk_tier(
+        labels, raw.get("changed_paths"), raw.get("docs_or_tests_only"), protocol["matching"]
+    )
+
+    exchanges = _optional_non_neg_int(raw.get("substantive_exchanges"), f"records[{idx}].substantive_exchanges")
+    first_clean = raw.get("first_clean_achieved")
+    if first_clean is not None and not isinstance(first_clean, bool):
+        raise ProtocolError(f"records[{idx}].first_clean_achieved must be a boolean or null")
+    unresolved_round = _optional_pos_int(raw.get("unresolved_round"), f"records[{idx}].unresolved_round")
+
+    head_sha = raw.get("head_sha")
+    if head_sha is not None and (not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha)):
+        raise ProtocolError(f"records[{idx}].head_sha must be a 40-hex SHA or null")
+
+    default_cat = enrolled_by_lower.get(repo.lower(), {}).get("category", UNKNOWN)
+    policy_cohort = _require_safe_token(raw.get("policy_cohort") or default_cat, f"records[{idx}].policy_cohort")
+    model_cohort = _require_safe_token(raw.get("model_cohort") or UNKNOWN, f"records[{idx}].model_cohort")
+
+    return {
+        "repo": repo,
+        "pr_number": pr_number,
+        "state": state,
+        "draft": draft,
+        "draft_never_ready": _optional_bool(
+            raw.get("draft_never_ready"),
+            f"records[{idx}].draft_never_ready",
+            default=(draft and not ready_at_raw and eligible_start_raw is None),
+        ),
+        "created_at": _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].created_at")) if created_at_raw else None,
+        "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw else None,
+        "merged_at": merged_at,
+        "closed_at": closed_at,
+        "head_sha": head_sha,
+        "is_default_base": _optional_bool(raw.get("is_default_base"), f"records[{idx}].is_default_base", default=True),
+        "author_type": str(raw.get("author_type") or "human").lower(),
+        "labels": labels,
+        "changed_files": changed_files,
+        "total_lines": total_lines,
+        "pilot_or_synthetic": _optional_bool(raw.get("pilot_or_synthetic"), f"records[{idx}].pilot_or_synthetic", default=False),
+        "scope_bucket": scope_bucket if scope_bucket in ALLOWED_SCOPE_BUCKETS else UNKNOWN,
+        "risk_tier": risk_tier if risk_tier in ALLOWED_RISK_TIERS else UNKNOWN,
+        "policy_cohort": policy_cohort,
+        "model_cohort": model_cohort,
+        "paired_eligible": _optional_bool(raw.get("paired_eligible"), f"records[{idx}].paired_eligible", default=False),
+        "same_revision_pair": _optional_bool(raw.get("same_revision_pair"), f"records[{idx}].same_revision_pair", default=False),
+        "compromised_pair": _optional_bool(raw.get("compromised_pair"), f"records[{idx}].compromised_pair", default=False),
+        "complete": _optional_bool(raw.get("complete"), f"records[{idx}].complete", default=False),
+        "reviewer_attributed": _optional_bool(raw.get("reviewer_attributed"), f"records[{idx}].reviewer_attributed", default=False),
+        "substantive_exchanges": exchanges,
+        "first_clean_achieved": first_clean,
+        "final_coverage_invalidated": _optional_bool(raw.get("final_coverage_invalidated"), f"records[{idx}].final_coverage_invalidated", default=False),
+        "convergence_cap_reached": _optional_bool(raw.get("convergence_cap_reached"), f"records[{idx}].convergence_cap_reached", default=False),
+        "unresolved_round": unresolved_round,
+        "non_substantive_events": _normalize_non_substantive(raw.get("non_substantive_events")),
+        "follow_up_escapes": _normalize_follow_up_escapes(raw.get("follow_up_escapes")),
+    }
+
+
+def _normalize_non_substantive(raw: Any) -> dict[str, int]:
+    out = {cls: 0 for cls in NON_SUBSTANTIVE_EVENT_CLASSES}
+    if not isinstance(raw, dict):
+        return out
+    for cls in NON_SUBSTANTIVE_EVENT_CLASSES:
+        val = raw.get(cls, 0)
+        if _is_int(val) and val >= 0:
+            out[cls] = val
+    return out
+
+
+def _normalize_follow_up_escapes(raw: Any) -> dict[str, int | None]:
+    out: dict[str, int | None] = {"7d": None, "30d": None, "90d": None}
+    if not isinstance(raw, dict):
+        return out
+    for key in ("7d", "30d", "90d"):
+        val = raw.get(key)
+        if _is_int(val) and val >= 0:
+            out[key] = val
+    return out
+
+
+def _dedupe_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    seen: dict[tuple[str, int], dict[str, Any]] = {}
+    duplicates_skipped = 0
+    for rec in records:
+        key = (rec["repo"].lower(), rec["pr_number"])
+        if key not in seen:
+            seen[key] = rec
+            continue
+        existing = seen[key]
+        if {**existing, "repo": existing["repo"].lower()} == {**rec, "repo": rec["repo"].lower()}:
+            duplicates_skipped += 1
+        else:
+            raise ProtocolError(f"Conflicting duplicate records for PR #{rec['pr_number']} in repository")
+    ordered = [seen[k] for k in sorted(seen)]
+    return ordered, duplicates_skipped
+
+
+def _percentile(sorted_vals: list[int], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (len(sorted_vals) - 1) * pct
+    low = math.floor(pos)
+    high = math.ceil(pos)
+    if low == high:
+        return float(sorted_vals[low])
+    weight = pos - low
+    return round(sorted_vals[low] * (1.0 - weight) + sorted_vals[high] * weight, 4)
+
+
+def _rate(num: int, den: int) -> float | None:
+    if den <= 0:
+        return None
+    return round(num / den, 4)
+
+
+def _summarize_historical(records: list[dict[str, Any]], *, separated_from_input: int = 0) -> dict[str, Any]:
+    by_repo = Counter(rec["repo"] for rec in records)
+    return {
+        "role": "feasibility_only",
+        "excluded_from_prospective_metrics": True,
+        "total_records": len(records),
+        "separated_from_prospective_input": separated_from_input,
+        "repositories": dict(sorted(by_repo.items())),
+    }
+
+
+def build_baseline(
+    protocol: dict[str, Any],
+    *,
+    day_zero_utc: str,
+    prerequisites_status: dict[str, Any] | None = None,
+    historical_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Generate a frozen day-zero baseline manifest with exact UTC boundaries."""
+    start_dt = _parse_utc_ts(day_zero_utc, "day_zero_utc")
+    duration_days = protocol["window"]["duration_days"]
+    end_dt = start_dt + timedelta(days=duration_days)
+    protocol_digest = _canonical_digest(protocol)
+
+    prereq_input = prerequisites_status or {}
+    verified_prereqs: list[dict[str, Any]] = []
+    unverified_prereqs: list[dict[str, Any]] = []
+    for req in protocol["pre_day_zero_prerequisites"]:
+        pid = req["id"]
+        entry = prereq_input.get(pid)
+        is_verified = False
+        evidence_ref = None
+        if isinstance(entry, bool):
+            is_verified = entry
+        elif isinstance(entry, dict):
+            is_verified = entry.get("verified") is True
+            if entry.get("evidence_ref") is not None:
+                evidence_ref = _require_safe_ref(entry["evidence_ref"], f"prerequisites.{pid}.evidence_ref")
+        record = {
+            "id": pid,
+            "issue": req["issue"],
+            "verified": is_verified,
+            "evidence_ref": evidence_ref,
+        }
+        if is_verified:
+            verified_prereqs.append(record)
+        else:
+            unverified_prereqs.append(record)
+
+    # Validate historical feasibility records are strictly pre-day-zero
+    normalized_hist: list[dict[str, Any]] = []
+    for idx, raw in enumerate(historical_records or []):
+        rec = _normalize_record(raw, protocol, idx)
+        ts_raw = rec["eligible_start_at"] or rec["created_at"]
+        if ts_raw is not None:
+            rec_dt = _parse_utc_ts(ts_raw, f"historical[{idx}].eligible_start_at")
+            if rec_dt >= start_dt:
+                raise ProtocolError(
+                    f"historical[{idx}] timestamp is on or after day_zero_utc; keep prospective records out of historical feasibility data"
+                )
+        normalized_hist.append(rec)
+    normalized_hist, hist_dupes = _dedupe_records(normalized_hist)
+
+    enrolled_repos = protocol["enrolled_repositories"]["repositories"]
+    primary_repos = sorted(slug for slug, cfg in enrolled_repos.items() if cfg["primary_exchange_cohort"])
+    observed_only_repos = sorted(slug for slug, cfg in enrolled_repos.items() if not cfg["primary_exchange_cohort"])
+
+    baseline: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": BASELINE_KIND,
+        "protocol_id": protocol["protocol_id"],
+        "protocol_version": protocol["protocol_version"],
+        "protocol_digest": protocol_digest,
+        "window": {
+            "start_utc": _fmt_utc_ts(start_dt),
+            "end_utc": _fmt_utc_ts(end_dt),
+            "duration_days": duration_days,
+            "duration_seconds": int((end_dt - start_dt).total_seconds()),
+            "timezone": "UTC",
+            "boundary_semantics": protocol["window"]["boundary_semantics"],
+            "eligible_start_timestamp_rule": protocol["window"]["eligible_start_timestamp_rule"],
+            "follow_up_windows_days": list(protocol["window"]["follow_up_windows_days"]),
+        },
+        "enrolled_repositories": {
+            "total": len(enrolled_repos),
+            "primary_exchange_cohort": primary_repos,
+            "observed_non_primary": observed_only_repos,
+            "implicit_enrollment": False,
+        },
+        "pre_day_zero_readiness": {
+            "ready_to_start_clock": len(unverified_prereqs) == 0,
+            "verified": verified_prereqs,
+            "unverified": unverified_prereqs,
+        },
+        "hypothesis": dict(protocol["hypothesis"]),
+        "historical_feasibility": {
+            **_summarize_historical(normalized_hist),
+            "duplicates_skipped": hist_dupes,
+        },
+        "thresholds": {
+            "min_eligible_starts_total": protocol["completeness_and_sample_size"]["min_eligible_starts_total"],
+            "exploratory_target_range": list(protocol["completeness_and_sample_size"]["exploratory_target_range"]),
+            "min_eligible_starts_per_cohort": protocol["completeness_and_sample_size"]["min_eligible_starts_per_cohort"],
+            "min_record_completeness_rate": protocol["completeness_and_sample_size"]["min_record_completeness_rate"],
+            "min_reviewer_attribution_rate": protocol["completeness_and_sample_size"]["min_reviewer_attribution_rate"],
+            "min_same_revision_pair_rate": protocol["completeness_and_sample_size"]["min_same_revision_pair_rate"],
+            "max_attrition_rate": protocol["completeness_and_sample_size"]["max_attrition_rate"],
+        },
+    }
+    baseline["baseline_digest"] = _canonical_digest(baseline)
+    return baseline
+
+
+def verify_baseline_manifest(base_doc: Any, protocol: dict[str, Any]) -> dict[str, Any]:
+    """Verify schema version, protocol digest, and self-consistent baseline_digest."""
+    doc = _require_dict(base_doc, "baseline")
+    if not _is_int(doc.get("schema_version")) or doc.get("schema_version") != SCHEMA_VERSION:
+        raise ProtocolError(f"baseline.schema_version must be {SCHEMA_VERSION}")
+    if doc.get("record_kind") != BASELINE_KIND:
+        raise ProtocolError("baseline file must be an observation_baseline manifest")
+    if doc.get("protocol_digest") != _canonical_digest(protocol):
+        raise ProtocolError("baseline protocol_digest does not match the provided protocol")
+    claimed_digest = doc.get("baseline_digest")
+    if not isinstance(claimed_digest, str) or len(claimed_digest) != 12:
+        raise ProtocolError("baseline.baseline_digest is missing or malformed")
+    payload_without_digest = {k: v for k, v in doc.items() if k != "baseline_digest"}
+    if _canonical_digest(payload_without_digest) != claimed_digest:
+        raise ProtocolError("baseline_digest integrity check failed")
+    return doc
+
+
+def build_report(
+    protocol: dict[str, Any],
+    *,
+    day_zero_utc: str,
+    evaluated_at_utc: str,
+    records: list[dict[str, Any]],
+    historical_records: list[dict[str, Any]] | None = None,
+    prerequisites_verified: bool = True,
+    unexplained_mode_discrepancies: int = 0,
+    coverage_declined: bool = False,
+    escape_increased: bool = False,
+    baseline_digest: str | None = None,
+) -> dict[str, Any]:
+    """Generate the 30-day observation report with strict censoring, maturity, and inconclusive checks."""
+    start_dt = _parse_utc_ts(day_zero_utc, "day_zero_utc")
+    eval_dt = _parse_utc_ts(evaluated_at_utc, "evaluated_at_utc")
+    duration_days = protocol["window"]["duration_days"]
+    end_dt = start_dt + timedelta(days=duration_days)
+    protocol_digest = _canonical_digest(protocol)
+
+    if not _is_int(unexplained_mode_discrepancies) or unexplained_mode_discrepancies < 0:
+        raise ProtocolError("unexplained_mode_discrepancies must be >= 0")
+
+    elapsed_seconds = max(0.0, (eval_dt - start_dt).total_seconds())
+    complete_days_elapsed = int(elapsed_seconds // 86400)
+    window_complete = eval_dt >= end_dt
+
+    # Normalize & dedupe prospective input records
+    norm_input = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(records)]
+    norm_input, input_dupes = _dedupe_records(norm_input)
+
+    # Normalize & dedupe explicit historical records
+    norm_hist = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(historical_records or [])]
+    norm_hist, hist_dupes = _dedupe_records(norm_hist)
+    for idx, rec in enumerate(norm_hist):
+        ts_raw = rec["eligible_start_at"] or rec["created_at"]
+        if ts_raw is not None and _parse_utc_ts(ts_raw, f"historical[{idx}]") >= start_dt:
+            raise ProtocolError("historical input contains a record on or after day_zero_utc")
+
+    enrolled_map = {slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()}
+    excluded_labels = set(protocol["exclusions"]["excluded_labels"])
+    elig_cfg = protocol["eligible_starts"]
+
+    eligible: list[dict[str, Any]] = []
+    exclusions_by_reason: Counter[str] = Counter()
+    separated_historical: list[dict[str, Any]] = []
+
+    for rec in norm_input:
+        ts_raw = rec["eligible_start_at"] or rec["created_at"]
+        rec_dt = _parse_utc_ts(ts_raw, "record.timestamp") if ts_raw else None
+
+        # Strictly separate pre-day-zero historical feasibility data
+        if rec_dt is not None and rec_dt < start_dt:
+            separated_historical.append(rec)
+            continue
+
+        # Post-window exclusion
+        if rec_dt is not None and rec_dt >= end_dt:
+            exclusions_by_reason["post_window"] += 1
+            continue
+
+        repo_cfg = enrolled_map.get(rec["repo"].lower())
+        if elig_cfg["require_enrolled_repository"] and repo_cfg is None:
+            exclusions_by_reason["unenrolled_repository"] += 1
+            continue
+        if elig_cfg["require_primary_exchange_cohort"] and repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]:
+            exclusions_by_reason["non_primary_exchange_cohort"] += 1
+            continue
+        if rec["pilot_or_synthetic"] or any(lbl in excluded_labels for lbl in rec["labels"]):
+            exclusions_by_reason["pilot_or_synthetic"] += 1
+            continue
+        if rec["author_type"] == "bot" or rec["author_type"] not in elig_cfg["allowed_author_types"]:
+            exclusions_by_reason["bot_authored"] += 1
+            continue
+        if elig_cfg["require_non_draft_start_in_window"] and (rec["draft_never_ready"] or rec["eligible_start_at"] is None):
+            exclusions_by_reason["draft_never_ready"] += 1
+            continue
+        if elig_cfg["require_default_base_branch"] and not rec["is_default_base"]:
+            exclusions_by_reason["non_default_base"] += 1
+            continue
+        if elig_cfg["require_non_zero_diff"] and (
+            (rec["changed_files"] is not None and rec["changed_files"] == 0)
+            or (rec["total_lines"] is not None and rec["total_lines"] == 0)
+        ):
+            exclusions_by_reason["trivial_zero_diff"] += 1
+            continue
+
+        eligible.append(rec)
+
+    all_historical, cross_hist_dupes = _dedupe_records(norm_hist + separated_historical)
+
+    n_eligible = len(eligible)
+    complete_count = sum(1 for r in eligible if r["complete"])
+    incomplete_count = n_eligible - complete_count
+    attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
+    unattributed_count = n_eligible - attributed_count
+
+    # Censoring at window boundary (or evaluation time if window is still open)
+    effective_cutoff = end_dt if window_complete else eval_dt
+    open_censored: list[dict[str, Any]] = []
+    closed_before_clean: list[dict[str, Any]] = []
+    merged_prs: list[dict[str, Any]] = []
+    cap_reached_count = 0
+
+    for r in eligible:
+        merged_dt = _parse_utc_ts(r["merged_at"], "merged_at") if r["merged_at"] else None
+        closed_dt = _parse_utc_ts(r["closed_at"], "closed_at") if r["closed_at"] else None
+        merged_in_or_before_cutoff = merged_dt is not None and merged_dt <= effective_cutoff
+        closed_in_or_before_cutoff = closed_dt is not None and closed_dt <= effective_cutoff
+
+        is_censored = (
+            r["state"] == "open"
+            or (not merged_in_or_before_cutoff and not closed_in_or_before_cutoff)
+        )
+        if is_censored:
+            open_censored.append(r)
+        elif merged_in_or_before_cutoff:
+            merged_prs.append(r)
+        else:
+            if r["first_clean_achieved"] is not True:
+                closed_before_clean.append(r)
+        if r["convergence_cap_reached"]:
+            cap_reached_count += 1
+
+    censored_keys = {(r["repo"].lower(), r["pr_number"]) for r in open_censored}
+    attrition_count = sum(
+        1 for r in eligible if (not r["complete"]) or ((r["repo"].lower(), r["pr_number"]) in censored_keys)
+    )
+
+    completeness_rate = _rate(complete_count, n_eligible)
+    attribution_rate = _rate(attributed_count, n_eligible)
+    attrition_rate = _rate(attrition_count, n_eligible)
+
+    # Same-revision pair metrics (evaluated for paired reviewer comparisons)
+    comp_cfg = protocol["completeness_and_sample_size"]
+    compromised_pairs = sum(1 for r in eligible if r["compromised_pair"])
+    paired_eligible = [r for r in eligible if r["paired_eligible"] and not r["compromised_pair"]]
+    same_rev_pairs = sum(1 for r in paired_eligible if r["same_revision_pair"])
+    same_rev_pair_rate = _rate(same_rev_pairs, len(paired_eligible))
+    paired_meets_min = (
+        same_rev_pair_rate >= comp_cfg["min_same_revision_pair_rate"]
+        if same_rev_pair_rate is not None
+        else None
+    )
+
+    # Primary exchange metric (3.1)
+    first_pass_clean_count = sum(
+        1 for r in eligible if r["first_clean_achieved"] is True and r["substantive_exchanges"] == 0
+    )
+    eventual_clean_count = sum(1 for r in eligible if r["first_clean_achieved"] is True)
+    final_coverage_invalidated_count = sum(1 for r in eligible if r["final_coverage_invalidated"])
+
+    exchange_values = sorted(
+        r["substantive_exchanges"]
+        for r in eligible
+        if r["substantive_exchanges"] is not None
+        and r["complete"]
+        and (r["repo"].lower(), r["pr_number"]) not in censored_keys
+    )
+    unresolved_by_round: Counter[str] = Counter()
+    for r in eligible:
+        if r["first_clean_achieved"] is not True and r["unresolved_round"] is not None:
+            key = "4+" if r["unresolved_round"] >= 4 else str(r["unresolved_round"])
+            unresolved_by_round[key] += 1
+
+    non_substantive_totals = {cls: 0 for cls in NON_SUBSTANTIVE_EVENT_CLASSES}
+    for r in eligible:
+        for cls in NON_SUBSTANTIVE_EVENT_CLASSES:
+            non_substantive_totals[cls] += r["non_substantive_events"][cls]
+
+    # Matching strata
+    min_per_cohort = comp_cfg["min_eligible_starts_per_cohort"]
+    by_scope = Counter(r["scope_bucket"] for r in eligible)
+    by_risk = Counter(r["risk_tier"] for r in eligible)
+    by_policy = Counter(r["policy_cohort"] for r in eligible)
+    by_model = Counter(r["model_cohort"] for r in eligible)
+    by_repo = Counter(r["repo"] for r in eligible)
+
+    strata_counts = Counter(
+        f"{r['policy_cohort']}|{r['scope_bucket']}|{r['risk_tier']}|{r['model_cohort']}"
+        for r in eligible
+    )
+    cohorts_ready = sum(1 for cnt in strata_counts.values() if cnt >= min_per_cohort)
+    cohorts_underpowered = sum(1 for cnt in strata_counts.values() if cnt < min_per_cohort)
+
+    # 7 / 30 / 90-day post-merge follow-up windows (keep immature windows explicitly open!)
+    follow_up_windows: dict[str, dict[str, Any]] = {}
+    for days in protocol["window"]["follow_up_windows_days"]:
+        key = f"{days}d"
+        mature = 0
+        immature = 0
+        mature_evaluated = 0
+        mature_unknown = 0
+        evaluated_escapes = 0
+        for r in merged_prs:
+            merged_dt = _parse_utc_ts(r["merged_at"], "merged_at")
+            if merged_dt + timedelta(days=days) <= eval_dt:
+                mature += 1
+                esc = r["follow_up_escapes"].get(key)
+                if esc is None:
+                    mature_unknown += 1
+                else:
+                    mature_evaluated += 1
+                    evaluated_escapes += esc
+            else:
+                immature += 1
+
+        if len(merged_prs) == 0:
+            win_status = "no_merged_prs"
+        elif immature > 0:
+            win_status = "open_immature"
+        elif mature_unknown > 0:
+            win_status = "mature_pending_evaluation"
+        else:
+            win_status = "complete_mature"
+
+        follow_up_windows[key] = {
+            "horizon_days": days,
+            "status": win_status,
+            "merged_prs_total": len(merged_prs),
+            "mature_count": mature,
+            "immature_open_count": immature,
+            "mature_evaluated_count": mature_evaluated,
+            "mature_unknown_count": mature_unknown,
+            "evaluated_escapes": evaluated_escapes if mature_evaluated > 0 else None,
+            "immature_coerced_to_zero": False,
+        }
+
+    # Evaluate inconclusive criteria & safeguards
+    inconclusive_reasons: list[dict[str, Any]] = []
+    safeguard_breaches: list[dict[str, Any]] = []
+
+    if not window_complete:
+        inconclusive_reasons.append(
+            {
+                "code": "window_incomplete",
+                "detail": f"Only {complete_days_elapsed} of {duration_days} complete UTC days elapsed before evaluated_at_utc.",
+            }
+        )
+    if not prerequisites_verified:
+        inconclusive_reasons.append(
+            {
+                "code": "unverified_prerequisites",
+                "detail": "Pre-day-zero prerequisites (1.7, 2.7, 2.8) were not verified.",
+            }
+        )
+    if n_eligible < comp_cfg["min_eligible_starts_total"]:
+        inconclusive_reasons.append(
+            {
+                "code": "insufficient_sample_size",
+                "detail": f"Eligible starts ({n_eligible}) below minimum ({comp_cfg['min_eligible_starts_total']}).",
+            }
+        )
+    if completeness_rate is None or completeness_rate < comp_cfg["min_record_completeness_rate"]:
+        inconclusive_reasons.append(
+            {
+                "code": "completeness_below_threshold",
+                "detail": f"Completeness rate ({completeness_rate}) below minimum ({comp_cfg['min_record_completeness_rate']}).",
+            }
+        )
+    if attribution_rate is None or attribution_rate < comp_cfg["min_reviewer_attribution_rate"]:
+        inconclusive_reasons.append(
+            {
+                "code": "attribution_below_threshold",
+                "detail": f"Reviewer attribution rate ({attribution_rate}) below minimum ({comp_cfg['min_reviewer_attribution_rate']}).",
+            }
+        )
+    if attrition_rate is not None and attrition_rate > comp_cfg["max_attrition_rate"]:
+        inconclusive_reasons.append(
+            {
+                "code": "excessive_attrition_or_censoring",
+                "detail": f"Combined censoring/incomplete attrition rate ({attrition_rate}) exceeds maximum ({comp_cfg['max_attrition_rate']}).",
+            }
+        )
+    if unexplained_mode_discrepancies > 0:
+        inconclusive_reasons.append(
+            {
+                "code": "unexplained_mode_discrepancies",
+                "detail": f"Observed {unexplained_mode_discrepancies} unexplained review-mode discrepancies in window.",
+            }
+        )
+    if coverage_declined:
+        safeguard_breaches.append(
+            {
+                "code": "safeguard_breach",
+                "safeguard": "no_coverage_decline",
+                "detail": "Final-revision review coverage declined relative to baseline.",
+            }
+        )
+    if escape_increased:
+        safeguard_breaches.append(
+            {
+                "code": "safeguard_breach",
+                "safeguard": "no_escape_increase",
+                "detail": "Post-merge defect escape rate increased relative to baseline.",
+            }
+        )
+
+    if safeguard_breaches:
+        verdict = "blocked_safeguard"
+    elif inconclusive_reasons:
+        verdict = "inconclusive"
+    else:
+        verdict = "ready_for_pilot_comparison"
+
+    report: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": REPORT_KIND,
+        "protocol_id": protocol["protocol_id"],
+        "protocol_version": protocol["protocol_version"],
+        "protocol_digest": protocol_digest,
+        "baseline_digest": baseline_digest,
+        "window": {
+            "start_utc": _fmt_utc_ts(start_dt),
+            "end_utc": _fmt_utc_ts(end_dt),
+            "evaluated_at_utc": _fmt_utc_ts(eval_dt),
+            "duration_days": duration_days,
+            "complete_days_elapsed": complete_days_elapsed,
+            "window_complete": window_complete,
+            "timezone": "UTC",
+            "boundary_semantics": protocol["window"]["boundary_semantics"],
+        },
+        "verdict": verdict,
+        "inconclusive_reasons": inconclusive_reasons,
+        "safeguard_breaches": safeguard_breaches,
+        "hypothesis": {
+            **protocol["hypothesis"],
+            "note": "Prospective baseline establishes comparability and readiness only; 25% exchange reduction remains an untested hypothesis for the pilot phase.",
+        },
+        "sample_and_completeness": {
+            "eligible_starts": n_eligible,
+            "min_eligible_starts_total": comp_cfg["min_eligible_starts_total"],
+            "exploratory_target_range": list(comp_cfg["exploratory_target_range"]),
+            "complete_records": complete_count,
+            "incomplete_records": incomplete_count,
+            "completeness_rate": completeness_rate,
+            "reviewer_attributed_records": attributed_count,
+            "reviewer_unattributed_records": unattributed_count,
+            "attribution_rate": attribution_rate,
+            "paired_eligible_records": len(paired_eligible),
+            "same_revision_pairs": same_rev_pairs,
+            "compromised_pairs_excluded": compromised_pairs,
+            "same_revision_pair_rate": same_rev_pair_rate,
+            "paired_cohort_meets_min_rate": paired_meets_min,
+            "attrition_count": attrition_count,
+            "attrition_rate": attrition_rate,
+            "input_duplicates_skipped": input_dupes,
+        },
+        "exclusions": {
+            "total": sum(exclusions_by_reason.values()),
+            "by_reason": dict(sorted(exclusions_by_reason.items())),
+        },
+        "censoring": {
+            "open_at_window_close": len(open_censored),
+            "censored_rate": _rate(len(open_censored), n_eligible),
+            "closed_without_merge_before_clean": len(closed_before_clean),
+            "merged_in_window": len(merged_prs),
+            "convergence_cap_reached": cap_reached_count,
+        },
+        "primary_exchange_metric": {
+            "metric_id": protocol["primary_exchange_metric"]["metric_id"],
+            "eligible_denominator": n_eligible,
+            "evaluated_uncensored_denominator": len(exchange_values),
+            "censored_excluded_from_percentiles": len(open_censored),
+            "first_pass_clean_count": first_pass_clean_count,
+            "first_pass_clean_rate": _rate(first_pass_clean_count, n_eligible),
+            "eventual_clean_count": eventual_clean_count,
+            "eventual_clean_rate": _rate(eventual_clean_count, n_eligible),
+            "median_exchanges": _percentile(exchange_values, 0.50),
+            "p90_exchanges": _percentile(exchange_values, 0.90),
+            "unresolved_by_round": dict(sorted(unresolved_by_round.items())),
+            "final_coverage_invalidated_count": final_coverage_invalidated_count,
+            "separated_non_substantive_events": non_substantive_totals,
+        },
+        "matching_strata": {
+            "by_repository": dict(sorted(by_repo.items())),
+            "by_scope_bucket": dict(sorted(by_scope.items())),
+            "by_risk_tier": dict(sorted(by_risk.items())),
+            "by_policy_cohort": dict(sorted(by_policy.items())),
+            "by_model_cohort": dict(sorted(by_model.items())),
+            "min_eligible_starts_per_cohort": min_per_cohort,
+            "cohorts_meeting_min_sample": cohorts_ready,
+            "cohorts_below_min_sample": cohorts_underpowered,
+        },
+        "follow_up_windows": follow_up_windows,
+        "quality_safeguards": {
+            "prerequisites_verified": prerequisites_verified,
+            "unexplained_mode_discrepancies": unexplained_mode_discrepancies,
+            "coverage_declined": coverage_declined,
+            "escape_increased": escape_increased,
+            "convergence_checkpoint_rounds": protocol["quality_safeguards"]["preserve_convergence_checkpoint_rounds"],
+            "missing_coverage_stays_incomplete": True,
+        },
+        "historical_feasibility": {
+            **_summarize_historical(all_historical, separated_from_input=len(separated_historical)),
+            "duplicates_skipped": hist_dupes + cross_hist_dupes,
+        },
+    }
+    report["report_digest"] = _canonical_digest(report)
+    return report
+
+
+def _render_validate_markdown(protocol: dict[str, Any], digest: str) -> str:
+    repos = protocol["enrolled_repositories"]["repositories"]
+    primary = sum(1 for cfg in repos.values() if cfg["primary_exchange_cohort"])
+    lines = [
+        f"# Observation Protocol Validation (`{protocol['protocol_id']}` v{protocol['protocol_version']})",
+        "",
+        f"- **Status:** `{protocol['status']}`",
+        f"- **Protocol digest:** `{digest}`",
+        f"- **Window:** {protocol['window']['duration_days']} complete {protocol['window']['timezone']} days (`{protocol['window']['boundary_semantics']}`)",
+        f"- **Enrolled repositories:** {len(repos)} total ({primary} primary exchange cohort, {len(repos) - primary} observed non-primary; implicit enrollment disabled)",
+        f"- **Minimum sample / completeness:** >= {protocol['completeness_and_sample_size']['min_eligible_starts_total']} eligible starts, >= {protocol['completeness_and_sample_size']['min_record_completeness_rate']:.0%} completeness, >= {protocol['completeness_and_sample_size']['min_reviewer_attribution_rate']:.0%} reviewer attribution, <= {protocol['completeness_and_sample_size']['max_attrition_rate']:.0%} attrition",
+        f"- **Hypothesis:** `{protocol['hypothesis']['id']}` (`{protocol['hypothesis']['status']}`, target {protocol['hypothesis']['target_relative_reduction']:.0%} relative reduction)",
+        f"- **Follow-up horizons:** {', '.join(f'{d}d' for d in protocol['window']['follow_up_windows_days'])} (immature windows stay open)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _render_baseline_markdown(baseline: dict[str, Any]) -> str:
+    win = baseline["window"]
+    ready = baseline["pre_day_zero_readiness"]
+    hist = baseline["historical_feasibility"]
+    lines = [
+        f"# Observation Baseline Manifest (`{baseline['protocol_id']}` v{baseline['protocol_version']})",
+        "",
+        f"- **Baseline digest:** `{baseline['baseline_digest']}` (protocol `{baseline['protocol_digest']}`)",
+        f"- **UTC window:** `{win['start_utc']}` to `{win['end_utc']}` ({win['duration_days']} complete UTC days, `{win['boundary_semantics']}`)",
+        f"- **Ready to start clock:** `{ready['ready_to_start_clock']}` ({len(ready['verified'])} verified, {len(ready['unverified'])} unverified prerequisites)",
+        f"- **Enrolled repositories:** {baseline['enrolled_repositories']['total']} ({len(baseline['enrolled_repositories']['primary_exchange_cohort'])} primary exchange cohort)",
+        f"- **Hypothesis:** `{baseline['hypothesis']['id']}` (`{baseline['hypothesis']['status']}`, {baseline['hypothesis']['target_relative_reduction']:.0%} reduction treated as hypothesis)",
+        f"- **Historical feasibility (separate):** {hist['total_records']} record(s) (`{hist['role']}`)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _render_report_markdown(report: dict[str, Any]) -> str:
+    win = report["window"]
+    sc = report["sample_and_completeness"]
+    pm = report["primary_exchange_metric"]
+    cens = report["censoring"]
+    hist = report["historical_feasibility"]
+    lines = [
+        f"# 30-Day Observation Report (`{report['protocol_id']}` v{report['protocol_version']})",
+        "",
+        f"- **Verdict:** `{report['verdict']}`",
+        f"- **Report digest:** `{report['report_digest']}` (protocol `{report['protocol_digest']}`)",
+        f"- **UTC window:** `{win['start_utc']}` to `{win['end_utc']}` (evaluated `{win['evaluated_at_utc']}`, {win['complete_days_elapsed']}/{win['duration_days']} complete UTC days, `window_complete={win['window_complete']}`)",
+        f"- **Hypothesis:** `{report['hypothesis']['id']}` (`{report['hypothesis']['status']}`, target {report['hypothesis']['target_relative_reduction']:.0%} relative reduction)",
+        "",
+        "## Sample, completeness, and censoring",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Eligible starts | {sc['eligible_starts']} (min {sc['min_eligible_starts_total']}) |",
+        f"| Excluded records | {report['exclusions']['total']} |",
+        f"| Complete records | {sc['complete_records']} / {sc['eligible_starts']} ({sc['completeness_rate']}) |",
+        f"| Reviewer attributed | {sc['reviewer_attributed_records']} / {sc['eligible_starts']} ({sc['attribution_rate']}) |",
+        f"| Open / right-censored at close | {cens['open_at_window_close']} ({cens['censored_rate']}) |",
+        f"| Closed before clean | {cens['closed_without_merge_before_clean']} |",
+        f"| Combined attrition | {sc['attrition_count']} ({sc['attrition_rate']}) |",
+        "",
+        "## Primary exchange metric (3.1)",
+        "",
+        f"- **First-pass clean (0 extra exchanges):** {pm['first_pass_clean_count']} / {pm['eligible_denominator']} ({pm['first_pass_clean_rate']})",
+        f"- **Eventual clean:** {pm['eventual_clean_count']} / {pm['eligible_denominator']} ({pm['eventual_clean_rate']})",
+        f"- **Median / p90 exchanges (uncensored complete n={pm['evaluated_uncensored_denominator']}):** {pm['median_exchanges']} / {pm['p90_exchanges']}",
+        f"- **Final coverage invalidated after uncovered change:** {pm['final_coverage_invalidated_count']}",
+        "",
+        "## Post-merge follow-up windows (7 / 30 / 90 days)",
+        "",
+        "| Horizon | Status | Mature | Immature (open) | Evaluated escapes |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for key in ("7d", "30d", "90d"):
+        fw = report["follow_up_windows"][key]
+        lines.append(
+            f"| {key} | `{fw['status']}` | {fw['mature_count']} | {fw['immature_open_count']} | {fw['evaluated_escapes']} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"## Historical feasibility (kept separate): {hist['total_records']} record(s) (`{hist['role']}`)",
+        ]
+    )
+    if report["inconclusive_reasons"]:
+        lines.extend(["", "## Inconclusive reasons", ""])
+        for item in report["inconclusive_reasons"]:
+            lines.append(f"- `{item['code']}`: {item['detail']}")
+    if report["safeguard_breaches"]:
+        lines.extend(["", "## Safeguard breaches", ""])
+        for item in report["safeguard_breaches"]:
+            lines.append(f"- `{item['safeguard']}`: {item['detail']}")
+    return "\n".join(lines) + "\n"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validate the 30-day observation protocol, generate a day-zero baseline, or generate a 30-day report."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="Validate the versioned observation protocol.")
+    p_val.add_argument("--protocol", default="policy/observation-protocol.json", help="Path to observation protocol JSON.")
+    p_val.add_argument("--catalog", help="Optional path to policy/catalog.json for cross-checking enrolled repositories.")
+    p_val.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    p_base = sub.add_parser("baseline", help="Generate a frozen day-zero baseline manifest with exact UTC boundaries.")
+    p_base.add_argument("--protocol", default="policy/observation-protocol.json", help="Path to observation protocol JSON.")
+    p_base.add_argument("--catalog", help="Optional path to policy/catalog.json for cross-checking.")
+    p_base.add_argument("--day-zero", required=True, help="Exact day-zero UTC timestamp (ISO-8601 UTC).")
+    p_base.add_argument("--prerequisites", help="Optional JSON file mapping prerequisite IDs (1.7, 2.7, 2.8) to verification status.")
+    p_base.add_argument("--historical", help="Optional pre-day-zero historical feasibility records (JSON or JSONL).")
+    p_base.add_argument("--require-prerequisites", action="store_true", help="Exit 2 if any pre-day-zero prerequisite is unverified.")
+    p_base.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    p_rep = sub.add_parser("report", help="Generate a 30-day observation report from sanitized PR records.")
+    p_rep.add_argument("--protocol", default="policy/observation-protocol.json", help="Path to observation protocol JSON.")
+    p_rep.add_argument("--catalog", help="Optional path to policy/catalog.json for cross-checking.")
+    p_rep.add_argument("--baseline", help="Optional day-zero baseline manifest JSON (supplies day_zero_utc and readiness).")
+    p_rep.add_argument("--day-zero", help="Exact day-zero UTC timestamp (required if --baseline is omitted).")
+    p_rep.add_argument("--evaluated-at", required=True, help="Exact evaluation UTC timestamp (ISO-8601 UTC).")
+    p_rep.add_argument("--records", required=True, help="Path to prospective PR records (JSON or JSONL).")
+    p_rep.add_argument("--historical", help="Optional separate historical feasibility records (JSON or JSONL).")
+    p_rep.add_argument("--unverified-prerequisites", action="store_true", help="Mark pre-day-zero prerequisites as unverified.")
+    p_rep.add_argument("--unexplained-mode-discrepancies", type=int, default=0, help="Count of unexplained review-mode discrepancies in window.")
+    p_rep.add_argument("--coverage-declined", action="store_true", help="Flag a final-revision coverage decline safeguard breach.")
+    p_rep.add_argument("--escape-increased", action="store_true", help="Flag a post-merge defect escape increase safeguard breach.")
+    p_rep.add_argument("--fail-on-inconclusive", action="store_true", help="Exit 2 if verdict is inconclusive or blocked_safeguard.")
+    p_rep.add_argument("--format", choices=("json", "markdown"), default="json")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        catalog = _read_json(args.catalog, "catalog") if getattr(args, "catalog", None) else None
+        raw_protocol = _read_json(args.protocol, "protocol")
+        protocol = validate_protocol(raw_protocol, catalog=catalog)
+
+        if args.command == "validate":
+            digest = _canonical_digest(protocol)
+            if args.format == "markdown":
+                sys.stdout.write(_render_validate_markdown(protocol, digest))
+            else:
+                out = {
+                    "valid": True,
+                    "protocol_id": protocol["protocol_id"],
+                    "protocol_version": protocol["protocol_version"],
+                    "status": protocol["status"],
+                    "protocol_digest": digest,
+                    "enrolled_repositories": len(protocol["enrolled_repositories"]["repositories"]),
+                }
+                sys.stdout.write(json.dumps(out, indent=2) + "\n")
+            return 0
+
+        if args.command == "baseline":
+            prereqs = _read_json(args.prerequisites, "prerequisites") if args.prerequisites else None
+            if prereqs is not None and not isinstance(prereqs, dict):
+                raise ProtocolError("prerequisites must be a JSON object")
+            hist = _read_records_file(args.historical, "historical") if args.historical else None
+            baseline = build_baseline(
+                protocol,
+                day_zero_utc=args.day_zero,
+                prerequisites_status=prereqs,
+                historical_records=hist,
+            )
+            if args.format == "markdown":
+                sys.stdout.write(_render_baseline_markdown(baseline))
+            else:
+                sys.stdout.write(json.dumps(baseline, indent=2) + "\n")
+            if args.require_prerequisites and not baseline["pre_day_zero_readiness"]["ready_to_start_clock"]:
+                return 2
+            return 0
+
+        if args.command == "report":
+            baseline_digest = None
+            prerequisites_verified = not args.unverified_prerequisites
+            day_zero = args.day_zero
+            if args.baseline:
+                base_doc = verify_baseline_manifest(_read_json(args.baseline, "baseline"), protocol)
+                base_win = _require_dict(base_doc.get("window"), "baseline.window")
+                base_day_zero = base_win.get("start_utc")
+                if day_zero is not None:
+                    if _parse_utc_ts(day_zero, "day_zero") != _parse_utc_ts(base_day_zero, "baseline.window.start_utc"):
+                        raise ProtocolError("--day-zero conflicts with baseline.window.start_utc")
+                day_zero = base_day_zero
+                baseline_digest = base_doc.get("baseline_digest")
+                readiness = base_doc.get("pre_day_zero_readiness")
+                if isinstance(readiness, dict) and readiness.get("ready_to_start_clock") is False:
+                    prerequisites_verified = False
+            if not day_zero:
+                raise ProtocolError("Either --day-zero or --baseline must be provided")
+
+            records = _read_records_file(args.records, "records")
+            hist = _read_records_file(args.historical, "historical") if args.historical else None
+            report = build_report(
+                protocol,
+                day_zero_utc=day_zero,
+                evaluated_at_utc=args.evaluated_at,
+                records=records,
+                historical_records=hist,
+                prerequisites_verified=prerequisites_verified,
+                unexplained_mode_discrepancies=args.unexplained_mode_discrepancies,
+                coverage_declined=args.coverage_declined,
+                escape_increased=args.escape_increased,
+                baseline_digest=baseline_digest,
+            )
+            if args.format == "markdown":
+                sys.stdout.write(_render_report_markdown(report))
+            else:
+                sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            if args.fail_on_inconclusive and report["verdict"] != "ready_for_pilot_comparison":
+                return 2
+            return 0
+
+        raise ProtocolError("Unsupported command")
+    except (ProtocolError, DR.PolicyError, DR.DuplicateKeyError, RP.CatalogError, ValueError, OSError) as exc:
+        detail = INV.sanitize_detail(str(exc)) or "invalid observation protocol input"
+        sys.stderr.write(f"error: {detail}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
