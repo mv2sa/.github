@@ -18,7 +18,9 @@ changes; do not infer it from PR comments.
 
 The input may be one `review-evidence.py` record, an array of records, or JSONL.
 Conflicting snapshots for the same PR are rejected rather than silently
-selecting one. Review and failure bodies are neither read nor emitted.
+selecting one. The input file must resolve inside the current working directory;
+run the command from the directory containing the evidence file. Review and
+failure bodies are neither read nor emitted.
 
 ## Counter semantics
 

@@ -925,7 +925,13 @@ def _validate_record(record: Any) -> dict[str, Any]:
 
 
 def _load_records(path: Path) -> list[dict[str, Any]]:
-    text = path.read_text(encoding="utf-8")
+    allowed_root = Path.cwd().resolve()
+    resolved_path = path.resolve()
+    try:
+        resolved_path.relative_to(allowed_root)
+    except ValueError as exc:
+        raise ValueError("Input path must resolve inside the current working directory.") from exc
+    text = resolved_path.read_text(encoding="utf-8")
     try:
         parsed = json.loads(text)
     except (json.JSONDecodeError, RecursionError):

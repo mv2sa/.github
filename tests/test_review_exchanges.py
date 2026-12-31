@@ -2,6 +2,7 @@ import json
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -909,6 +910,28 @@ class ReviewExchanges(unittest.TestCase):
         self.assertEqual(markdown.returncode, 0, markdown.stderr)
         self.assertIn("# Review exchange report", markdown.stdout)
         self.assertIn("Cost and cap status: unknown", markdown.stdout)
+
+    def test_cli_rejects_input_path_outside_working_directory(self):
+        with tempfile.TemporaryDirectory() as outside:
+            input_path = Path(outside) / "evidence.json"
+            input_path.write_text("[]\n", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "scripts" / "review-exchanges.py"),
+                    str(input_path),
+                ],
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(
+            "Input path must resolve inside the current working directory.",
+            result.stderr,
+        )
 
 
 if __name__ == "__main__":
