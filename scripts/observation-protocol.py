@@ -867,6 +867,10 @@ def _extract_delivery_baseline_ready_at(
         if val is not None:
             ts = _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}"))
             return ts, False, ts
+    if pr_sec.get("review_start_kind") == "unknown":
+        return None, True, None
+    if pr_sec.get("review_start_kind") == "opened_ready":
+        return None, False, None
 
     saw_ready_trigger = False
     ready_trigger_dts: list[datetime] = []
@@ -1058,7 +1062,8 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         ready_at, start_ambiguous, ready_upper_bound = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
         start_rule = protocol["window"]["eligible_start_timestamp_rule"]
         if start_rule == "ready_for_review_or_created_at_utc":
-            eligible_start_at = ready_at if ready_at is not None else (None if (draft or start_ambiguous) else created_at)
+            opened_ready = pr_sec.get("review_start_kind") == "opened_ready"
+            eligible_start_at = ready_at or (created_at if not start_ambiguous and (opened_ready or not draft) else None)
         else:
             eligible_start_at = created_at
 
@@ -1150,7 +1155,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "pr_number": pr_number,
             "state": state,
             "draft": draft,
-            "draft_never_ready": draft and ready_at is None and not start_ambiguous,
+            "draft_never_ready": draft and eligible_start_at is None and not start_ambiguous,
             "start_ambiguous": start_ambiguous,
             "ready_upper_bound_at": ready_upper_bound,
             "created_at": created_at,

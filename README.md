@@ -96,6 +96,8 @@ python3 scripts/observation-protocol.py report --protocol policy/observation-pro
 
 See [`OBSERVATION_PROTOCOL.md`](OBSERVATION_PROTOCOL.md) for enrolled repositories, eligible starts, exclusions, matching strata, completeness and sample-size thresholds, censoring, immature 7/30/90-day follow-up handling, quality safeguards, and inconclusive criteria.
 
+See [`COLLECTION.md`](COLLECTION.md) for scheduled evidence collection, restart and backfill, and the private ledger's retention rules.
+
 ## Reusable workflows
 
 ### `pr-intake.yml`

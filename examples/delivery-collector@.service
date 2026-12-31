@@ -1,0 +1,13 @@
+[Unit]
+Description=Collect prospective delivery evidence for %i
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GH_HOST=github.com GH_PROMPT_DISABLED=1
+EnvironmentFile=%h/.config/mv2sa/delivery-collector/%i.env
+StateDirectory=mv2sa-delivery/%i
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=45min
+ExecStart=/usr/bin/python3 -B ${COLLECTOR_SCRIPT} --day-zero ${DAY_ZERO_UTC} --state-dir %S/mv2sa-delivery/%i

@@ -1,0 +1,67 @@
+# Prospective delivery evidence collection (2.7)
+
+The collector reads GitHub and writes to the existing private local ledger pattern in
+[PROVENANCE.md](PROVENANCE.md). It uses the enrollment and 30-day UTC window in
+[OBSERVATION_PROTOCOL.md](OBSERVATION_PROTOCOL.md), the inventory collector, and the
+[delivery baseline](BASELINE.md) and review-evidence joins. No GitHub write credential, Actions
+artifact, reviewer dispatch, or inference is needed. Local protocol and policy catalog copies can
+enroll approved private repositories without making their names public.
+
+## Scheduled operation
+
+The checked-in [systemd service](examples/delivery-collector@.service) and
+[timer](examples/delivery-collector@.timer) are opt-in templates for the approved collector host.
+After rollout is authorized, use a trusted checkout of the approved revision and existing GitHub
+read access to the enrolled repositories. Install the templates under `~/.config/systemd/user/`
+and set `COLLECTOR_SCRIPT` (absolute path to `scripts/delivery-collector.py`) and `DAY_ZERO_UTC`
+(the approved UTC timestamp) in `~/.config/mv2sa/delivery-collector/<window-id>.env`, with no credentials
+in that file. Enable `delivery-collector@<window-id>.timer` in the user manager. A persistent timer
+restarts collection on the next available host run. Use an always-on user manager for the six-hour
+cadence. Starting the collector before day zero only inventories policy; it does not certify any
+of the readiness prerequisites.
+
+The entry point is also suitable for an existing authorized scheduler. One private state directory
+belongs to one fixed window and protocol digest:
+
+```sh
+python3 -B scripts/delivery-collector.py --day-zero "$DAY_ZERO_UTC" --state-dir "$STATE_DIR"
+```
+
+Use `--inventory` to reuse an existing `inventory-rules.py` snapshot in place of fetching current
+policy. Snapshots are stored as bounded baseline policy projections, with their original digest and
+capture time, on the first observation and when that digest changes. A snapshot collected after a
+PR event is evidence of when policy was **observed**; policy at the earlier event remains unknown.
+
+## Recovery and retention
+
+- Each run enumerates all PR states, in GitHub update order, continuing through pages to the
+  repository's saved scan point minus two days. The first run and `--backfill` scan from day zero.
+  This includes PRs created before day zero that move from draft to ready during the window.
+  Confirmed starts outside the 30-day window are excluded. Other in-window candidates are retained
+  with their eligibility or exclusion, including non-primary repositories and ambiguous starts.
+- The ledger records observed exact heads and bases, closed-unmerged and reopened states, trusted
+  convergence checkpoint references, and abandonment when GitHub explicitly records `not_planned`.
+  Open work stays open. Earlier revision, review, and verification references survive retries and
+  subsequent changes; historical evidence cannot satisfy the current revision. The timeline also
+  retains GitHub events recovered between visits. GitHub does not expose every intermediate head
+  or historical scope, and a deleted or unwitnessed event cannot be reconstructed from today's head.
+- The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
+  follow-up captures for in-window starts that merge by the lifecycle cutoff, and retains those
+  references. Those captures leave regression attribution to item 4.4.
+- State and scan checkpoints commit together per repository, with an exclusive lock and atomic
+  replacement. A failed listing or required evidence read withholds that repository's checkpoint;
+  later runs replay the overlap or catch up from the last successful scan. Other repositories still
+  make progress. Exit `2` signals a failed/partial run and prints only aggregate counts or a fixed
+  error code. Collection health and independent checks for silent omissions are item 2.8.
+- The collector checks lifecycle changes through 90 days after window close. After that cutoff it
+  finishes due follow-up reads; records still open can remain censored. The first invocation after
+  the lifecycle cutoff plus 90 days and a seven-day reporting grace purges the evidence. Expiry
+  keeps only the window metadata. The host must keep running for automatic pruning.
+- The directory must be private (`0700`), and the ledger is written `0600`. It holds normalized
+  delivery records and references: no PR/review text, arbitrary labels, local session IDs, raw API
+  responses, or unenrolled issue links. Do not publish the ledger or keep copies beyond its
+  retention window.
+
+For private reporting, `--export-records` outputs an array accepted by `observation-protocol.py
+report --records`. Export only to a private destination and apply the same retention. This is not
+needed for routine collection.
