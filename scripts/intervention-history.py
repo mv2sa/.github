@@ -1691,12 +1691,30 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
         for ckey, cval in by_cohort.items():
             c_obj = _require_dict(cval, f"history.segments[{idx}].by_cohort.{ckey}")
             crq = _require_dict(c_obj.get("reviewer_quality"), f"history.segments[{idx}].by_cohort.{ckey}.reviewer_quality")
+            coi = _require_dict(c_obj.get("operational_incidents"), f"history.segments[{idx}].by_cohort.{ckey}.operational_incidents")
+            c_tot = c_obj.get("total_observations")
+            c_clean_ex = crq.get("clean_executions")
             c_eval = crq.get("evaluated_denominator")
             c_fp_den = crq.get("evaluated_first_pass_denominator")
+            c_miss = crq.get("missing_outcome_count")
+            c_clean_den = crq.get("evaluated_clean_denominator")
             c_fp_cnt = crq.get("first_pass_clean_count")
             c_ev_cnt = crq.get("eventual_clean_count")
-            if not all(_is_int(v) and v >= 0 for v in (c_eval, c_fp_den, c_fp_cnt, c_ev_cnt)):
+            c_oi_tot = coi.get("total")
+            if not all(_is_int(v) and v >= 0 for v in (c_tot, c_clean_ex, c_eval, c_fp_den, c_miss, c_clean_den, c_fp_cnt, c_ev_cnt, c_oi_tot)):
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} has invalid counts")
+            coi_bk = _require_dict(coi.get("by_kind"), f"history.segments[{idx}].by_cohort.{ckey}.operational_incidents.by_kind")
+            if c_tot != c_clean_ex + c_oi_tot or sum(v for v in coi_bk.values() if _is_int(v)) != c_oi_tot:
+                raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} observation/incident totals do not reconcile")
+            if not (
+                c_eval <= c_clean_ex
+                and c_miss == c_clean_ex - c_eval
+                and c_fp_den <= c_eval
+                and c_fp_cnt <= c_fp_den
+                and c_fp_cnt <= c_ev_cnt <= c_eval
+                and c_clean_den <= c_ev_cnt
+            ):
+                raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} reviewer_quality bounds are inconsistent")
             if crq.get("first_pass_clean_rate") != _rate(c_fp_cnt, c_fp_den) or crq.get("eventual_clean_rate") != _rate(c_ev_cnt, c_eval):
                 raise HistoryError(f"history.segments[{idx}].by_cohort.{ckey} rates do not match counts")
         oi_bk = _require_dict(oi.get("by_kind"), f"history.segments[{idx}].operational_incidents.by_kind")

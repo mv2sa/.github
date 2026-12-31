@@ -428,6 +428,15 @@ class InterventionHistoryTests(unittest.TestCase):
         with self.assertRaises(IH.HistoryError):
             IH.verify_history_manifest(_re_digest(bad10))
 
+        # 11) Impossible cohort count (eventual_clean_count=2 > evaluated_denominator=1) with matching rate 2.0
+        bad11 = copy.deepcopy(base_hist)
+        first_cohort = next(iter(bad11["segments"][0]["by_cohort"].values()))
+        first_cohort["reviewer_quality"]["evaluated_denominator"] = 1
+        first_cohort["reviewer_quality"]["eventual_clean_count"] = 2
+        first_cohort["reviewer_quality"]["eventual_clean_rate"] = 2.0
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad11))
+
     def test_cross_regime_pr_missing_exchanges_and_omitted_hosted_provenance(self) -> None:
         # 1) One PR with clean reviews before AND after a mid-window config intervention (Jan 10)
         #    -> shared PR outcome must NOT be counted in either regime (cross_regime_excluded_count == 1)
