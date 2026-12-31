@@ -7,7 +7,7 @@
       "enrollment": "active",
       "defaults": {
         "checks": {
-          "required_contexts": ["Validate"],
+          "required_contexts": ["mv2sa/review-gate"],
           "strict_policy": false
         },
         "protection": {
@@ -79,7 +79,7 @@
       "enrollment": "active",
       "defaults": {
         "checks": {
-          "required_contexts": ["mv2sa/review-gate"],
+          "required_contexts": [],
           "strict_policy": false
         },
         "protection": {
@@ -103,7 +103,7 @@
             "review_on_push": false,
             "review_draft_pull_requests": false
           },
-          "review_gate": {"effective_mode": "required"},
+          "review_gate": {"effective_mode": "disabled"},
           "provenance": {"effective_mode": "advisory", "scope": "maintainers"},
           "per_repo_review": {"mode": "disabled"},
           "central_review": {"policy_eligible": true}
@@ -180,6 +180,7 @@
     "mv2sa/.github": {
       "category": "infrastructure",
       "exceptions": {
+        "checks": {"required_contexts": ["Validate"]},
         "pins": {"allow_local": true},
         "reviewers": {
           "review_gate": {"effective_mode": "disabled"},
@@ -213,19 +214,19 @@
     "mv2sa/omos-queues": {
       "category": "extensions",
       "exceptions": {
-        "checks": {"required_contexts": ["Check", "mv2sa/review-gate"]}
+        "checks": {"required_contexts": ["Check"]}
       }
     },
     "mv2sa/openchamber-agent-task-timeline": {
       "category": "extensions",
       "exceptions": {
-        "checks": {"required_contexts": ["Check", "mv2sa/review-gate"]}
+        "checks": {"required_contexts": ["Check"]}
       }
     },
     "mv2sa/openchamber-codex-reset-forecast": {
       "category": "extensions",
       "exceptions": {
-        "checks": {"required_contexts": ["Check", "mv2sa/review-gate"]}
+        "checks": {"required_contexts": ["Check"]}
       }
     }
   },

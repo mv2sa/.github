@@ -58,7 +58,7 @@ python3 scripts/resolve-policy.py --catalog policy/catalog.json > "$policy_file"
 python3 scripts/report-drift.py --policy "$policy_file" --scope public-participating --format markdown
 ```
 
-The committed catalog enrolls public repositories only and represents retired repositories without activating them; private participating repositories belong in a local catalog copy kept out of version control. See [`POLICY.md`](POLICY.md) for the category defaults, merge semantics, schema validation, and tests.
+The committed catalog enrolls public repositories only and represents retired repositories without activating them; private participating repositories belong in a local catalog copy kept out of version control inside the checkout or a secure temporary directory. See [`POLICY.md`](POLICY.md) for the category defaults, merge semantics, schema validation, and tests.
 
 ## Delivery baseline records and timing
 

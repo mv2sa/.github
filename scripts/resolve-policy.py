@@ -103,11 +103,44 @@ def _validate_policy_subset(raw: Any, path: str) -> dict[str, Any]:
         raise CatalogError(str(exc)) from exc
 
 
-def _merge_policy(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+def _validate_gate_coherence(policy: dict[str, Any], path: str) -> None:
+    checks = policy.get("checks")
+    reviewers = policy.get("reviewers")
+    if not isinstance(checks, dict) or not isinstance(reviewers, dict):
+        return
+    if "required_contexts" not in checks:
+        return
+    gate = reviewers.get("review_gate")
+    if not isinstance(gate, dict) or "effective_mode" not in gate:
+        return
+    context_requires_gate = "mv2sa/review-gate" in checks["required_contexts"]
+    mode = gate["effective_mode"]
+    if mode in {"required", "required_without_emitter"} and not context_requires_gate:
+        raise CatalogError(
+            f"{path} review_gate.effective_mode requires mv2sa/review-gate in required_contexts"
+        )
+    if mode in {"advisory", "disabled"} and context_requires_gate:
+        raise CatalogError(
+            f"{path} review_gate.effective_mode conflicts with mv2sa/review-gate in required_contexts"
+        )
+
+
+def _validate_effective_policy(raw: Any, path: str) -> dict[str, Any]:
+    policy = _validate_policy_subset(raw, path)
+    _validate_gate_coherence(policy, path)
+    return policy
+
+
+def _merge_policy(base: dict[str, Any], override: dict[str, Any], path: str) -> dict[str, Any]:
     merged: dict[str, Any] = {key: copy.deepcopy(value) for key, value in base.items()}
     for key, value in override.items():
+        if value is None:
+            if key not in merged:
+                raise CatalogError(f"{path} removes a field that is not inherited")
+            del merged[key]
+            continue
         if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
-            merged[key] = _merge_policy(merged[key], value)
+            merged[key] = _merge_policy(merged[key], value, path)
         else:
             merged[key] = copy.deepcopy(value)
     return merged
@@ -146,7 +179,7 @@ def _validate_categories(raw: Any) -> dict[str, dict[str, Any]]:
         normalized[name] = {
             "description": description,
             "enrollment": "active",
-            "defaults": _validate_policy_subset(entry["defaults"], f"{path}.defaults"),
+            "defaults": _validate_effective_policy(entry["defaults"], f"{path}.defaults"),
         }
     return normalized
 
@@ -187,8 +220,8 @@ def materialize_catalog(catalog: Any) -> dict[str, Any]:
         exceptions = entry.get("exceptions", {})
         if not isinstance(exceptions, dict):
             raise CatalogError(f"{path}.exceptions must be a JSON object")
-        merged = _merge_policy(categories[category]["defaults"], exceptions)
-        active_policies[key] = _validate_policy_subset(merged, path)
+        merged = _merge_policy(categories[category]["defaults"], exceptions, f"{path}.exceptions")
+        active_policies[key] = _validate_effective_policy(merged, path)
 
     retired_keys: set[str] = set()
     for index, (raw_slug, raw_entry) in enumerate(retired_repositories.items()):

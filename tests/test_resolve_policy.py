@@ -71,7 +71,6 @@ def _base_defaults() -> dict:
 def _catalog() -> dict:
     infrastructure = _base_defaults()
     applications = _base_defaults()
-    applications["checks"]["required_contexts"] = ["validate"]
     extensions = _base_defaults()
     extensions["pins"]["required_workflows"] = ["pr-intake.yml"]
     research = _base_defaults()
@@ -129,13 +128,17 @@ def _catalog() -> dict:
             "acme/infra-exception": {
                 "category": "infrastructure",
                 "exceptions": {
-                    "checks": {"required_contexts": ["mv2sa/review-gate", "ci"]},
+                    "checks": {"required_contexts": ["ci"]},
                     "pins": {
                         "required_workflows": ["pr-review.yml", "pr-intake.yml"],
                         "allow_local": True,
                     },
                     "reviewers": {
-                        "copilot": {"enabled": False},
+                        "copilot": {
+                            "enabled": False,
+                            "review_on_push": None,
+                            "review_draft_pull_requests": None,
+                        },
                         "review_gate": {"effective_mode": "disabled"},
                     },
                 },
@@ -191,21 +194,19 @@ class ResolvePolicyTests(unittest.TestCase):
         self.assertEqual(infra["reviewers"]["copilot"]["enabled"], True)
 
         exception = policy["repositories"]["acme/infra-exception"]
-        self.assertEqual(exception["checks"]["required_contexts"], ["ci", "mv2sa/review-gate"])
+        self.assertEqual(exception["checks"]["required_contexts"], ["ci"])
         self.assertEqual(
             exception["pins"]["required_workflows"], ["pr-intake.yml", "pr-review.yml"]
         )
         self.assertTrue(exception["pins"]["allow_local"])
         self.assertTrue(exception["pins"]["require_step_action_pins"])
-        self.assertFalse(exception["reviewers"]["copilot"]["enabled"])
-        self.assertFalse(exception["reviewers"]["copilot"]["review_on_push"])
-        self.assertFalse(exception["reviewers"]["copilot"]["review_draft_pull_requests"])
+        self.assertEqual(exception["reviewers"]["copilot"], {"enabled": False})
         self.assertEqual(exception["reviewers"]["review_gate"]["effective_mode"], "disabled")
         self.assertEqual(exception["reviewers"]["provenance"]["effective_mode"], "advisory")
         self.assertTrue(exception["reviewers"]["central_review"]["policy_eligible"])
 
         app = policy["repositories"]["acme/app"]
-        self.assertEqual(app["checks"]["required_contexts"], ["validate"])
+        self.assertEqual(app["checks"]["required_contexts"], ["mv2sa/review-gate"])
         self.assertEqual(app["pins"]["required_workflows"], ["pr-intake.yml"])
         self.assertEqual(app["reviewers"]["review_gate"]["effective_mode"], "required")
 
@@ -384,6 +385,28 @@ class ResolvePolicyTests(unittest.TestCase):
         cases.append(("unknown exception area", catalog))
 
         catalog = _catalog()
+        catalog["repositories"]["acme/app"]["exceptions"] = {"bogus": None}
+        cases.append(("removing a field that is not inherited", catalog))
+
+        catalog = _catalog()
+        catalog["categories"]["infrastructure"]["defaults"]["checks"]["required_contexts"] = [
+            "Validate"
+        ]
+        cases.append(("required gate without required context", catalog))
+
+        catalog = _catalog()
+        catalog["categories"]["applications"]["defaults"]["reviewers"]["review_gate"] = {
+            "effective_mode": "advisory"
+        }
+        cases.append(("non-required gate with required context", catalog))
+
+        catalog = _catalog()
+        catalog["repositories"]["acme/app"]["exceptions"] = {
+            "reviewers": {"review_gate": {"effective_mode": "disabled"}}
+        }
+        cases.append(("exception creates incompatible gate pair", catalog))
+
+        catalog = _catalog()
         catalog["repositories"]["acme/app"]["reason"] = "archived"
         cases.append(("retired-only field on active entry", catalog))
 
@@ -409,16 +432,22 @@ class ResolvePolicyTests(unittest.TestCase):
                     rp.materialize_catalog(value)
 
     def test_validation_diagnostics_do_not_echo_repository_identifiers(self):
-        catalog = _catalog()
-        catalog["repositories"]["acme/secret-repo"] = {
-            "category": "applications",
-            "exceptions": {"checks": {"unsupported": True}},
-        }
-        with self.assertRaises(rp.CatalogError) as ctx:
-            rp.materialize_catalog(catalog)
-        message = str(ctx.exception)
-        self.assertNotIn("secret-repo", message)
-        self.assertNotIn("acme/", message)
+        for exceptions in (
+            {"checks": {"unsupported": True}},
+            {"acme/secret-repo": None},
+            {"reviewers": {"acme/secret-repo": None}},
+        ):
+            with self.subTest(exceptions=exceptions):
+                catalog = _catalog()
+                catalog["repositories"]["acme/secret-repo"] = {
+                    "category": "applications",
+                    "exceptions": copy.deepcopy(exceptions),
+                }
+                with self.assertRaises(rp.CatalogError) as ctx:
+                    rp.materialize_catalog(catalog)
+                message = str(ctx.exception)
+                self.assertNotIn("secret-repo", message)
+                self.assertNotIn("acme/", message)
 
     def test_committed_catalog_materializes_public_enrollments_and_retired_entries(self):
         raw_text = CATALOG_PATH.read_text(encoding="utf-8")
@@ -475,6 +504,61 @@ class ResolvePolicyTests(unittest.TestCase):
         profile = policy["repositories"]["mv2sa/mv2sa"]
         self.assertFalse(profile["protection"]["pull_request_required"])
         self.assertEqual(profile["reviewers"]["review_gate"]["effective_mode"], "disabled")
+        for slug in (
+            "mv2sa/omos-queues",
+            "mv2sa/openchamber-agent-task-timeline",
+            "mv2sa/openchamber-codex-reset-forecast",
+        ):
+            self.assertEqual(policy["repositories"][slug]["checks"]["required_contexts"], ["Check"])
+            self.assertEqual(
+                policy["repositories"][slug]["reviewers"]["review_gate"]["effective_mode"],
+                "disabled",
+            )
+        self.assertEqual(
+            policy["repositories"]["mv2sa/agent-toolkit-companion"]["checks"]["required_contexts"],
+            [],
+        )
+
+        inherited = copy.deepcopy(catalog)
+        inherited["repositories"] = {"acme/infra-inherited": {"category": "infrastructure"}}
+        inherited["retired_repositories"] = {}
+        inherited_policy = rp.materialize_catalog(inherited)
+        infra_inherited = inherited_policy["repositories"]["acme/infra-inherited"]
+        self.assertEqual(infra_inherited["checks"]["required_contexts"], ["mv2sa/review-gate"])
+        self.assertEqual(infra_inherited["reviewers"]["review_gate"]["effective_mode"], "required")
+
+    def test_copilot_disabled_exception_produces_no_copilot_drift(self):
+        policy = rp.materialize_catalog(_catalog())
+        self.assertEqual(
+            policy["repositories"]["acme/infra-exception"]["reviewers"]["copilot"],
+            {"enabled": False},
+        )
+        inventory = {
+            "schema_version": 1,
+            "scope": "participating",
+            "repositories": [
+                {
+                    "repo": "acme/infra-exception",
+                    "visibility": "public",
+                    "copilot": {
+                        "ruleset_rule": {
+                            "status": "known",
+                            "enabled": False,
+                            "review_on_push": None,
+                            "review_draft_pull_requests": None,
+                        }
+                    },
+                }
+            ],
+        }
+        report = DR.evaluate_drift(inventory, policy, evaluated_at="2026-12-30T00:00:00Z")
+        entry = next(
+            item for item in report["repositories"] if item["repo"] == "acme/infra-exception"
+        )
+        copilot_drifts = [
+            item for item in entry["drift"] if item["field"].startswith("reviewers.copilot.")
+        ]
+        self.assertEqual(copilot_drifts, [])
 
     def test_materialized_policy_integrates_with_report_drift_and_retired_stays_unmanaged(self):
         policy = rp.materialize_catalog(_catalog())
@@ -525,6 +609,25 @@ class ResolvePolicyTests(unittest.TestCase):
             self.assertEqual(stdout.getvalue(), "")
             self.assertIn("ERROR:", stderr.getvalue())
             self.assertNotIn("secret-repo", stderr.getvalue())
+
+            for index, exceptions in enumerate(
+                (
+                    {"acme/secret-repo": None},
+                    {"reviewers": {"acme/secret-repo": None}},
+                )
+            ):
+                removal_bad = _catalog()
+                removal_bad["repositories"]["acme/app"]["exceptions"] = exceptions
+                removal_path = Path(tmp) / f"removal-bad-{index}.json"
+                removal_path.write_text(json.dumps(removal_bad), encoding="utf-8")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = rp.main(["--catalog", str(removal_path)])
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("ERROR:", stderr.getvalue())
+                self.assertNotIn("secret-repo", stderr.getvalue())
 
             duplicate_path = Path(tmp) / "duplicate.json"
             duplicate_path.write_text(
