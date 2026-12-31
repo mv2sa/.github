@@ -454,6 +454,10 @@ def _derive_policy_snapshot_interventions(
     last_known_repos: dict[str, dict[str, Any]] = {}
     last_seen_ts_by_repo: dict[str, datetime] = {}
 
+    # Per-repository observation timestamps for true per-repo gap detection
+    obs_ts_by_repo: dict[str, list[datetime]] = {}
+    slug_by_low: dict[str, str] = {}
+
     for ts, repo_states, missing_fields in parsed:
         if window_start_dt is not None and window_end_dt is not None and window_start_dt <= ts < window_end_dt:
             in_window_count += 1
@@ -472,24 +476,7 @@ def _derive_policy_snapshot_interventions(
             )
 
         if prev_ts is not None:
-            gap_hours = (ts - prev_ts).total_seconds() / 3600.0
-            if gap_hours > max_gap_hours:
-                all_slugs = sorted(
-                    {r["slug"] for r in last_known_repos.values()} | {r["slug"] for r in repo_states.values()}
-                )
-                uncertain.append(
-                    {
-                        "kind": "uncertain",
-                        "reason": "telemetry_gap",
-                        "start_utc": _fmt_utc(prev_ts),
-                        "end_utc": _fmt_utc(ts),
-                        "source": "policy_snapshot",
-                        "affected_repositories": all_slugs,
-                        "detail": f"Policy snapshot gap of {gap_hours:.1f}h exceeds max_gap_hours ({max_gap_hours}h).",
-                    }
-                )
-
-            # Flag previously observed repositories missing from this snapshot (while retaining their last-known state!)
+            # Flag previously observed repositories missing from this snapshot (while retaining their last-known state)
             disappeared = sorted(set(last_known_repos) - set(repo_states))
             if disappeared:
                 uncertain.append(
@@ -554,41 +541,59 @@ def _derive_policy_snapshot_interventions(
         for low, state in repo_states.items():
             last_known_repos[low] = state
             last_seen_ts_by_repo[low] = ts
+            slug_by_low[low] = state["slug"]
+            obs_ts_by_repo.setdefault(low, []).append(ts)
 
-    # Check leading and trailing window gaps when snapshots exist inside or around a bounded window
-    if window_start_dt is not None and window_end_dt is not None and parsed:
-        all_known_slugs = sorted({r["slug"] for r in last_known_repos.values()}) or ["*"]
-        in_win_ts = [ts for ts, _, _ in parsed if window_start_dt <= ts < window_end_dt]
-        pre_win_ts = [ts for ts, _, _ in parsed if ts < window_start_dt]
-        if in_win_ts:
-            anchor_start = max(pre_win_ts) if pre_win_ts else window_start_dt
-            first_in = min(in_win_ts)
-            if (first_in - anchor_start).total_seconds() / 3600.0 > max_gap_hours:
-                gap_s = max(anchor_start, window_start_dt)
-                uncertain.append(
-                    {
-                        "kind": "uncertain",
-                        "reason": "telemetry_gap",
-                        "start_utc": _fmt_utc(gap_s),
-                        "end_utc": _fmt_utc(first_in),
-                        "source": "policy_snapshot",
-                        "affected_repositories": all_known_slugs,
-                        "detail": f"Leading policy snapshot gap exceeds max_gap_hours ({max_gap_hours}h).",
-                    }
-                )
-            last_in = max(in_win_ts)
-            if (window_end_dt - last_in).total_seconds() / 3600.0 > max_gap_hours:
-                uncertain.append(
-                    {
-                        "kind": "uncertain",
-                        "reason": "telemetry_gap",
-                        "start_utc": _fmt_utc(last_in),
-                        "end_utc": _fmt_utc(window_end_dt),
-                        "source": "policy_snapshot",
-                        "affected_repositories": all_known_slugs,
-                        "detail": f"Trailing policy snapshot gap exceeds max_gap_hours ({max_gap_hours}h).",
-                    }
-                )
+    # Compute per-repository telemetry gaps (interior, leading, trailing), clipped to [window_start_dt, window_end_dt)
+    seen_gaps: set[tuple[str, str, str]] = set()
+
+    def _emit_gap(gap_s: datetime, gap_e: datetime, slug: str, label: str) -> None:
+        if window_start_dt is not None and window_end_dt is not None:
+            gap_s = max(gap_s, window_start_dt)
+            gap_e = min(gap_e, window_end_dt)
+        if gap_e <= gap_s:
+            return
+        s_str, e_str = _fmt_utc(gap_s), _fmt_utc(gap_e)
+        gkey = (s_str, e_str, slug.lower())
+        if gkey in seen_gaps:
+            return
+        seen_gaps.add(gkey)
+        uncertain.append(
+            {
+                "kind": "uncertain",
+                "reason": "telemetry_gap",
+                "start_utc": s_str,
+                "end_utc": e_str,
+                "source": "policy_snapshot",
+                "affected_repositories": [slug],
+                "detail": f"{label} policy snapshot gap exceeds max_gap_hours ({max_gap_hours}h).",
+            }
+        )
+
+    for low, ts_list in sorted(obs_ts_by_repo.items()):
+        slug = slug_by_low[low]
+        ordered = sorted(set(ts_list))
+        for i in range(len(ordered) - 1):
+            t0, t1 = ordered[i], ordered[i + 1]
+            if (t1 - t0).total_seconds() / 3600.0 > max_gap_hours:
+                _emit_gap(t0, t1, slug, "Interior")
+
+        if window_start_dt is not None and window_end_dt is not None:
+            in_win = [t for t in ordered if window_start_dt <= t < window_end_dt]
+            pre_win = [t for t in ordered if t < window_start_dt]
+            if in_win:
+                first_in = in_win[0]
+                if first_in > window_start_dt:
+                    anchor = pre_win[-1] if pre_win else window_start_dt
+                    if (first_in - anchor).total_seconds() / 3600.0 > max_gap_hours:
+                        _emit_gap(window_start_dt, first_in, slug, "Leading")
+                last_in = in_win[-1]
+                if (window_end_dt - last_in).total_seconds() / 3600.0 > max_gap_hours:
+                    _emit_gap(last_in, window_end_dt, slug, "Trailing")
+            elif pre_win:
+                last_pre = pre_win[-1]
+                if (window_end_dt - last_pre).total_seconds() / 3600.0 > max_gap_hours:
+                    _emit_gap(window_start_dt, window_end_dt, slug, "Full-window")
 
     return interventions, uncertain, in_window_count
 
@@ -609,41 +614,61 @@ def _diff_scoped_revisions(
     for rec in normalized:
         prefix = scope_prefix_fn(rec)
         grouped_diffs: dict[tuple[tuple[str, ...], str, str], dict[str, Any]] = {}
+
+        def _record_diff(prev_rec: dict[str, Any], target_slug: str) -> None:
+            changed_cats: list[str] = []
+            diff_before: dict[str, Any] = {}
+            diff_after: dict[str, Any] = {}
+            for field, cat in field_to_cat:
+                b_val = prev_rec["state"].get(field)
+                a_val = rec["state"].get(field)
+                if b_val != a_val:
+                    changed_cats.append(cat)
+                    diff_before[field] = b_val
+                    diff_after[field] = a_val
+            if changed_cats:
+                cats_tuple = tuple(sorted(set(changed_cats)))
+                gkey = (
+                    cats_tuple,
+                    json.dumps(diff_before, sort_keys=True),
+                    json.dumps(diff_after, sort_keys=True),
+                )
+                grp = grouped_diffs.setdefault(
+                    gkey,
+                    {
+                        "cats": list(cats_tuple),
+                        "before": diff_before,
+                        "after": diff_after,
+                        "repos": set(),
+                        "cohorts": set(),
+                    },
+                )
+                grp["repos"].add(target_slug)
+                grp["cohorts"].update(prev_rec["cohorts"])
+                grp["cohorts"].update(rec["cohorts"])
+
         for slug in rec["repos"]:
-            scope_key = (prefix, slug.lower())
-            prev = last_by_scope.get(scope_key)
-            if prev is not None:
-                changed_cats: list[str] = []
-                diff_before: dict[str, Any] = {}
-                diff_after: dict[str, Any] = {}
-                for field, cat in field_to_cat:
-                    b_val = prev["state"].get(field)
-                    a_val = rec["state"].get(field)
-                    if b_val != a_val:
-                        changed_cats.append(cat)
-                        diff_before[field] = b_val
-                        diff_after[field] = a_val
-                if changed_cats:
-                    cats_tuple = tuple(sorted(set(changed_cats)))
-                    gkey = (
-                        cats_tuple,
-                        json.dumps(diff_before, sort_keys=True),
-                        json.dumps(diff_after, sort_keys=True),
-                    )
-                    grp = grouped_diffs.setdefault(
-                        gkey,
-                        {
-                            "cats": list(cats_tuple),
-                            "before": diff_before,
-                            "after": diff_after,
-                            "repos": set(),
-                            "cohorts": set(),
-                        },
-                    )
-                    grp["repos"].add(slug)
-                    grp["cohorts"].update(prev["cohorts"])
-                    grp["cohorts"].update(rec["cohorts"])
-            last_by_scope[scope_key] = rec
+            low = slug.lower()
+            if low == "*":
+                prev_wild = last_by_scope.get((prefix, "*"))
+                if prev_wild is not None:
+                    _record_diff(prev_wild, "*")
+                # Also propagate global wildcard rollout to any previously tracked concrete scopes under this prefix
+                known_concrete = [k for k in list(last_by_scope) if k[0] == prefix and k[1] != "*"]
+                for ck in known_concrete:
+                    if prev_wild is None:
+                        _record_diff(last_by_scope[ck], "*")
+                    last_by_scope[ck] = rec
+                last_by_scope[(prefix, "*")] = rec
+            else:
+                scope_key = (prefix, low)
+                prev = last_by_scope.get(scope_key)
+                if prev is None:
+                    # Inherit current global wildcard baseline for newly observed concrete scopes
+                    prev = last_by_scope.get((prefix, "*"))
+                if prev is not None:
+                    _record_diff(prev, slug)
+                last_by_scope[scope_key] = rec
 
         for grp in grouped_diffs.values():
             cohorts = sorted(grp["cohorts"]) or [default_cohort_fn(rec)]
@@ -820,10 +845,22 @@ def _classify_operational_status(
     return None, None
 
 
+HOSTED_REVIEW_ACTORS = frozenset({"custom", "spell-decomposer[bot]", "github-actions[bot]"})
+
+
+def _requires_hosted_provenance(container: dict[str, Any], reviewer: str) -> bool:
+    """Return True when the record represents a hosted review that requires route provenance."""
+    src = container.get("source")
+    if isinstance(src, str) and src.lower() == "comment":
+        return True
+    return reviewer.lower() in HOSTED_REVIEW_ACTORS
+
+
 def _parse_route_and_model(
     container: dict[str, Any],
     path: str,
     *,
+    reviewer: str = UNKNOWN,
     allow_top_level_model_fields: bool = False,
 ) -> tuple[str | None, list[dict[str, Any]], dict[str, Any] | None, str, str, str, bool | None, int | None]:
     """Extract and validate route status, attempts, succeeded model, fallback, and failed_attempts."""
@@ -834,7 +871,16 @@ def _parse_route_and_model(
     route_status = route_obj.get("status") if "status" in route_obj else container.get("provenance_status")
     if route_status is not None and not isinstance(route_status, str):
         raise HistoryError(f"{path}.provenance_status must be a string")
-    if route_raw is not None and route_status is None:
+    if route_status is None and (
+        route_raw is not None
+        or (
+            _requires_hosted_provenance(container, reviewer)
+            and container.get("failure_category") is None
+            and container.get("kind") is None
+            and container.get("http_status") is None
+            and container.get("outcome") != "failed"
+        )
+    ):
         route_status = "absent"
 
     attempts_raw = route_obj.get("attempts")
@@ -930,7 +976,7 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
                     effort,
                     fallback_flag,
                     failed_attempts,
-                ) = _parse_route_and_model(entry, f"platform_evidence[{idx}].entries[{e_idx}]")
+                ) = _parse_route_and_model(entry, f"platform_evidence[{idx}].entries[{e_idx}]", reviewer=reviewer)
                 fc_raw = entry.get("failure_category")
                 if fc_raw is not None:
                     _require_str(fc_raw, f"platform_evidence[{idx}].entries[{e_idx}].failure_category", max_len=120)
@@ -1067,7 +1113,7 @@ def _normalize_platform_evidence(raw_records: list[dict[str, Any]]) -> list[dict
             effort,
             fallback_flag,
             failed_attempts,
-        ) = _parse_route_and_model(obj, f"platform_evidence[{idx}]", allow_top_level_model_fields=True)
+        ) = _parse_route_and_model(obj, f"platform_evidence[{idx}]", reviewer=reviewer, allow_top_level_model_fields=True)
 
         model_cohort_raw = obj.get("model_cohort")
         if model_cohort_raw is not None:
@@ -1192,35 +1238,49 @@ def _interval_overlaps_segment(ui_s: datetime, ui_e: datetime, seg_s: datetime, 
     return ui_s < seg_e and ui_e > seg_s
 
 
-def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize_segment_events(
+    events: list[dict[str, Any]],
+    *,
+    cross_regime_prs: set[tuple[str, int]] | None = None,
+) -> dict[str, Any]:
     """Summarize reviewer quality strictly separately from operational incidents.
 
-    Separates clean execution counts from evaluated quality denominators so missing
-    quality outcomes stay incomplete rather than counting as unsuccessful reviews.
+    Separates clean execution counts from metric-specific evaluated quality denominators
+    so missing outcomes or missing exchange counts stay incomplete rather than depressing rates.
+    Excludes shared PR outcomes that span multiple configuration regimes.
     """
+    cross_prs = cross_regime_prs or set()
     quality_events = [e for e in events if e["incident_kind"] is None]
     incident_events = [e for e in events if e["incident_kind"] is not None]
 
     # PR-level quality aggregation (each PR counted once when pr_number is present)
     pr_outcomes: dict[tuple[str, int], tuple[bool | None, int | None]] = {}
     anon_outcomes: list[tuple[bool | None, int | None]] = []
+    cross_regime_excluded = 0
+    seen_cross: set[tuple[str, int]] = set()
     for e in quality_events:
         fc = e["first_clean_achieved"] if e["first_clean_achieved"] is not None else e["pr_level_first_clean"]
         ex = e["substantive_exchanges"] if e["substantive_exchanges"] is not None else e["pr_level_exchanges"]
         if e["pr_number"] is not None:
             pk = (e["repo"].lower(), e["pr_number"])
+            if pk in cross_prs and e["first_clean_achieved"] is None:
+                if pk not in seen_cross:
+                    seen_cross.add(pk)
+                    cross_regime_excluded += 1
+                continue
             if pk not in pr_outcomes or (pr_outcomes[pk][0] is None and fc is not None):
                 pr_outcomes[pk] = (fc, ex)
         else:
             anon_outcomes.append((fc, ex))
 
     all_outcomes = list(pr_outcomes.values()) + anon_outcomes
-    evaluated_outcomes = [(fc, ex) for fc, ex in all_outcomes if fc is not None]
-    missing_outcome_count = len(all_outcomes) - len(evaluated_outcomes)
+    evaluated_eventual = [(fc, ex) for fc, ex in all_outcomes if fc is not None]
+    evaluated_first_pass = [(fc, ex) for fc, ex in evaluated_eventual if (fc is False) or (ex is not None)]
+    missing_outcome_count = len(all_outcomes) - len(evaluated_eventual)
 
-    clean_exchanges = sorted(ex for fc, ex in evaluated_outcomes if fc is True and ex is not None)
-    first_pass_clean = sum(1 for fc, ex in evaluated_outcomes if fc is True and ex == 0)
-    eventual_clean = sum(1 for fc, _ in evaluated_outcomes if fc is True)
+    clean_exchanges = sorted(ex for fc, ex in evaluated_eventual if fc is True and ex is not None)
+    first_pass_clean = sum(1 for fc, ex in evaluated_first_pass if fc is True and ex == 0)
+    eventual_clean = sum(1 for fc, _ in evaluated_eventual if fc is True)
 
     inc_by_kind = Counter(e["incident_kind"] for e in incident_events)
 
@@ -1235,28 +1295,26 @@ def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         q_grp = [e for e in grp if e["incident_kind"] is None]
         i_grp = [e for e in grp if e["incident_kind"] is not None]
         q_eval = [e for e in q_grp if e["first_clean_achieved"] is not None]
+        q_fp_eval = [e for e in q_eval if (e["first_clean_achieved"] is False) or (e["substantive_exchanges"] is not None)]
         q_vals = sorted(
             e["substantive_exchanges"]
             for e in q_eval
             if e["first_clean_achieved"] is True and e["substantive_exchanges"] is not None
         )
+        c_fp_clean = sum(1 for e in q_fp_eval if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0)
+        c_ev_clean = sum(1 for e in q_eval if e["first_clean_achieved"] is True)
         by_cohort[ckey] = {
             "total_observations": len(grp),
             "reviewer_quality": {
                 "clean_executions": len(q_grp),
                 "evaluated_denominator": len(q_eval),
+                "evaluated_first_pass_denominator": len(q_fp_eval),
                 "missing_outcome_count": len(q_grp) - len(q_eval),
                 "evaluated_clean_denominator": len(q_vals),
-                "first_pass_clean_count": sum(1 for e in q_eval if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0),
-                "first_pass_clean_rate": _rate(
-                    sum(1 for e in q_eval if e["first_clean_achieved"] is True and e["substantive_exchanges"] == 0),
-                    len(q_eval),
-                ),
-                "eventual_clean_count": sum(1 for e in q_eval if e["first_clean_achieved"] is True),
-                "eventual_clean_rate": _rate(
-                    sum(1 for e in q_eval if e["first_clean_achieved"] is True),
-                    len(q_eval),
-                ),
+                "first_pass_clean_count": c_fp_clean,
+                "first_pass_clean_rate": _rate(c_fp_clean, len(q_fp_eval)),
+                "eventual_clean_count": c_ev_clean,
+                "eventual_clean_rate": _rate(c_ev_clean, len(q_eval)),
                 "median_exchanges": _percentile(q_vals, 0.50),
                 "p90_exchanges": _percentile(q_vals, 0.90),
             },
@@ -1270,13 +1328,15 @@ def _summarize_segment_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         "total_observations": len(events),
         "reviewer_quality": {
             "clean_executions": len(quality_events),
-            "evaluated_denominator": len(evaluated_outcomes),
+            "evaluated_denominator": len(evaluated_eventual),
+            "evaluated_first_pass_denominator": len(evaluated_first_pass),
             "missing_outcome_count": missing_outcome_count,
+            "cross_regime_excluded_count": cross_regime_excluded,
             "evaluated_clean_denominator": len(clean_exchanges),
             "first_pass_clean_count": first_pass_clean,
-            "first_pass_clean_rate": _rate(first_pass_clean, len(evaluated_outcomes)),
+            "first_pass_clean_rate": _rate(first_pass_clean, len(evaluated_first_pass)),
             "eventual_clean_count": eventual_clean,
-            "eventual_clean_rate": _rate(eventual_clean, len(evaluated_outcomes)),
+            "eventual_clean_rate": _rate(eventual_clean, len(evaluated_eventual)),
             "median_exchanges": _percentile(clean_exchanges, 0.50),
             "p90_exchanges": _percentile(clean_exchanges, 0.90),
             "operational_failures_excluded_from_quality": len(incident_events),
@@ -1388,9 +1448,21 @@ def build_intervention_history(
     if start_dt is not None and end_dt is not None:
         cut_points = sorted({_parse_utc(it["timestamp_utc"], "cut") for it in strictly_mid_window_splitting})
         boundaries = [start_dt] + cut_points + [end_dt]
+        # Identify PRs with clean reviews spanning multiple configuration regimes so shared outcomes are never double-counted
+        pr_seg_membership: dict[tuple[str, int], set[int]] = {}
+        seg_event_lists: list[list[dict[str, Any]]] = []
         for seg_idx in range(len(boundaries) - 1):
             seg_s, seg_e = boundaries[seg_idx], boundaries[seg_idx + 1]
-            seg_events = [e for e in window_events if seg_s <= e["ts"] < seg_e]
+            s_evs = [e for e in window_events if seg_s <= e["ts"] < seg_e]
+            seg_event_lists.append(s_evs)
+            for e in s_evs:
+                if e["incident_kind"] is None and e["pr_number"] is not None:
+                    pr_seg_membership.setdefault((e["repo"].lower(), e["pr_number"]), set()).add(seg_idx)
+        cross_regime_prs = {pk for pk, segs in pr_seg_membership.items() if len(segs) > 1}
+
+        for seg_idx in range(len(boundaries) - 1):
+            seg_s, seg_e = boundaries[seg_idx], boundaries[seg_idx + 1]
+            seg_events = seg_event_lists[seg_idx]
             triggering = [
                 it["intervention_id"]
                 for it in in_window_interventions
@@ -1414,7 +1486,7 @@ def build_intervention_history(
                     "triggering_interventions": triggering,
                     "has_uncertain_interval": len(overlapping_uncertain) > 0,
                     "uncertain_reasons": sorted(set(overlapping_uncertain)),
-                    **_summarize_segment_events(seg_events),
+                    **_summarize_segment_events(seg_events, cross_regime_prs=cross_regime_prs),
                 }
             )
     else:
@@ -1501,33 +1573,38 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     segments = mapping["segments"]
 
     # Reconcile intervention schemas and counts
-    intervention_ids: set[str] = set()
+    interventions_by_id: dict[str, dict[str, Any]] = {}
     for i, it in enumerate(interventions):
         obj = _require_dict(it, f"history.interventions[{i}]")
         iid = _require_str(obj.get("intervention_id"), f"history.interventions[{i}].intervention_id", max_len=32)
         _parse_utc(obj.get("timestamp_utc"), f"history.interventions[{i}].timestamp_utc")
-        intervention_ids.add(iid)
+        if not isinstance(obj.get("splits_window"), bool):
+            raise HistoryError(f"history.interventions[{i}].splits_window must be a boolean")
+        interventions_by_id[iid] = obj
     if not _is_int(summary.get("total_interventions")) or summary["total_interventions"] != len(interventions):
         raise HistoryError("history.summary.total_interventions does not match interventions length")
 
-    # Reconcile incident & uncertain counts
+    # Reconcile incident & uncertain counts AND exact uncertain_intervals contents
     inc_counter: Counter[str] = Counter()
+    expected_uncertain: list[dict[str, Any]] = []
     for i, inc in enumerate(incidents):
         obj = _require_dict(inc, f"history.operational_incidents[{i}]")
         kind = _require_str(obj.get("kind"), f"history.operational_incidents[{i}].kind", max_len=32)
         if kind not in INCIDENT_KINDS:
             raise HistoryError(f"history.operational_incidents[{i}].kind is unsupported")
         inc_counter[kind] += 1
+        if kind == "uncertain":
+            expected_uncertain.append(obj)
     inc_by_kind = _require_dict(summary.get("incidents_by_kind"), "history.summary.incidents_by_kind")
     for k in ("outage", "quota", "fallback", "uncertain"):
         if not _is_int(inc_by_kind.get(k)) or inc_by_kind[k] != inc_counter.get(k, 0):
             raise HistoryError(f"history.summary.incidents_by_kind.{k} does not match operational_incidents")
     if not _is_int(summary.get("uncertain_interval_count")) or summary["uncertain_interval_count"] != len(uncertain):
         raise HistoryError("history.summary.uncertain_interval_count does not match uncertain_intervals length")
-    if len(uncertain) != inc_counter.get("uncertain", 0):
-        raise HistoryError("history.uncertain_intervals length does not match uncertain operational_incidents")
+    if uncertain != expected_uncertain:
+        raise HistoryError("history.uncertain_intervals does not match uncertain entries in operational_incidents")
 
-    # Reconcile segment count, contiguity, intervention refs, and quality/incident totals
+    # Reconcile segment count, expected splitting boundaries/triggers, and quality/incident totals
     if not _is_int(summary.get("segment_count")) or summary["segment_count"] != len(segments):
         raise HistoryError("history.summary.segment_count does not match segments length")
     if len(segments) < 1:
@@ -1537,11 +1614,26 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
 
     win_s_raw, win_e_raw = window.get("start_utc"), window.get("end_utc")
     bounded = win_s_raw is not None or win_e_raw is not None
+    expected_triggers_by_ts: dict[datetime, set[str]] = {}
     if bounded:
         win_s = _parse_utc(win_s_raw, "history.window.start_utc")
         win_e = _parse_utc(win_e_raw, "history.window.end_utc")
         if win_e <= win_s:
             raise HistoryError("history.window.end_utc must be after start_utc")
+        splitting_in_win = [
+            it for it in interventions
+            if it["splits_window"] and win_s <= _parse_utc(it["timestamp_utc"], "it.ts") < win_e
+        ]
+        strictly_mid = [it for it in splitting_in_win if _parse_utc(it["timestamp_utc"], "it.ts") > win_s]
+        if window.get("mid_window_intervention_count") != len(strictly_mid):
+            raise HistoryError("history.window.mid_window_intervention_count does not match splitting interventions")
+        expected_cuts = sorted({_parse_utc(it["timestamp_utc"], "it.ts") for it in strictly_mid})
+        expected_bounds = [win_s] + expected_cuts + [win_e]
+        if len(segments) != len(expected_bounds) - 1:
+            raise HistoryError("history.segments count does not match expected splitting boundaries")
+        for it in splitting_in_win:
+            its = _parse_utc(it["timestamp_utc"], "it.ts")
+            expected_triggers_by_ts.setdefault(its, set()).add(it["intervention_id"])
 
     prev_end: datetime | None = None
     for idx, seg in enumerate(segments):
@@ -1552,15 +1644,27 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
         if not isinstance(trigs, list):
             raise HistoryError(f"history.segments[{idx}].triggering_interventions must be a JSON array")
         for tid in trigs:
-            if not isinstance(tid, str) or tid not in intervention_ids:
+            if not isinstance(tid, str) or tid not in interventions_by_id:
                 raise HistoryError(f"history.segments[{idx}] references unknown intervention_id")
+            if not interventions_by_id[tid]["splits_window"]:
+                raise HistoryError(f"history.segments[{idx}] references non-splitting intervention_id")
         rq = _require_dict(s_obj.get("reviewer_quality"), f"history.segments[{idx}].reviewer_quality")
         oi = _require_dict(s_obj.get("operational_incidents"), f"history.segments[{idx}].operational_incidents")
         tot_obs = s_obj.get("total_observations")
         clean_ex = rq.get("clean_executions")
+        eval_den = rq.get("evaluated_denominator")
+        fp_den = rq.get("evaluated_first_pass_denominator")
+        fp_cnt = rq.get("first_pass_clean_count")
+        ev_cnt = rq.get("eventual_clean_count")
+        clean_den = rq.get("evaluated_clean_denominator")
+        excl_ops = rq.get("operational_failures_excluded_from_quality")
         oi_tot = oi.get("total")
-        if not (_is_int(tot_obs) and _is_int(clean_ex) and _is_int(oi_tot)) or tot_obs != clean_ex + oi_tot:
+        if not all(_is_int(v) and v >= 0 for v in (tot_obs, clean_ex, eval_den, fp_den, fp_cnt, ev_cnt, clean_den, excl_ops, oi_tot)):
+            raise HistoryError(f"history.segments[{idx}] contains invalid numeric quality/incident totals")
+        if tot_obs != clean_ex + oi_tot or excl_ops != oi_tot:
             raise HistoryError(f"history.segments[{idx}] observation totals do not reconcile")
+        if not (eval_den <= clean_ex and fp_den <= eval_den and fp_cnt <= fp_den and fp_cnt <= ev_cnt <= eval_den and clean_den <= ev_cnt):
+            raise HistoryError(f"history.segments[{idx}] reviewer_quality denominators/numerators are inconsistent")
         oi_bk = _require_dict(oi.get("by_kind"), f"history.segments[{idx}].operational_incidents.by_kind")
         if sum(v for v in oi_bk.values() if _is_int(v)) != oi_tot:
             raise HistoryError(f"history.segments[{idx}] incident by_kind does not sum to total")
@@ -1568,12 +1672,11 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
         if bounded:
             seg_s = _parse_utc(s_obj.get("start_utc"), f"history.segments[{idx}].start_utc")
             seg_e = _parse_utc(s_obj.get("end_utc"), f"history.segments[{idx}].end_utc")
-            if seg_e <= seg_s:
-                raise HistoryError(f"history.segments[{idx}] has non-positive duration")
-            if idx == 0 and seg_s != win_s:
-                raise HistoryError("history.segments[0].start_utc does not match window.start_utc")
-            if prev_end is not None and seg_s != prev_end:
-                raise HistoryError(f"history.segments[{idx}] is not contiguous with previous segment")
+            if seg_s != expected_bounds[idx] or seg_e != expected_bounds[idx + 1]:
+                raise HistoryError(f"history.segments[{idx}] boundaries do not match expected splitting regime")
+            exp_trigs = expected_triggers_by_ts.get(seg_s, set())
+            if set(trigs) != exp_trigs or len(trigs) != len(exp_trigs):
+                raise HistoryError(f"history.segments[{idx}].triggering_interventions does not match splitting interventions at segment start")
             prev_end = seg_e
     if bounded and prev_end != win_e:
         raise HistoryError("history.segments[-1].end_utc does not match window.end_utc")

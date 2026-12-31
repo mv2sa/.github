@@ -387,6 +387,157 @@ class InterventionHistoryTests(unittest.TestCase):
         with self.assertRaises(IH.HistoryError):
             IH.verify_history_manifest(_re_digest(bad4))
 
+        # 5) Descriptive (non-splitting) platform transition used as a segment trigger
+        plat_id = [it["intervention_id"] for it in base_hist["interventions"] if not it["splits_window"]][0]
+        bad5 = copy.deepcopy(base_hist)
+        bad5["segments"][1]["triggering_interventions"] = [plat_id]
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad5))
+
+        # 6) Missing required trigger on segment 1
+        bad6 = copy.deepcopy(base_hist)
+        bad6["segments"][1]["triggering_interventions"] = []
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad6))
+
+        # 7) evaluated_denominator > clean_executions
+        bad7 = copy.deepcopy(base_hist)
+        bad7["segments"][0]["reviewer_quality"]["evaluated_denominator"] = bad7["segments"][0]["reviewer_quality"]["clean_executions"] + 1
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad7))
+
+        # 8) uncertain_intervals content differs from uncertain operational_incidents
+        bad8 = copy.deepcopy(base_hist)
+        if bad8["uncertain_intervals"]:
+            bad8["uncertain_intervals"][0] = {**bad8["uncertain_intervals"][0], "reason": "tampered_reason"}
+            with self.assertRaises(IH.HistoryError):
+                IH.verify_history_manifest(_re_digest(bad8))
+
+    def test_cross_regime_pr_missing_exchanges_and_omitted_hosted_provenance(self) -> None:
+        # 1) One PR with clean reviews before AND after a mid-window config intervention (Jan 10)
+        #    -> shared PR outcome must NOT be counted in either regime (cross_regime_excluded_count == 1)
+        cross_pr = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
+            "pr": {"number": 88, "created_at": "2027-01-05T10:00:00Z"},
+            "review_evidence": {
+                "entries": [
+                    {
+                        "actor": "spell-decomposer[bot]",
+                        "submitted": "2027-01-06T10:00:00Z",
+                        "provenance_status": "present",
+                        "succeeded_model": "openai/gpt-6.2-sol#medium",
+                    },
+                    {
+                        "actor": "spell-decomposer[bot]",
+                        "submitted": "2027-01-12T10:00:00Z",
+                        "provenance_status": "present",
+                        "succeeded_model": "openai/gpt-6.2-sol#medium",
+                    },
+                ],
+                "failures": [],
+            },
+            "observation": {"policy_cohort": "infrastructure", "substantive_exchanges": 0, "first_clean_achieved": True},
+        }
+        # 2) Event with first_clean_achieved=True and substantive_exchanges=None -> eventual_clean_rate=1.0, first_pass_clean_rate=None
+        missing_ex_ev = {
+            "submitted": "2027-01-04T10:00:00Z",
+            "repo": "mv2sa/.github",
+            "pr_number": 89,
+            "actor": "copilot-pull-request-reviewer[bot]",
+            "first_clean_achieved": True,
+            "substantive_exchanges": None,
+        }
+        # 3) Hosted source=comment, actor=custom review with OMITTED route & provenance_status -> uncertain (NOT clean!)
+        omitted_hosted_light = {
+            "submitted": "2027-01-04T11:00:00Z",
+            "repo": "mv2sa/.github",
+            "pr_number": 90,
+            "source": "comment",
+            "actor": "custom",
+        }
+        omitted_hosted_db = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
+            "pr": {"number": 91, "created_at": "2027-01-04T12:00:00Z"},
+            "review_evidence": {
+                "entries": [
+                    {"source": "comment", "actor": "custom", "submitted": "2027-01-04T12:05:00Z", "provenance_status": None}
+                ],
+                "failures": [],
+            },
+        }
+        hist = IH.build_intervention_history(
+            toolkit_versions=[
+                {"timestamp_utc": "2027-01-01T00:00:00Z", "version": "2.4.0"},
+                {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.5.0"},
+            ],
+            platform_evidence=[cross_pr, missing_ex_ev, omitted_hosted_light, omitted_hosted_db],
+            window_start_utc="2027-01-01T00:00:00Z",
+            window_end_utc="2027-01-20T00:00:00Z",
+        )
+        self.assertEqual(len(hist["segments"]), 2)
+        seg0, seg1 = hist["segments"][0], hist["segments"][1]
+        # PR 88 excluded from both segments' evaluated denominators; PR 89 gives eventual_clean_rate=1.0, first_pass=None
+        self.assertEqual(seg0["reviewer_quality"]["cross_regime_excluded_count"], 1)
+        self.assertEqual(seg0["reviewer_quality"]["evaluated_denominator"], 1)
+        self.assertEqual(seg0["reviewer_quality"]["eventual_clean_rate"], 1.0)
+        self.assertEqual(seg0["reviewer_quality"]["evaluated_first_pass_denominator"], 0)
+        self.assertIsNone(seg0["reviewer_quality"]["first_pass_clean_rate"])
+        self.assertEqual(seg1["reviewer_quality"]["cross_regime_excluded_count"], 1)
+        self.assertEqual(seg1["reviewer_quality"]["evaluated_denominator"], 0)
+        # Both omitted/null hosted reviews flagged as uncertain (NOT clean)
+        self.assertEqual(seg0["operational_incidents"]["by_kind"]["uncertain"], 2)
+
+    def test_wildcard_rollout_both_directions_and_per_repo_snapshot_gaps(self) -> None:
+        # Both wildcard rollout directions for Toolkit and workflows:
+        # Global 2.4 -> repo-a 2.5 (1 intervention on repo-a) -> Global 2.6 (1 intervention on *)
+        tk = [
+            {"timestamp_utc": "2027-01-01T00:00:00Z", "version": "2.4.0"},
+            {"timestamp_utc": "2027-01-05T00:00:00Z", "repo": "mv2sa/repo-a", "version": "2.5.0"},
+            {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.6.0"},
+        ]
+        wf = [
+            {"timestamp_utc": "2027-01-01T00:00:00Z", "workflow": "pr-review.yml", "model": "gpt-6.2-sol"},
+            {"timestamp_utc": "2027-01-06T00:00:00Z", "repo": "mv2sa/repo-a", "workflow": "pr-review.yml", "model": "gpt-6.3-astra"},
+            {"timestamp_utc": "2027-01-11T00:00:00Z", "workflow": "pr-review.yml", "model": "gpt-6.4-nova"},
+        ]
+        roll_hist = IH.build_intervention_history(toolkit_versions=tk, workflow_revisions=wf)
+        self.assertEqual(roll_hist["summary"]["total_interventions"], 4)
+
+        # Per-repo gap detection: repo-b snapshotted frequently while repo-a is absent Jan 1..Jan 20 (across a Jan 10 split)
+        # Also include a pre-window snapshot (Dec 20) + exact window-start snapshot (Jan 1) -> NO zero-duration leading gap!
+        snaps = [
+            {"generated_at": "2026-12-20T00:00:00Z", "repositories": {"mv2sa/repo-a": {"category": "infrastructure"}, "mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-01T00:00:00Z", "repositories": {"mv2sa/repo-a": {"category": "infrastructure"}, "mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-06T00:00:00Z", "repositories": {"mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-12T00:00:00Z", "repositories": {"mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-18T00:00:00Z", "repositories": {"mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-20T00:00:00Z", "repositories": {"mv2sa/repo-a": {"category": "infrastructure"}, "mv2sa/repo-b": {"category": "extensions"}}},
+            {"generated_at": "2027-01-26T00:00:00Z", "repositories": {"mv2sa/repo-a": {"category": "infrastructure"}, "mv2sa/repo-b": {"category": "extensions"}}},
+        ]
+        gap_hist = IH.build_intervention_history(
+            policy_snapshots=snaps,
+            toolkit_versions=[
+                {"timestamp_utc": "2027-01-01T00:00:00Z", "version": "2.4.0"},
+                {"timestamp_utc": "2027-01-10T00:00:00Z", "version": "2.5.0"},
+            ],
+            platform_evidence=[{"submitted": "2027-01-03T00:00:00Z", "repo": "mv2sa/repo-b", "pr_number": 1, "actor": "copilot"}],
+            window_start_utc="2027-01-01T00:00:00Z",
+            window_end_utc="2027-01-31T00:00:00Z",
+            max_gap_hours=168,
+        )
+        # No zero-duration gap at window_start_utc
+        for ui in gap_hist["uncertain_intervals"]:
+            if ui["reason"] == "telemetry_gap":
+                self.assertNotEqual(ui["start_utc"], ui["end_utc"])
+        # Both segments [Jan 1..Jan 10) and [Jan 10..Jan 31) overlap repo-a's [Jan 1..Jan 20) telemetry_gap!
+        self.assertTrue(gap_hist["segments"][0]["has_uncertain_interval"])
+        self.assertTrue(gap_hist["segments"][1]["has_uncertain_interval"])
+        self.assertIn("telemetry_gap", gap_hist["segments"][1]["uncertain_reasons"])
+
     def test_cli_baseline_binding_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             protocol = IH.OP.validate_protocol(json.loads(PROTOCOL_PATH.read_text(encoding="utf-8")))
