@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "prs": [
+    {
+      "repo": "mv2sa/agent-toolkit", "number": 43, "head": "2e5be8f425ee32c0214994b92184ddaf7bfbf0f9", "merged": true, "mergedAt": "2026-12-28T16:29:19Z",
+      "reconstruction": {"merged": true, "atMerge": {"labels": ["review:approved"], "gate": {"state": "failure", "at": "2026-12-28T16:22:55Z", "description": "#43@main | Blocked by: review:needed"}, "provenance": {"state": "success", "at": "2026-12-28T16:22:55Z", "description": "#43@main | OK v1 sha256:37454814c14b | ai_assisted/manual_declared | dev:1 rev:self_review", "witnessFinalized": true, "supersededByOtherPr": false}, "approvedOnFinal": false}, "missing": [], "absentGates": [], "changedSinceMerge": ["provenance"]},
+      "status_history": [
+        {"context": "mv2sa/pr-provenance", "state": "success", "description": "#43@main | OK v1 sha256:37454814c14b | ai_assisted/manual_declared | dev:1 rev:self_review", "created_at": "2026-12-28T16:22:55Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/review-gate", "state": "failure", "description": "#43@main | Blocked by: review:needed", "created_at": "2026-12-28T16:22:55Z", "creator": {"login": "github-actions[bot]"}}
+      ],
+      "label_events": [
+        {"event": "labeled", "label": {"name": "review:needed"}, "created_at": "2026-12-28T15:39:49Z"},
+        {"event": "labeled", "label": {"name": "review:approved"}, "created_at": "2026-12-28T16:28:57Z"},
+        {"event": "unlabeled", "label": {"name": "review:needed"}, "created_at": "2026-12-28T16:28:58Z"}
+      ]
+    },
+    {
+      "repo": "mv2sa/agent-toolkit", "number": 45, "head": "35624edbdc13a198dd051c15973a7d899440d6f5", "merged": true, "mergedAt": "2026-12-29T00:29:33Z",
+      "reconstruction": {"merged": true, "atMerge": {"labels": ["review:needed"], "gate": {"state": "failure", "at": "2026-12-29T00:04:42Z", "description": "#45@main | Blocked by: review:needed"}, "provenance": {"state": "success", "at": "2026-12-29T00:04:40Z", "description": "#45@main | OK v1 sha256:5be185f79fd3 | ai_assisted/manual_declared | dev:1 rev:self_review", "witnessFinalized": true, "supersededByOtherPr": false}, "approvedOnFinal": false}, "missing": [], "absentGates": [], "changedSinceMerge": []},
+      "status_history": [
+        {"context": "mv2sa/review-gate", "state": "pending", "description": "#45@main | Evaluating PR review gate...", "created_at": "2026-12-29T00:03:35Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/pr-provenance", "state": "success", "description": "#45@main | Advisory (would fail): stale head_sha (recorded 3e3edbc != PR HEAD 35624ed)", "created_at": "2026-12-29T00:03:35Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/pr-provenance", "state": "success", "description": "#45@main | OK v1 sha256:5be185f79fd3 | ai_assisted/manual_declared | dev:1 rev:self_review", "created_at": "2026-12-29T00:04:02Z", "creator": {"login": "github-actions[bot]"}}
+      ],
+      "label_events": [
+        {"event": "labeled", "label": {"name": "review:needed"}, "created_at": "2026-12-28T21:48:17Z"}
+      ]
+    },
+    {
+      "repo": "mv2sa/agent-toolkit", "number": 47, "head": "c9114fae76492c793787bffb5a72d858d188718f", "merged": true, "mergedAt": "2026-12-29T01:14:32Z",
+      "reconstruction": {"merged": true, "atMerge": {"labels": ["review:needed"], "gate": {"state": "failure", "at": "2026-12-29T00:52:02Z", "description": "#47@main | Blocked by: review:needed"}, "provenance": {"state": "success", "at": "2026-12-29T00:52:02Z", "description": "#47@main | OK v1 sha256:88652d679fc2 | ai_assisted/manual_declared | dev:1 rev:self_review", "witnessFinalized": true, "supersededByOtherPr": false}, "approvedOnFinal": false}, "missing": [], "absentGates": [], "changedSinceMerge": []},
+      "status_history": [
+        {"context": "mv2sa/pr-provenance", "state": "success", "description": "#47@main | Advisory (would fail): stale head_sha (recorded 32b1a63 != PR HEAD c9114fa)", "created_at": "2026-12-29T00:51:28Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/review-gate", "state": "failure", "description": "#47@main | Blocked by: review:needed", "created_at": "2026-12-29T00:51:28Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/pr-provenance", "state": "success", "description": "#47@main | OK v1 sha256:88652d679fc2 | ai_assisted/manual_declared | dev:1 rev:self_review", "created_at": "2026-12-29T00:52:02Z", "creator": {"login": "github-actions[bot]"}},
+        {"context": "mv2sa/review-gate", "state": "failure", "description": "#47@main | Blocked by: review:needed", "created_at": "2026-12-29T00:52:02Z", "creator": {"login": "github-actions[bot]"}}
+      ],
+      "label_events": [
+        {"event": "labeled", "label": {"name": "review:needed"}, "created_at": "2026-12-28T22:22:44Z"}
+      ]
+    }
+  ]
+}

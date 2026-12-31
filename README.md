@@ -60,6 +60,19 @@ python3 scripts/report-drift.py --policy "$policy_file" --scope public-participa
 
 The committed catalog enrolls public repositories only and represents retired repositories without activating them; private participating repositories belong in a local catalog copy kept out of version control inside the checkout or a secure temporary directory. See [`POLICY.md`](POLICY.md) for the category defaults, merge semantics, schema validation, and tests.
 
+## Review mode reconciliation
+
+Reconcile required, advisory, and disabled reviewer modes against the intended policy, observed inventory, reviewer drift, and at-merge evidence without mutating settings or policy:
+
+```sh
+python3 scripts/reconcile-review-gates.py --catalog policy/catalog.json --inventory inventory.json \
+  --evidence examples/reconcile-agent-toolkit-replay.json --repo mv2sa/agent-toolkit --format markdown
+python3 scripts/reconcile-review-gates.py --catalog policy/catalog.json --inventory inventory.json \
+  --repo mv2sa/agent-toolkit --window-start 2026-12-29T02:00:00Z --window-end 2026-12-31T03:30:00Z
+```
+
+It replays the sanitized `mv2sa/agent-toolkit` `#43`, `#45`, and `#47` discrepancies, declares the observation window, and requires zero unexplained discrepancies before stricter enforcement is eligible for consideration. See [`RECONCILE.md`](RECONCILE.md) for the rules, replay accounting, and tests.
+
 ## Delivery baseline records and timing
 
 Collect versioned PR delivery baseline records (`schema_version: 1`) joining repository, PR, revisions, inventory policy, authorship provenance, hosted review evidence, verification checks, merge state, follow-up references, and timer-free timing/overhead breakdowns without emitting raw PR or comment text:
