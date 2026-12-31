@@ -123,18 +123,25 @@ def _inventory(record=None, **kwargs):
     }
 
 
-def _status(context, state, description, at, creator="github-actions[bot]"):
-    return {"context": context, "state": state, "description": description,
-            "created_at": at, "creator": {"login": creator}}
+def _status(context, state, description, at, creator="github-actions[bot]", id=None):
+    out = {"context": context, "state": state, "description": description,
+           "created_at": at, "creator": {"login": creator}}
+    if id is not None:
+        out["id"] = id
+    return out
 
 
-def _label_event(event, name, at):
-    return {"event": event, "label": {"name": name}, "created_at": at}
+def _label_event(event, name, at, id=None):
+    out = {"event": event, "label": {"name": name}, "created_at": at}
+    if id is not None:
+        out["id"] = id
+    return out
 
 
 def _raw_entry(number=1, *, repo="mv2sa/agent-toolkit", merged_at="2026-01-02T00:00:00Z", merged=True,
                head="a" * 40, labels=None, gate=SENTINEL, provenance=SENTINEL, approved=False,
-               missing=None, absent_gates=None, changed=None, status_history=None, label_events=None):
+               missing=None, absent_gates=None, changed=None, status_history=None, label_events=None,
+               label_history_complete=None):
     if labels is None:
         labels = ["review:approved"]
     if gate is SENTINEL:
@@ -144,7 +151,7 @@ def _raw_entry(number=1, *, repo="mv2sa/agent-toolkit", merged_at="2026-01-02T00
         provenance = {"state": "success", "at": "2026-01-01T23:00:00Z",
                       "description": f"#{number}@main | OK v1 sha256:abcdef123456 | ai_assisted/auto_collected",
                       "witnessFinalized": True, "supersededByOtherPr": False}
-    return {
+    entry = {
         "repo": repo, "number": number, "head": head, "merged": merged, "mergedAt": merged_at,
         "reconstruction": {
             "merged": True,
@@ -154,6 +161,9 @@ def _raw_entry(number=1, *, repo="mv2sa/agent-toolkit", merged_at="2026-01-02T00
             "changedSinceMerge": changed or []},
         "status_history": status_history or [], "label_events": label_events or [],
     }
+    if label_history_complete is not None:
+        entry["label_history_complete"] = label_history_complete
+    return entry
 
 
 def _entry(number=1, **kwargs):
@@ -162,11 +172,16 @@ def _entry(number=1, **kwargs):
 
 def _evaluate(entries, *, policy=None, inventory=None, repo="mv2sa/agent-toolkit",
               window_start=None, window_end=None, complete=False, live=False, evaluated_at=None,
-              collection_started_at=None):
+              collection_started_at=None, attestation=None):
+    if complete and attestation is None and window_start is not None and window_end is not None:
+        attestation = {
+            "start": rec._fmt_ts(window_start), "end": rec._fmt_ts(window_end),
+            "repositories": [repo.lower()],
+        }
     return rec.evaluate_reconciliation(
         policy or _policy(repo), inventory or _inventory(_inventory_record(repo)), entries,
         evidence_source="live_collection" if live else "offline_bundle", requested_repos=[repo],
-        window_start=window_start, window_end=window_end, window_complete_attested=complete,
+        window_start=window_start, window_end=window_end, window_attestation=attestation,
         evaluated_at=evaluated_at or datetime(2026, 1, 3, tzinfo=timezone.utc),
         collection_started_at=collection_started_at)
 
@@ -183,13 +198,13 @@ def _failure_gate(number=1, description=None):
 
 class ReplayFixtureTests(unittest.TestCase):
     def test_replay_fixture_accounts_for_toolkit_43_45_47(self):
-        entries, complete = rec._validate_bundle(json.loads(REPLAY_PATH.read_text()))
+        entries, attestation = rec._validate_bundle(json.loads(REPLAY_PATH.read_text()))
         policy = rec.RP.materialize_catalog(json.loads(CATALOG_PATH.read_text()))
         report = rec.evaluate_reconciliation(
             policy, _inventory(_inventory_record("mv2sa/agent-toolkit")), entries,
             evidence_source="offline_bundle", requested_repos=["mv2sa/agent-toolkit"],
             evaluated_at=datetime(2026, 12, 31, 4, 0, tzinfo=timezone.utc))
-        self.assertFalse(complete)
+        self.assertIsNone(attestation)
         self.assertEqual(report["repositories"][0]["status"], "reconciled")
         self.assertEqual(
             (report["summary"]["prs_evaluated"], report["summary"]["discrepancies_explained"],
@@ -391,11 +406,11 @@ class EvidenceAccountingTests(unittest.TestCase):
                       _codes(_evaluate([rec._evidence_entry(superseded, 0)]), 2))
         unresolved = _raw_entry(3, labels=["review:needed"], gate=_failure_gate(3), status_history=[
             _status("mv2sa/pr-provenance", "success", "#3@main | Advisory (would fail): stale head_sha",
-                    "2026-01-01T22:00:00Z"),
+                    "2026-01-01T22:00:00Z", id=1),
             _status("mv2sa/pr-provenance", "success", "#3@main | OK v1 sha256:abcdef123456",
-                    "2026-01-02T00:05:00Z"),
+                    "2026-01-02T00:05:00Z", id=2),
             _status("mv2sa/pr-provenance", "success", "#3@main | Advisory (would fail): stale head_sha",
-                    "2026-01-01T22:00:00Z", creator="untrusted[bot]")])
+                    "2026-01-01T22:00:00Z", creator="untrusted[bot]", id=3)])
         self.assertIn(("advisory_would_fail_status", False, None),
                       _codes(_evaluate([rec._evidence_entry(unresolved, 0)]), 3))
         req_superseded = copy.deepcopy(superseded)
@@ -469,6 +484,91 @@ class EvidenceAccountingTests(unittest.TestCase):
         self.assertEqual(
             _codes(_evaluate([rec._evidence_entry(unknown_issue, 0)]), 10),
             [("review_gate_not_success_at_merge", True, "advisory_review_gate_allows_nonblocking_merge")])
+
+    def test_workflow_unverified_and_tradeoff_assertions(self):
+        matching = _raw_entry(13, labels=["review:approved"], gate=_failure_gate(
+            13, "#13@main | Blocked by: unverified review:approved"))
+        self.assertEqual(_codes(_evaluate([rec._evidence_entry(matching, 0)]), 13), [
+            ("review_gate_not_success_at_merge", True, "advisory_review_gate_allows_nonblocking_merge")])
+        missing = _raw_entry(14, labels=["review:needed"], gate=_failure_gate(
+            14, "#14@main | Blocked by: unverified review:approved, review:needed"))
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(missing, 0)]), 14))
+        removed = copy.deepcopy(missing)
+        removed["label_events"] = [
+            _label_event("unlabeled", "review:approved", "2026-01-01T23:30:00Z", id=1)]
+        self.assertIn(("review_label_gate_mismatch", True, "gate_status_predates_review_label_change"),
+                      _codes(_evaluate([rec._evidence_entry(removed, 0)]), 14))
+        tradeoff_match = _raw_entry(
+            15, labels=["review:approved", "human:tradeoff-approved"],
+            gate=_failure_gate(15, "#15@main | Code approved; blocked by: unverified human:tradeoff-approved"))
+        self.assertNotIn("review_label_gate_mismatch",
+                         [d["code"] for d in _evaluate([rec._evidence_entry(tradeoff_match, 0)])["pull_requests"][0]["discrepancies"]])
+        tradeoff_missing = _raw_entry(
+            16, labels=["review:approved"],
+            gate=_failure_gate(16, "#16@main | Code approved; blocked by: unverified human:tradeoff-approved"))
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(tradeoff_missing, 0)]), 16))
+        tradeoff_removed = copy.deepcopy(tradeoff_missing)
+        tradeoff_removed["label_events"] = [
+            _label_event("unlabeled", "human:tradeoff-approved", "2026-01-01T23:30:00Z", id=2)]
+        self.assertIn(("review_label_gate_mismatch", True, "gate_status_predates_review_label_change"),
+                      _codes(_evaluate([rec._evidence_entry(tradeoff_removed, 0)]), 16))
+        success_gate = {"state": "success", "at": "2026-01-01T23:00:00Z",
+                        "description": "#17@main | Approved — Review gate passed (trade-off approved)"}
+        suffix_match = _raw_entry(17, labels=["review:approved", "human:tradeoff-approved"], gate=success_gate)
+        self.assertEqual(_codes(_evaluate([rec._evidence_entry(suffix_match, 0)]), 17), [])
+        suffix_missing = _raw_entry(17, labels=["review:approved"], gate=success_gate)
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(suffix_missing, 0)]), 17))
+        suffix_removed = copy.deepcopy(suffix_missing)
+        suffix_removed["label_events"] = [
+            _label_event("unlabeled", "human:tradeoff-approved", "2026-01-01T23:30:00Z", id=3)]
+        self.assertIn(("review_label_gate_mismatch", True, "gate_status_predates_review_label_change"),
+                      _codes(_evaluate([rec._evidence_entry(suffix_removed, 0)]), 17))
+        failure_suffix = _raw_entry(
+            18, labels=["review:needed"],
+            gate=_failure_gate(18, "#18@main | Blocked by: review:needed (trade-off approved)"))
+        self.assertIn(("review_label_gate_mismatch", False, None),
+                      _codes(_evaluate([rec._evidence_entry(failure_suffix, 0)]), 18))
+        failure_suffix_present = _raw_entry(
+            18, labels=["review:needed", "human:tradeoff-approved"],
+            gate=_failure_gate(18, "#18@main | Blocked by: review:needed (trade-off approved)"))
+        self.assertNotIn("review_label_gate_mismatch",
+                         [d["code"] for d in _evaluate([rec._evidence_entry(failure_suffix_present, 0)])["pull_requests"][0]["discrepancies"]])
+
+    def test_same_second_ids_order_statuses_and_labels(self):
+        advisory = _status("mv2sa/pr-provenance", "success",
+                           "#11@main | Advisory (would fail): stale head_sha",
+                           "2026-01-01T22:00:00Z", id=10)
+        clean = _status("mv2sa/pr-provenance", "success",
+                        "#11@main | OK v1 sha256:abcdef123456", "2026-01-01T22:00:00Z", id=11)
+        ordered = _raw_entry(11, labels=["review:needed"], gate=_failure_gate(11),
+                             status_history=[advisory, clean])
+        self.assertIn(("advisory_would_fail_status", True, "superseded_by_clean_status_before_merge"),
+                      _codes(_evaluate([rec._evidence_entry(ordered, 0)]), 11))
+        reversed_pair = _raw_entry(11, labels=["review:needed"], gate=_failure_gate(11), status_history=[
+            {**clean, "id": 10}, {**advisory, "id": 11}])
+        self.assertIn(("advisory_would_fail_status", False, None),
+                      _codes(_evaluate([rec._evidence_entry(reversed_pair, 0)]), 11))
+        events = [
+            _label_event("labeled", "needs:issue", "2026-01-01T22:00:00Z", id=1),
+            _label_event("unlabeled", "needs:issue", "2026-01-01T22:00:00Z", id=2),
+            _label_event("labeled", "needs:issue", "2026-01-01T22:00:00Z", id=3),
+        ]
+        reapplied = _raw_entry(12, labels=["review:approved"], gate=_failure_gate(
+            12, "#12@main | Blocked by: needs:issue"), label_events=events)
+        entry = rec._evidence_entry(reapplied, 0)
+        self.assertIn("needs:issue", entry["reconstruction"]["atMerge"]["labels"])
+        self.assertEqual(_codes(_evaluate([entry]), 12), [
+            ("review_gate_not_success_at_merge", True, "advisory_review_gate_allows_nonblocking_merge")])
+        removed = _raw_entry(12, labels=["review:approved"], gate=_failure_gate(
+            12, "#12@main | Blocked by: needs:issue"), label_events=[
+            _label_event("labeled", "needs:issue", "2026-01-01T22:00:00Z", id=1),
+            _label_event("labeled", "needs:issue", "2026-01-01T22:00:00Z", id=2),
+            _label_event("unlabeled", "needs:issue", "2026-01-01T22:00:00Z", id=3),
+        ])
+        self.assertNotIn("needs:issue", rec._evidence_entry(removed, 0)["reconstruction"]["atMerge"]["labels"])
 
     def test_witness_finalization_and_unrelated_statuses(self):
         unfinalized = _raw_entry(1, provenance={
@@ -555,12 +655,39 @@ class ObservationWindowTests(unittest.TestCase):
             "description": "#5@main | Blocked by: review:needed"})
         mixed = _evaluate([explained, outside], window_start=self.START, window_end=self.END,
                           complete=True, evaluated_at=self.AFTER)
-        self.assertIn("unexplained_discrepancies_outside_window",
-                      mixed["stricter_enforcement"]["blocking_reasons"])
+        self.assertTrue(mixed["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
+        self.assertEqual(mixed["stricter_enforcement"]["blocking_reasons"], [])
+        self.assertEqual(mixed["summary"]["discrepancies_unexplained"], 1)
+        self.assertEqual(mixed["summary"]["outside_window_unexplained_discrepancies"], 1)
         drift = _evaluate([entry], policy=_policy(), inventory=_inventory(_inventory_record(gate="required")),
                           window_start=self.START, window_end=self.END, complete=True, evaluated_at=self.AFTER)
         self.assertIn("mode_reconciliation_not_clean", drift["stricter_enforcement"]["blocking_reasons"])
         self.assertFalse(drift["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
+
+    def test_offline_attestation_must_cover_window_and_repositories(self):
+        entry = _entry(1)
+        narrower = _evaluate([entry], window_start=self.START, window_end=self.END, complete=True,
+                             attestation={"start": "2026-01-01T12:00:00Z", "end": "2026-01-02T23:59:00Z",
+                                          "repositories": ["mv2sa/agent-toolkit"]},
+                             evaluated_at=self.AFTER)
+        self.assertIn("offline_window_not_covered_by_attestation",
+                      narrower["observation_window"]["completeness_reasons"])
+        self.assertIn("observation_window_attestation_not_covered",
+                      narrower["stricter_enforcement"]["blocking_reasons"])
+        self.assertFalse(narrower["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
+        wrong_repo = _evaluate([entry], window_start=self.START, window_end=self.END, complete=True,
+                               attestation={"start": "2025-12-31T00:00:00Z", "end": "2026-01-03T00:00:00Z",
+                                            "repositories": ["mv2sa/other"]},
+                               evaluated_at=self.AFTER)
+        self.assertIn("offline_window_repositories_not_covered",
+                      wrong_repo["observation_window"]["completeness_reasons"])
+        self.assertIn("observation_window_repositories_not_covered",
+                      wrong_repo["stricter_enforcement"]["blocking_reasons"])
+        wider = _evaluate([entry], window_start=self.START, window_end=self.END, complete=True,
+                          attestation={"start": "2025-12-31T00:00:00Z", "end": "2026-01-03T00:00:00Z",
+                                       "repositories": ["mv2sa/agent-toolkit"]},
+                          evaluated_at=self.AFTER)
+        self.assertTrue(wider["stricter_enforcement"]["eligible_to_consider_stricter_enforcement"])
 
     def test_window_must_close_before_collection_starts(self):
         report = _evaluate([_entry(1)], window_start=self.START, window_end=self.END,
@@ -685,6 +812,35 @@ class LiveCollectionAndValidationTests(unittest.TestCase):
         self.assertEqual(_codes(_evaluate([entry]), 1), [
             ("review_gate_not_success_at_merge", True, "advisory_review_gate_allows_nonblocking_merge")])
 
+    def test_live_collection_absent_issue_label_is_known_absent(self):
+        evidence = {
+            "head": "a" * 40, "merged": True, "mergedAt": "2026-01-02T00:00:00Z",
+            "mergeCommit": "c" * 40, "commits": 1, "baseSha": "b" * 40, "baseRef": "main",
+        }
+        reconstruction = {
+            "merged": True,
+            "atMerge": {
+                "labels": ["review:approved"],
+                "gate": {"state": "failure", "at": "2026-01-01T23:00:00Z",
+                         "description": "#1@main | Blocked by: needs:issue"},
+                "provenance": {
+                    "state": "success", "at": "2026-01-01T23:00:00Z",
+                    "description": "#1@main | OK v1 sha256:abcdef123456",
+                    "witnessFinalized": True, "supersededByOtherPr": False},
+                "approvedOnFinal": False,
+            },
+            "missing": [], "absentGates": [], "changedSinceMerge": [],
+        }
+        with mock.patch.object(rec.REV, "collect", return_value=evidence), \
+                mock.patch.object(rec.REV, "_merge_base_sha", return_value="b" * 40), \
+                mock.patch.object(rec.REV, "pages", return_value=[]), \
+                mock.patch.object(rec.REV, "reconstruct", return_value=reconstruction):
+            entry = rec._live_collect_entry("mv2sa/agent-toolkit", 1, None)
+        self.assertTrue(entry["label_history_complete"])
+        self.assertEqual(_codes(_evaluate([entry]), 1), [
+            ("review_gate_not_success_at_merge", True, "advisory_review_gate_allows_nonblocking_merge"),
+            ("review_label_gate_mismatch", False, None)])
+
     def test_live_failures_are_sanitized(self):
         with tempfile.TemporaryDirectory() as tmp:
             policy_path, inventory_path = self._write_inputs(tmp)
@@ -700,8 +856,19 @@ class LiveCollectionAndValidationTests(unittest.TestCase):
     def test_bundle_and_cli_validation_fail_closed(self):
         base = {"schema_version": 1, "prs": [_raw_entry(1)]}
         self.assertEqual(rec._validate_bundle(base)[0][0]["number"], 1)
+        valid_att = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-03T00:00:00Z",
+                     "repositories": ["mv2sa/agent-toolkit"]}
+        self.assertEqual(rec._validate_bundle({**base, "window_complete": valid_att})[1]["repositories"],
+                         ["mv2sa/agent-toolkit"])
         for bundle in ({**base, "unsupported": True}, {**base, "schema_version": 2}, {**base, "prs": []},
-                       {**base, "prs": [1]}, {"schema_version": 1, "prs": [_raw_entry(1), _raw_entry(1)]}):
+                       {**base, "prs": [1]}, {"schema_version": 1, "prs": [_raw_entry(1), _raw_entry(1)]},
+                       {**base, "window_complete": True},
+                       {**base, "window_complete": {"start": valid_att["start"], "end": valid_att["end"]}},
+                       {**base, "window_complete": {**valid_att, "start": valid_att["end"]}},
+                       {**base, "window_complete": {**valid_att, "repositories": []}},
+                       {**base, "window_complete": {**valid_att, "repositories": ["bad"]}},
+                       {**base, "window_complete": {**valid_att,
+                                                    "repositories": ["mv2sa/a", "MV2SA/A"]}}):
             with self.assertRaises(rec.InputError):
                 rec._validate_bundle(bundle)
         bad_entries = [
@@ -714,7 +881,14 @@ class LiveCollectionAndValidationTests(unittest.TestCase):
             _raw_entry(1, status_history=[{"context": "mv2sa/review-gate", "state": "success",
                                            "created_at": "2026-01-01T23:00:00Z"}]),
             _raw_entry(1, label_events=[{"event": "closed", "label": "review:approved",
-                                         "created_at": "2026-01-01T23:00:00Z"}])]
+                                         "created_at": "2026-01-01T23:00:00Z"}]),
+            _raw_entry(1, label_history_complete="yes"),
+            _raw_entry(1, status_history=[
+                _status("mv2sa/review-gate", "pending", "#1@main | p1", "2026-01-01T22:00:00Z"),
+                _status("mv2sa/review-gate", "failure", "#1@main | f", "2026-01-01T22:00:00Z")]),
+            _raw_entry(1, label_events=[
+                _label_event("labeled", "needs:issue", "2026-01-01T22:00:00Z"),
+                _label_event("unlabeled", "needs:issue", "2026-01-01T22:00:00Z")])]
         reconstructed_mismatch = _raw_entry(1)
         reconstructed_mismatch["reconstruction"]["finalHead"] = "f" * 40
         reconstructed_mismatch["reconstruction"]["mergedAt"] = "2026-01-02T00:00:01Z"

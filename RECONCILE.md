@@ -31,14 +31,20 @@ modes:
 A successful provenance status at merge must also have a finalized witness
 (`witnessFinalized: true`) with no unfinalized witness gap; otherwise it is
 unexplained. Label/gate mismatches compare asserted positive blockers,
-`Code approved; ...` approval claims, and negative `missing ...` claims against
-merge labels and are explained only when matching label events occurred after
-the gate timestamp and before merge; otherwise they remain unexplained.
-`needs:issue` is reconstructed from live label events (and offline events when
-supplied) and its assertion is skipped only when offline state is unavailable.
-Conflicting review-state labels (more than one `review:*` state, or both
-tradeoff labels) are unexplained independently of gate state or presence, and
-gate assertions are still checked alongside a label conflict. Present at-merge statuses require
+`Code approved; ...` approval claims, `unverified review:approved`,
+`unverified human:tradeoff-approved`, ` (trade-off approved)` suffix claims, and
+negative `missing ...` claims against merge labels and are explained only when
+matching label removal/change events occurred after the gate timestamp and
+before merge; otherwise they remain unexplained. `needs:issue` is reconstructed
+from live label events (and offline events when supplied), and live collection
+records complete label history so its absence is known; its assertion is skipped
+only when offline state is unavailable. Conflicting review-state labels (more
+than one `review:*` state, or both tradeoff labels) are unexplained independently
+of gate state or presence, and gate assertions are still checked alongside a
+label conflict. Status and label-event records preserve optional GitHub `id`
+values as chronological tie-breakers; same-second same-context status or same-timestamp
+label entries without unique offline IDs are rejected as ambiguous, while live
+collection preserves API IDs. Present at-merge statuses require
 timestamps not later than `mergedAt`; supplied reconstruction `finalHead` and
 `mergedAt` must match the enclosing entry. Verified GitHub decision approvals
 are separate from label-based gate modes: `approvedOnFinal: false` is an
@@ -73,13 +79,17 @@ python3 scripts/reconcile-review-gates.py --catalog policy/catalog.json \
 `--policy` accepts a materialized `schema_version: 1` policy instead of
 `--catalog`. Offline evidence bundles declare `schema_version: 1` and a non-empty
 `prs` list; each entry carries the `review-evidence.py --at-merge` shape (extra
-fields ignored) plus optional `status_history` and `label_events`. Offline
-windows also require `window_complete: true` attesting coverage of every
-configured repository's PRs in the closed interval; live collection requires at
-least one explicit `--repo` and enumerates merged PRs itself. Live windows must
-close before collection starts, and malformed listing rows fail closed. Inputs
-must stay inside the working directory or system temporary directory, are
-bounded to 50 MiB, and reject duplicate JSON keys and malformed timestamps.
+fields ignored) plus optional `status_history`, `label_events`, and
+`label_history_complete` (boolean; asserts complete label history so absent
+labels are known). Offline windows also require `window_complete` as an object
+with `start`, `end`, and non-empty `repositories` whose interval covers the
+requested window and whose repository list covers the requested scope; replay
+bundles without that attestation remain usable for reporting but cannot satisfy
+window eligibility. Live collection requires at least one explicit `--repo` and
+enumerates merged PRs itself. Live windows must close before collection starts,
+and malformed listing rows fail closed. Inputs must stay inside the working
+directory or system temporary directory, are bounded to 50 MiB, and reject
+duplicate JSON keys and malformed timestamps.
 
 ## Replay of `mv2sa/agent-toolkit#43`, `#45`, and `#47`
 
@@ -114,8 +124,11 @@ therefore `true` for that declared window.
 
 This is a prerequisite for consideration only. No policy, ruleset, check,
 status, review, or approval was changed; stricter enforcement needs separate
-authorization. An undeclared, open, collection-overlapping, empty, unattested
-offline, or unexplained window fails closed with explicit blocking reasons.
+authorization. The requirement is zero unexplained discrepancies inside the
+declared window; unexplained historical discrepancies outside it are reported
+separately and do not block window eligibility. An undeclared, open,
+collection-overlapping, empty, unattested or uncovered offline, or
+window-unexplained report fails closed with explicit blocking reasons.
 Existing non-reviewer drift (32 entries across pins, protection, and reviewer
 fields on the public inventory at evaluation time) remains reported separately
 and is not mutated.
@@ -129,10 +142,11 @@ python3 -B -m unittest discover -s tests
 
 Focused tests cover offline replay of the three PRs, mode reconciliation
 (required/advisory/disabled, advisory-required-check, undeclared modes, drift,
-indeterminate, missing), witness finalization, label/gate assertions and
-conflicts, pre-merge status accounting, observation-window completeness and
-fail-closed blocking reasons, live collection bounds and malformed rows,
-validation handling, and exit behavior.
+indeterminate, missing), witness finalization, workflow approval/tradeoff
+assertions, same-second ID ordering, label/gate assertions and conflicts,
+pre-merge status accounting, bound offline attestations, observation-window
+completeness and fail-closed blocking reasons, live collection bounds and
+malformed rows, validation handling, and exit behavior.
 
 ## Known Limits
 
@@ -140,5 +154,6 @@ validation handling, and exit behavior.
   it does not establish historical inventory at PR merge time.
 - Live collection uses read-only `gh api`; unavailable endpoints fail the run
   rather than producing a partial clean report.
-- Offline window coverage depends on the bundle's `window_complete: true`
-  attestation; non-reviewer drift is not remediated or counted here.
+- Offline window coverage depends on the bundle's bound `window_complete`
+  attestation covering the selected interval and repositories; non-reviewer
+  drift is not remediated or counted here.

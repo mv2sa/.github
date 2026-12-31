@@ -71,7 +71,7 @@ python3 scripts/reconcile-review-gates.py --catalog policy/catalog.json --invent
   --repo mv2sa/agent-toolkit --window-start 2026-12-29T02:00:00Z --window-end 2026-12-31T03:30:00Z
 ```
 
-It replays the sanitized `mv2sa/agent-toolkit` `#43`, `#45`, and `#47` discrepancies, declares the observation window, and requires zero unexplained discrepancies before stricter enforcement is eligible for consideration. See [`RECONCILE.md`](RECONCILE.md) for the rules, replay accounting, and tests.
+It replays the sanitized `mv2sa/agent-toolkit` `#43`, `#45`, and `#47` discrepancies, declares the observation window, and requires zero unexplained discrepancies in that window before stricter enforcement is eligible for consideration. See [`RECONCILE.md`](RECONCILE.md) for the rules, replay accounting, and tests.
 
 ## Delivery baseline records and timing
 

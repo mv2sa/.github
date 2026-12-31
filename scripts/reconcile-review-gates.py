@@ -147,6 +147,26 @@ def _status_view(raw: Any, field: str, nullable: bool) -> dict[str, Any] | None:
     return out
 
 
+def _optional_id(raw: dict[str, Any], field: str) -> int | None:
+    if "id" not in raw or raw["id"] is None:
+        return None
+    value = raw["id"]
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise InputError(f"{field} must be a positive integer or null")
+    return value
+
+
+def _require_unique_same_second_ids(rows: list[dict[str, Any]], field: str, keys: tuple[str, ...]) -> None:
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(tuple(row[key] for key in keys), []).append(row)
+    for group in groups.values():
+        if len(group) > 1:
+            ids = [row["id"] for row in group]
+            if any(item is None for item in ids) or len(set(ids)) != len(ids):
+                raise InputError(f"{field} has ambiguous same-second entries without unique ids")
+
+
 def _status_history(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
@@ -165,12 +185,14 @@ def _status_history(raw: Any) -> list[dict[str, Any]]:
             raise InputError(f"{field}.creator must be an object")
         description = item.get("description")
         out.append({
+            "id": _optional_id(item, f"{field}.id"),
             "context": _str(item.get("context"), f"{field}.context", 120),
             "state": state.lower(),
             "description": "" if description is None else _str(description, f"{field}.description", 1000),
             "created_at": _norm_ts(item.get("created_at"), f"{field}.created_at"),
             "creator": {"login": _str(creator.get("login"), f"{field}.creator.login", 120)},
         })
+    _require_unique_same_second_ids(out, "status_history", ("context", "created_at"))
     return out
 
 
@@ -189,10 +211,12 @@ def _label_events(raw: Any) -> list[dict[str, Any]]:
         label = item.get("label")
         name = label.get("name") if isinstance(label, dict) else label
         out.append({
+            "id": _optional_id(item, f"{field}.id"),
             "event": item.get("event"),
             "label": {"name": _str(name, f"{field}.label", 120)},
             "created_at": _norm_ts(item.get("created_at"), f"{field}.created_at"),
         })
+    _require_unique_same_second_ids(out, "label_events", ("created_at",))
     return out
 
 
@@ -244,12 +268,16 @@ def _evidence_entry(raw: Any, index: int) -> dict[str, Any]:
     merged_dt = _parse_ts(merged_at, f"{field}.mergedAt")
     recon = _reconstruction(raw.get("reconstruction"), head, merged_at, merged_dt)
     labels_events = _label_events(raw.get("label_events"))
+    label_history_complete = raw.get("label_history_complete", False)
+    if not isinstance(label_history_complete, bool):
+        raise InputError(f"{field}.label_history_complete must be a boolean")
     issue_events = [ev for ev in labels_events if ev["label"]["name"] == "needs:issue"]
     labels = list(recon["atMerge"]["labels"])
-    issue_known = bool(issue_events) or "needs:issue" in labels
+    issue_known = label_history_complete or bool(issue_events) or "needs:issue" in labels
     if issue_events:
         present = False
-        for event in sorted(issue_events, key=lambda ev: (ev["created_at"], ev["event"])):
+        for event in sorted(issue_events, key=lambda ev: (
+            ev["created_at"], ev["id"] if ev["id"] is not None else 0, ev["event"])):
             if _parse_ts(event["created_at"], "label_events.created_at") <= merged_dt:
                 present = event["event"] == "labeled"
         labels = [name for name in labels if name != "needs:issue"]
@@ -267,10 +295,11 @@ def _evidence_entry(raw: Any, index: int) -> dict[str, Any]:
         "status_history": _status_history(raw.get("status_history")),
         "label_events": labels_events,
         "needs_issue_state_known": issue_known,
+        "label_history_complete": label_history_complete,
     }
 
 
-def _validate_bundle(raw: Any) -> tuple[list[dict[str, Any]], bool]:
+def _validate_bundle(raw: Any) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     if not isinstance(raw, dict) or set(raw) - {"schema_version", "prs", "window_complete"}:
         raise InputError("evidence bundle must be an object with only schema_version, prs, window_complete")
     version = raw.get("schema_version")
@@ -279,9 +308,30 @@ def _validate_bundle(raw: Any) -> tuple[list[dict[str, Any]], bool]:
     prs = raw.get("prs")
     if not isinstance(prs, list) or not prs:
         raise InputError("evidence bundle prs must be a non-empty list")
-    complete = raw.get("window_complete", False)
-    if not isinstance(complete, bool):
-        raise InputError("evidence bundle window_complete must be a boolean")
+    attestation = None
+    raw_attestation = raw.get("window_complete")
+    if raw_attestation is not None:
+        if not isinstance(raw_attestation, dict) or set(raw_attestation) != {"start", "end", "repositories"}:
+            raise InputError(
+                "evidence bundle window_complete must be null or an object with start, end, repositories"
+            )
+        start = _parse_ts(raw_attestation.get("start"), "window_complete.start")
+        end = _parse_ts(raw_attestation.get("end"), "window_complete.end")
+        if start >= end:
+            raise InputError("window_complete.start must be earlier than window_complete.end")
+        raw_repos = raw_attestation.get("repositories")
+        if not isinstance(raw_repos, list) or not raw_repos:
+            raise InputError("window_complete.repositories must be a non-empty list")
+        repos = set()
+        for item in raw_repos:
+            slug = _str(item, "window_complete.repositories", 140)
+            if not INV.REPO_SLUG_RE.fullmatch(slug) or slug.endswith(("/.", "/..")) or "/.." in slug:
+                raise InputError("window_complete.repositories contains an invalid repository slug")
+            key = slug.lower()
+            if key in repos:
+                raise InputError("window_complete.repositories contains a duplicate repository")
+            repos.add(key)
+        attestation = {"start": _fmt_ts(start), "end": _fmt_ts(end), "repositories": sorted(repos)}
     entries, seen = [], set()
     for index, item in enumerate(prs):
         entry = _evidence_entry(item, index)
@@ -290,7 +340,7 @@ def _validate_bundle(raw: Any) -> tuple[list[dict[str, Any]], bool]:
             raise InputError("evidence bundle contains a duplicate pull request entry")
         seen.add(key)
         entries.append(entry)
-    return entries, complete
+    return entries, attestation
 
 
 def _tracked_label(name: str) -> bool:
@@ -333,7 +383,7 @@ def _live_collect_entry(repo: str, number: int, review_bot: str | None) -> dict[
         login = creator.get("login") if isinstance(creator, dict) else None
         if isinstance(login, str) and login:
             history.append({
-                "context": status.get("context"), "state": status.get("state"),
+                "id": status.get("id"), "context": status.get("context"), "state": status.get("state"),
                 "description": status.get("description") or "", "created_at": status.get("created_at"),
                 "creator": {"login": login},
             })
@@ -345,10 +395,10 @@ def _live_collect_entry(repo: str, number: int, review_bot: str | None) -> dict[
         label = event.get("label")
         name = label.get("name") if isinstance(label, dict) else None
         if isinstance(name, str) and _tracked_label(name):
-            labels.append({"event": event.get("event"), "label": {"name": name},
-                           "created_at": event.get("created_at")})
+            labels.append({"id": event.get("id"), "event": event.get("event"),
+                           "label": {"name": name}, "created_at": event.get("created_at")})
             if name == "needs:issue":
-                needs_issue_events.append((event.get("created_at"), event.get("event")))
+                needs_issue_events.append((event.get("created_at"), event.get("id"), event.get("event")))
     at_labels = list(at.get("labels") or [])
     merged_at_text = evidence.get("mergedAt")
     if isinstance(merged_at_text, str):
@@ -358,7 +408,9 @@ def _live_collect_entry(repo: str, number: int, review_bot: str | None) -> dict[
             merged_dt = None
         if merged_dt is not None:
             present = False
-            for created, kind in sorted(needs_issue_events, key=lambda item: str(item[0])):
+            for created, event_id, kind in sorted(
+                needs_issue_events, key=lambda item: (str(item[0]), item[1] or 0, str(item[2]))
+            ):
                 try:
                     event_dt = _parse_ts(created, "label_events.created_at")
                 except InputError:
@@ -381,6 +433,7 @@ def _live_collect_entry(repo: str, number: int, review_bot: str | None) -> dict[
             "changedSinceMerge": reconstruction.get("changedSinceMerge"),
         },
         "status_history": history, "label_events": labels,
+        "label_history_complete": True,
     }
     return _evidence_entry(raw_entry, 0)
 
@@ -552,10 +605,16 @@ def _trusted_statuses(entry: dict[str, Any], merged_at: datetime) -> list[dict[s
             continue
         when = _parse_ts(item["created_at"], "status_history.created_at")
         if when <= merged_at:
-            rows.append({"at": when, "context": item["context"], "state": item["state"],
-                         "description": item["description"]})
-    rows.sort(key=lambda row: (row["at"], row["context"], row["state"], row["description"]))
+            rows.append({"at": when, "id": item["id"], "context": item["context"],
+                         "state": item["state"], "description": item["description"]})
+    rows.sort(key=lambda row: (
+        row["at"], row["id"] if row["id"] is not None else 0,
+        row["context"], row["state"], row["description"]))
     return rows
+
+
+def _status_order_key(row: dict[str, Any]) -> tuple[datetime, int]:
+    return (row["at"], row["id"] if row["id"] is not None else 0)
 
 
 def _would_fail(description: str) -> bool:
@@ -572,8 +631,10 @@ def _label_events_after(entry, merged_at, gate_at):
             continue
         when = _parse_ts(item["created_at"], "label_events.created_at")
         if gate_at < when <= merged_at:
-            events.append({"at": when, "event": item["event"], "label": name})
-    events.sort(key=lambda event: (event["at"], event["label"], event["event"]))
+            events.append({"at": when, "id": item["id"], "event": item["event"], "label": name})
+    events.sort(key=lambda event: (
+        event["at"], event["id"] if event["id"] is not None else 0,
+        event["label"], event["event"]))
     return events
 
 
@@ -581,8 +642,19 @@ def _gate_label_conditions(
     labels: set[str], gate: dict[str, Any], needs_issue_known: bool
 ) -> list[tuple[str, str]]:
     conditions: list[tuple[str, str]] = []
+    description = gate.get("description") or ""
+    if gate["state"] in ("success", "failure"):
+        def add(kind: str, token: str) -> None:
+            pair = (kind, token)
+            if pair not in conditions:
+                conditions.append(pair)
+        if "unverified review:approved" in description and "review:approved" not in labels:
+            add("asserted_label_absent", "review:approved")
+        if "unverified human:tradeoff-approved" in description and "human:tradeoff-approved" not in labels:
+            add("asserted_label_absent", "human:tradeoff-approved")
+        if " (trade-off approved)" in description and "human:tradeoff-approved" not in labels:
+            add("asserted_label_absent", "human:tradeoff-approved")
     if gate["state"] == "failure":
-        description = gate.get("description") or ""
         if "Code approved; blocked by:" in description and "review:approved" not in labels:
             conditions.append(("asserted_code_approved_missing_approval", "review:approved"))
         for token in POSITIVE_BLOCKERS:
@@ -590,10 +662,14 @@ def _gate_label_conditions(
                 continue
             pattern = rf"(?<![A-Za-z0-9_.-]){re.escape(token)}(?![A-Za-z0-9_.-])"
             if re.search(pattern, description) and token not in labels:
-                conditions.append(("asserted_blocker_absent", token))
+                pair = ("asserted_blocker_absent", token)
+                if pair not in conditions:
+                    conditions.append(pair)
         for token in NEGATIVE_BLOCKER_RE.findall(description):
             if token in labels:
-                conditions.append(("asserted_missing_present", token))
+                pair = ("asserted_missing_present", token)
+                if pair not in conditions:
+                    conditions.append(pair)
     elif gate["state"] == "success":
         if "review:approved" not in labels:
             conditions.append(("missing_required_approval", "review:approved"))
@@ -623,6 +699,9 @@ def _mismatch_relevant_events(
                 covered_here.add(index)
             elif (kind in ("missing_required_approval", "asserted_code_approved_missing_approval")
                   and event["event"] == "unlabeled" and event["label"] == "review:approved"):
+                covered_here.add(index)
+            elif (kind == "asserted_label_absent" and event["event"] == "unlabeled"
+                  and event["label"] == token):
                 covered_here.add(index)
         if covered_here:
             covered |= covered_here
@@ -744,7 +823,8 @@ def _evaluate_pr(entry, repo_result, in_window):
         advisory_ok = (context_mode in ADVISORY_PROVENANCE_MODES
                        if status["context"] == PROVENANCE_CONTEXT else context_mode == "advisory")
         superseded = next((later["at"] for later in statuses
-                           if later["context"] == status["context"] and later["at"] > status["at"]
+                           if later["context"] == status["context"]
+                           and _status_order_key(later) > _status_order_key(status)
                            and later["state"] == "success" and not _would_fail(later["description"])), None)
         details = {"context": status["context"], "at": _fmt_ts(status["at"]),
                    "intended_mode": context_mode}
@@ -788,7 +868,7 @@ def _evaluate_pr(entry, repo_result, in_window):
 
 def evaluate_reconciliation(
     policy, inventory, entries, *, evidence_source, requested_repos=None,
-    window_start=None, window_end=None, window_complete_attested=False, evaluated_at=None,
+    window_start=None, window_end=None, window_attestation=None, evaluated_at=None,
     collection_started_at=None,
 ):
     policy = DR.validate_policy(policy)
@@ -835,8 +915,25 @@ def evaluate_reconciliation(
             completeness.append("window_end_in_future")
         if collection_started_at is not None and window_end > collection_started_at:
             completeness.append("window_end_after_collection_start")
-        if evidence_source == "offline_bundle" and not window_complete_attested:
-            completeness.append("offline_window_completeness_not_attested")
+        if evidence_source == "offline_bundle":
+            if not isinstance(window_attestation, dict):
+                completeness.append("offline_window_completeness_not_attested")
+            else:
+                try:
+                    att_start = _parse_ts(window_attestation.get("start"), "window_complete.start")
+                    att_end = _parse_ts(window_attestation.get("end"), "window_complete.end")
+                    raw_repos = window_attestation.get("repositories")
+                    if not isinstance(raw_repos, list) or not raw_repos:
+                        raise InputError("window_complete.repositories must be a non-empty list")
+                    att_repos = {_str(repo, "window_complete.repositories", 140).lower()
+                                 for repo in raw_repos}
+                except (InputError, TypeError):
+                    completeness.append("offline_window_completeness_not_attested")
+                else:
+                    if not (att_start <= window_start and att_end >= window_end):
+                        completeness.append("offline_window_not_covered_by_attestation")
+                    if not set(scope_lowers).issubset(att_repos):
+                        completeness.append("offline_window_repositories_not_covered")
         if not inside:
             completeness.append("no_prs_in_window")
     complete = bool(declared and not completeness)
@@ -851,6 +948,10 @@ def evaluate_reconciliation(
             blockers.append("observation_window_not_closed")
         if "offline_window_completeness_not_attested" in completeness:
             blockers.append("observation_window_completeness_unattested")
+        if "offline_window_not_covered_by_attestation" in completeness:
+            blockers.append("observation_window_attestation_not_covered")
+        if "offline_window_repositories_not_covered" in completeness:
+            blockers.append("observation_window_repositories_not_covered")
         if "no_prs_in_window" in completeness:
             blockers.append("no_prs_in_window")
     unreconciled = [repo_by_lower[s]["repo"] for s in scope_lowers
@@ -861,8 +962,6 @@ def evaluate_reconciliation(
         blockers.append("unexplained_discrepancies_in_window")
     total_unexplained = sum(1 for d in all_disps if not d["explained"])
     total_explained = len(all_disps) - total_unexplained
-    if total_unexplained - win_unexplained - mode_unexplained_scope > 0:
-        blockers.append("unexplained_discrepancies_outside_window")
     eligible = bool(declared and complete and not blockers)
     summary = {
         "repositories_evaluated": len(repo_results),
@@ -877,6 +976,8 @@ def evaluate_reconciliation(
         "discrepancies_unexplained": total_unexplained,
         "window_explained_discrepancies": win_explained,
         "window_unexplained_discrepancies": win_unexplained + mode_unexplained_scope,
+        "outside_window_unexplained_discrepancies": max(
+            0, total_unexplained - win_unexplained - mode_unexplained_scope),
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1066,7 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
             for slug in requested:
                 if slug.lower() not in policy["repositories"]:
                     raise InputError("requested repository is not enrolled in policy")
-        attested = False
+        attested = None
         collection_started = None
         if args.evidence:
             entries, attested = _validate_bundle(_read_json(args.evidence, "evidence"))
@@ -1086,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
                         entries.append(_live_collect_entry(repo, number, args.review_bot))
         report = evaluate_reconciliation(
             policy, inventory, entries, evidence_source=source, requested_repos=requested,
-            window_start=start, window_end=end, window_complete_attested=attested,
+            window_start=start, window_end=end, window_attestation=attested,
             collection_started_at=collection_started)
     except (InputError, DR.PolicyError, DR.DuplicateKeyError, RP.CatalogError, ValueError, OSError) as exc:
         sys.stderr.write(f"ERROR: {INV.sanitize_detail(str(exc)) or 'invalid input'}\n")
