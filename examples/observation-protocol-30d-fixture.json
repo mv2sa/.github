@@ -63,6 +63,27 @@
       "reviewer_attributed": true,
       "substantive_exchanges": 0,
       "first_clean_achieved": true,
+      "first_clean_at": "2027-01-02T13:30:00Z",
+      "reviewer_observations": [
+        {
+          "reviewer": "copilot-pull-request-reviewer[bot]",
+          "model_cohort": "copilot",
+          "head_sha": "1111111111111111111111111111111111111111",
+          "scope_verified": true,
+          "substantive_exchanges": 0,
+          "first_clean_achieved": true,
+          "first_clean_at": "2027-01-02T12:00:00Z"
+        },
+        {
+          "reviewer": "spell-decomposer[bot]",
+          "model_cohort": "sol#medium",
+          "head_sha": "1111111111111111111111111111111111111111",
+          "scope_verified": true,
+          "substantive_exchanges": 0,
+          "first_clean_achieved": true,
+          "first_clean_at": "2027-01-02T13:30:00Z"
+        }
+      ],
       "non_substantive_events": {"repeat_without_fix": 0, "duplicate_event": 1, "infrastructure_retry": 0, "fallback_reroute": 0},
       "follow_up_escapes": {"7d": 0, "30d": null, "90d": null}
     },

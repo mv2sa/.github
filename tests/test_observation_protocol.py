@@ -42,6 +42,7 @@ def _make_eligible_pr(
     state: str = "merged",
     exchanges: int | None = 1,
     first_clean: bool | None = True,
+    first_clean_at: str | None = None,
     complete: bool = True,
     attributed: bool = True,
     scope_bucket: str = "medium",
@@ -49,9 +50,11 @@ def _make_eligible_pr(
     model_cohort: str = "copilot+sol#medium",
     paired_eligible: bool = True,
     same_revision_pair: bool = True,
+    head_sha: str | None = None,
+    reviewer_observations: list | None = None,
     follow_up_escapes: dict | None = None,
 ) -> dict:
-    return {
+    rec = {
         "repo": repo,
         "pr_number": pr_number,
         "created_at": start,
@@ -59,7 +62,7 @@ def _make_eligible_pr(
         "state": state,
         "merged_at": merged_at,
         "closed_at": closed_at,
-        "head_sha": f"{pr_number:040x}",
+        "head_sha": f"{pr_number:040x}" if head_sha is None else head_sha,
         "author_type": "ai_assisted",
         "is_default_base": True,
         "changed_files": 4,
@@ -75,6 +78,11 @@ def _make_eligible_pr(
         "first_clean_achieved": first_clean,
         "follow_up_escapes": follow_up_escapes or {"7d": 0, "30d": None, "90d": None},
     }
+    if first_clean_at is not None:
+        rec["first_clean_at"] = first_clean_at
+    if reviewer_observations is not None:
+        rec["reviewer_observations"] = reviewer_observations
+    return rec
 
 
 class ObservationProtocolValidationTests(unittest.TestCase):
@@ -117,8 +125,69 @@ class ObservationProtocolValidationTests(unittest.TestCase):
         bad_key["secret_unexpected_field"] = 123
         with self.assertRaises(OP.ProtocolError) as ctx:
             OP.validate_protocol(bad_key)
-        # Untrusted key name is not echoed in diagnostics
         self.assertNotIn("secret_unexpected_field", str(ctx.exception))
+
+    def test_rejects_sensitive_values_in_protocol_across_json_and_markdown(self) -> None:
+        protocol = json.loads(PROTOCOL_PATH.read_text(encoding="utf-8"))
+        canaries = [
+            ("hypothesis.statement", lambda p: p["hypothesis"].__setitem__("statement", "See /home/alice/private/notes.md")),
+            ("protocol_id", lambda p: p.__setitem__("protocol_id", "ghp_1234567890abcdefghij1234567890")),
+            ("prerequisite.id", lambda p: p["pre_day_zero_prerequisites"][0].__setitem__("id", "ses_abc123456789")),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, mutator in canaries:
+                bad = copy.deepcopy(protocol)
+                mutator(bad)
+                bad_path = Path(tmp) / f"{label.replace('.', '_')}.json"
+                bad_path.write_text(json.dumps(bad), encoding="utf-8")
+                for fmt in ("json", "markdown"):
+                    buf_out, buf_err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                        rc = OP.main(["validate", "--protocol", str(bad_path), "--format", fmt])
+                    self.assertEqual(rc, 1, f"{label} ({fmt}) should fail closed")
+                    self.assertEqual(buf_out.getvalue(), "")
+                    self.assertNotIn("/home/alice", buf_err.getvalue())
+                    self.assertNotIn("ghp_1234567890", buf_err.getvalue())
+                    self.assertNotIn("ses_abc123456789", buf_err.getvalue())
+
+    def test_malformed_json_field_types_fail_closed_without_traceback(self) -> None:
+        protocol = json.loads(PROTOCOL_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Array in window.boundary_semantics
+            bad_proto = copy.deepcopy(protocol)
+            bad_proto["window"]["boundary_semantics"] = ["half_open_utc"]
+            p_path = Path(tmp) / "bad_proto.json"
+            p_path.write_text(json.dumps(bad_proto), encoding="utf-8")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = OP.main(["validate", "--protocol", str(p_path)])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("Traceback", buf_err.getvalue())
+
+            # 2) Object in scope_bucket and numeric entry in changed_paths
+            for bad_rec in (
+                {**_make_eligible_pr(1), "scope_bucket": {"bad": 1}},
+                {**_make_eligible_pr(2), "changed_paths": [123]},
+            ):
+                r_path = Path(tmp) / f"bad_rec_{bad_rec['pr_number']}.json"
+                r_path.write_text(json.dumps([bad_rec]), encoding="utf-8")
+                buf_out, buf_err = io.StringIO(), io.StringIO()
+                with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                    rc = OP.main(
+                        [
+                            "report",
+                            "--protocol",
+                            str(PROTOCOL_PATH),
+                            "--day-zero",
+                            "2027-01-01T00:00:00Z",
+                            "--evaluated-at",
+                            "2027-01-31T00:00:00Z",
+                            "--records",
+                            str(r_path),
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertNotIn("Traceback", buf_err.getvalue())
 
     def test_rejects_duplicate_json_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,6 +257,90 @@ class ObservationReportTests(unittest.TestCase):
     def setUp(self) -> None:
         self.protocol = OP.validate_protocol(json.loads(PROTOCOL_PATH.read_text(encoding="utf-8")))
 
+    def test_standalone_report_defaults_to_unverified_prerequisites(self) -> None:
+        records = [_make_eligible_pr(i) for i in range(1, 31)]
+        # Direct API default: unverified -> inconclusive
+        report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=records,
+        )
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertIn("unverified_prerequisites", {r["code"] for r in report["inconclusive_reasons"]})
+
+        # CLI --day-zero without --prerequisites or verified --baseline -> inconclusive
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_path = Path(tmp) / "recs.json"
+            rec_path.write_text(json.dumps(records), encoding="utf-8")
+            prereq_partial = Path(tmp) / "prereq_partial.json"
+            prereq_partial.write_text(json.dumps({"1.7": True, "2.7": True, "2.8": False}), encoding="utf-8")
+            prereq_all = Path(tmp) / "prereq_all.json"
+            prereq_all.write_text(json.dumps({"1.7": True, "2.7": True, "2.8": True}), encoding="utf-8")
+
+            # Missing prerequisites -> exit 2 with --fail-on-inconclusive
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = OP.main(
+                    [
+                        "report",
+                        "--protocol",
+                        str(PROTOCOL_PATH),
+                        "--day-zero",
+                        "2027-01-01T00:00:00Z",
+                        "--evaluated-at",
+                        "2027-01-31T00:00:00Z",
+                        "--records",
+                        str(rec_path),
+                        "--fail-on-inconclusive",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(buf_out.getvalue())["verdict"], "inconclusive")
+
+            # Partial prerequisites -> inconclusive
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = OP.main(
+                    [
+                        "report",
+                        "--protocol",
+                        str(PROTOCOL_PATH),
+                        "--day-zero",
+                        "2027-01-01T00:00:00Z",
+                        "--evaluated-at",
+                        "2027-01-31T00:00:00Z",
+                        "--records",
+                        str(rec_path),
+                        "--prerequisites",
+                        str(prereq_partial),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf_out.getvalue())["verdict"], "inconclusive")
+
+            # Fully verified prerequisites -> ready_for_pilot_comparison
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = OP.main(
+                    [
+                        "report",
+                        "--protocol",
+                        str(PROTOCOL_PATH),
+                        "--day-zero",
+                        "2027-01-01T00:00:00Z",
+                        "--evaluated-at",
+                        "2027-01-31T00:00:00Z",
+                        "--records",
+                        str(rec_path),
+                        "--prerequisites",
+                        str(prereq_all),
+                        "--fail-on-inconclusive",
+                    ]
+                )
+            self.assertEqual(rc, 0, buf_err.getvalue())
+            self.assertEqual(json.loads(buf_out.getvalue())["verdict"], "ready_for_pilot_comparison")
+
     def test_ready_30_day_report_with_immature_follow_ups_and_separate_historical(self) -> None:
         records = []
         for i in range(1, 11):
@@ -220,7 +373,6 @@ class ObservationReportTests(unittest.TestCase):
                     first_clean=True,
                 )
             )
-        # Mix in a historical record (pre-day-zero) into records AND pass it in historical_records
         hist_pr = _make_eligible_pr(
             900,
             start="2026-12-20T00:00:00Z",
@@ -242,18 +394,15 @@ class ObservationReportTests(unittest.TestCase):
         self.assertEqual(report["window"]["complete_days_elapsed"], 30)
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 30)
         self.assertTrue(report["sample_and_completeness"]["paired_cohort_meets_min_rate"])
-        # Historical PR was quarantined, deduplicated across sources, and never counted in eligible starts
         self.assertEqual(report["historical_feasibility"]["total_records"], 1)
         self.assertEqual(report["historical_feasibility"]["separated_from_prospective_input"], 1)
         self.assertEqual(report["historical_feasibility"]["duplicates_skipped"], 1)
         self.assertTrue(report["historical_feasibility"]["excluded_from_prospective_metrics"])
-        # Primary exchange metric
         pm = report["primary_exchange_metric"]
         self.assertEqual(pm["first_pass_clean_count"], 10)
         self.assertEqual(pm["eventual_clean_count"], 30)
         self.assertEqual(pm["median_exchanges"], 2.0)
         self.assertEqual(pm["p90_exchanges"], 2.0)
-        # Follow-up 7/30/90-day windows stay open when immature
         fw = report["follow_up_windows"]
         self.assertEqual(fw["7d"]["status"], "open_immature")
         self.assertEqual(fw["7d"]["mature_count"], 28)
@@ -268,14 +417,14 @@ class ObservationReportTests(unittest.TestCase):
         self.assertEqual(report["hypothesis"]["status"], "hypothesis_untested")
         self.assertEqual(report["hypothesis"]["target_relative_reduction"], 0.25)
 
-    def test_exact_half_open_utc_boundaries_and_draft_ready(self) -> None:
+    def test_exact_half_open_utc_boundaries_interim_cutoff_and_post_window_clean(self) -> None:
         records = [
             # day_zero - 1s -> historical_feasibility
             _make_eligible_pr(1, start="2026-12-31T23:59:59Z", merged_at="2027-01-01T01:00:00Z"),
-            # exact day_zero -> eligible
-            _make_eligible_pr(2, start="2027-01-01T00:00:00Z", merged_at="2027-01-01T02:00:00Z"),
-            # end_utc - 1s -> eligible
-            _make_eligible_pr(3, start="2027-01-30T23:59:59Z", merged_at="2027-01-31T00:00:00Z"),
+            # exact day_zero -> eligible, merged before end_utc
+            _make_eligible_pr(2, start="2027-01-01T00:00:00Z", merged_at="2027-01-01T02:00:00Z", exchanges=0, first_clean=True),
+            # end_utc - 1s -> eligible, merged at exact end_utc (outside half-open window -> censored, clean NOT counted)
+            _make_eligible_pr(3, start="2027-01-30T23:59:59Z", merged_at="2027-01-31T00:00:00Z", exchanges=0, first_clean=True),
             # exact end_utc -> post_window excluded
             _make_eligible_pr(4, start="2027-01-31T00:00:00Z", merged_at="2027-01-31T02:00:00Z"),
             # draft created before day_zero, marked ready inside window -> eligible
@@ -306,38 +455,59 @@ class ObservationReportTests(unittest.TestCase):
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
             records=records,
+            prerequisites_verified=True,
         )
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 3)
         self.assertEqual(report["historical_feasibility"]["total_records"], 1)
-        self.assertEqual(
-            report["exclusions"]["by_reason"],
-            {"draft_never_ready": 1, "post_window": 1},
+        self.assertEqual(report["exclusions"]["by_reason"], {"draft_never_ready": 1, "post_window": 1})
+        # PR 3 merged at exact exclusive end_utc -> right-censored, and its un-timestamped clean does NOT inflate clean rate
+        self.assertEqual(report["censoring"]["open_at_window_close"], 1)
+        self.assertEqual(report["censoring"]["merged_in_window"], 2)
+        self.assertEqual(report["primary_exchange_metric"]["eventual_clean_count"], 2)
+
+        # Interim report at day 10 must exclude PR 3 (started day 30) as post_window
+        interim = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-11T00:00:00Z",
+            records=records,
+            prerequisites_verified=True,
         )
+        self.assertEqual(interim["sample_and_completeness"]["eligible_starts"], 2)
+        self.assertEqual(interim["exclusions"]["by_reason"]["post_window"], 2)
 
     def test_censoring_when_evaluated_after_window_close_and_mature_follow_ups(self) -> None:
         # PR 1 merged inside window (day 2), PR 2 merged AFTER end_utc (day 32) -> right-censored at window close
+        # PR 2's post-window clean verdict must NOT count toward the frozen 30-day clean rate
         records = [
             _make_eligible_pr(
                 1,
                 start="2027-01-02T00:00:00Z",
                 merged_at="2027-01-03T00:00:00Z",
+                exchanges=1,
+                first_clean=True,
                 follow_up_escapes={"7d": 0, "30d": 1, "90d": None},
             ),
             _make_eligible_pr(
                 2,
                 start="2027-01-29T00:00:00Z",
                 merged_at="2027-02-02T00:00:00Z",
+                exchanges=0,
+                first_clean=True,
+                first_clean_at="2027-02-01T12:00:00Z",
             ),
         ]
-        # Evaluate 100 days after day_zero: 7d and 30d are complete_mature, 90d is mature_pending_evaluation
         report = OP.build_report(
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-04-11T00:00:00Z",
             records=records,
+            prerequisites_verified=True,
         )
         self.assertEqual(report["censoring"]["open_at_window_close"], 1)
         self.assertEqual(report["censoring"]["merged_in_window"], 1)
+        self.assertEqual(report["primary_exchange_metric"]["eventual_clean_count"], 1)
+        self.assertEqual(report["primary_exchange_metric"]["first_pass_clean_count"], 0)
         fw = report["follow_up_windows"]
         self.assertEqual(fw["7d"]["status"], "complete_mature")
         self.assertEqual(fw["7d"]["evaluated_escapes"], 0)
@@ -348,6 +518,184 @@ class ObservationReportTests(unittest.TestCase):
         self.assertEqual(fw["90d"]["mature_unknown_count"], 1)
         self.assertIsNone(fw["90d"]["evaluated_escapes"])
 
+    def test_exact_revision_pairing_and_per_reviewer_aggregation(self) -> None:
+        sha_same = "a" * 40
+        sha_other = "b" * 40
+        records = [
+            # Two reviewers on exact same head_sha with different exchange outcomes -> valid same-revision pair
+            _make_eligible_pr(
+                1,
+                head_sha=sha_same,
+                exchanges=1,
+                first_clean=True,
+                paired_eligible=True,
+                same_revision_pair=False,  # derived from reviewer_observations
+                reviewer_observations=[
+                    {
+                        "reviewer": "copilot-pull-request-reviewer[bot]",
+                        "model_cohort": "copilot",
+                        "head_sha": sha_same,
+                        "scope_verified": True,
+                        "substantive_exchanges": 0,
+                        "first_clean_achieved": True,
+                    },
+                    {
+                        "reviewer": "spell-decomposer[bot]",
+                        "model_cohort": "sol#medium",
+                        "head_sha": sha_same,
+                        "scope_verified": True,
+                        "substantive_exchanges": 2,
+                        "first_clean_achieved": True,
+                    },
+                ],
+            ),
+            # Mismatched SHAs between two reviewers -> NOT a same-revision pair
+            _make_eligible_pr(
+                2,
+                head_sha=sha_same,
+                exchanges=1,
+                first_clean=True,
+                paired_eligible=True,
+                same_revision_pair=True,
+                reviewer_observations=[
+                    {
+                        "reviewer": "copilot-pull-request-reviewer[bot]",
+                        "model_cohort": "copilot",
+                        "head_sha": sha_same,
+                        "scope_verified": True,
+                        "substantive_exchanges": 1,
+                        "first_clean_achieved": True,
+                    },
+                    {
+                        "reviewer": "spell-decomposer[bot]",
+                        "model_cohort": "sol#medium",
+                        "head_sha": sha_other,
+                        "scope_verified": True,
+                        "substantive_exchanges": 1,
+                        "first_clean_achieved": True,
+                    },
+                ],
+            ),
+            # Missing head_sha cannot count as an exact-revision pair even if boolean claimed true
+            _make_eligible_pr(
+                3,
+                head_sha=None,
+                exchanges=0,
+                first_clean=True,
+                paired_eligible=True,
+                same_revision_pair=True,
+            ),
+            # Compromised pair excluded from paired_eligible_records
+            {
+                **_make_eligible_pr(4, head_sha=sha_same, paired_eligible=True, same_revision_pair=True),
+                "compromised_pair": True,
+            },
+        ]
+        # Set PR 3 head_sha explicitly to None
+        records[2]["head_sha"] = None
+
+        report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=records,
+            prerequisites_verified=True,
+        )
+        sc = report["sample_and_completeness"]
+        self.assertEqual(sc["compromised_pairs_excluded"], 1)
+        self.assertEqual(sc["paired_eligible_records"], 3)
+        self.assertEqual(sc["same_revision_pairs"], 1)
+        self.assertFalse(sc["paired_cohort_meets_min_rate"])
+        by_rev = report["primary_exchange_metric"]["by_reviewer"]
+        self.assertEqual(by_rev["copilot-pull-request-reviewer[bot]"]["first_pass_clean_count"], 1)
+        self.assertEqual(by_rev["copilot-pull-request-reviewer[bot]"]["median_exchanges"], 0.5)
+        self.assertEqual(by_rev["spell-decomposer[bot]"]["first_pass_clean_count"], 0)
+        self.assertEqual(by_rev["spell-decomposer[bot]"]["median_exchanges"], 1.5)
+
+    def test_unenriched_delivery_baseline_records_stay_incomplete_and_draft_crossing_day_zero(self) -> None:
+        # 30 raw producer-shaped delivery_baseline v1 records (no observation enrichment)
+        raw_records = []
+        for i in range(1, 31):
+            raw_records.append(
+                {
+                    "schema_version": 1,
+                    "record_kind": "delivery_baseline",
+                    "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
+                    "pr": {
+                        "number": i,
+                        "state": "merged",
+                        "draft": False,
+                        "created_at": "2027-01-05T10:00:00Z",
+                        "head_sha": f"{i:040x}",
+                        "base_ref": "main",
+                        "author_type": "User",
+                        "labels": ["size:S"],
+                        "additions": 20,
+                        "deletions": 10,
+                        "changed_files": 2,
+                    },
+                    "merge": {"merged_at": "2027-01-06T10:00:00Z"},
+                    "review_evidence": {"entries": [{"reviewer": "copilot-pull-request-reviewer[bot]"}]},
+                    "timing": {"window": {"censored": False}},
+                    "missing_data": [],
+                    "incomplete": False,
+                }
+            )
+        report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=raw_records,
+            prerequisites_verified=True,
+        )
+        # Missing primary exchange evidence prevents readiness
+        self.assertEqual(report["sample_and_completeness"]["complete_records"], 0)
+        self.assertEqual(report["primary_exchange_metric"]["evaluated_clean_denominator"], 0)
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertIn("completeness_below_threshold", {r["code"] for r in report["inconclusive_reasons"]})
+
+        # Producer-shaped draft created before day_zero and made ready inside window via timing trigger
+        draft_crossing = {
+            "schema_version": 1,
+            "record_kind": "delivery_baseline",
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
+            "pr": {
+                "number": 99,
+                "state": "merged",
+                "draft": False,
+                "created_at": "2026-12-29T10:00:00Z",
+                "head_sha": "c" * 40,
+                "base_ref": "main",
+                "author_type": "User",
+                "labels": ["size:S"],
+                "additions": 20,
+                "deletions": 5,
+                "changed_files": 1,
+            },
+            "merge": {"merged_at": "2027-01-04T10:00:00Z"},
+            "review_evidence": {"entries": [{"reviewer": "copilot"}]},
+            "timing": {
+                "window": {"censored": False},
+                "per_review_overhead": {
+                    "reviews": [
+                        {"trigger_source": "ready_for_review", "trigger_at": "2027-01-02T12:00:00Z"}
+                    ]
+                },
+            },
+            "missing_data": [],
+            "incomplete": False,
+            "observation": {"substantive_exchanges": 0, "first_clean_achieved": True},
+        }
+        cross_report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=[draft_crossing],
+            prerequisites_verified=True,
+        )
+        self.assertEqual(cross_report["sample_and_completeness"]["eligible_starts"], 1)
+        self.assertEqual(cross_report["historical_feasibility"]["total_records"], 0)
+
     def test_deduplication_case_insensitive_and_conflict_rejection(self) -> None:
         pr_a = _make_eligible_pr(10, repo="mv2sa/agent-toolkit")
         pr_dup = _make_eligible_pr(10, repo="MV2SA/agent-toolkit")
@@ -356,6 +704,7 @@ class ObservationReportTests(unittest.TestCase):
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
             records=[pr_a, pr_dup],
+            prerequisites_verified=True,
         )
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["sample_and_completeness"]["input_duplicates_skipped"], 1)
@@ -367,6 +716,7 @@ class ObservationReportTests(unittest.TestCase):
                 day_zero_utc="2027-01-01T00:00:00Z",
                 evaluated_at_utc="2027-01-31T00:00:00Z",
                 records=[pr_a, pr_conflict],
+                prerequisites_verified=True,
             )
 
     def test_incomplete_window_is_inconclusive(self) -> None:
@@ -376,12 +726,12 @@ class ObservationReportTests(unittest.TestCase):
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-30T23:59:59Z",
             records=records,
+            prerequisites_verified=True,
         )
         self.assertFalse(report["window"]["window_complete"])
         self.assertEqual(report["window"]["complete_days_elapsed"], 29)
         self.assertEqual(report["verdict"], "inconclusive")
-        codes = {r["code"] for r in report["inconclusive_reasons"]}
-        self.assertIn("window_incomplete", codes)
+        self.assertIn("window_incomplete", {r["code"] for r in report["inconclusive_reasons"]})
 
     def test_low_completeness_censoring_and_mode_discrepancies_are_inconclusive(self) -> None:
         records = [_make_eligible_pr(i) for i in range(1, 21)]
@@ -418,7 +768,7 @@ class ObservationReportTests(unittest.TestCase):
         )
         self.assertEqual(report["censoring"]["open_at_window_close"], 10)
         self.assertEqual(report["primary_exchange_metric"]["eligible_denominator"], 30)
-        self.assertEqual(report["primary_exchange_metric"]["evaluated_uncensored_denominator"], 20)
+        self.assertEqual(report["primary_exchange_metric"]["evaluated_clean_denominator"], 20)
 
     def test_safeguard_breach_blocks_verdict(self) -> None:
         records = [_make_eligible_pr(i) for i in range(1, 31)]
@@ -427,20 +777,17 @@ class ObservationReportTests(unittest.TestCase):
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
             records=records,
+            prerequisites_verified=True,
             coverage_declined=True,
         )
         self.assertEqual(report["verdict"], "blocked_safeguard")
         self.assertEqual(report["safeguard_breaches"][0]["safeguard"], "no_coverage_decline")
 
     def test_real_delivery_baseline_v1_schema_compatibility(self) -> None:
-        # Matches exact field names emitted by scripts/delivery-baseline.py
         merged_rec = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
-            "repository": {
-                "repo": "mv2sa/.github",
-                "default_branch": "main",
-            },
+            "repository": {"repo": "mv2sa/.github", "default_branch": "main"},
             "pr": {
                 "number": 77,
                 "state": "merged",
@@ -454,12 +801,8 @@ class ObservationReportTests(unittest.TestCase):
                 "deletions": 15,
                 "changed_files": 2,
             },
-            "merge": {
-                "merged_at": "2027-01-04T15:00:00Z",
-            },
-            "review_evidence": {
-                "entries": [{"reviewer": "copilot-pull-request-reviewer[bot]"}],
-            },
+            "merge": {"merged_at": "2027-01-04T15:00:00Z"},
+            "review_evidence": {"entries": [{"reviewer": "copilot-pull-request-reviewer[bot]"}]},
             "timing": {"window": {"censored": False}},
             "missing_data": [],
             "incomplete": False,
@@ -472,10 +815,7 @@ class ObservationReportTests(unittest.TestCase):
         open_censored_rec = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
-            "repository": {
-                "repo": "mv2sa/agent-toolkit",
-                "default_branch": "main",
-            },
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
             "pr": {
                 "number": 78,
                 "state": "open",
@@ -489,9 +829,7 @@ class ObservationReportTests(unittest.TestCase):
                 "deletions": 20,
                 "changed_files": 3,
             },
-            "review_evidence": {
-                "entries": [{"reviewer": "copilot-pull-request-reviewer[bot]"}],
-            },
+            "review_evidence": {"entries": [{"reviewer": "copilot-pull-request-reviewer[bot]"}]},
             "timing": {"window": {"censored": True}},
             "missing_data": [],
             "incomplete": True,
@@ -499,10 +837,7 @@ class ObservationReportTests(unittest.TestCase):
         non_default_base_rec = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
-            "repository": {
-                "repo": "mv2sa/agent-toolkit",
-                "default_branch": "main",
-            },
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "main"},
             "pr": {
                 "number": 79,
                 "state": "merged",
@@ -522,10 +857,7 @@ class ObservationReportTests(unittest.TestCase):
         unknown_draft_rec = {
             "schema_version": 1,
             "record_kind": "delivery_baseline",
-            "repository": {
-                "repo": "mv2sa/agent-toolkit",
-                "default_branch": "unknown",
-            },
+            "repository": {"repo": "mv2sa/agent-toolkit", "default_branch": "unknown"},
             "pr": {
                 "number": 80,
                 "state": "merged",
@@ -541,17 +873,17 @@ class ObservationReportTests(unittest.TestCase):
             "review_evidence": {"entries": [{"reviewer": "copilot"}]},
             "missing_data": [],
             "incomplete": False,
+            "observation": {"substantive_exchanges": 1, "first_clean_achieved": True},
         }
         report = OP.build_report(
             self.protocol,
             day_zero_utc="2027-01-01T00:00:00Z",
             evaluated_at_utc="2027-01-31T00:00:00Z",
             records=[merged_rec, open_censored_rec, non_default_base_rec, unknown_draft_rec],
+            prerequisites_verified=True,
         )
-        # 77, 78, 80 eligible; 79 excluded as non_default_base
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 3)
         self.assertEqual(report["exclusions"]["by_reason"], {"non_default_base": 1})
-        # 77 and 78 (open-only censored) are complete; 80 has unknown draft/base -> stays incomplete
         self.assertEqual(report["sample_and_completeness"]["complete_records"], 2)
         self.assertEqual(report["sample_and_completeness"]["incomplete_records"], 1)
         self.assertEqual(report["sample_and_completeness"]["reviewer_attributed_records"], 3)
@@ -609,7 +941,6 @@ class ObservationReportTests(unittest.TestCase):
             self.assertEqual(rc, 0, buf_err.getvalue())
             baseline_file.write_text(buf_out.getvalue(), encoding="utf-8")
 
-            # Valid JSONL report via --baseline
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = OP.main(
@@ -628,7 +959,6 @@ class ObservationReportTests(unittest.TestCase):
             self.assertEqual(rc, 0, buf_err.getvalue())
             self.assertEqual(json.loads(buf_out.getvalue())["sample_and_completeness"]["eligible_starts"], 3)
 
-            # Conflicting --baseline and --day-zero fails closed
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
                 rc = OP.main(
@@ -649,7 +979,6 @@ class ObservationReportTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("conflicts", buf_err.getvalue())
 
-            # Tampered baseline manifest fails digest verification
             tampered = json.loads(baseline_file.read_text(encoding="utf-8"))
             tampered["window"]["start_utc"] = "2027-01-02T00:00:00Z"
             baseline_file.write_text(json.dumps(tampered), encoding="utf-8")
@@ -671,7 +1000,6 @@ class ObservationReportTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("integrity", buf_err.getvalue())
 
-            # Missing file (OSError) returns exit 1 with sanitized stderr (no traceback)
             missing_file = Path(tmp) / "does-not-exist.json"
             buf_out, buf_err = io.StringIO(), io.StringIO()
             with redirect_stdout(buf_out), redirect_stderr(buf_err):
@@ -687,6 +1015,7 @@ class ObservationReportTests(unittest.TestCase):
             evaluated_at_utc=fixture["evaluated_at_utc"],
             records=fixture["records"],
             historical_records=fixture["historical_records"],
+            prerequisites_verified=True,
         )
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 4)
         self.assertEqual(report["exclusions"]["total"], 4)
@@ -702,57 +1031,41 @@ class ObservationReportTests(unittest.TestCase):
         self.assertEqual(report["censoring"]["open_at_window_close"], 1)
         self.assertEqual(report["censoring"]["closed_without_merge_before_clean"], 1)
         self.assertEqual(report["censoring"]["convergence_cap_reached"], 1)
-        self.assertEqual(report["primary_exchange_metric"]["final_coverage_invalidated_count"], 1)
-        self.assertEqual(report["primary_exchange_metric"]["separated_non_substantive_events"]["duplicate_event"], 1)
-        self.assertEqual(report["primary_exchange_metric"]["separated_non_substantive_events"]["repeat_without_fix"], 1)
+        # Percentiles strictly over verified clean outcomes (PR 101: 0, PR 201: 2; PR 401 closed-before-clean excluded)
+        pm = report["primary_exchange_metric"]
+        self.assertEqual(pm["evaluated_clean_denominator"], 2)
+        self.assertEqual(pm["closed_before_clean_excluded_from_percentiles"], 1)
+        self.assertEqual(pm["median_exchanges"], 1.0)
+        self.assertEqual(pm["p90_exchanges"], 1.8)
+        self.assertEqual(pm["final_coverage_invalidated_count"], 1)
+        self.assertEqual(pm["separated_non_substantive_events"]["duplicate_event"], 1)
+        self.assertEqual(pm["separated_non_substantive_events"]["repeat_without_fix"], 1)
         self.assertEqual(report["historical_feasibility"]["total_records"], 2)
         self.assertEqual(report["verdict"], "inconclusive")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            baseline_file = Path(tmp) / "baseline.json"
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = OP.main(["validate", "--protocol", str(PROTOCOL_PATH), "--catalog", str(CATALOG_PATH)])
-            self.assertEqual(rc, 0, buf_err.getvalue())
-            self.assertTrue(json.loads(buf_out.getvalue())["valid"])
-
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = OP.main(
-                    [
-                        "baseline",
-                        "--protocol",
-                        str(PROTOCOL_PATH),
-                        "--catalog",
-                        str(CATALOG_PATH),
-                        "--day-zero",
-                        "2027-01-01T00:00:00Z",
-                    ]
-                )
-            self.assertEqual(rc, 0, buf_err.getvalue())
-            baseline_file.write_text(buf_out.getvalue(), encoding="utf-8")
-
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with redirect_stdout(buf_out), redirect_stderr(buf_err):
-                rc = OP.main(
-                    [
-                        "report",
-                        "--protocol",
-                        str(PROTOCOL_PATH),
-                        "--baseline",
-                        str(baseline_file),
-                        "--evaluated-at",
-                        "2027-01-31T00:00:00Z",
-                        "--records",
-                        str(FIXTURE_PATH),
-                        "--format",
-                        "markdown",
-                        "--fail-on-inconclusive",
-                    ]
-                )
-            self.assertEqual(rc, 2, buf_err.getvalue())
-            self.assertIn("30-Day Observation Report", buf_out.getvalue())
-            self.assertIn("open_immature", buf_out.getvalue())
+        # Documented CLI command with combined fixture envelope preserves both historical records
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with redirect_stdout(buf_out), redirect_stderr(buf_err):
+            rc = OP.main(
+                [
+                    "report",
+                    "--protocol",
+                    str(PROTOCOL_PATH),
+                    "--day-zero",
+                    "2027-01-01T00:00:00Z",
+                    "--evaluated-at",
+                    "2027-01-31T00:00:00Z",
+                    "--records",
+                    str(FIXTURE_PATH),
+                    "--format",
+                    "json",
+                ]
+            )
+        self.assertEqual(rc, 0, buf_err.getvalue())
+        cli_report = json.loads(buf_out.getvalue())
+        self.assertEqual(cli_report["historical_feasibility"]["total_records"], 2)
+        self.assertTrue(cli_report["historical_feasibility"]["excluded_from_prospective_metrics"])
+        self.assertEqual(cli_report["sample_and_completeness"]["eligible_starts"], 4)
 
 
 if __name__ == "__main__":
