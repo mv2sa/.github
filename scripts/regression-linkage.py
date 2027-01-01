@@ -1935,8 +1935,7 @@ def collect_repo_followup_live(
             c_files: list[str] = []
             c_dt = parse_ts(committer.get("date") or author.get("date"))
             if (
-                sha_low not in target_merge_shas
-                and c_dt is not None
+                c_dt is not None
                 and earliest_merge < c_dt <= latest_cutoff
                 and _is_candidate_fix_or_revert(subj, body_clean)
             ):
@@ -2027,9 +2026,11 @@ def collect_repo_followup_live(
             "labels": p_labels,
             "files": [],
         }
-        # Fetch files for candidate non-target fix/revert PRs within window when PRs are bounded.
+        # Reuse already-fetched files when a later target PR fixes an earlier target PR; otherwise fetch candidate fix/revert PR files.
         ev_t = parse_ts(p_merged_at) if is_merged else parse_ts(p.get("created_at"))
-        if pnum not in target_pr_nums and ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
+        if pnum in target_pr_nums:
+            pr_entry["files"] = list(target_pr_files.get(str(pnum), []))
+        elif ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
             if _is_candidate_fix_or_revert(pr_entry["title"], pr_entry["body"], p_labels):
                 pf_rows, pf_ok, pf_tr = _paginate_list(
                     f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",

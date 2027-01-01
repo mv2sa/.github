@@ -1297,6 +1297,40 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertIn("issue_timelines:unavailable", rec_fri["missing_sources"])
         self.assertEqual(rec_fri["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
+        # 6. Round-3 fix: later baseline PR's merge commit (in target_merge_shas) AND later target PR itself
+        #    fixing an earlier target PR BOTH receive files so probable overlap links are never lost!
+        later_fix_sha = "6" * 40
+        base_earlier = _baseline_pr(number=42, base_ref="main", merged_at="2026-01-01T12:00:00Z")
+        base_later = _baseline_pr(number=44, base_ref="main", merged_at="2026-01-04T12:00:00Z", merge_sha=later_fix_sha)
+
+        def api_r3(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": later_fix_sha, "commit": {"committer": {"date": "2026-01-04T12:00:00Z"}, "message": "fix: patch auth (#42)"}},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{later_fix_sha}?"):
+                return ({"sha": later_fix_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 44, "state": "closed", "merged_at": "2026-01-04T12:00:00Z", "created_at": "2026-01-04T10:00:00Z",
+                    "updated_at": "2026-01-04T12:00:00Z", "merge_commit_sha": later_fix_sha, "base": {"ref": "main"},
+                    "title": "Follow-up cleanup", "body": "follow-up for #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?") or path.startswith("repos/mv2sa/example/pulls/44/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_r3 = rl.collect_repo_followup_live("mv2sa/example", [base_earlier, base_later], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r3)
+        rec_earlier = rl.evaluate_pr_regressions(base_earlier, snap_r3, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertEqual(len(rec_earlier["links"]["probable"]), 1)
+        self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["commits"][0]["files"], ["src/auth.py"])
+        self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["pull_requests"][0]["files"], ["src/auth.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
