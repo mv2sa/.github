@@ -76,7 +76,10 @@ CAUSAL_GENERAL_RE = re.compile(
 ANY_PR_REF_RE = re.compile(
     r"(?i)(?:(?P<repo>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+))?#(?P<num>[1-9][0-9]{0,9})\b"
 )
-CLAUSE_SPLIT_RE = re.compile(r"[\r\n.;!?]+")
+CLAUSE_SPLIT_RE = re.compile(r"(?:[\r\n;!?]+|\.(?:\s+|$))")
+GITHUB_PR_URL_RE = re.compile(
+    r"(?i)https?://github\.com/([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,9})(?:[/?#][^\s)]*)?"
+)
 FIX_TITLE_RE = re.compile(r"(?i)^\s*(?:fix|bugfix|hotfix)(?:\([^)]{1,40}\))?!?:\s")
 FIX_BODY_RE = re.compile(r"(?i)\b(?:bug\s*fix|hotfix|fixes?\s+(?:the\s+|a\s+)?(?:bug|crash|failure|error|issue|regression))\b")
 NEUTRAL_ONLY_REF_RE = re.compile(
@@ -194,47 +197,49 @@ def _assert_no_privacy_leak(value: Any, path: str = "root") -> None:
             raise LinkageError("privacy_leak_blocked", f"Blocked sensitive string at {path}")
 
 
-def _validate_contained_file_path(path: Path) -> tuple[str, str]:
-    """Validate path containment within working directory or system temp dir without following symlinks."""
+def _validate_contained_file_path(path: Path) -> str:
+    """Validate path containment within working directory or system temp dir and reject symlinks."""
     raw = str(path)
     if not raw or "\x00" in raw or not path.name or path.name in (".", "..") or "/" in path.name or "\\" in path.name:
         raise LinkageError("invalid_input_path", "Input path must name a regular file")
+    abs_raw = os.path.abspath(raw)
+    abs_parent = os.path.dirname(abs_raw)
+    if os.path.islink(abs_parent):
+        raise LinkageError("input_directory_unavailable", "Parent directory is a symlink")
+    if os.path.islink(abs_raw):
+        raise LinkageError("input_file_unavailable", "Input file is a symlink")
     allowed_roots = (
         os.path.realpath(os.getcwd()),
         os.path.realpath(tempfile.gettempdir()),
     )
-    resolved_parent = os.path.realpath(str(path.parent))
+    resolved_parent = os.path.realpath(abs_parent)
+    resolved_file = os.path.realpath(abs_raw)
     if not any(resolved_parent == root or resolved_parent.startswith(root + os.sep) for root in allowed_roots):
         raise LinkageError("input_path_outside_allowed_roots", "Input file must reside within cwd or temp dir")
-    return resolved_parent, path.name
+    if not any(resolved_file == root or resolved_file.startswith(root + os.sep) for root in allowed_roots):
+        raise LinkageError("input_path_outside_allowed_roots", "Input file must reside within cwd or temp dir")
+    return resolved_file
 
 
 def read_json_or_jsonl(path: Path, *, max_bytes: int = MAX_INPUT_BYTES) -> Any:
-    safe_parent, safe_name = _validate_contained_file_path(path)
+    resolved_file = _validate_contained_file_path(path)
     try:
-        dir_fd = os.open(safe_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fd = os.open(resolved_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        raise LinkageError("input_directory_unavailable", "Parent directory unavailable or symlinked") from exc
-    try:
+        raise LinkageError("input_file_unavailable", "Input file missing, unreadable, or symlinked") from exc
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise LinkageError("input_not_regular_file", "Input must be a regular file")
+        if info.st_size > max_bytes:
+            raise LinkageError("input_file_too_large", "Input file exceeds byte limit")
+        raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise LinkageError("input_file_too_large", "Input file exceeds byte limit")
         try:
-            fd = os.open(safe_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        except OSError as exc:
-            raise LinkageError("input_file_unavailable", "Input file missing, unreadable, or symlinked") from exc
-        with os.fdopen(fd, "rb") as fh:
-            info = os.fstat(fh.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise LinkageError("input_not_regular_file", "Input must be a regular file")
-            if info.st_size > max_bytes:
-                raise LinkageError("input_file_too_large", "Input file exceeds byte limit")
-            raw = fh.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise LinkageError("input_file_too_large", "Input file exceeds byte limit")
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise LinkageError("invalid_utf8", "Input file is not valid UTF-8") from exc
-    finally:
-        os.close(dir_fd)
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise LinkageError("invalid_utf8", "Input file is not valid UTF-8") from exc
 
     stripped = text.strip()
     if not stripped:
@@ -275,8 +280,16 @@ def _sha_matches_any(candidate: str, targets: set[str]) -> bool:
     return any(_sha_matches(candidate, t) for t in targets)
 
 
+def _normalize_pr_urls(text: str) -> str:
+    """Normalize full GitHub PR URLs to `owner/repo#N` so all revert/causal matchers handle them uniformly."""
+    if not text or "github.com/" not in text.lower():
+        return text
+    return GITHUB_PR_URL_RE.sub(r"\1#\2", text)
+
+
 def _has_explicit_revert_pr_ref(text: str, repo: str, pr_number: int) -> bool:
-    for m in REVERT_PR_REF_RE.finditer(text):
+    norm = _normalize_pr_urls(text)
+    for m in REVERT_PR_REF_RE.finditer(norm):
         ref_repo = m.group("repo")
         if int(m.group("num")) == pr_number and (ref_repo is None or ref_repo.lower() == repo.lower()):
             return True
@@ -290,21 +303,21 @@ def _has_explicit_revert_sha(text: str, target_shas: set[str]) -> bool:
 
 
 def _text_mentions_pr(text: str, repo: str, number: int, target_shas: set[str]) -> tuple[bool, bool]:
-    """Return (explicit_ref_found, neutral_only_context)."""
+    """Return (explicit_ref_found, neutral_only_context), restricting neutral checks to the current clause."""
     if not text:
         return False, False
+    norm = _normalize_pr_urls(text)
     repo_esc = re.escape(repo)
     pr_pat = re.compile(
         rf"(?i)(?:(?<![A-Za-z0-9_.-]/)(?<![A-Za-z0-9_.-])#{number}\b|"
-        rf"\b{repo_esc}#{number}\b|"
-        rf"github\.com/{repo_esc}/pull/{number}\b)"
+        rf"\b{repo_esc}#{number}\b)"
     )
-    matches = list(pr_pat.finditer(text))
+    matches = list(pr_pat.finditer(norm))
     sha_hit = False
     for sha in target_shas:
         if len(sha) == 40:
             short12 = sha[:12].lower()
-            if re.search(rf"(?i)\b{re.escape(short12)}[0-9a-f]{{0,28}}\b", text):
+            if re.search(rf"(?i)\b{re.escape(short12)}[0-9a-f]{{0,28}}\b", norm):
                 sha_hit = True
                 break
     if not matches and not sha_hit:
@@ -313,8 +326,12 @@ def _text_mentions_pr(text: str, repo: str, number: int, target_shas: set[str]) 
         return True, False
     non_neutral = False
     for m in matches:
-        ctx_start = max(0, m.start() - 40)
-        prefix = text[ctx_start:m.start()]
+        # Restrict neutral-context detection strictly to the current sentence/clause!
+        clause_start = 0
+        for sep in CLAUSE_SPLIT_RE.finditer(norm, 0, m.start()):
+            clause_start = sep.end()
+        ctx_start = max(clause_start, m.start() - 40)
+        prefix = norm[ctx_start:m.start()]
         if not NEUTRAL_ONLY_REF_RE.search(prefix):
             non_neutral = True
             break
@@ -357,20 +374,21 @@ def _has_bound_causal_regression(
     """
     if not text:
         return False
-    for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(text):
+    norm = _normalize_pr_urls(text)
+    for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(norm):
         hit_target, _hit_other = _causal_match_targets(m, repo, pr_number, target_shas)
         if hit_target:
             return True
 
     if has_corrective_signal:
-        for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(text):
+        for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(norm):
             hit_target, _hit_other = _causal_match_targets(m, repo, pr_number, target_shas)
             if hit_target:
                 return True
 
     # General causal phrase in the SAME sentence/clause as a non-neutral target reference,
     # provided that clause does NOT explicitly attribute causality to a different PR/SHA.
-    for clause in CLAUSE_SPLIT_RE.split(text):
+    for clause in CLAUSE_SPLIT_RE.split(norm):
         if not clause.strip() or not CAUSAL_GENERAL_RE.search(clause):
             continue
         other_causal = False
@@ -404,14 +422,15 @@ def _has_contradictory_causal_attribution(
     """Return True when text explicitly attributes the regression to ANOTHER PR/SHA and NOT target."""
     if not text:
         return False
-    if _has_bound_causal_regression(text, repo, pr_number, target_shas, has_corrective_signal=has_corrective_signal):
+    norm = _normalize_pr_urls(text)
+    if _has_bound_causal_regression(norm, repo, pr_number, target_shas, has_corrective_signal=has_corrective_signal):
         return False
-    for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(text):
+    for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(norm):
         _t, o = _causal_match_targets(m, repo, pr_number, target_shas)
         if o:
             return True
     if has_corrective_signal:
-        for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(text):
+        for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(norm):
             _t, o = _causal_match_targets(m, repo, pr_number, target_shas)
             if o:
                 return True
@@ -505,6 +524,15 @@ def normalize_repo_snapshot(snapshot: Any, repo: str) -> tuple[dict[str, Any] | 
         exp_t = expected_types[key]
         if val is not None and not isinstance(val, exp_t):
             raise LinkageError("invalid_snapshot", f"snapshot.{key} must be a {exp_t.__name__}")
+        if isinstance(val, list) and any(not isinstance(item, dict) for item in val):
+            raise LinkageError("invalid_snapshot", f"snapshot.{key} entries must be JSON objects")
+        if isinstance(val, dict):
+            for tk, tv in val.items():
+                if not isinstance(tv, dict):
+                    raise LinkageError("invalid_snapshot", f"snapshot.{key}[{tk}] must be an object")
+                evs = tv.get("events")
+                if evs is not None and (not isinstance(evs, list) or any(not isinstance(e, dict) for e in evs)):
+                    raise LinkageError("invalid_snapshot", f"snapshot.{key}[{tk}].events must be a list of objects")
         if avail.get(key) is not True:
             missing.append(f"{key}:unavailable")
         elif val is None:
@@ -515,8 +543,9 @@ def normalize_repo_snapshot(snapshot: Any, repo: str) -> tuple[dict[str, Any] | 
 
     for opt_list_key in ("deploy_check_runs", "incidents"):
         val = repo_data.get(opt_list_key)
-        if val is not None and not isinstance(val, list):
-            raise LinkageError("invalid_snapshot", f"snapshot.{opt_list_key} must be a list")
+        if val is not None:
+            if not isinstance(val, list) or any(not isinstance(item, dict) for item in val):
+                raise LinkageError("invalid_snapshot", f"snapshot.{opt_list_key} must be a list of objects")
 
     return repo_data, missing
 
@@ -636,15 +665,14 @@ def _evaluate_revert_and_fix_candidates(
                 "evidence_digest": _evidence_digest({"class": "revert", "pr": pnum, "merge_sha": p_msha, "reason": rev_reason}),
             })
 
-        # 1b. Regression fix PR evaluation (bound causal phrases + contradictory-attribution veto)
+        # 1b. Regression fix PR evaluation (generic `introduced in/by` requires independent fix evidence!)
         has_reg_label = bool(labels & REGRESSION_LABELS)
         has_indep_fix = bool(FIX_TITLE_RE.match(title) or FIX_BODY_RE.search(body) or (labels & FIX_LABELS))
-        has_corrective = bool(has_indep_fix or has_reg_label)
         has_bound_causal = _has_bound_causal_regression(
-            combined, repo, pr_number, target_shas, has_corrective_signal=has_corrective
+            combined, repo, pr_number, target_shas, has_corrective_signal=has_indep_fix
         )
         contradicted = _has_contradictory_causal_attribution(
-            combined, repo, pr_number, target_shas, has_corrective_signal=has_corrective
+            combined, repo, pr_number, target_shas, has_corrective_signal=has_indep_fix
         )
         has_followup_fix = bool(FOLLOW_UP_FIX_RE.search(combined))
 
@@ -1168,27 +1196,61 @@ def _link_deployment_failures(
             else:
                 _union(prev_i, idx)
 
-    # Step 2: Unambiguous, non-contradictory (sha, env) fallback union.
-    # Only merge clusters sharing (sha, env) if at most ONE distinct deployment_id exists across that group!
-    by_sha_env: dict[tuple[str, str], list[int]] = {}
-    for idx, item in enumerate(raw_items):
-        if item["sha_env"] is not None:
-            by_sha_env.setdefault(item["sha_env"], []).append(idx)
+    # Step 2: Order-invariant fallback correlation over IMMUTABLE explicit-ID connected components.
+    # Build immutable explicit-ID components first, then evaluate fallback ambiguity across each
+    # connected component of the candidate (sha, env) graph BEFORE applying any fallback unions!
+    explicit_comps: dict[int, list[int]] = {}
+    for idx in range(n):
+        explicit_comps.setdefault(_find(idx), []).append(idx)
 
-    for _se, indices in by_sha_env.items():
-        if len(indices) < 2:
+    comp_ids = sorted(explicit_comps.keys())
+    comp_dep_ids: dict[int, set[int]] = {}
+    comp_check_ids: dict[int, set[int]] = {}
+    comp_inc_ids: dict[int, set[str]] = {}
+    se_to_comps: dict[tuple[str, str], set[int]] = {}
+    for cid in comp_ids:
+        members = explicit_comps[cid]
+        comp_dep_ids[cid] = {raw_items[i]["dep_id"] for i in members if raw_items[i]["dep_id"] is not None}
+        comp_check_ids[cid] = {raw_items[i]["check_id"] for i in members if raw_items[i]["check_id"] is not None}
+        comp_inc_ids[cid] = {raw_items[i]["inc_id"] for i in members if raw_items[i]["inc_id"] is not None}
+        for i in members:
+            se = raw_items[i]["sha_env"]
+            if se is not None:
+                se_to_comps.setdefault(se, set()).add(cid)
+
+    # Build adjacency over immutable explicit-ID components connected by shared (sha, env).
+    adj: dict[int, set[int]] = {cid: set() for cid in comp_ids}
+    for cset in se_to_comps.values():
+        if len(cset) >= 2:
+            for a in cset:
+                adj[a].update(cset - {a})
+
+    # Visit each connected component G of the candidate fallback graph once (completely order-invariant).
+    visited_c: set[int] = set()
+    for start_c in comp_ids:
+        if start_c in visited_c:
             continue
-        roots = {_find(i) for i in indices}
-        # Gather all explicit deployment IDs belonging to any of these clusters.
-        dep_ids_in_group: set[int] = set()
-        for r in roots:
-            for j in range(n):
-                if _find(j) == r and raw_items[j]["dep_id"] is not None:
-                    dep_ids_in_group.add(raw_items[j]["dep_id"])
-        if len(dep_ids_in_group) <= 1:
-            first = indices[0]
-            for other in indices[1:]:
-                _union(first, other)
+        group: list[int] = []
+        stack = [start_c]
+        visited_c.add(start_c)
+        while stack:
+            cur_c = stack.pop()
+            group.append(cur_c)
+            for nxt in adj[cur_c]:
+                if nxt not in visited_c:
+                    visited_c.add(nxt)
+                    stack.append(nxt)
+        if len(group) < 2:
+            continue
+        # Merge G ONLY when unambiguous across the ENTIRE connected component:
+        # at most 1 distinct deployment_id, at most 1 distinct check_run_id, AND at most 1 distinct incident_id!
+        all_deps = set().union(*(comp_dep_ids[c] for c in group))
+        all_checks = set().union(*(comp_check_ids[c] for c in group))
+        all_incs = set().union(*(comp_inc_ids[c] for c in group))
+        if len(all_deps) <= 1 and len(all_checks) <= 1 and len(all_incs) <= 1:
+            anchor = group[0]
+            for other in group[1:]:
+                _union(anchor, other)
 
     # Step 3: Reduce each connected component deterministically (completely invariant to input order!).
     clusters: dict[int, list[dict[str, Any]]] = {}
@@ -1331,6 +1393,8 @@ def evaluate_pr_regressions(
         return rec
 
     repo_snap, missing_sources = normalize_repo_snapshot(snapshot, repo)
+    if merge_sha is None:
+        missing_sources.append("merge_commit_sha:missing")
     if eval_dt < merged_dt:
         raise LinkageError("evaluated_at_before_merge", "evaluated_at cannot precede merged_at")
 

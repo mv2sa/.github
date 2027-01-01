@@ -715,6 +715,82 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertEqual(len(rec_fwd["links"]["uncertain"]), 1)
         self.assertEqual(rec_fwd["links"]["uncertain"][0]["uncertainty_reason"], "incident_status_unknown")
 
+    def test_copilot_round1_all_eight_findings(self):
+        # 1. Two distinct confirmed incidents on same (merge_sha, env) with NO shared rollout ID stay 2 separate links!
+        inc_d1 = {"id": "inc-day1", "occurred_at": "2026-01-02T12:00:00Z", "environment": "production", "commit_sha": MERGE_SHA, "causal_pr": 42, "status": "confirmed"}
+        inc_d30 = {"id": "inc-day30", "occurred_at": "2026-01-30T12:00:00Z", "environment": "production", "commit_sha": MERGE_SHA, "causal_pr": 42, "status": "confirmed"}
+        rec_2inc = rl.evaluate_pr_regressions(_baseline_pr(), _complete_snapshot(incidents=[inc_d1, inc_d30]), evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(len(rec_2inc["links"]["confirmed"]), 2)
+        self.assertEqual(rec_2inc["follow_up_escapes"], {"7d": 1, "30d": 2, "90d": 2})
+
+        # 2. Bridge cluster (production check + staging incident sharing check_run_id) between dep 101 (production) and dep 102 (staging):
+        #    reversing deployments array MUST produce identical links and record_digest!
+        d101 = {"id": 101, "sha": MERGE_SHA, "environment": "production", "status": "failure", "status_at": "2026-01-01T12:10:00Z", "included_prs": [42]}
+        d102 = {"id": 102, "sha": MERGE_SHA, "environment": "staging", "status": "failure", "status_at": "2026-01-01T12:20:00Z", "included_prs": [42]}
+        cr_br = {"id": 5001, "head_sha": MERGE_SHA, "environment": "production", "conclusion": "failure", "completed_at": "2026-01-01T12:12:00Z"}
+        inc_br = {"id": "inc-br", "check_run_id": 5001, "occurred_at": "2026-01-01T12:22:00Z", "environment": "staging", "commit_sha": MERGE_SHA, "causal_pr": 42, "status": "confirmed"}
+        rec_br_fwd = rl.evaluate_pr_regressions(_baseline_pr(), _complete_snapshot(deployments=[d101, d102], deploy_check_runs=[cr_br], incidents=[inc_br]), evaluated_at="2026-04-05T00:00:00Z")
+        rec_br_rev = rl.evaluate_pr_regressions(_baseline_pr(), _complete_snapshot(deployments=[d102, d101], deploy_check_runs=[cr_br], incidents=[inc_br]), evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_br_fwd["record_digest"], rec_br_rev["record_digest"])
+        self.assertEqual(len(rec_br_fwd["links"]["confirmed"]), 3)
+
+        # 3. Dotted repo slug (`mv2sa/.github#42`) is preserved when splitting clauses!
+        base_dot = _baseline_pr(repo="mv2sa/.github", number=42)
+        snap_dot = _complete_snapshot(
+            repo="mv2sa/.github",
+            pull_requests=[
+                {"number": 99, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix: resolve issue", "body": "Fixes a regression originating in mv2sa/.github#42.", "labels": [], "files": ["src/auth.py"]}
+            ],
+        )
+        rec_dot = rl.evaluate_pr_regressions(base_dot, snap_dot, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(len(rec_dot["links"]["confirmed"]), 1)
+
+        # 4. Neutral phrase in a PREVIOUS sentence (`See also #99. Follow-up after #42.`) must NOT suppress #42!
+        snap_clause = _complete_snapshot(
+            pull_requests=[
+                {"number": 110, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix(auth): tighten validation", "body": "See also #99. Follow-up after #42.", "labels": ["bug"], "files": ["src/auth.py"]}
+            ]
+        )
+        rec_cl = rl.evaluate_pr_regressions(_baseline_pr(), snap_clause, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(len(rec_cl["links"]["probable"]), 1)
+
+        # 5. Full GitHub PR URL blaming #99 (`regression caused by https://github.com/mv2sa/example/pull/99`) vetoes label fallback for #42!
+        snap_url = _complete_snapshot(
+            pull_requests=[
+                {"number": 111, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix: regression caused by https://github.com/mv2sa/example/pull/99",
+                 "body": "Compare #42 for prior behavior.", "labels": ["regression"], "files": ["src/auth.py"]}
+            ]
+        )
+        rec_url = rl.evaluate_pr_regressions(_baseline_pr(), snap_url, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_url["links"]["confirmed"], [])
+        self.assertEqual(rec_url["links"]["probable"], [])
+        self.assertEqual(rec_url["links"]["uncertain"], [])
+
+        # 6. Non-object entry (`commits: [null]`) fails closed with LinkageError!
+        snap_bad_entry = _complete_snapshot(commits=[None])  # type: ignore[list-item]
+        with self.assertRaises(rl.LinkageError) as ctx_bad:
+            rl.evaluate_pr_regressions(_baseline_pr(), snap_bad_entry, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(ctx_bad.exception.code, "invalid_snapshot")
+
+        # 7. Docs PR titled `docs: document API introduced in #42` with ONLY `regression` label (no fix signal) MUST NOT confirm!
+        snap_doc_reg = _complete_snapshot(
+            pull_requests=[
+                {"number": 112, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "docs: document API introduced in #42", "body": "Docs update.", "labels": ["regression"], "files": ["docs/api.md"]}
+            ]
+        )
+        rec_dr = rl.evaluate_pr_regressions(_baseline_pr(), snap_doc_reg, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_dr["links"]["confirmed"], [])
+
+        # 8. Merged baseline with missing/invalid merge_commit_sha marks mature windows incomplete (None escapes)!
+        rec_no_msha = rl.evaluate_pr_regressions(_baseline_pr(merge_sha=None), _complete_snapshot(), evaluated_at="2026-04-05T00:00:00Z")
+        self.assertIn("merge_commit_sha:missing", rec_no_msha["missing_sources"])
+        self.assertEqual(rec_no_msha["incomplete_windows"], ["d7", "d30", "d90"])
+        self.assertEqual(rec_no_msha["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
 
 if __name__ == "__main__":
     unittest.main()
