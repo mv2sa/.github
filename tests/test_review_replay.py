@@ -9,7 +9,7 @@ import unittest
 import yaml
 
 import test_reconcile_review_gates as reconcile
-from review_replay import APP, BASE, BOT, COPILOT, GATE, HEAD, NEXT_HEAD, Replay, infer, rotation_policy, timestamp
+from review_replay import APP, BASE, BOT, COPILOT, GATE, HEAD, NEXT_HEAD, WORKFLOW_TREE, Replay, infer, rotation_policy, timestamp
 from test_coderabbit_pilot import LABEL_SKIP, READY_LABEL_SKIP, SKIP_HINT
 from test_pr_provenance import make_body, make_valid_payload
 from test_sensitive_review_gate import make_review_body, run_trust_step
@@ -573,6 +573,21 @@ class ReviewReplayTests(unittest.TestCase):
         sent = replay.route(restored, target=ready, run=20)
         self.assertEqual(self.effects(sent).count(["label+", "sourcery-review"]), 1)
         self.assertEqual(replay.scan(restored), [])
+
+    def test_discovery_and_routing_share_the_audited_workflow_tree(self):
+        replay = Replay()
+        old_policy = rotation_policy("sourcery")
+        [original] = replay.scan(old_policy)
+        replay.state["workflowTree"] = "2" * 40
+        self.assertEqual(replay.scan(old_policy), [])
+        self.assertEqual(self.effects(replay.route(old_policy, target=original)), [])
+        self.assertEqual(replay.scan(old_policy, workflowTree=WORKFLOW_TREE), [original])
+
+        audited = dict(old_policy, workflowTreeSha="2" * 40)
+        [target] = replay.scan(audited)
+        self.assertEqual(target, original)
+        sent = replay.route(audited, target=target)
+        self.assertEqual(self.effects(sent).count(["label+", "sourcery-review"]), 1)
 
     def test_copilot_pending_absent_failure_and_late_success(self):
         replay = Replay()

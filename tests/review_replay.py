@@ -159,6 +159,7 @@ class Replay:
     def scan(self, policy=None, *, activity=(), **options):
         name, number = self.state["repository"]["name"], self.pr["number"]
         key = f"{name}#{number}"
+        options.setdefault("workflowTree", self.state["workflowTree"])
         out = central.CentralReviewTests().run_scan(
             repos=[self.state["repository"]], prsByRepo={name: [self.pr]}, filesByPr={key: self.state["files"]},
             reviewsByPr={key: self.state["reviews"]}, commentsByPr={key: self.state["comments"]},
