@@ -840,6 +840,74 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(affected["pulls"], {"1": None, "2": ["damaged"]})
         self.assertEqual(affected["unverified_history"], ["1", "2"])
         self.assertEqual(restored["repositories"][other]["last_success_at"], C.fmt_ts(now))
+
+    def test_unreadable_repository_is_preserved_while_another_repository_collects(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        self.window = C._window(self.protocol, START)
+        for damage in (None, {"pulls": None}, {"pulls": {"not-a-pr": None}},
+                       {"pending_pulls": None}, {"unverified_history": ["not-a-pr"]}, {"policy": [None]}):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temporary:
+                state = C.new_state(self.window, [REPO, other])
+                original = dict(state["repositories"][REPO], **damage) if damage is not None else None
+                state["repositories"][REPO] = original
+                path = Path(temporary) / "ledger"
+                with C.locked_directory(path) as fd:
+                    C.save_state(path, fd, state)
+                args = ["--day-zero", START, "--state-dir", str(path)]
+                with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                        patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                        patch.object(C, "updated_pulls", return_value={}) as enumerate_pulls, \
+                        patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
+                    clock.now.return_value = NOW
+                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(C.main(args + ["--export-records"]), 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(errors.getvalue().strip(), "state_repository_history_not_verified")
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(C.main(args), 2)
+                        self.assertEqual(json.loads(output.getvalue())["repositories_with_unreadable_history"], 1)
+                self.assertEqual([call.args[0] for call in enumerate_pulls.call_args_list], [other])
+                with C.locked_directory(path) as fd:
+                    restored = C.read_state(fd)["repositories"]
+                self.assertEqual(restored[REPO], original)
+                self.assertEqual(restored[other]["scanned_through"], C.fmt_ts(NOW))
+
+    def test_read_timestamps_and_latest_observation_cannot_disagree(self):
+        for key, value in (("collected_at", C.fmt_ts(NOW + timedelta(days=30))),
+                           ("first_observed_at", "2027-01-02T03:00:00Z"), ("state", "merged"),
+                           ("head_sha", H2), ("base_sha", H2), ("draft", True)):
+            with self.subTest(key=key):
+                entry = self.observe(record())
+                if key in ("collected_at", "first_observed_at"):
+                    entry["record"][key] = value
+                    self.assertEqual(C.BASE.record_digest(entry["record"]), entry["record"]["record_digest"])
+                else:
+                    entry["observations"][-1][key] = value
+                self.assertEqual(self.inspect_bucket({"pulls": {"1": entry}}).corrupt, {"1": "observation_history"})
+
+    def test_capture_must_describe_its_actual_read_in_the_active_window(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        for defect in ("missing_first_read", "shifted_read", "foreign_window", "foreign_protocol"):
+            with self.subTest(defect=defect):
+                entry = self.observe(record(at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+                capture = entry["captures"]["7"]
+                if defect == "missing_first_read":
+                    del capture["first_observed_at"]
+                elif defect == "shifted_read":
+                    capture["collected_at"] = C.fmt_ts(week - timedelta(seconds=1))
+                else:
+                    start = capture["collection_evidence"]["start"]
+                    if defect == "foreign_window":
+                        start["window_start"] = "2026-12-31T00:00:00Z"
+                    else:
+                        start["protocol_digest"] = "a" * 64
+                    capture["record_digest"] = C.BASE.record_digest(capture)
+                    entry["follow_up"]["7"]["record_digest"] = capture["record_digest"]
+                    self.assertTrue(C.valid_capture(entry, "7"))
+                self.assertEqual(self.inspect_bucket({"pulls": {"1": entry}}).bad_captures, {"1": {"7"}})
+
     def test_export_rejects_both_corrupt_current_record_and_unverified_replacement(self):
         state = C.new_state(self.window, [REPO])
         entry = self.observe(record())
@@ -888,28 +956,72 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(bucket["failed"])
         self.assertEqual(bucket["unverified_history"], ["1"])
 
-    def test_captures_survive_a_second_refresh_after_rebuilt_record_becomes_ineligible(self):
-        state = C.new_state(self.window, [REPO])
+    def test_recovery_preserves_verified_refs_and_follow_up_obligations_after_later_exclusion(self):
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        merge = cutoff - timedelta(days=10)
+        week = merge + timedelta(days=7)
+        merged_at = C.fmt_ts(merge)
+        review = {"id": 77, "commit_id": H1, "submitted_at": READY, "state": "COMMENTED",
+                  "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}}
+        for wrapper_only in (False, True):
+            with self.subTest(wrapper_only=wrapper_only):
+                state = C.new_state(self.window, [REPO])
+                first = record(at=week, state="closed", closed_at=merged_at, merged_at=merged_at, reviews=[review])
+                entry = self.observe(first, now=week)
+                saved_capture = json.loads(json.dumps(entry["captures"]["7"]))
+                if wrapper_only:
+                    later = week + timedelta(hours=1)
+                    current = record(at=later, state="closed", closed_at=merged_at, merged_at=merged_at,
+                                     reviews=[dict(review, id=78)])
+                    entry = self.observe(current, previous=entry, now=later)
+                    entry["observations"] = None
+                else:
+                    entry["record"]["pr"]["additions"] = 999
+                state["repositories"][REPO].update(pulls={"1": entry}, scanned_through=C.fmt_ts(cutoff))
+                for days in (30, 90):
+                    now = merge + timedelta(days=days)
+                    state = json.loads(json.dumps(state))
+                    bucket = state["repositories"][REPO]
+                    if days == 30:
+                        original = json.loads(json.dumps(bucket["pulls"]["1"]))
+                        incompatible = record(at=now, state="closed", closed_at=merged_at)
+                        counts = C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: incompatible,
+                                           Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
+                        self.assertEqual(counts["conflicting_pulls"], 1)
+                        self.assertEqual(bucket["pending_pulls"], ["1"])
+                        self.assertEqual(bucket["pulls"]["1"], original)
+                    snapshot = record(at=now, state="closed", closed_at=merged_at, merged_at=merged_at,
+                                      labels=[{"name": "pilot:synthetic"}])
+                    C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                              Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
+                    refreshed = bucket["pulls"]["1"]
+                    self.assertEqual(refreshed["eligibility"], "eligible")
+                    self.assertEqual(refreshed["captures"]["7"], saved_capture)
+                    self.assertTrue(C.valid_capture(refreshed, str(days)))
+                    refs = {r["id"]: r["current"] for rev in refreshed["record"]["revisions"] for r in rev["review_refs"]}
+                    self.assertEqual(refs, {77: False, 78: False} if wrapper_only else {77: False})
+                    self.assertEqual(bucket["unverified_history"], ["1"])
+                    self.assertTrue(bucket["failed"])
+
+    def test_conflicting_verified_merge_evidence_is_not_overwritten(self):
         week = C.parse_ts(READY) + timedelta(days=7)
-        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
-        original = self.observe(first, now=week)
-        saved = json.loads(json.dumps(original["captures"]["7"]))
-        metadata = dict(original["follow_up"]["7"])
-        original["record"]["pr"]["additions"] = 999
+        later = week + timedelta(days=30)
+        first = self.observe(record(at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+        different_merge = C.fmt_ts(C.parse_ts(READY) + timedelta(days=1))
+        later_record = record(at=later, state="closed", closed_at=different_merge, merged_at=different_merge)
+        entry = self.observe(later_record, now=later)
+        entry["captures"]["7"] = first["captures"]["7"]
+        entry["follow_up"]["7"] = first["follow_up"]["7"]
+        state = C.new_state(self.window, [REPO])
         bucket = state["repositories"][REPO]
-        bucket["pulls"]["1"] = original
-        for days in (30, 31):
-            now = C.parse_ts(READY) + timedelta(days=days)
-            snapshot = record(at=now, state="closed", closed_at=READY, merged_at=READY,
-                              labels=[{"name": "pilot:synthetic"}])
-            C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
-                      lambda *_: {"1": {}}, lambda _: None)
-            refreshed = bucket["pulls"]["1"]
-            self.assertEqual(refreshed["eligibility"], "pilot_or_synthetic")
-            self.assertEqual(refreshed["captures"], {"7": saved})
-            self.assertEqual(refreshed["follow_up"]["7"], metadata)
-            self.assertTrue(C.valid_capture(refreshed, "7"))
-            self.assertTrue(bucket["failed"])
+        bucket["pulls"]["1"] = entry
+        self.assertEqual(self.inspect_bucket(bucket).conflicting, {"1"})
+        untouched = json.loads(json.dumps(entry))
+        C.collect(state, self.protocol, self.inventory, set(), later,
+                  Mock(side_effect=AssertionError("conflicting history cannot be rebuilt")),
+                  lambda *_: {"1": {}}, lambda _: None)
+        self.assertEqual(bucket["pulls"]["1"], untouched)
+        self.assertEqual(bucket["unverified_history"], ["1"])
 
 if __name__ == "__main__":
     unittest.main()

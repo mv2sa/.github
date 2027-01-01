@@ -57,7 +57,7 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
   follow-up captures for in-window starts that merge by the lifecycle cutoff. Each milestone owns
   an immutable sanitized snapshot, even when two captures have identical baseline digests.
-  The collector checks that each capture belongs to the repository, PR, and milestone storing it.
+  The collector checks that each capture belongs to the repository, PR, observation window, and milestone storing it.
   If required policy or PR evidence is unavailable, the capture remains pending and is retried.
   Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
@@ -65,7 +65,8 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   later runs replay the overlap or catch up from the last successful scan. Quarantined PR history
   still prevents a successful run or export, but a successful scan can advance the checkpoint. Failed reads
   preserve the last verified observation and remain due for retry even after the lifecycle cutoff.
-  Other repositories still make progress. Exit `2` signals a failed/partial run and prints only
+  Malformed repository state is preserved without blocking collection of other repositories.
+  Exit `2` signals a failed/partial run and prints only
   aggregate counts or a fixed error code.
 - The collector checks lifecycle changes through 90 days after window close. After that cutoff it
   finishes due follow-up reads; records still open can remain censored. The first invocation after
