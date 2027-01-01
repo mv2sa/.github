@@ -45,8 +45,8 @@ Do **not** apply `human:review-needed` to answered questions, issues waiting on 
 | `review:needed` | `#fbca04` | **Blocks** | Added automatically when a PR opens ready for review (skipped on Drafts), on `ready_for_review`, and on new commits (`synchronize`). Auto-cleared on `converted_to_draft` or when another `review:*` label is added. |
 | `review:needs-changes` | `#d93f0b` | **Blocks** | Reviewer found blocking issues to fix before merging. Auto-resets to `review:needed` on new commits (`synchronize`). |
 | `review:approved` | `#0e8a16` | **Required** | Code review passed with no unresolved blocking findings. Auto-removes other `review:*` labels; auto-resets to `review:needed` on new commits (`synchronize`). |
-| `human:tradeoff-review` | `#5319e7` | **Blocks** | Reviewer flagged a risky choice, alternative approach, or trust-boundary edit needing plain-English owner sign-off. **Never cleared by `synchronize`.** |
-| `human:tradeoff-approved` | `#1d76db` | Pass (audit) | **Owner only.** Adding it auto-removes `human:tradeoff-review` and leaves a permanent audit record on the merged PR. |
+| `human:tradeoff-review` | `#5319e7` | **Blocks** | Reviewer or intake flagged a risky choice, alternative approach, or sensitive/trust-boundary edit needing plain-English owner sign-off. **Never cleared by `synchronize`.** |
+| `human:tradeoff-approved` | `#1d76db` | Pass (audit) | **Owner only.** Adding it auto-removes `human:tradeoff-review` and leaves a permanent audit record on the merged PR. On sensitive-path PRs, sign-off is SHA-bound and resets to `human:tradeoff-review` on new commits (`synchronize`). |
 | `needs:issue` | `#c5def5` | **Blocks** | External non-draft, non-bot, non-docs/non-test PR without a linked issue. Never applied to owner or collaborators. Auto-clears on link; removing the label waives it permanently for that PR. |
 | `needs:remove-media` | `#e99695` | Advisory | Stray images, recordings, or logs committed outside allowed asset folders; attach them in the PR description instead. |
 | `needs:split` | `#fe7d37` | Advisory | Non-draft PR exceeds the soft size limit (default 4,000 changed lines: additions + deletions, tests included, lockfiles and configured generated outputs excluded). Auto-clears when trimmed; maintainer removes label to acknowledge an unsplittable exception. |
@@ -74,11 +74,11 @@ assume removing a label cancels an accepted request.
 | `reviewer:coderabbit` | Adding this label can start CodeRabbit. |
 | `reviewer:heydeer` | The workflow posts a HeyDeer command. |
 | `reviewer:sourcery` | The workflow adds `sourcery-review` separately. Sourcery removes it after processing. |
-| `reviewer:codeant` | The workflow posts a CodeAnt command. |
 
-`no-ants-allowed` is the CodeAnt exclusion label. It requires a matching
-exclusion rule in CodeAnt. Creating the label does not enable that rule or
-assign a reviewer. Applying it after a review starts may be too late.
+CodeAnt is retired. `reviewer:codeant` remains readable on historical PRs and is
+no longer assigned or provisioned. Preserve past assignments and existing
+`no-ants-allowed` exclusions. The exclusion label is no longer provisioned and
+still suppresses CodeAnt where an installation has the matching exclusion rule.
 
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
@@ -95,7 +95,7 @@ secondary assignment. Check the review comment for the model used on a specific 
 - **Draft PR:** `pending` (GitHub natively prevents merging drafts).
 - **Ready PR:** `success` **only** when `review:approved` is valid for the exact current `pr.head.sha` (applied by an authorized maintainer on `pr.head.sha`, witnessed by `github-actions[bot]` status on that SHA, or backed by a `github-actions[bot]` `pr-review-meta` `approved` comment for that SHA), there are no conflicting state labels (`>1` of `review:*`, or both `human:tradeoff-review` and `human:tradeoff-approved`), and none of `review:needed`, `review:needs-changes`, `human:tradeoff-review`, or `needs:issue` (when `block-on-missing-issue` is `true`) are present.
 
-Deleting `review:needed` without setting `review:approved` still fails the check, and pushing a new commit after `review:approved` invalidates approval on the new SHA even if a `synchronize` event is cancelled or skipped. External PRs modifying `.github/workflows/` require SHA-bound owner sign-off (`human:tradeoff-approved`) and are automatically flagged with `human:tradeoff-review` and a warning comment. Only repository admins/owners may apply `human:tradeoff-approved` or remove `human:tradeoff-review`.
+Deleting `review:needed` without setting `review:approved` still fails the check, and pushing a new commit after `review:approved` invalidates approval on the new SHA even if a `synchronize` event is cancelled or skipped. PRs modifying sensitive/trust-boundary paths (matching `sensitive-path-regex`, including workflows, `AGENTS.md`, and `CONTRIBUTING.md`) require **both** a cleared technical review (`review:approved`) and SHA-bound owner sign-off (`human:tradeoff-approved`), invalidated independently on head changes; external PRs modifying `.github/workflows/` also receive a warning comment. Only repository admins/owners may apply `human:tradeoff-approved` or remove `human:tradeoff-review`.
 
 ---
 
@@ -120,7 +120,7 @@ _To accept this approach, apply `human:tradeoff-approved` (which clears `human:t
 
 ## Agent & automation authority boundaries
 
-- **Trust-boundary self-approval prohibition:** Automated `/review` runs must never set `review:approved` on PRs modifying workflows, `AGENTS.md`, `CONTRIBUTING.md`, review convergence rules, or CI/review guard files; those PRs automatically escalate to `human:tradeoff-review`.
+- **Sensitive-path additive human approval:** Automated `/review` always runs the full read-only technical review on PRs modifying workflows, `AGENTS.md`, `CONTRIBUTING.md`, review convergence rules, or CI/review guard files. A sensitive-path match is never a technical finding or blocker: a trusted independent reviewer may satisfy the technical review check (`review:approved`) when coverage is `COMPLETE` with zero P0/P1 blockers, while reserving `review:needs-changes` for actual blockers and reporting failed or partial runs as `INCOMPLETE`. Sensitive paths separately enforce SHA-bound owner approval (`human:tradeoff-review` / `human:tradeoff-approved`), which automated review cannot supply or waive and which invalidates independently on head changes.
 - **Bounded review convergence (`pr-review.yml`):** Round 1 runs an exhaustive `full` pass (`models`); Round 2+ automatically narrows to `delta` (author changes since the prior reviewed HEAD, optionally on `delta-models`) or `base-sync` (verified clean merge/rebase of an already-approved PR onto the base branch). Maintainers can force a full re-audit with `/review full`. If a PR still returns `needs-changes` at or past `convergence-cap` (default `4`), `/review` deterministically raises `human:tradeoff-review` with a plain-English Convergence Checkpoint so the owner decides whether to fix, defer, redesign in Draft, or split.
 - **Owner-only labels:** Automated workflows and local coding agents must **never** add `human:reviewed` or `human:tradeoff-approved`, and must **never** remove `human:review-needed` or `human:tradeoff-review`, without explicit owner confirmation.
 - **No blind self-approval:** Local coding agents must not flip `review:needed` → `review:approved` on PRs they authored without an independent review pass or explicit owner approval.

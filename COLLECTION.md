@@ -57,14 +57,17 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
   follow-up captures for in-window starts that merge by the lifecycle cutoff. Each milestone owns
   an immutable sanitized snapshot, even when two captures have identical baseline digests.
+  The collector checks that each capture belongs to the repository, PR, observation window, and milestone storing it.
   If required policy or PR evidence is unavailable, the capture remains pending and is retried.
   Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
-  later runs replay the overlap or catch up from the last successful scan. Failed reads preserve
-  the last verified observation and remain due for retry even after the lifecycle cutoff. Other repositories still
-  make progress. Exit `2` signals a failed/partial run and prints only aggregate counts or a fixed
-  error code. Collection health and independent checks for silent omissions are item 2.8.
+  later runs replay the overlap or catch up from the last successful scan. Quarantined PR history
+  still blocks health and export, but a successful scan can advance the checkpoint. Failed reads
+  preserve the last verified observation and remain due for retry even after the lifecycle cutoff.
+  Malformed repository state is preserved without blocking collection of other repositories.
+  Exit `2` signals a failed/partial run and prints only
+  aggregate counts or a fixed error code.
 - The collector checks lifecycle changes through 90 days after window close. After that cutoff it
   finishes due follow-up reads; records still open can remain censored. The first invocation after
   the lifecycle cutoff plus 90 days and a seven-day reporting grace purges the evidence. Expiry
@@ -77,4 +80,47 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 
 For private reporting, `--export-records` outputs an array accepted by
 `observation-protocol.py report --records`. Export only to a private destination and apply the same
-retention. This is not needed for routine collection.
+retention. Unverified repository or PR history blocks the entire export. This is not needed for
+routine collection.
+An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the
+normalized contradiction and the earlier evidence. A later read that omits the contradiction is
+not proof of resolution; the collector does not automatically clear this quarantine.
+
+## Collection health (2.8)
+
+The same scheduled process verifies repository visibility and collector readiness before day zero,
+then checks day zero, UTC days 7/14/21/28, and window close. Preflight does not certify prospective
+starts or sample size. A missed
+checkpoint is recorded with the actual check time; a later result does not stand in for a
+measurement on the missed date. A failed check retries on the next scheduled run until it
+passes or the next checkpoint becomes due.
+
+The health check independently walks GitHub's creation-ordered GraphQL pull request pages,
+including closed PRs and pre-window drafts. It compares eligible PR numbers and start times
+with the REST collector's ledger. It does not use the REST scan cursor to decide what GraphQL
+should find. It makes one targeted retry for independently found starts that were skipped or
+recorded with a different time. A still-missing or mismatched start, inaccessible repository,
+stale collector, or digest discrepancy remains an actionable blocker. The command exits `2`
+and prints aggregate counts; repository details stay in the private ledger.
+
+The report also retains unknown eligibility, reviewer attribution, evidenced benchmark pair
+attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair attrition uses only
+assignments with a benchmark evidence marker. A missing marker or an unverified head or base
+never proves coverage. Agreement between reads on either side of a cutoff cannot verify an open
+PR's revision at the cutoff, and a later read cannot verify a closed PR's close-time base.
+Interim checks can assess an open PR's pair at the time of its fresh snapshot, before window close.
+Current GitHub metadata cannot always confirm eligibility frozen before a
+retarget or label change, so those cases stay unknown rather than becoming false missing starts.
+The independent primary-start count is a lower bound when eligibility or enumeration is uncertain
+in a repository counted toward that total, including when a frozen start cannot be confirmed.
+Recorded benchmark failures without a matching successful retry count toward attrition. A new
+snapshot cannot re-certify historical references from a digest-invalid record.
+Sample risk and expected unknowns are reported without failing the run.
+
+`--export-health` emits checkpoint reports for private inspection. The report data shares the
+ledger's existing expiry. Every collector run checks retained digests, even after the final
+checkpoint. The export includes unresolved integrity failures found between checkpoints.
+A malformed checkpoint is retained privately and omitted from the export. The collector reports
+`checkpoint_history_not_verified` and continues ordinary repository scans and unaffected checkpoints.
+A recreated repository ledger or a later PR read cannot certify missing historical evidence.
+No additional scheduler, storage, or review dispatch is required.

@@ -100,9 +100,31 @@ python3 scripts/delivery-baseline.py mv2sa/.github 50 --format markdown
 python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory inventory.json --format jsonl
 ```
 
-See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, explicit unknown-time rules, and deferred items (`4.3` cost accounting and `4.4` 7/30/90-day regression linkage).
+See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, and explicit unknown-time rules.
 
 See [`COLLECTION.md`](COLLECTION.md) for scheduled evidence collection, restart and backfill, and the private ledger's retention rules.
+
+## Delivery cost accounting
+
+Compute offline, versioned PR delivery cost records (`schema_version: 1`) and cohort rollups covering author, specialist, hosted review, retries, CI, and amortized benchmark upkeep while keeping marginal spend, equivalent API estimates, subscription usage, and unknown costs strictly separated and isolating private `0600`/`0700` billing data:
+
+```sh
+python3 scripts/delivery-cost.py --records baseline.jsonl --pricing pricing.json --provenance provenance-map.json --format markdown
+python3 scripts/delivery-cost.py --records baseline.jsonl --benchmark-upkeep benchmark-upkeep.json --amortization-prs 50 --format rollup-markdown
+```
+
+See [`COST.md`](COST.md) for the four-plane schema, amortized benchmark upkeep rules, cohort rollups, and privacy contract.
+
+## Post-merge regression linkage
+
+Link merged PR baseline records to post-merge reverts, regression fixes, reopened issues, and deployment failures over 7, 30, and 90 UTC days with explicit confidence tiers (`confirmed`, `probable`, `uncertain`) and window maturity states (`mature_complete`, `immature_open`, `incomplete`):
+
+```sh
+python3 scripts/regression-linkage.py --records baseline.jsonl --snapshot followup-snapshot.json --evaluated-at 2026-04-15T00:00:00Z --format markdown
+python3 scripts/regression-linkage.py --records baseline.jsonl --live --format observation-escapes
+```
+
+See [`REGRESSIONS.md`](REGRESSIONS.md) for signal rules, privacy boundaries, live read-only collection guarantees, and `scripts/observation-protocol.py report --regressions` integration.
 
 ## 30-day observation protocol
 
@@ -137,7 +159,7 @@ Metadata-only pull request intake and merge gate (runs safely under `pull_reques
 - Manages draft-aware `review:needed` lifecycle, resets `review:approved` / `review:needs-changes` to `review:needed` on new commits (`synchronize`), and enforces 1-click mutual exclusivity for `review:*` and `human:tradeoff-*`
 - Labels external non-draft, non-bot, non-docs/non-test PRs without a linked issue with `needs:issue` (blocking by default; auto-clears on link or maintainer label removal)
 - Flags screenshots, recordings, or logs committed outside allowed paths with `needs:remove-media`
-- Flags external PRs modifying `.github/workflows/` with `human:tradeoff-review` and a warning comment
+- Enforces SHA-bound owner sign-off (`human:tradeoff-review` / `human:tradeoff-approved`) on sensitive/trust-boundary paths (configurable via `sensitive-path-regex`, invalidated independently on head changes) and adds a warning comment on external PRs modifying `.github/workflows/`
 - Publishes a fail-closed, SHA-bound **`mv2sa/review-gate`** Commit Status on `pr.head.sha`
 - Optionally validates the PR description's `pr-provenance:v1` block (`enable-provenance-gate: true`) and publishes an independent, SHA-bound **`mv2sa/pr-provenance`** Commit Status carrying a tamper-evident canonical SHA-256 digest witness (`PROVENANCE.md`). Bots and draft PRs are handled safely, and default `provenance-scope: "maintainers"` keeps external contributors exempt.
 
@@ -246,7 +268,7 @@ jobs:
 See [account review rotation](REVIEW.md) for the optional Copilot plus one pilot,
 its admission checks and rollback. Existing pinned callers keep their current behavior.
 
-Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), refuses to self-approve PRs touching policy/workflow/trust-boundary files (escalating them to `human:tradeoff-review`), runs the same sandboxed read-only OpenCode model setup with fail-closed secret checking, applies `review:approved` or `review:needs-changes` plus orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
+Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), always runs the full sandboxed read-only OpenCode review including sensitive/trust-boundary paths with fail-closed secret checking, reports exact head/base coverage (reserving `needs-changes` for actual blockers and reporting failed or incomplete runs as `INCOMPLETE`), adds a separate human approval requirement (`human:tradeoff-review`) for sensitive paths without suppressing clean technical verdicts, applies orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
 
 When a model command fails, look for `category=… http=… exit=…` in the **Run read-only PR review agent** step. `quota` indicates a reported budget or usage limit; `rate-limit` indicates reported throttling. A bare `http-429` leaves the cause open. Check credentials or permissions for `auth`, the provider and deployment for `model-route` or `model-not-found`, and request size for `context-limit`. `runner-timeout` is the outer command timeout. `unknown` means the workflow had insufficient structured evidence. A failed review never grants approval.
 
@@ -316,8 +338,8 @@ Instead of installing `pr-review.yml` and duplicating LLM secrets in every repos
    - Disable webhooks (for the zero-infra 5-minute poller; can be enabled later for `repository_dispatch`).
    - Repository permissions: **Contents: Read**, **Issues: Read & write**, **Pull requests: Read & write** (and optionally **Commit statuses: Read** + **Actions: Read & write** if you also enable `CENTRAL_REVIEW_ENABLE_GATE=true` for `mv2sa/review-gate` repos).
    - Generate a Private Key (`.pem`) and install the App on the public `@mv2sa` repositories you want covered (private repos are skipped by default because `mv2sa/.github`'s Actions logs are public; only set `CENTRAL_REVIEW_ALLOW_PRIVATE=true` if you accept public log visibility of repo names/PR numbers).
-2. **Add secrets & variables once in `mv2sa/.github`** (Settings -> Secrets and variables -> Actions):
-   - **Secrets:** `CENTRAL_REVIEW_APP_PRIVATE_KEY`, plus your LLM provider key(s) (`AZURE_API_KEY` + `AZURE_RESOURCE_NAME`, `OPENAI_API_KEY`, or `OPENCODE_API_KEY`).
+2. **Add secrets & variables once in `mv2sa/.github`**:
+   - **`central-review` environment secrets:** `CENTRAL_REVIEW_APP_PRIVATE_KEY`, plus your LLM provider key(s) (`AZURE_API_KEY` + `AZURE_RESOURCE_NAME`, `OPENAI_API_KEY`, or `OPENCODE_API_KEY`). Restrict the environment to the protected `main` branch and follow the [credential cutover](REVIEW.md#protect-central-credentials-before-enrollment) before enabling rotation.
    - **Variables:** `CENTRAL_REVIEW_APP_CLIENT_ID` (from the App's About page), and optionally `PR_REVIEW_ROUTINE_MODELS` (default `openai/gpt-6.2-sol#medium,azure/gpt-6.2-sol#medium`), `PR_REVIEW_HIGH_MODELS` (default `openai/gpt-6.3-astra#medium,azure/gpt-6.3-astra#medium`), `CENTRAL_REVIEW_ASTRA_PROD_LINES` (default `800`), `CENTRAL_REVIEW_ASTRA_PROD_FILES` (default `10`), `CENTRAL_REVIEW_BENCHMARK_PCT` (default `0`; set e.g. `20` to run a blind head-to-head advisory benchmark on ~1 in 5 PRs where Copilot already reviewed), `CENTRAL_REVIEW_REPOS` (allowlist; blank auto-discovers all installed public non-archived non-fork `@mv2sa` repos), `CENTRAL_REVIEW_EXCLUDE_REPOS`, `CENTRAL_REVIEW_ENABLE_GATE=true` (when the App has Actions write + Statuses read), and `CENTRAL_REVIEW_ENABLED=false` to pause. *(Migration note: if `PR_REVIEW_ROUTINE_MODELS` / `PR_REVIEW_HIGH_MODELS` are unset, both tiers fall back to legacy `PR_REVIEW_MODELS`; `PR_REVIEW_DELTA_MODELS` is no longer used by `central-pr-review.yml` because Round-2+ provider order is rotated automatically from the tier list.)*
 3. **Optional `mv2sa/review-gate` integration:** On repositories where `pr-intake.yml` enforces `mv2sa/review-gate`, pass `review-bot-login: "<app-slug>[bot]"` to `pr-intake.yml` so central approvals update the gate.
 4. **How it triggers & routes models:** Runs every 5 minutes via an offset `schedule` (`:03/:08/...`, plus manual `workflow_dispatch` and drop-in `repository_dispatch` `type: central-pr-review`), picking up maintainer `/review` comments and automatic Copilot-failure / silent-skip fallbacks using single-repo-scoped short-lived installation tokens. Routine/medium PRs route to `PR_REVIEW_ROUTINE_MODELS` (`sol#medium`), while high-complexity PRs (≥ 800 production code lines or ≥ 10 production code files excluding docs/lockfiles/snapshots/tests, strict risk production paths such as auth/security/crypto/billing/migration/schema/database/concurrency/token/oauth/rbac, `risk:high`/`security` labels, or `/review astra`; `/review sol` forces routine) route to `PR_REVIEW_HIGH_MODELS` (`astra#medium`). Within the selected tier, providers rotate 50/50 per PR (`sha256("<owner>/<repo>#<pr>")`), fall back to the alternate provider (and opposite tier as last resort) on failure, and flip provider on Round 2+. Reviews post a live animated **Spell Decomposer** progress banner updated in place, enforce a zero-nit P0/P1 blocker rubric (expanded by default) with clickable HEAD-pinned `file:line` citations, attach verified inline diff annotations (with `suggestion` blocks where safe), and add an XL walkthrough on high-tier full passes.

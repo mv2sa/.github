@@ -30,12 +30,19 @@ def sibling(name):
 BASE = sibling("delivery-baseline")
 OBS = sibling("observation-protocol")
 INV = sibling("inventory-rules")
+LEDGER = sibling("delivery-ledger")
+HEALTH = sibling("delivery-health")
 parse_ts, fmt_ts = BASE.parse_ts, BASE.fmt_ts
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAP = timedelta(days=2)
 LIFECYCLE_GRACE = timedelta(days=90)
 RETENTION_GRACE = timedelta(days=7)
 PAGE_SIZE = 100
+MILESTONE_DAYS = {str(days): days for days in OBS.REQUIRED_FOLLOW_UP_WINDOWS}
+FROZEN_ELIGIBILITY = {
+    "eligible", "observed_non_primary", "non_default_base", "bot_authored",
+    "trivial_zero_diff", "pilot_or_synthetic",
+}
 ADMIN_INVENTORY_FIELDS = {
     "branch_rules.classic_protection", "reviewers.repo_variables", "workflows.activation_states",
     "workflows.actions_permissions", "workflows.actions_workflow_permissions",
@@ -48,6 +55,14 @@ INVENTORY_PERMISSION_GAPS = {
 
 class CollectionError(RuntimeError):
     """A machine-readable failure code safe to surface outside the private ledger."""
+
+
+class ObservationConflict(CollectionError):
+    """A fresh source read contradicts an established obligation."""
+
+    def __init__(self, kind, reported_at, event_id=None):
+        super().__init__(f"conflicting_{kind}")
+        self.evidence = {"kind": kind, "reported_at": fmt_ts(parse_ts(reported_at)), "event_id": event_id}
 
 
 def _window(protocol, day_zero):
@@ -224,6 +239,12 @@ def private_record(record, repos, labels):
 def source_failed(record):
     """Retry source failures; expected attribution/coverage gaps are reported by 2.8."""
     for gap in record["missing_data"]:
+        if (
+            gap.get("section") == "review_evidence"
+            and gap.get("field") == "comment_edit_statuses"
+            and gap.get("reason") == "unavailable"
+        ):
+            return True
         if gap["reason"] == "not_found" and str(gap["field"]).startswith("check_runs:"):
             # GitHub can no longer resolve an old force-pushed revision; retain the explicit gap.
             continue
@@ -233,15 +254,30 @@ def source_failed(record):
     return not record["collection_evidence"]["timeline_available"]
 
 
-def preserve_history(previous, record):
+def preserve_history(previous, record, *, recovering=False):
     """Latest fetched state may reopen a PR; union historical references, not old verdicts."""
-    latest = BASE._merge_historical_refs(previous, record)
+    history = deepcopy(previous)
+    if recovering:
+        history.pop("source_watermark", None)
+        if LEDGER.observation_time(history, parse_ts) is None:
+            for key in ("collected_at", "first_observed_at", "last_observed_at"):
+                history.pop(key, None)
+    latest = BASE._merge_historical_refs(history, record)
     latest["source_watermark"] = list(BASE._raw_source_watermark(record))
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
     # No title, text, or arbitrary GitHub payload becomes a historical key.
-    for field in ("lifecycle", "checkpoints"):
-        unique = {json.dumps(item, sort_keys=True): item for item in old[field] + new[field]}
+    for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
+        prior_rows = old.get(field, [])
+        prior_contract_version = old.get("trust_contract_version")
+        if field in {"checkpoints", "benchmark_attempts"} and (
+            type(prior_contract_version) is not int
+            or prior_contract_version != BASE.COLLECTION_EVIDENCE_TRUST_VERSION
+        ):
+            # Older ledgers lack publisher/edit-status guarantees and cannot be revalidated
+            # from the sanitized reference-only rows, so do not restore their comment evidence.
+            prior_rows = []
+        unique = {json.dumps(item, sort_keys=True): item for item in prior_rows + new.get(field, [])}
         new[field] = sorted(unique.values(), key=lambda item: (item["at"] or "", item["id"] or 0))
     current_refs = {(row["source"], row["id"], row["head"]) for row in record["review_evidence"]["entries"]}
     for revision in latest["revisions"]:
@@ -252,17 +288,27 @@ def preserve_history(previous, record):
 
 
 def valid_capture(entry, milestone):
+    """Verify capture contents and dates; repository_integrity binds them to their ledger owner."""
     metadata = entry.get("follow_up", {}).get(milestone, {})
     snapshot = entry.get("captures", {}).get(milestone)
+    days = MILESTONE_DAYS.get(milestone)
+    if days is None or not isinstance(metadata, dict) or not isinstance(snapshot, dict):
+        return False
+    pr = snapshot.get("pr")
+    merged_at = parse_ts(pr.get("merged_at")) if isinstance(pr, dict) else None
     at = parse_ts(metadata.get("captured_at"))
     due = parse_ts(metadata.get("due_at"))
-    return bool(snapshot and at and due and at >= due and snapshot.get("last_observed_at") == metadata["captured_at"]
+    return bool(merged_at and at and due and due - merged_at == timedelta(days=days)
+                and at >= due and LEDGER.observation_time(snapshot, parse_ts) == at
                 and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
 
 
-def save_observation(prior, record, window, protocol, excluded, now, *, policy_available):
+def save_observation(prior, record, window, protocol, excluded, now, *, policy_available,
+                     recovery_history=None, capture_start=None):
     if prior is not None:
-        record = preserve_history(prior["record"], record)
+        record = preserve_history(prior["record"], record, recovering=recovery_history is not None)
+    for evidence in recovery_history or ():
+        record = preserve_history(evidence, record, recovering=True)
     ready_at, kind = review_start(record)
     if prior and kind == "unknown" and prior["start_at"] is not None:
         ready_at = prior["record"]["pr"].get("ready_for_review_at")
@@ -273,6 +319,12 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     pr["review_start_kind"] = kind
     norm = OBS._normalize_record(record, protocol, 0)
     first = norm["eligible_start_at"]
+    if ((recovery_history is not None and prior["eligibility"] in FROZEN_ELIGIBILITY and prior["start_at"] != first)
+            or (capture_start is not None and capture_start["at"] != first)):
+        event_id = next((event["id"] for event in facts["lifecycle"]
+                         if event["kind"] == "ready_for_review" and event["at"] == first
+                         and type(event.get("id")) is int and event["id"] > 0), None)
+        raise ObservationConflict("start", first, event_id)
     start, end = parse_ts(window["start"]), parse_ts(window["end"])
     when = parse_ts(first)
     if prior is None:
@@ -294,10 +346,8 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         status = "historical_feasibility"
     elif when and when >= end:
         status = "post_window"
-    elif when and status not in {"draft_never_ready", "post_window"} and prior and prior["start_at"] == first and prior["eligibility"] in {
-        "eligible", "observed_non_primary", "non_default_base", "bot_authored",
-        "trivial_zero_diff", "pilot_or_synthetic",
-    }:
+    elif (when and prior and prior["start_at"] == first and prior["eligibility"] in FROZEN_ELIGIBILITY
+          and (recovery_history is not None or status not in {"draft_never_ready", "post_window"})):
         status = prior["eligibility"]
     elif status is None:
         repo_config = protocol["enrolled_repositories"]["repositories"][norm["repo"]]
@@ -311,14 +361,22 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         "eligibility": status, "at": first, "protocol_digest": window["protocol_digest"],
         "window_start": window["start"],
     }
+    if capture_start is not None and facts["start"] != capture_start:
+        raise ObservationConflict("start", first)
     checkpoints = facts["checkpoints"]
-    latest_approval = max((entry["submitted"] or "" for entry in record["review_evidence"]["entries"]
-                           if entry["actor"] == "custom" and entry["state"] == "approved"
-                           and entry["current"] is True and not entry["advisory"]), default="")
+    approval_times = [
+        submitted
+        for entry in record["review_evidence"]["entries"]
+        if entry.get("technical_approval_eligible") is True
+        and (submitted := parse_ts(entry.get("submitted"))) is not None
+    ]
+    latest_approval = max(approval_times, default=None)
     capped = any(
         item["head"] == pr["head_sha"] and item["base_ref"] == pr["base_ref"]
         and item["base_sha"] is not None and item["base_sha"] == pr["base_sha"]
-        and (item["at"] or "") > latest_approval for item in checkpoints
+        and (checkpoint_at := parse_ts(item.get("at"))) is not None
+        and (latest_approval is None or checkpoint_at >= latest_approval)
+        for item in checkpoints
     )
     abandoned = facts["abandoned"] or any(
         event["abandoned"] and event["at"] == pr["closed_at"] for event in facts["lifecycle"]
@@ -329,30 +387,27 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         else ("capped" if capped else "open") if pr["state"] == "open" else pr["state"],
         "head_sha": pr["head_sha"],
         "base_sha": pr["base_sha"],
+        "base_ref": pr["base_ref"],
         "draft": pr["draft"],
     }
     record["observation"] = {"convergence_cap_reached": bool(checkpoints)}
-    record["first_observed_at"] = (prior or {}).get("record", {}).get("first_observed_at") or fmt_ts(now)
+    record["first_observed_at"] = record.get("first_observed_at") or fmt_ts(now)
     record["last_observed_at"] = fmt_ts(now)
     record["record_digest"] = BASE.record_digest(record)
     observations = list(prior["observations"]) if prior else []
-    if not observations or any(observations[-1][key] != value for key, value in outcome.items()):
+    if not observations or any(observations[-1].get(key) != value for key, value in outcome.items()):
         observations.append(dict(outcome, observed_at=fmt_ts(now)))
 
     follow_up, captures = {}, {}
     capture_ready = policy_available and not source_failed(record)
-    if (status in {"eligible", "observed_non_primary"} and pr["merged"]
-            and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"])):
-        for days in window["follow_up_days"]:
-            key = str(days)
-            due = parse_ts(pr["merged_at"]) + timedelta(days=days)
-            follow_up[key] = {"due_at": fmt_ts(due), "captured_at": None, "record_digest": None}
-            if prior and valid_capture(prior, key):
-                follow_up[key] = prior["follow_up"][key]
-                captures[key] = prior["captures"][key]
-            elif now >= due and capture_ready:
-                follow_up[key].update(captured_at=fmt_ts(now), record_digest=record["record_digest"])
-                captures[key] = deepcopy(record)
+    for key, due in LEDGER.milestone_deadlines(record, window, parse_ts).items():
+        follow_up[key] = {"due_at": fmt_ts(due), "captured_at": None, "record_digest": None}
+        if prior and valid_capture(prior, key):
+            follow_up[key] = prior["follow_up"][key]
+            captures[key] = prior["captures"][key]
+        elif now >= due and capture_ready:
+            follow_up[key].update(captured_at=fmt_ts(now), record_digest=record["record_digest"])
+            captures[key] = deepcopy(record)
     as_of = {key: OBS.collection_outcome_at(pr, facts, record["collected_at"], parse_ts(window[key]),
                                            inclusive=key == "lifecycle_until")
              for key in ("end", "lifecycle_until") if now >= parse_ts(window[key])}
@@ -370,17 +425,25 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     }
 
 
-def due_for_refresh(entry, window, now, *, lifecycle_pending):
-    if entry["source_failed"]:
+def due_for_refresh(entry, window, now, *, lifecycle_pending, corrupt=False, pending_deadlines=()):
+    if entry.get("source_failed") is True:
         return True
     if lifecycle_pending:
-        if entry["record"]["pr"]["state"] == "open":
+        if corrupt or entry["record"]["pr"]["state"] == "open":
             return True
         if any(key not in entry.get("outcomes_at_cutoff", {}) and now >= parse_ts(window[key])
                for key in ("end", "lifecycle_until")):
             return True
-    return any(parse_ts(item["due_at"]) <= now and not valid_capture(entry, key)
-               for key, item in entry["follow_up"].items())
+    return any(due is None or due <= now for due in pending_deadlines)
+
+
+def recovery_prior(anchor):
+    start = LEDGER.frozen_start(anchor)
+    return {
+        "record": anchor, "start_at": start["at"], "eligibility": start["eligibility"],
+        "start_kind": anchor["pr"].get("review_start_kind", "unknown"),
+        "observations": [],
+    }
 
 
 def inventory_source_failed(unknowns):
@@ -397,7 +460,7 @@ def inventory_source_failed(unknowns):
     return False
 
 
-def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, *, backfill=False):
+def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, *, backfill=False, repair=None):
     window = state["window"]
     start = parse_ts(window["start"])
     enrolled = protocol["enrolled_repositories"]["repositories"]
@@ -408,6 +471,11 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     available_policy = {row["repo"].lower(): row for row in inventory["repositories"]}
     shared_policy_failed = inventory_source_failed(inventory.get("central_review", {}).get("unknowns", []))
     for repo, bucket in state["repositories"].items():
+        if repair is not None and repo not in repair:
+            continue
+        if not LEDGER.readable_repository(bucket, window, now, parse_ts):
+            counts["repositories_with_unreadable_history"] += 1
+            continue
         policy = available_policy.get(repo.lower())
         if policy is not None:
             # Reuse the baseline's bounded policy projection, including the original inventory digest.
@@ -422,70 +490,174 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         else:
             policy_available = False
             counts["repositories_without_inventory"] += 1
-        failed = not policy_available
+        collection_failed = (not policy_available or bucket.get("enrollment_history_missing", False)
+                             or (repair is not None and bucket.get("failed", False)))
+        if bucket.get("enrollment_history_missing"):
+            counts["repositories_with_unverified_enrollment_history"] += 1
 
         checkpoint = parse_ts(bucket["scanned_through"])
-        if checkpoint and checkpoint > now:
-            raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
-        pending = set(bucket.get("pending_pulls", []))
+        integrity = LEDGER.repository_integrity(repo, bucket, window, BASE.record_digest, valid_capture, parse_ts)
+        corrupt_pulls, bad_captures = integrity.corrupt, integrity.bad_captures
+        unverified_history = integrity.unverified_history
+        if unverified_history:
+            bucket["unverified_history"] = sorted(unverified_history, key=int)
+            counts["repositories_with_unverified_history"] += 1
+        conflicts = integrity.pending_conflicts
+        conflict_evidence = dict(bucket.get("conflict_evidence", {}))
+        pending = set(bucket.get("pending_pulls", [])) - conflicts
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         replay = backfill or bucket.get("backfill_pending", False)
-        should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
-        numbers = pending | {number for number, item in pulls.items()
-                             if due_for_refresh(item, window, now, lifecycle_pending=should_scan)}
+        should_scan = repair is None and now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
+        numbers = set(repair[repo]) if repair is not None else pending | {
+            number for number, item in pulls.items()
+            if bad_captures.get(number, ()) is not None and number not in integrity.conflicting
+            and number not in conflicts
+            and due_for_refresh(item, window, now, lifecycle_pending=should_scan,
+                                corrupt=number in corrupt_pulls, pending_deadlines=integrity.pending.get(number, ()))
+        }
         if should_scan:
-            floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
+            floor = start if replay or checkpoint is None or checkpoint - start <= OVERLAP else checkpoint - OVERLAP
             try:
                 listed = enumerate_pulls(repo, floor)
                 numbers.update(number for number, row in listed.items()
                                if number in pulls or parse_ts(row.get("created_at")) is None
                                or parse_ts(row["created_at"]) < parse_ts(window["end"]))
             except CollectionError:
-                failed = True
+                collection_failed = True
                 counts["failed_listings"] += 1
 
         for number in sorted(numbers, key=int):
+            if bad_captures.get(number, ()) is None or number in integrity.conflicting or number in conflicts:
+                continue
+            prior = pulls.get(number)
+            original = prior
+            corrupt = number in corrupt_pulls
+            recovery_history = None
+            if corrupt:
+                prior = None
+                if number in integrity.recovery:
+                    anchor, recovery_history = integrity.recovery[number]
+                    prior = recovery_prior(anchor)
             try:
                 snapshot = fetch(repo, int(number))
             except (RuntimeError, OSError):
-                failed = True
+                collection_failed = True
                 pending.add(number)
                 counts["failed_pulls"] += 1
                 continue
-            record = private_record(snapshot, retained_repos, retained_labels)
-            prior = pulls.get(number)
-            if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
-                failed = True
+            if not LEDGER.record_belongs_to(snapshot, repo, number):
+                collection_failed = True
                 pending.add(number)
-                counts["stale_pulls"] += 1
+                counts["mismatched_pulls"] += 1
                 continue
-            if source_failed(record):
-                failed = True
-                pending.add(number)
-                counts["partial_pulls"] += 1
-                if prior and not prior["source_failed"]:
-                    # Keep the last successful snapshot and its confirmed cutoffs while retrying.
-                    continue
-            else:
-                pending.discard(number)
+            record = private_record(snapshot, retained_repos, retained_labels)
+            established_merge = parse_ts(prior["record"]["pr"].get("merged_at")) if prior else None
+            reported_merge = parse_ts(record["pr"].get("merged_at"))
+            stale = prior is not None and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or "")
+            partial = source_failed(record)
             observed = parse_ts(record["collected_at"]) or now
-            observation = save_observation(prior, record, window, protocol, excluded, observed,
-                                           policy_available=policy_available)
+            try:
+                # Auxiliary endpoint failures do not change what a fresh PR response says about its merge.
+                # Only a stale response can legitimately predate an established merge.
+                if (established_merge is not None and reported_merge != established_merge
+                        and (reported_merge is not None or not stale)):
+                    raise ObservationConflict("merge", record["pr"].get("merged_at"))
+                if stale:
+                    collection_failed = True
+                    pending.add(number)
+                    counts["stale_pulls"] += 1
+                    continue
+                if partial:
+                    collection_failed = True
+                    pending.add(number)
+                    counts["partial_pulls"] += 1
+                    if corrupt or (prior and not prior["source_failed"]):
+                        # Keep the last successful snapshot and its confirmed cutoffs while retrying.
+                        continue
+                observation = save_observation(prior, record, window, protocol, excluded, observed,
+                                               policy_available=policy_available, recovery_history=recovery_history,
+                                               capture_start=integrity.capture_starts.get(number))
+            except ObservationConflict as exc:
+                collection_failed = True
+                conflicts.add(number)
+                pending.discard(number)
+                conflict_evidence[number] = dict(exc.evidence, observed_at=fmt_ts(observed))
+                counts["conflicting_pulls"] += 1
+                continue
+            if not partial:
+                pending.discard(number)
             if observation is not None:
+                # A later read cannot recreate a milestone. Captures belong to the ledger,
+                # independently of current record integrity or eligibility.
+                retained = set(bad_captures.get(number, ()))
+                if original is not None:
+                    retained.update(original.get("captures", {}))
+                for key in retained:
+                    observation["follow_up"].pop(key, None)
+                    observation["captures"].pop(key, None)
+                    if key in original["follow_up"]:
+                        observation["follow_up"][key] = original["follow_up"][key]
+                    if key in original.get("captures", {}):
+                        observation["captures"][key] = original["captures"][key]
                 pulls[number] = observation
                 counts["retained_pulls"] += 1
-        if not failed:
+        # Quarantine blocks health and export without replaying a successful scan.
+        if should_scan and not collection_failed:
+            bucket["scanned_through"] = fmt_ts(now)
+        bucket["failed"] = collection_failed or bool(unverified_history or conflicts)
+        if not bucket["failed"]:
             bucket["last_success_at"] = fmt_ts(now)
-            if should_scan:
-                bucket["scanned_through"] = fmt_ts(now)
         bucket["last_attempt_at"] = fmt_ts(now)
-        bucket["failed"] = failed
         bucket["pending_pulls"] = sorted(pending, key=int)
-        bucket["backfill_pending"] = bool(replay and should_scan and failed)
+        if conflicts:
+            bucket["pending_conflicts"] = sorted(conflicts, key=int)
+            counts["repositories_with_pending_conflicts"] += 1
+        if conflict_evidence:
+            bucket["conflict_evidence"] = conflict_evidence
+        if repair is None:
+            bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
         persist(state)
     return counts
+
+
+def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist,
+                        *, backfill=False, enumerate_repo=HEALTH.enumerate_repository):
+    history = state.get("health", {})
+    usable, verified = HEALTH.verified_history(history, parse_ts)
+    checkpoint = HEALTH.due_checkpoint(state["window"], usable, now, parse_ts, fmt_ts)
+    name = checkpoint["checkpoint"] if checkpoint else None
+    if not isinstance(history, dict) or (name in history and name not in usable):
+        # Never overwrite a damaged checkpoint with a later reading.
+        checkpoint = None
+    pre_run_stale = HEALTH.heartbeat_gaps(state, now, parse_ts) if checkpoint else []
+    counts = collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, backfill=backfill)
+    if not verified:
+        counts["checkpoint_history_not_verified"] = True
+    if checkpoint is None:
+        return counts, None
+
+    independent = HEALTH.collect_independent(state, protocol, now, OBS, parse_ts, enumerate_repo)
+    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, LEDGER, valid_capture, parse_ts, fmt_ts)
+    if repairs:
+        counts.update(collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, repair=repairs))
+        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, LEDGER, valid_capture, parse_ts, fmt_ts)
+
+    preserved = usable.get(name, {})
+    report.update(checkpoint)
+    report["first_evaluated_at"] = preserved.get("first_evaluated_at", fmt_ts(now))
+    report["was_late"] = parse_ts(report["first_evaluated_at"]) - parse_ts(report["due_at"]) > HEALTH.HEARTBEAT_LIMIT
+    report["stale_before_recovery"] = sorted(set(pre_run_stale) | set(preserved.get("stale_before_recovery", [])))
+    report["missing_collectors_before_recovery"] = sorted(set(state.pop("missing_collectors", []))
+                                                          | set(preserved.get("missing_collectors_before_recovery", [])))
+    attempted = {repo: set(numbers) for repo, numbers in preserved.get("repair_attempted", {}).items()}
+    for repo, numbers in repairs.items():
+        attempted.setdefault(repo, set()).update(numbers)
+    report["repair_attempted"] = {repo: sorted(numbers, key=int) for repo, numbers in attempted.items()}
+    state.setdefault("health", {})[name] = report
+    persist(state)
+    return counts, report
 
 
 def main(argv=None):
@@ -493,7 +665,9 @@ def main(argv=None):
     parser.add_argument("--day-zero", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--backfill", action="store_true", help="Rescan updates from day zero.")
-    parser.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
+    export.add_argument("--export-health", action="store_true", help="Emit retained collection health reports privately.")
     args = parser.parse_args(argv)
     try:
         path = args.state_dir.absolute()
@@ -503,7 +677,7 @@ def main(argv=None):
             if state is not None:
                 if now >= stored_expiry(state):
                     save_state(path, fd, dict(schema_version=1, window=state["window"], repositories={}, expired=True))
-                    print("[]" if args.export_records else '{"status":"retention_expired"}')
+                    print("[]" if args.export_records else "{}" if args.export_health else '{"status":"retention_expired"}')
                     return 0
             local_protocol = read_private_json(fd, "protocol.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             local_catalog = read_private_json(fd, "catalog.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
@@ -517,18 +691,55 @@ def main(argv=None):
             window = _window(protocol, args.day_zero)
             if state is None and now >= parse_ts(window["expires_at"]):
                 save_state(path, fd, dict(schema_version=1, window=window, repositories={}, expired=True))
-                print("[]" if args.export_records else '{"status":"retention_expired"}')
+                print("[]" if args.export_records else "{}" if args.export_health else '{"status":"retention_expired"}')
                 return 0
             if state is None:
                 state = new_state(window, repos)
             elif state["window"] != window:
                 raise CollectionError("state_window_or_version_mismatch")
-            if set(state["repositories"]) != set(repos):
+            if not isinstance(state.get("repositories"), dict):
+                raise CollectionError("invalid_state_repositories")
+            if set(state["repositories"]) - set(repos):
                 raise CollectionError("state_enrollment_mismatch")
-            if args.export_records:
-                print(json.dumps([item["record"] for repo in state["repositories"].values()
-                                  for item in repo["pulls"].values()], sort_keys=True))
+            missing_collectors = set(repos) - set(state["repositories"])
+            unverified_collectors = missing_collectors | {
+                repo for repo, bucket in state["repositories"].items()
+                if isinstance(bucket, dict) and bucket.get("enrollment_history_missing") is True
+            }
+            if args.export_records or args.export_health:
+                unreadable = {repo for repo, bucket in state["repositories"].items()
+                              if not LEDGER.readable_repository(bucket, window, now, parse_ts)}
+                blockers = {}
+                for repo, bucket in state["repositories"].items():
+                    if repo in unreadable:
+                        continue
+                    damaged = LEDGER.repository_integrity(
+                        repo, bucket, window, BASE.record_digest, valid_capture, parse_ts).unresolved_history
+                    if damaged:
+                        blockers[repo] = sorted(damaged, key=int)
+                if args.export_records:
+                    if unverified_collectors:
+                        raise CollectionError("state_enrollment_history_not_verified")
+                    if unreadable:
+                        raise CollectionError("state_repository_history_not_verified")
+                    if blockers:
+                        raise CollectionError("state_pull_history_not_verified")
+                    print(json.dumps([item["record"] for repo in state["repositories"].values()
+                                      for item in repo["pulls"].values()], sort_keys=True))
+                    return 0
+                health, verified = HEALTH.verified_history(state.get("health", {}), parse_ts)
+                if not verified:
+                    health["checkpoint_history_not_verified"] = True
+                if blockers:
+                    health["current_integrity_blockers"] = blockers
+                if unverified_collectors or unreadable:
+                    health["current_repository_history_blockers"] = sorted(unverified_collectors | unreadable)
+                print(json.dumps(health, sort_keys=True))
                 return 0
+            if missing_collectors:
+                for repo, bucket in new_state(window, sorted(missing_collectors))["repositories"].items():
+                    state["repositories"][repo] = dict(bucket, enrollment_history_missing=True)
+                state["missing_collectors"] = sorted(missing_collectors | set(state.get("missing_collectors", [])))
             labels = {item["name"] for item in json.loads((ROOT / "labels.json").read_text())["labels"]}
             inventory = read_private_json(fd, "inventory.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             if inventory is None:
@@ -541,10 +752,16 @@ def main(argv=None):
                 return BASE.collect_pr_live(repo, number, inventory=inventory, central_reviewer=central[repo],
                                             include_collection_evidence=True)
 
-            counts = collect(state, protocol, inventory, labels, now, fetch, updated_pulls,
-                             lambda current: save_state(path, fd, current), backfill=args.backfill)
+            counts, report = collect_with_health(state, protocol, inventory, labels, now, fetch, updated_pulls,
+                                                 lambda current: save_state(path, fd, current), backfill=args.backfill)
+            if report is not None and report["blockers"]:
+                counts["repositories_with_health_blockers"] = len(report["blockers"])
             print(json.dumps(dict(counts), sort_keys=True))
-            return 2 if any(bucket["failed"] for bucket in state["repositories"].values()) else 0
+            blocked = (counts["repositories_with_unreadable_history"]
+                       or counts["checkpoint_history_not_verified"]
+                       or any(bucket["failed"] for bucket in state["repositories"].values())
+                       or bool(report and report["blockers"]))
+            return 2 if blocked else 0
     except CollectionError as exc:
         print(str(exc), file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, OBS.ProtocolError):

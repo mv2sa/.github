@@ -201,12 +201,14 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 evidence=[
                     dict(source="comment", id=1, actor="custom", head="h1", submitted="t1",
                           state="needs-changes", round=1, mode="full", base="main",
-                          baseSha="base", current=False, reviewedPaths=["src/a.py"]),
+                          baseSha="base", current=False, reviewedPaths=["src/a.py"],
+                          reviewedPathsSource="reviewer_inspection_attestation_v1"),
                     dict(source="review", id=2, actor="copilot-pull-request-reviewer[bot]", head="h1", submitted="t1",
                          state="COMMENTED", current=False),
                     dict(source="comment", id=3, actor="custom", head="h2", submitted="t2",
                           state="approved", round=2, mode="full", base="main",
-                          baseSha="base", current=True, reviewedPaths=["src/a.py"]),
+                          baseSha="base", current=True, reviewedPaths=["src/a.py"],
+                          reviewedPathsSource="reviewer_inspection_attestation_v1"),
                     dict(source="review", id=4, actor="copilot-pull-request-reviewer[bot]", head="h2", submitted="t2",
                          state="COMMENTED", current=True),
                 ],
@@ -222,9 +224,10 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     state="approved",
                     round=1 if report["head"] == "h1" else 2,
                     mode="full",
-                    base="main",
-                    baseSha="base",
-                    reviewedPaths=["src/a.py"],
+                        base="main",
+                        baseSha="base",
+                        reviewedPaths=["src/a.py"],
+                        reviewedPathsSource="reviewer_inspection_attestation_v1",
                 )
         row = analyze(snap)
         self.assertEqual(row["coverage"]["firstRound"], {
@@ -265,6 +268,81 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     self.assertNotEqual(reviewer["firstRound"]["scope"]["status"], "complete")
                     self.assertNotEqual(reviewer["final"]["scope"]["status"], "complete")
 
+    def test_later_full_attestation_restores_scope_after_size_limited_report(self):
+        rows = [
+            {
+                "reviewer": "custom",
+                "head": "h2",
+                "source": "comment",
+                "executionOnly": False,
+                "mode": "full",
+                "state": "approved",
+                "base": "main",
+                "baseSha": "base",
+                "reviewedPaths": None,
+                "reviewedPathsStatus": "unknown_size_limit",
+                "current": True,
+                "submitted": "2026-12-31T12:00:00Z",
+            },
+            {
+                "reviewer": "custom",
+                "head": "h2",
+                "source": "comment",
+                "executionOnly": False,
+                "mode": "full",
+                "state": "approved",
+                "base": "main",
+                "baseSha": "base",
+                "reviewedPaths": ["src/a.py"],
+                "reviewedPathsSource": "reviewer_inspection_attestation_v1",
+                "current": True,
+                "submitted": "2026-12-31T12:10:00Z",
+            },
+        ]
+        inventory = {"h2@base@main": ["src/a.py"]}
+        scope = MOD["_scope_for"](
+            "custom", "h2", "base", "main", rows, [], inventory, "h2", "base", "main"
+        )
+        self.assertEqual(scope["status"], "complete")
+        self.assertEqual(scope["coveredPaths"], ["src/a.py"])
+
+    def test_missing_expected_reviews_mark_incomplete_when_final_denominator_is_zero(self):
+        base = self.snapshot()
+        base["policy"]["copilotReviewOnPush"] = False
+        for row in base["evidence"]["evidence"]:
+            if row.get("source") == "review":
+                row.update(
+                    source="comment",
+                    state="approved",
+                    round=1 if row["head"] == "h1" else 2,
+                    mode="full",
+                    base="main",
+                    baseSha="base",
+                    reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
+                )
+        complete = analyze(copy.deepcopy(base))
+        self.assertEqual(complete["coverage"]["final"]["denominator"], 0)
+        self.assertFalse(complete["incomplete"])
+
+        missing_first = copy.deepcopy(base)
+        missing_first["evidence"]["evidence"] = [
+            row for row in missing_first["evidence"]["evidence"]
+            if row.get("id") != 1
+        ]
+        first_result = analyze(missing_first)
+        self.assertEqual(first_result["coverage"]["final"]["denominator"], 0)
+        self.assertTrue(first_result["incomplete"])
+
+        missing_final_secondary = copy.deepcopy(base)
+        missing_final_secondary["evidence"]["evidence"] = [
+            row for row in missing_final_secondary["evidence"]["evidence"]
+            if row.get("id") != 3
+        ]
+        final_result = analyze(missing_final_secondary)
+        self.assertEqual(final_result["coverage"]["final"]["denominator"], 0)
+        self.assertTrue(final_result["incomplete"])
+
     def test_null_changed_paths_without_exact_inventory_cannot_complete_scope(self):
         snap = self.snapshot()
         snap["changedPaths"] = None
@@ -275,10 +353,54 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "unknown")
         self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
 
+    def test_null_exact_inventory_cannot_vacuously_complete_scope(self):
+        snap = self.snapshot()
+        snap.pop("changedPaths", None)
+        snap.pop("changedPathsComplete", None)
+        snap["scopePathsByHead"]["h2@base@main"] = None
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_explicitly_incomplete_current_inventory_overrides_saved_paths(self):
+        snap = self.snapshot()
+        snap["changedPathsComplete"] = False
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_verified_empty_exact_inventory_remains_complete(self):
+        rows = [{
+            "reviewer": "custom",
+            "head": "h2",
+            "source": "comment",
+            "executionOnly": False,
+            "mode": "full",
+            "state": "approved",
+            "base": "main",
+            "baseSha": "base",
+            "reviewedPaths": [],
+            "reviewedPathsSource": "reviewer_inspection_attestation_v1",
+            "current": True,
+        }]
+        scope = MOD["_scope_for"](
+            "custom", "h2", "base", "main", rows, [],
+            {"h2@base@main": []}, "h2", "base", "main",
+        )
+        self.assertEqual(scope["status"], "complete")
+        self.assertEqual(scope["expectedFiles"], 0)
+
     def test_base_sync_verdict_is_retained_but_never_counts_as_full_scope(self):
         snap = self.snapshot()
         current = snap["evidence"]["evidence"][2]
-        current.update(mode="base-sync", state="needs-changes", reviewedPaths=["src/a.py"])
+        current.update(
+            mode="base-sync",
+            state="needs-changes",
+            reviewedPaths=["src/a.py"],
+            reviewedPathsSource="reviewer_inspection_attestation_v1",
+        )
         row = analyze(snap)
         custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
         self.assertTrue(custom["final"]["completed"])
@@ -298,6 +420,16 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "partial")
         self.assertEqual(custom["final"]["scope"]["coveredFiles"], 0)
         self.assertEqual(custom["final"]["scope"]["uncoveredPaths"], ["src/a.py"])
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_legacy_path_inventory_without_reviewer_attestation_source_is_not_scope_proof(self):
+        snap = self.snapshot()
+        for report in snap["evidence"]["evidence"]:
+            report.pop("reviewedPathsSource", None)
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(custom["final"]["scope"]["source"], "no_exact_scope_attestation")
         self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
 
     def test_native_reviews_are_visible_but_never_head_only_completion_credit(self):
@@ -348,6 +480,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     head="h2", submitted="t4", state="approved",
                     round=2, mode="full", base="main", baseSha=NEW_BASE,
                     current=True, reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
                 ),
             ],
         }
@@ -416,6 +549,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 source="comment", id=11, actor="custom", head="h1", submitted="t1",
                 state="approved", round=1, mode="full", base="main",
                 baseSha=base_one, current=False, reviewedPaths=["src/first.py"],
+                reviewedPathsSource="reviewer_inspection_attestation_v1",
             ),
             dict(
                 source="review", id=12, actor="copilot-pull-request-reviewer[bot]",
@@ -425,6 +559,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 source="comment", id=13, actor="custom", head="h1", submitted="t2",
                 state="approved", round=2, mode="full", base="main",
                 baseSha=base_two, current=True, reviewedPaths=["src/second.py"],
+                reviewedPathsSource="reviewer_inspection_attestation_v1",
             ),
         ]
         row = analyze(snap)
@@ -653,6 +788,30 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(row["coverage"]["final"]["expectedReviewers"], ["custom"])
         self.assertEqual(row["coverage"]["final"]["notExpected"], 1)
         self.assertEqual(row["coverage"]["final"]["denominator"], 0)
+
+    def test_exact_final_request_overrides_first_round_only_copilot_exemption(self):
+        snap = self.snapshot()
+        snap["policy"]["copilotReviewOnPush"] = False
+        snap["evidence"]["evidence"] = [
+            report for report in snap["evidence"]["evidence"]
+            if not (report["source"] == "review" and report["head"] == "h2")
+        ]
+        snap["events"] = [{
+            "id": 717,
+            "event": "review_requested",
+            "created_at": "2026-12-31T12:05:00Z",
+            "requested_reviewer": {"login": "Copilot"},
+            "head_sha": "h2",
+            "base_sha": "base",
+            "base_ref": "main",
+        }]
+        row = analyze(snap)
+        copilot = next(item for item in row["reviewers"] if item["reviewer"] == "copilot")
+        self.assertEqual(copilot["requestCount"], 1)
+        self.assertEqual(copilot["finalRequestCount"], 1)
+        self.assertEqual(copilot["final"]["status"], "expected_but_absent")
+        self.assertIn("copilot", row["coverage"]["final"]["expectedReviewers"])
+        self.assertEqual(row["coverage"]["final"]["denominator"], 1)
 
     def test_execution_only_round_one_report_cannot_infer_first_round_anchor(self):
         for kind in ("advisory", "benchmark"):
@@ -943,6 +1102,121 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(verified, set())
         self.assertEqual(unverified, {"717"})
 
+    def test_intermediate_invalid_or_edited_approval_withholds_older_credit(self):
+        submitted = "2026-12-31T12:00:00Z"
+        later = "2026-12-31T12:10:00Z"
+        route_provenance = {
+            "head_sha": "h2",
+            "base_sha": "base",
+            "base_ref": "main",
+        }
+        valid_meta = {
+            "head": "h2",
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": "base",
+            "round": 2,
+        }
+        report = dict(
+            source="comment",
+            id=720,
+            actor="custom",
+            head="h2",
+            submitted=submitted,
+            state="approved",
+            mode="full",
+            base="main",
+            baseSha="base",
+            round=2,
+            provenance="present",
+            route=MOD["REV"]["route"](route_provenance, valid_meta),
+        )
+        valid_comment = {
+            "id": 720,
+            "created_at": submitted,
+            "updated_at": submitted,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 "
+                + json.dumps(route_provenance)
+                + " -->\n<!-- pr-review-meta "
+                + json.dumps(valid_meta)
+                + " -->"
+            ),
+        }
+        def intermediate_comment(
+            comment_id,
+            metadata=valid_meta,
+            provenance=route_provenance,
+            *,
+            footer_mode="valid",
+            edited=False,
+        ):
+            if footer_mode == "malformed":
+                footers = "<!-- pr-review-provenance:v1 {not-json} -->\n"
+            else:
+                footer = (
+                    "<!-- pr-review-provenance:v1 "
+                    + json.dumps(provenance)
+                    + " -->\n"
+                )
+                footers = footer * (2 if footer_mode == "duplicate" else 1)
+            created = submitted if edited else later
+            return {
+                "id": comment_id,
+                "created_at": created,
+                "updated_at": later if edited else created,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    + footers
+                    + "<!-- pr-review-meta "
+                    + json.dumps(metadata)
+                    + " -->"
+                ),
+            }
+
+        coverage_meta = dict(valid_meta, coverage="COMPLETE")
+        coverage_provenance = dict(route_provenance, coverage="INCOMPLETE")
+        intermediate_rows = (
+            intermediate_comment(
+                721,
+                metadata=dict(valid_meta, verdict="not-a-verdict"),
+            ),
+            intermediate_comment(
+                722,
+                metadata=dict(valid_meta, benchmark="false"),
+            ),
+            intermediate_comment(723, footer_mode="malformed"),
+            intermediate_comment(724, footer_mode="duplicate"),
+            intermediate_comment(
+                725,
+                metadata=coverage_meta,
+                provenance=coverage_provenance,
+            ),
+            intermediate_comment(726, edited=True),
+            {
+                "id": 727,
+                "created_at": later,
+                "updated_at": later,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": '<!-- pr-review-meta {"head":',
+            },
+        )
+        for intermediate in intermediate_rows:
+            with self.subTest(comment_id=intermediate["id"]):
+                verified, unverified, _ = MOD["_verified_comment_report_ids"](
+                    [report],
+                    with_graphql_edit_status([valid_comment, intermediate]),
+                    True,
+                    [copy.deepcopy(report)],
+                    review_bot=REVIEW_BOT,
+                    current_head="h2",
+                )
+                self.assertNotIn("720", verified)
+                self.assertIn("720", unverified)
+
     def test_shared_actions_comment_cannot_supply_report_or_workflow_marker_evidence(self):
         report = dict(
             source="comment",
@@ -1045,18 +1319,12 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
             id=731,
             actor="custom",
             head="h2",
-            submitted="t2",
+            submitted="2026-12-31T12:00:00Z",
             state="approved",
             mode="full",
             base="main",
             baseSha="base",
             round=2,
-            route={
-                "status": "present",
-                "revisionBinding": {
-                    "headSha": "h2", "baseSha": "base", "baseRef": "main",
-                },
-            },
         )
         conflicting = dict(valid, head="h3")
         comments = [{
@@ -1070,6 +1338,11 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
             ),
         }]
         comments = with_graphql_edit_status(comments)
+        verified, unverified, _ = MOD["_verified_comment_report_ids"](
+            [valid], comments, True, [valid], review_bot=REVIEW_BOT,
+        )
+        self.assertEqual(verified, {"731"})
+        self.assertEqual(unverified, set())
         for rows in ([valid, conflicting], [conflicting, valid]):
             with self.subTest(order=[row["head"] for row in rows]):
                 verified, unverified, _ = MOD["_verified_comment_report_ids"](
@@ -1241,11 +1514,77 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(row["assignment"]["pairReviewers"], ["copilot", "custom"])
         self.assertEqual(row["routes"]["thirdReviewers"], ["heydeer"])
         self.assertTrue(row["assignment"]["dispatches"][0]["currentRevisionMatch"])
+        self.assertEqual(row["assignment"]["dispatches"][0]["receiptStatus"], "recorded")
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["finalRequestCount"], 1)
+        self.assertEqual(
+            [request["source"] for request in row["requests"]],
+            ["dispatch_receipt"],
+        )
+
+        pending_snapshot = copy.deepcopy(snap)
+        pending_snapshot["comments"][1]["body"] = (
+            f"<!-- mv2sa-dispatch:123:7:v1:custom:{digest} -->\n"
+            "Dispatch recorded. Check custom results separately for h2.\n"
+            "Base: main at base\nRun: 19"
+        )
+        pending_snapshot["comments"].append({
+            "id": 703,
+            "node_id": "IC_kw_703",
+            "created_at": "2026-12-31T12:00:00Z",
+            "updated_at": "2026-12-31T12:00:00Z",
+            "user": {"login": REVIEW_BOT},
+            "body": (
+                f"<!-- mv2sa-dispatch:123:7:v1:custom:{digest} -->\n"
+                "Dispatch pending for custom on h2.\n"
+                "Base: main at base\nRun: 19"
+            ),
+        })
+        pending_row = analyze(pending_snapshot)
+        dispatch = pending_row["assignment"]["dispatches"][0]
+        self.assertEqual(dispatch["receiptStatus"], "recorded")
+        self.assertEqual(set(dispatch["receiptIds"]), {702, 703})
+        mismatched_run = copy.deepcopy(pending_snapshot)
+        mismatched_run["comments"][1]["body"] = mismatched_run["comments"][1]["body"].replace(
+            "Run: 19", "Run: 20"
+        )
+        self.assertTrue(analyze(mismatched_run)["assignment"]["receiptConflict"])
 
         for comment in snap["comments"]:
             comment["user"]["login"] = "user"
         row = analyze(snap)
         self.assertEqual(row["assignment"]["pairReviewers"], [])
+        self.assertEqual(row["assignment"]["dispatches"], [])
+
+    def test_edited_dispatch_receipt_is_not_assignment_evidence(self):
+        snap = self.snapshot()
+        snap["repoId"] = 123
+        snap["baseRef"] = "main"
+        snap["labels"] = ["reviewer:copilot", "reviewer:custom"]
+        snap["reviewBot"] = REVIEW_BOT
+        digest = hashlib.sha256(
+            json.dumps(["h2", "base", "main"], separators=(",", ":")).encode()
+        ).hexdigest()
+        snap["comments"] = [
+            {
+                "id": 720,
+                "node_id": "IC_kw_720",
+                "created_at": "2026-12-31T12:00:00Z",
+                "updated_at": "2026-12-31T12:00:00Z",
+                "user": {"login": REVIEW_BOT},
+                "body": "<!-- mv2sa-assignment:123:7:v1:custom -->\nAssigned Copilot + custom.",
+            },
+            {
+                "id": 721,
+                "node_id": "IC_kw_721",
+                "created_at": "2026-12-31T12:00:00Z",
+                "updated_at": "2026-12-31T12:01:00Z",
+                "user": {"login": REVIEW_BOT},
+                "body": f"<!-- mv2sa-dispatch:123:7:v1:custom:{digest} -->\nDispatch recorded.",
+            },
+        ]
+        row = analyze(snap)
+        self.assertEqual(row["assignment"]["pairReviewers"], ["copilot", "custom"])
         self.assertEqual(row["assignment"]["dispatches"], [])
 
     def test_quoted_and_wrong_pr_receipts_cannot_select_assignment(self):
@@ -1670,6 +2009,27 @@ class ReadOnlyCollector(unittest.TestCase):
         with patch.object(subprocess, "check_output", return_value="[[]]"):
             self.assertEqual(MOD["_pages"]("repos/mv2sa/example/pulls/7/files"), [])
 
+    def test_expanded_rename_paths_allow_old_name_to_be_added_again(self):
+        files = [
+            {
+                "filename": "src/b.py",
+                "previous_filename": "src/a.py",
+                "status": "renamed",
+            },
+            {"filename": "src/a.py", "status": "added"},
+        ]
+        self.assertEqual(
+            MOD["_complete_paths"](files),
+            ["src/a.py", "src/b.py"],
+        )
+        duplicate_destination = files + [{"filename": "src/a.py", "status": "modified"}]
+        self.assertIsNone(MOD["_complete_paths"](duplicate_destination))
+        duplicate_previous = [
+            {"filename": "src/b.py", "previous_filename": "src/a.py", "status": "renamed"},
+            {"filename": "src/c.py", "previous_filename": "src/a.py", "status": "renamed"},
+        ]
+        self.assertIsNone(MOD["_complete_paths"](duplicate_previous))
+
     def collect(
         self, changed_files, comment_mode="matching", final_pr=None,
         report_head=H2, compare_files=None, malformed_compare=False,
@@ -1679,7 +2039,8 @@ class ReadOnlyCollector(unittest.TestCase):
         native_id_collision=False, inline_annotations=None, annotation_rows=None,
         reparse_revision=None, reparsed_extra_rows=None, raw_comment_rows=None,
         reparsed_extra_failures=None, events_unavailable=False,
-        native_review_submitted="t2",
+        reparsed_extra_invalid=None, native_review_submitted="t2",
+        report_coverage=None, report_scope_status=None, report_submitted="t1",
     ):
         module_globals = MOD["collect"].__globals__
         rev = module_globals["REV"]
@@ -1713,6 +2074,7 @@ class ReadOnlyCollector(unittest.TestCase):
             )
             if isinstance(path, str) and path
         })
+        attested_paths = None if report_scope_status is not None else reviewed_paths
 
         def fake_json(path):
             nonlocal pr_reads
@@ -1764,7 +2126,14 @@ class ReadOnlyCollector(unittest.TestCase):
                 return events or []
             if "/issues/7/comments?" in path:
                 if raw_comment_rows is not None:
-                    return raw_comment_rows
+                    return [
+                        dict(
+                            row,
+                            node_id=row.get("node_id") or f"IC_kw_{row.get('id')}",
+                        )
+                        if isinstance(row, dict) else row
+                        for row in raw_comment_rows
+                    ]
                 if comment_mode == "missing":
                     return []
                 if comment_mode == "unavailable":
@@ -1784,10 +2153,17 @@ class ReadOnlyCollector(unittest.TestCase):
                     "baseSha": BASE,
                     "round": comment_round,
                 }
-                comment_meta["reviewedPaths"] = reviewed_paths
+                if attested_paths is not None:
+                    comment_meta["reviewedPaths"] = attested_paths
+                    comment_meta["reviewedPathsSource"] = "reviewer_inspection_attestation_v1"
+                if report_coverage is not None:
+                    comment_meta["coverage"] = report_coverage
+                if report_scope_status is not None:
+                    comment_meta["reviewedPathsStatus"] = report_scope_status
                 heading = "" if comment_mode == "heading-removed" else "<h3>Code Review Summary</h3>\n"
                 return [{
                     "id": 1,
+                    "node_id": "IC_kw_1",
                     "created_at": "2026-12-31T12:00:00Z",
                     "updated_at": "2026-12-31T12:00:00Z",
                     "user": {"login": REVIEW_BOT, "type": "Bot"},
@@ -1837,12 +2213,17 @@ class ReadOnlyCollector(unittest.TestCase):
             "baseSha": BASE,
             "baseRef": "main",
             "evidence": [
-                dict(source="comment", id=1, actor="custom", head=report_head, submitted="t1",
+                dict(source="comment", id=1, actor="custom", head=report_head, submitted=report_submitted,
                      state="approved", mode="full", base="main", baseSha=BASE,
-                     round=1 if report_head == H1 else None, current=report_head == H2,
-                     reviewedPaths=reviewed_paths),
+                      round=1 if report_head == H1 else None, current=report_head == H2,
+                     coverage=report_coverage, reviewedPaths=attested_paths,
+                     reviewedPathsSource=(
+                         "reviewer_inspection_attestation_v1"
+                         if attested_paths is not None else None
+                     ),
+                     reviewedPathsStatus=report_scope_status),
             ],
-            "commentEditStatuses": {"1": None},
+            "commentEditStatuses": {"IC_kw_1": None},
             "failures": native_failures or [],
         }
         if native_pair:
@@ -1873,11 +2254,12 @@ class ReadOnlyCollector(unittest.TestCase):
             result = copy.deepcopy(evidence)
             platform_comments = raw_comment_rows or [{
                 "id": 1,
+                "node_id": "IC_kw_1",
                 "created_at": "2026-12-31T12:00:00Z",
                 "updated_at": "2026-12-31T12:00:00Z",
             }]
             result["commentEditStatuses"] = {
-                str(item["id"]): (
+                item.get("node_id") or f"IC_kw_{item['id']}": (
                     item.get("updated_at")
                     if item.get("updated_at") != item.get("created_at")
                     else None
@@ -1891,6 +2273,8 @@ class ReadOnlyCollector(unittest.TestCase):
                 result["evidence"].extend(copy.deepcopy(reparsed_extra_rows))
             if evidence_reads > 1 and reparsed_extra_failures:
                 result["failures"].extend(copy.deepcopy(reparsed_extra_failures))
+            if evidence_reads > 1 and reparsed_extra_invalid:
+                result.setdefault("invalid", []).extend(copy.deepcopy(reparsed_extra_invalid))
             if evidence_reads > 1 and comment_mode == "heading-removed":
                 result["evidence"] = [
                     row for row in result["evidence"] if row.get("source") != "comment"
@@ -1917,6 +2301,223 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "complete")
         self.assertEqual(custom["final"]["scope"]["expectedFiles"], 2)
         self.assertTrue(all(kind in ("json", "pages") for kind, _ in calls))
+
+    def test_incomplete_report_coverage_never_receives_first_or_final_full_scope_credit(self):
+        inventory = [{"filename": "src/a.py"}, {"filename": "src/b.py"}]
+        for report_head, phase in ((H1, "firstRound"), (H2, "final")):
+            with self.subTest(report_head=report_head, phase=phase):
+                result, _ = self.collect(
+                    2,
+                    report_head=report_head,
+                    compare_files=inventory,
+                    report_coverage="INCOMPLETE",
+                )
+                custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+                self.assertNotEqual(custom[phase]["scope"]["status"], "complete")
+                self.assertIn("exact_scope", result["unknowns"])
+
+    def test_incomplete_reports_do_not_anchor_or_complete_but_blockers_remain_visible(self):
+        incomplete_verdict = CoverageAndCorrectionJoins().snapshot()
+        final_report = incomplete_verdict["evidence"]["evidence"][2]
+        final_report.update(state="incomplete", coverage="INCOMPLETE")
+        result = analyze(incomplete_verdict)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["status"], "incomplete")
+        self.assertEqual(custom["final"]["incompleteReviewIds"], [3])
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("custom", result["routes"]["missing"])
+
+        incomplete_counters = CoverageAndCorrectionJoins().snapshot()
+        incomplete_counters["evidence"]["evidence"][2].update(
+            state="incomplete", coverage="INCOMPLETE"
+        )
+        incomplete_counters["evidence"]["evidence"].extend([
+            dict(
+                source="comment", id=5, actor="custom", head="h2", submitted="t3",
+                state="incomplete", current=True, executionOnly=True, advisory=True,
+                coverage="INCOMPLETE",
+            ),
+            dict(
+                source="comment", id=6, actor="custom", head="h2", submitted="t4",
+                state="incomplete", current=True, executionOnly=True, benchmark=True,
+                coverage="INCOMPLETE",
+            ),
+            dict(
+                source="comment", id=7, actor="custom", head="h2", submitted="t5",
+                state="approved", current=True, executionOnly=True, advisory=True,
+                coverage="COMPLETE",
+            ),
+            dict(
+                source="comment", id=8, actor="custom", head="h2", submitted="t6",
+                state="approved", current=True, executionOnly=True, benchmark=True,
+                coverage="COMPLETE",
+            ),
+        ])
+        result = analyze(incomplete_counters)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["completionCount"], 3)
+        self.assertEqual(custom["eligibleCompletionCount"], 1)
+        self.assertEqual(custom["advisoryCompletionCount"], 1)
+        self.assertEqual(custom["benchmarkCompletionCount"], 1)
+
+        incomplete_first_round = CoverageAndCorrectionJoins().snapshot()
+        incomplete_first_round.pop("firstRoundHead")
+        incomplete_first_round.pop("firstRoundBaseSha")
+        incomplete_first_round.pop("firstRoundBaseRef")
+        first_report = incomplete_first_round["evidence"]["evidence"][0]
+        first_report.update(state="incomplete", coverage="INCOMPLETE")
+        result = analyze(incomplete_first_round)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["firstRound"]["revisionKnown"])
+        self.assertFalse(custom["firstRound"]["completed"])
+        self.assertEqual(custom["firstRound"]["incompleteReviewIds"], [1])
+
+        partial_blocker = CoverageAndCorrectionJoins().snapshot()
+        final_report = partial_blocker["evidence"]["evidence"][2]
+        final_report.update(state="needs-changes", coverage="INCOMPLETE")
+        result = analyze(partial_blocker)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["incompleteBlockerReviewIds"], [3])
+        self.assertIn(
+            {"id": 3, "state": "needs-changes", "mode": "full"},
+            custom["final"]["decisions"],
+        )
+
+        retry = dict(
+            final_report,
+            id=5,
+            state="approved",
+            coverage="COMPLETE",
+            submitted="t3",
+        )
+        partial_blocker["evidence"]["evidence"].append(retry)
+        result = analyze(partial_blocker)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertTrue(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["reviewIds"], [5])
+        self.assertEqual(custom["final"]["incompleteBlockerReviewIds"], [3])
+
+    def test_final_incomplete_status_is_ordered_against_later_execution_events(self):
+        report_at = "2026-12-31T12:00:00Z"
+        later = "2026-12-31T12:01:00Z"
+
+        failed_after = CoverageAndCorrectionJoins().snapshot()
+        failed_after["reviewBot"] = "reviewerbot[bot]"
+        failed_after["evidence"]["evidence"][2].update(
+            state="incomplete", coverage="INCOMPLETE", submitted=report_at
+        )
+        failed_after["failures"] = [{
+            "id": 721,
+            "source": "workflow_attempt",
+            "reviewer": "custom",
+            "actor": "reviewerbot[bot]",
+            "head": "h2",
+            "baseSha": "base",
+            "baseRef": "main",
+            "category": "quota",
+            "at": later,
+        }]
+        failed_result = analyze(failed_after)
+        custom = next(item for item in failed_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "quota")
+
+        now = datetime.now(timezone.utc)
+        start_after = now.isoformat().replace("+00:00", "Z")
+        report_before_start = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+        retry_after = CoverageAndCorrectionJoins().snapshot()
+        retry_after["reviewBot"] = "reviewerbot[bot]"
+        retry_after.update(head=H2, baseSha=BASE)
+        retry_after["evidence"].update(head=H2, baseSha=BASE)
+        retry_after["evidence"]["evidence"][2].update(
+            head=H2, baseSha=BASE,
+            state="incomplete", coverage="INCOMPLETE", submitted=report_before_start
+        )
+        retry_after["comments"] = [{
+            "id": 722,
+            "created_at": start_after,
+            "updated_at": start_after,
+            "user": {"login": "reviewerbot[bot]"},
+            "body": (
+                "Starting review.\n<!-- pr-review-progress "
+                + json.dumps({
+                    "head": H2,
+                    "base": "main",
+                    "baseSha": BASE,
+                    "startedAt": start_after,
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }]
+        retry_result = analyze(retry_after)
+        custom = next(item for item in retry_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "started")
+
+        incomplete_after = CoverageAndCorrectionJoins().snapshot()
+        incomplete_after["reviewBot"] = "reviewerbot[bot]"
+        incomplete_after.update(head=H2, baseSha=BASE)
+        incomplete_after["evidence"].update(head=H2, baseSha=BASE)
+        start_before_report = (datetime.now(timezone.utc) - timedelta(seconds=30))
+        start_before_report = start_before_report.isoformat().replace("+00:00", "Z")
+        report_after_start = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        incomplete_after["evidence"]["evidence"][2].update(
+            head=H2, baseSha=BASE,
+            state="incomplete", coverage="INCOMPLETE", submitted=report_after_start
+        )
+        incomplete_after["comments"] = [{
+            "id": 723,
+            "created_at": start_before_report,
+            "updated_at": start_before_report,
+            "user": {"login": "reviewerbot[bot]"},
+            "body": (
+                "Starting review.\n<!-- pr-review-progress "
+                + json.dumps({
+                    "head": H2,
+                    "base": "main",
+                    "baseSha": BASE,
+                    "startedAt": start_before_report,
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }]
+        incomplete_result = analyze(incomplete_after)
+        custom = next(item for item in incomplete_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "incomplete")
+
+        incomplete_after_completion = CoverageAndCorrectionJoins().snapshot()
+        completed_report = incomplete_after_completion["evidence"]["evidence"][2]
+        completed_report["submitted"] = report_at
+        incomplete_after_completion["evidence"]["evidence"].append(
+            dict(
+                completed_report,
+                id=724,
+                state="incomplete",
+                coverage="INCOMPLETE",
+                submitted=later,
+            )
+        )
+        completed_result = analyze(incomplete_after_completion)
+        custom = next(item for item in completed_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "incomplete")
+
+    def test_size_limited_scope_attestation_is_explicitly_unknown(self):
+        result, _ = self.collect(2, report_scope_status="unknown_size_limit")
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(
+            custom["final"]["scope"]["source"],
+            "publisher_scope_attestation_omitted_size_limit",
+        )
+
+    def test_missing_or_invalid_inspection_attestation_is_explicitly_unknown(self):
+        result, _ = self.collect(2, report_scope_status="unknown_inspection_attestation")
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(
+            custom["final"]["scope"]["source"],
+            "publisher_scope_attestation_missing_or_invalid",
+        )
 
     def test_mutable_pull_file_listing_cannot_override_pinned_compare_paths(self):
         result, calls = self.collect(
@@ -2099,6 +2700,343 @@ class ReadOnlyCollector(unittest.TestCase):
                 self.assertEqual(result["reviewers"], [])
                 self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
                 self.assertIn("comment_report_reconciliation", result["unknowns"])
+
+    def test_new_same_revision_blocker_in_second_read_withholds_older_approval(self):
+        first_meta = {
+            "head": H2,
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": BASE,
+            "reviewedPaths": ["src/a.py", "src/b.py"],
+        }
+        blocker_meta = dict(first_meta, verdict="needs-changes", coverage="INCOMPLETE")
+        comments = [
+            {
+                "id": 1,
+                "node_id": "IC_kw_1",
+                "created_at": "2026-12-31T12:00:00Z",
+                "updated_at": "2026-12-31T12:00:00Z",
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    "<!-- pr-review-meta " + json.dumps(first_meta) + " -->"
+                ),
+            },
+            {
+                "id": 2,
+                "node_id": "IC_kw_2",
+                "created_at": "2026-12-31T12:10:00Z",
+                "updated_at": "2026-12-31T12:10:00Z",
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    "<!-- pr-review-meta " + json.dumps(blocker_meta) + " -->"
+                ),
+            },
+        ]
+        second_read_blocker = dict(
+            source="comment",
+            id=2,
+            actor="custom",
+            head=H2,
+            submitted="2026-12-31T12:10:00Z",
+            state="needs-changes",
+            mode="full",
+            base="main",
+            baseSha=BASE,
+            coverage="INCOMPLETE",
+            reviewedPaths=["src/a.py", "src/b.py"],
+            current=True,
+        )
+        result, _ = self.collect(
+            2,
+            raw_comment_rows=comments[:1],
+            reparsed_extra_rows=[second_read_blocker],
+        )
+        self.assertEqual(result["reviewers"], [])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+        self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
+
+    def test_new_invalid_same_revision_report_in_second_read_withholds_older_approval(self):
+        result, _ = self.collect(
+            2,
+            report_submitted="2026-12-31T12:00:00Z",
+            reparsed_extra_invalid=[{
+                "id": 2,
+                "submitted": "2026-12-31T12:10:00Z",
+                "reason": "edited_publisher_comment",
+            }],
+        )
+        self.assertEqual(result["reviewers"], [])
+        self.assertIn("invalid_publisher_comment_evidence", result["unknowns"])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+        self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
+
+    def test_intermediate_raw_blocker_and_markerless_edit_withhold_older_approval(self):
+        submitted = "2026-12-31T12:00:00Z"
+        blocker_time = "2026-12-31T12:10:00Z"
+
+        def raw_report(report_id, state, at, *, edited=False):
+            metadata = {
+                "head": H2,
+                "verdict": state,
+                "mode": "full",
+                "base": "main",
+                "baseSha": BASE,
+                "round": None,
+                "reviewedPaths": ["src/a.py", "src/b.py"],
+            }
+            body = (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta "
+                + json.dumps(metadata, separators=(",", ":"))
+                + " -->"
+            )
+            updated = blocker_time if edited else at
+            return {
+                "id": report_id,
+                "node_id": f"IC_kw_{report_id}",
+                "created_at": at,
+                "updated_at": updated,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": body,
+            }
+
+        approval = raw_report(1, "approved", submitted)
+        intermediate_blocker = raw_report(2, "needs-changes", blocker_time)
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, intermediate_blocker],
+        )
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+
+        markerless_edit = raw_report(3, "approved", submitted, edited=True)
+        markerless_edit["body"] = "Review content removed"
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, markerless_edit],
+        )
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("invalid_publisher_comment_evidence", result["unknowns"])
+
+    def test_intermediate_edited_dispatch_receipt_is_not_a_review_blocker(self):
+        submitted = "2026-12-31T12:00:00Z"
+        approval = {
+            "id": 1,
+            "node_id": "IC_kw_1",
+            "created_at": submitted,
+            "updated_at": submitted,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta "
+                + json.dumps({
+                    "head": H2,
+                    "verdict": "approved",
+                    "mode": "full",
+                    "base": "main",
+                    "baseSha": BASE,
+                    "round": None,
+                    "reviewedPaths": ["src/a.py", "src/b.py"],
+                    "reviewedPathsSource": "reviewer_inspection_attestation_v1",
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }
+        receipt = {
+            "id": 2,
+            "node_id": "IC_kw_2",
+            "created_at": submitted,
+            "updated_at": "2026-12-31T12:10:00Z",
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<!-- mv2sa-dispatch:123:7:v1:custom:"
+                + ("a" * 64)
+                + " -->\nDispatch recorded."
+            ),
+        }
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, receipt],
+        )
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertTrue(custom["final"]["completed"])
+        self.assertNotIn("invalid_publisher_comment_evidence", result["unknowns"])
+
+    def test_unreconciled_first_read_blocker_revokes_older_approval_by_event_time(self):
+        def make_report(report_id, state, submitted):
+            return dict(
+                source="comment",
+                id=report_id,
+                actor="custom",
+                head=H2,
+                submitted=submitted,
+                state=state,
+                mode="full",
+                base="main",
+                baseSha=BASE,
+                round=2,
+            )
+
+        def make_comment(report_id, state, submitted):
+            metadata = {
+                "head": H2,
+                "verdict": state,
+                "mode": "full",
+                "base": "main",
+                "baseSha": BASE,
+                "round": 2,
+            }
+            return {
+                "id": report_id,
+                "created_at": submitted,
+                "updated_at": submitted,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    "<!-- pr-review-meta " + json.dumps(metadata) + " -->"
+                ),
+            }
+
+        for blocker_created, approval_created, edited_at, should_revoke in (
+            ("2026-12-31T12:10:00Z", "2026-12-31T12:00:00Z", None, True),
+            ("2026-12-31T12:10:00Z", "2026-12-31T12:15:00Z", None, False),
+            ("2026-12-31T12:10:00Z", "2026-12-31T12:15:00Z", "2026-12-31T12:20:00Z", True),
+        ):
+            with self.subTest(
+                blocker_created=blocker_created,
+                approval_created=approval_created,
+                edited_at=edited_at,
+            ):
+                approval = make_report(1, "approved", approval_created)
+                blocker = make_report(2, "needs-changes", blocker_created)
+                comments = with_graphql_edit_status([
+                    make_comment(1, "approved", approval_created),
+                    make_comment(2, "needs-changes", blocker_created),
+                ])
+                invalid_rows = [] if edited_at is None else [{
+                    "id": 2,
+                    "submitted": blocker_created,
+                    "editedAt": edited_at,
+                    "reason": "edited_publisher_comment",
+                }]
+                verified, unverified, _ = MOD["_verified_comment_report_ids"](
+                    [approval, blocker],
+                    comments,
+                    True,
+                    [approval],
+                    review_bot=REVIEW_BOT,
+                    invalid_rows=invalid_rows,
+                    current_head=H2,
+                )
+                if should_revoke:
+                    self.assertNotIn("1", verified)
+                    self.assertIn("1", unverified)
+                else:
+                    self.assertIn("1", verified)
+
+    def test_native_review_seen_only_on_second_read_is_retained_as_head_only(self):
+        later_review = {
+            "source": "review",
+            "id": 91,
+            "actor": "heydeer[bot]",
+            "head": H2,
+            "submitted": "2026-12-31T12:10:00Z",
+            "state": "COMMENTED",
+            "current": True,
+        }
+        result, _ = self.collect(
+            2,
+            native_reviews=[{
+                "id": 91,
+                "user": {"type": "Bot", "login": "heydeer[bot]"},
+                "commit_id": H2,
+                "state": "COMMENTED",
+                "submitted_at": "2026-12-31T12:10:00Z",
+                "body": "Review completed.",
+            }],
+            reparsed_extra_rows=[later_review],
+        )
+        self.assertIn("native_review_reconciliation_incomplete", result["unknowns"])
+        self.assertIn(
+            {
+                "reviewer": "heydeer",
+                "id": 91,
+                "head": H2,
+                "submitted": "2026-12-31T12:10:00Z",
+            },
+            result["headOnlyEvidence"]["nativeReviews"],
+        )
+        heydeer = next(item for item in result["reviewers"] if item["reviewer"] == "heydeer")
+        self.assertFalse(heydeer["final"]["completed"])
+
+    def test_second_read_native_review_requires_matching_final_platform_state(self):
+        later_review = {
+            "source": "review",
+            "id": 92,
+            "actor": "heydeer[bot]",
+            "head": H2,
+            "submitted": "2026-12-31T12:10:00Z",
+            "state": "COMMENTED",
+            "current": True,
+        }
+        matching = {
+            "id": 92,
+            "user": {"type": "Bot", "login": "heydeer[bot]"},
+            "commit_id": H2,
+            "state": "COMMENTED",
+            "submitted_at": "2026-12-31T12:10:00Z",
+            "body": "Review completed.",
+        }
+        conflicting = dict(matching, body="A different review body.")
+        cases = (
+            ("missing", []),
+            ("dismissed", [dict(matching, state="DISMISSED")]),
+            ("conflicting", [matching, conflicting]),
+        )
+        for name, raw_reviews in cases:
+            with self.subTest(state=name):
+                result, _ = self.collect(
+                    2,
+                    native_reviews=raw_reviews,
+                    reparsed_extra_rows=[later_review],
+                )
+                self.assertIn("native_review_reconciliation_incomplete", result["unknowns"])
+                self.assertNotIn(
+                    92,
+                    [item["id"] for item in result["headOnlyEvidence"]["nativeReviews"]],
+                )
+                self.assertNotIn("heydeer", result["routes"]["successfulFinal"])
+
+    def test_native_review_seen_only_in_final_raw_read_is_head_only_gap(self):
+        result, _ = self.collect(
+            2,
+            native_reviews=[{
+                "id": 93,
+                "user": {"type": "Bot", "login": "heydeer[bot]"},
+                "commit_id": H2,
+                "state": "COMMENTED",
+                "submitted_at": "2026-12-31T12:10:00Z",
+                "body": "Review completed.",
+            }],
+        )
+        self.assertIn("native_review_reconciliation_incomplete", result["unknowns"])
+        self.assertIn(
+            {
+                "reviewer": "heydeer",
+                "id": 93,
+                "head": H2,
+                "submitted": "2026-12-31T12:10:00Z",
+            },
+            result["headOnlyEvidence"]["nativeReviews"],
+        )
+        heydeer = next(item for item in result["reviewers"] if item["reviewer"] == "heydeer")
+        self.assertFalse(heydeer["final"]["completed"])
 
     def test_pr_revision_drift_invalidates_mutable_current_file_inventory(self):
         changed_revisions = (

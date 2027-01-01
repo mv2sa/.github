@@ -32,6 +32,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 RECORD_KIND = "delivery_baseline"
+COLLECTION_EVIDENCE_TRUST_VERSION = 2
 UNKNOWN = "unknown"
 PRIOR_CHECKS_CAP = 15
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
@@ -952,13 +953,56 @@ def _verify_merge_base_from_commit(
 
 
 def _resolve_bot_login(review_bot: str | None, central_reviewer: dict[str, Any] | None) -> str | None:
-    if isinstance(review_bot, str) and review_bot:
-        return review_bot
-    if isinstance(central_reviewer, dict) and central_reviewer.get("status") != "inactive":
-        login = central_reviewer.get("login")
-        if isinstance(login, str) and login:
+    configured = REV._trusted_review_bot(review_bot)
+    if configured:
+        return configured
+    if isinstance(central_reviewer, dict) and central_reviewer.get("status") == "configured":
+        login = REV._trusted_review_bot(central_reviewer.get("login"))
+        if login:
             return login
     return None
+
+
+def _trusted_review_comment_publishers(review_bot: str | None) -> set[str]:
+    login = REV._trusted_review_bot(review_bot)
+    return {login.lower()} if login else set()
+
+
+def _comment_edited_at(comment: dict[str, Any]) -> str | None:
+    submitted = comment.get("created_at")
+    edited_at = comment.get("_graphql_last_edited_at") or comment.get("last_edited_at")
+    if isinstance(edited_at, str) and edited_at:
+        return edited_at
+    updated_at = comment.get("updated_at")
+    if (
+        isinstance(submitted, str)
+        and isinstance(updated_at, str)
+        and updated_at != submitted
+    ):
+        return updated_at
+    return None
+
+
+def _comment_with_edit_status(
+    comment: dict[str, Any],
+    statuses: dict[str, str | None] | None,
+    status_available: bool,
+) -> dict[str, Any]:
+    node_id = comment.get("node_id")
+    known = False
+    last_edited_at = None
+    if status_available and isinstance(node_id, str) and statuses is not None:
+        known = node_id in statuses
+        last_edited_at = statuses.get(node_id) if known else None
+    elif comment.get("_commentEditStatusKnown") is True:
+        # Offline replay fixtures may carry an explicit per-comment edit attestation.
+        known = True
+        last_edited_at = comment.get("_commentLastEditedAt")
+    return dict(
+        comment,
+        _commentEditStatusKnown=known,
+        _commentLastEditedAt=last_edited_at,
+    )
 
 
 def _parse_trusted_review_comment_meta(
@@ -966,7 +1010,9 @@ def _parse_trusted_review_comment_meta(
     trusted_bots: set[str],
 ) -> tuple[str, str | None, dict[str, Any] | None, str]:
     """Validate a hosted review comment marker identically for evidence collection and live SHA discovery."""
-    if (comment.get("user") or {}).get("login") not in trusted_bots:
+    user = comment.get("user") if isinstance(comment, dict) else None
+    login = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(login, str) or login.lower() not in trusted_bots:
         return "none", None, None, ""
     body = (comment.get("body") or "").replace("\r\n", "\n")
     if not body.startswith("<h3>Code Review Summary</h3>"):
@@ -976,12 +1022,9 @@ def _parse_trusted_review_comment_meta(
         return "none", None, None, body
     try:
         meta = json.loads(match[2])
-        if not isinstance(meta, dict):
+        if not REV._valid_review_meta(meta):
             return "invalid", match[1], None, body
-        head, verdict = meta["head"], meta["verdict"]
-        if not isinstance(head, str) or not head or not isinstance(verdict, str) or not verdict:
-            return "invalid", match[1], None, body
-    except (json.JSONDecodeError, KeyError, TypeError):
+    except (json.JSONDecodeError, RecursionError, KeyError, TypeError):
         return "invalid", match[1], None, body
     return "ok", match[1], meta, body
 
@@ -996,11 +1039,13 @@ def collect_review_evidence_from_payloads(
     events: list[dict[str, Any]],
     *,
     review_bot: str | None = None,
+    comment_edit_statuses: dict[str, str | None] | None = None,
+    comment_edit_statuses_available: bool = False,
     merge_commit_obj: dict[str, Any] | None = None,
     merge_base_sha: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build normalized review-evidence & at-merge reconstruction reusing review-evidence.py."""
-    trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
+    trusted_bots = _trusted_review_comment_publishers(review_bot)
     rows: list[dict[str, Any]] = []
     dismissed: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -1055,27 +1100,81 @@ def collect_review_evidence_from_payloads(
         ))
 
     for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body")
+        if not isinstance(body, str):
+            body = ""
+        publisher = (comment.get("user") or {}).get("login")
+        if not isinstance(publisher, str) or publisher.lower() not in trusted_bots:
+            continue
+        node_id = comment.get("node_id")
+        if comment_edit_statuses_available:
+            annotated_comment = _comment_with_edit_status(
+                comment, comment_edit_statuses, True
+            )
+        else:
+            annotated_comment = dict(
+                comment,
+                _commentEditStatusKnown=comment.get("_commentEditStatusKnown") is True,
+                _commentLastEditedAt=(
+                    comment.get("_commentLastEditedAt")
+                    if comment.get("_commentEditStatusKnown") is True else None
+                ),
+            )
+        status_known = annotated_comment["_commentEditStatusKnown"]
+        last_edited_at = annotated_comment["_commentLastEditedAt"]
+        recognizable = REV._recognizable_review_report(body)
+        independently_identified_receipt = REV._independently_identified_receipt(body)
+        if not REV._comment_is_unedited(annotated_comment):
+            if recognizable or (
+                not independently_identified_receipt
+                and REV._comment_has_edit_signal(annotated_comment)
+            ):
+                edited_at = (
+                    last_edited_at
+                    if isinstance(last_edited_at, str) and last_edited_at
+                    else _comment_edited_at(comment)
+                )
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    actor="custom",
+                    submitted=comment.get("created_at"),
+                    **({"editedAt": edited_at} if edited_at else {}),
+                    reason=(
+                        "edited_publisher_comment"
+                        if status_known else "comment_edit_status_unavailable"
+                    ),
+                ))
+            continue
         status, marker_kind, meta, body = _parse_trusted_review_comment_meta(comment, trusted_bots)
         if status == "none":
+            if recognizable:
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    actor="custom",
+                    submitted=comment.get("created_at"),
+                    reason="malformed_review_meta",
+                ))
             continue
         if status == "invalid" or meta is None:
-            invalid.append(dict(id=comment.get("id"), reason="malformed_review_meta"))
+            submitted = comment.get("created_at")
+            edited_at = _comment_edited_at(comment)
+            invalid.append(dict(
+                id=comment.get("id"),
+                actor="custom",
+                submitted=submitted,
+                **({"editedAt": edited_at} if isinstance(edited_at, str) and edited_at else {}),
+                reason="malformed_review_meta",
+            ))
             continue
         head, verdict = meta["head"], meta["verdict"]
-        prov_match = re.search(
-            r"\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$",
-            body,
-        )
-        prov: Any = None
-        if prov_match:
-            try:
-                prov = json.loads(prov_match[1])
-            except json.JSONDecodeError:
-                prov = ""
+        prov: Any = REV._comment_provenance(body)
         path = REV.route(prov, meta)
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
+        cov = REV._normalized_coverage(meta, bound)
         row: dict[str, Any] = dict(
             source="comment",
             actor="custom",
@@ -1089,6 +1188,7 @@ def collect_review_evidence_from_payloads(
             state=verdict,
             round=meta.get("round"),
             mode=meta.get("mode"),
+            kind=meta.get("kind"),
             benchmark=(
                 True
                 if meta.get("benchmark") or trigger == "benchmark"
@@ -1099,6 +1199,30 @@ def collect_review_evidence_from_payloads(
             provenance=path["status"],
             route=path,
         )
+        complete_metadata_revision = all(
+            isinstance(value, str) and value
+            for value in (row.get("head"), row.get("baseSha"), row.get("base"))
+        )
+        invalid_route = path["status"] not in ("absent", "present")
+        unbound_route = (
+            path["status"] == "present"
+            and complete_metadata_revision
+            and not REV._positive_decision_route_valid(row)
+        )
+        if invalid_route or unbound_route:
+            edited_at = _comment_edited_at(comment)
+            invalid.append(dict(
+                id=comment.get("id"),
+                actor="custom",
+                submitted=comment.get("created_at"),
+                **({"editedAt": edited_at} if edited_at else {}),
+                reason=(
+                    f"invalid_review_provenance_{path['status']}"
+                    if invalid_route else "unbound_review_provenance"
+                ),
+            ))
+        if cov is not None:
+            row["coverage"] = cov
         if bound.get("handled_comment_id"):
             row["handledCommentId"] = bound["handled_comment_id"]
         if trigger:
@@ -1166,10 +1290,31 @@ def collect_review_evidence_from_payloads(
     return evidence, reconstruction
 
 
+def _technical_approval_eligible(row: dict[str, Any]) -> bool:
+    """Require a current, complete, provenance-bound full custom approval."""
+    if not isinstance(row, dict):
+        return False
+    return (
+        row.get("source") == "comment"
+        and row.get("actor") == "custom"
+        and row.get("current") is True
+        and row.get("advisory") is False
+        and row.get("benchmark") is False
+        and row.get("trigger") != "benchmark"
+        and row.get("mode") == "full"
+        and row.get("coverage") == "COMPLETE"
+        and row.get("provenance") == "present"
+        and row.get("kind") is None
+        and REV.approved(row)
+    )
+
+
 def summarize_review_evidence(
     evidence: dict[str, Any],
     reconstruction: dict[str, Any],
     central_reviewer: dict[str, Any] | None,
+    *,
+    include_cap_clear_eligibility: bool = False,
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for row in sorted(evidence.get("evidence") or [], key=lambda r: (str(r.get("submitted") or ""), str(r.get("source")), r.get("id") or 0)):
@@ -1182,11 +1327,13 @@ def summarize_review_evidence(
             if isinstance(declared_raw, str) and SAFE_MODEL_TOKEN_RE.fullmatch(declared_raw) and not has_privacy_leak(declared_raw)
             else None
         )
-        entries.append({
+        entry = {
             "source": row["source"],
             "id": row["id"],
             "actor": row["actor"],
             "head": row["head"],
+            "base_ref": row.get("base") if isinstance(row.get("base"), str) else None,
+            "base_sha": row.get("baseSha") if isinstance(row.get("baseSha"), str) and SHA_RE.fullmatch(row["baseSha"]) else None,
             "submitted": row["submitted"],
             "state": row["state"],
             "current": row.get("current"),
@@ -1195,12 +1342,16 @@ def summarize_review_evidence(
             "mode": row.get("mode"),
             "trigger": row.get("trigger"),
             "benchmark": row.get("benchmark"),
+            "coverage": row.get("coverage"),
             "provenance_status": row.get("provenance"),
             "succeeded_model": _fmt_model_ref(succeeded) if (path.get("status") == "present" and succeeded) else None,
             "declared_model": declared_model,
             "fallback": path.get("fallback") if path else None,
             "failed_attempts": sum(1 for a in attempts if a.get("outcome") == "failed"),
-        })
+        }
+        if include_cap_clear_eligibility:
+            entry["technical_approval_eligible"] = _technical_approval_eligible(row)
+        entries.append(entry)
 
     view = (
         reconstruction.get("atMerge")
@@ -2745,7 +2896,7 @@ def _analyze_reviews_and_corrections(
         re_ci_us: int | None = None
         next_head: str | None = None
         if is_blocking:
-            # Only a genuine non-advisory approval decision by the same reviewer on the same HEAD
+            # Only a genuine complete non-advisory approval decision by the same reviewer on the same HEAD
             # (and matching base/baseSha for custom reviews) supersedes a blocking review.
             def _same_base_eligible(other_row: dict[str, Any]) -> bool:
                 if actor != "custom":
@@ -2768,7 +2919,8 @@ def _analyze_reviews_and_corrections(
                 and str(other["row"].get("actor") or UNKNOWN) == actor
                 and str(other["row"].get("head") or "") == head
                 and not other["row"].get("advisory")
-                and str(other["row"].get("state") or "").lower() == "approved"
+                and not other["row"].get("benchmark")
+                and REV.approved(other["row"])
                 and _same_base_eligible(other["row"])
             ]
             supersede_at = same_head_supersede[0] if same_head_supersede else None
@@ -3116,6 +3268,12 @@ def _extract_merge_wait_with_reviews(
             continue
         state = str(row.get("state") or "").lower()
         if state not in REV.DECISION_STATES:
+            continue
+        if row.get("benchmark"):
+            continue
+        if state == "approved" and not REV.approved(row):
+            continue
+        if REV._is_incomplete_row(row) and state not in REV.BLOCKING_STATES:
             continue
         ts = submitted_lookup.get((row.get("source"), row.get("id")))
         if ts is not None and window_start <= ts <= window_end:
@@ -3695,6 +3853,8 @@ def build_delivery_record(
     inventory: dict[str, Any] | None = None,
     central_reviewer: dict[str, Any] | None = None,
     review_bot: str | None = None,
+    comment_edit_statuses: dict[str, str | None] | None = None,
+    comment_edit_statuses_available: bool = False,
     owner_logins: set[str] | None = None,
     agent_spans: list[dict[str, Any]] | None = None,
     collected_at: str | None = None,
@@ -3736,6 +3896,13 @@ def build_delivery_record(
     d_checks, dup_checks = dedupe_check_runs(check_runs or [])
     d_commits, dup_commits = dedupe_commits(commits or [])
     d_events, dup_events = dedupe_events(issue_events or [], timeline_events or [])
+    review_comments = [
+        _comment_with_edit_status(
+            comment, comment_edit_statuses, comment_edit_statuses_available
+        )
+        for comment in d_comments
+        if isinstance(comment, dict)
+    ]
 
     # 2. Review evidence & at-merge (or at-close for closed-unmerged PRs) reconstruction.
     evidence, reconstruction = collect_review_evidence_from_payloads(
@@ -3743,10 +3910,11 @@ def build_delivery_record(
         number,
         pr,
         d_reviews,
-        d_comments,
+        review_comments,
         d_statuses,
         d_events,
         review_bot=bot_login,
+        comment_edit_statuses_available=False,
         merge_commit_obj=merge_commit_obj,
         merge_base_sha=merge_base_sha,
     )
@@ -3773,10 +3941,11 @@ def build_delivery_record(
             number,
             pr_at_close,
             d_reviews,
-            d_comments,
+            review_comments,
             d_statuses,
             d_events,
             review_bot=bot_login,
+            comment_edit_statuses_available=False,
             merge_commit_obj=None,
             merge_base_sha=close_base_sha,
         )
@@ -3850,7 +4019,12 @@ def build_delivery_record(
             "reason": "missing_or_invalid_head_sha",
             "detail": None,
         })
-    review_summary = summarize_review_evidence(evidence, reconstruction, central_reviewer)
+    review_summary = summarize_review_evidence(
+        evidence,
+        reconstruction,
+        central_reviewer,
+        include_cap_clear_eligibility=include_collection_evidence,
+    )
 
     # 3. Repository metadata.
     rm = repo_meta if isinstance(repo_meta, dict) else {}
@@ -4094,7 +4268,7 @@ def build_delivery_record(
     }
     if include_collection_evidence:
         record["collection_evidence"] = collection_evidence(
-            pr, d_events, d_comments, bot_login, timeline_available, comments_available
+            pr, d_events, review_comments, bot_login, timeline_available, comments_available
         )
     record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
@@ -4120,27 +4294,107 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
         })
 
     checkpoints = []
-    trusted = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
+    benchmark_attempts = []
+    trusted = _trusted_review_comment_publishers(bot_login)
+    benchmark_trusted = trusted
     for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        login = user.get("login")
+        if (
+            isinstance(login, str)
+            and login.lower() in benchmark_trusted
+            and _is_int(comment.get("id"))
+            and REV._comment_is_unedited(comment)
+        ):
+            body = comment.get("body")
+            attempt = (
+                re.search(r"<!-- pr-review-attempt (\{[^\n]*\}) -->\s*$", body)
+                if isinstance(body, str) else None
+            )
+            if attempt:
+                try:
+                    payload = json.loads(attempt[1])
+                except (json.JSONDecodeError, RecursionError):
+                    payload = None
+                if isinstance(payload, dict):
+                    head = payload.get("head")
+                    base_sha = payload.get("baseSha")
+                    base_ref = payload.get("base")
+                    try:
+                        attempted_at = fmt_ts(parse_ts(comment.get("created_at")))
+                    except (TypeError, ValueError):
+                        attempted_at = None
+                    if (
+                        payload.get("trigger") == "benchmark"
+                        and payload.get("outcome") == "failed"
+                        and isinstance(head, str) and SHA_RE.fullmatch(head)
+                        and isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha)
+                        and isinstance(base_ref, str) and base_ref
+                        and attempted_at is not None
+                    ):
+                        benchmark_attempts.append({
+                            "id": comment["id"],
+                            "head": head,
+                            "base_sha": base_sha,
+                            "base_ref": base_ref,
+                            "at": attempted_at,
+                        })
+        if not REV._comment_is_unedited(comment):
+            continue
         status, marker, meta, body = _parse_trusted_review_comment_meta(comment, trusted)
-        if status == "ok" and marker == "meta" and meta["verdict"] == "needs-changes" and meta.get("tradeoff") is True:
-            # Only the trusted hosted marker and its matching checkpoint heading count.
-            match = re.search(r"^#### Convergence checkpoint \(round ([0-9]{1,5}) of ([0-9]{1,5})\)\s*$", body, re.M)
-            head = meta["head"]
-            base, base_sha = meta.get("base"), meta.get("baseSha")
-            if (match and int(match[1]) == meta.get("round") and 0 < int(match[2]) <= int(match[1])
-                    and SHA_RE.fullmatch(head) and _is_int(comment.get("id"))):
-                checkpoints.append({
-                    "id": comment["id"], "head": head, "round": int(match[1]), "cap": int(match[2]),
-                    "at": fmt_ts(parse_ts(comment.get("created_at"))),
-                    "base_ref": base if isinstance(base, str) else None,
-                    "base_sha": base_sha if isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha) else None,
-                })
+        if (
+            status != "ok"
+            or marker != "meta"
+            or meta is None
+            or meta["verdict"] != "needs-changes"
+            or meta.get("tradeoff") is not True
+            or meta.get("kind") == "trust-boundary"
+        ):
+            continue
+        provenance = REV._comment_provenance(body)
+        path = REV.route(provenance, meta)
+        provenance_trigger = (
+            provenance.get("trigger")
+            if path.get("status") == "present" and isinstance(provenance, dict)
+            else None
+        )
+        checkpoint_row = dict(
+            source="comment",
+            actor="custom",
+            head=meta.get("head"),
+            base=meta.get("base"),
+            baseSha=meta.get("baseSha"),
+            provenance=path.get("status"),
+            route=path,
+        )
+        if (
+            meta.get("benchmark") is True
+            or provenance_trigger == "benchmark"
+            or path.get("status") != "present"
+            or not REV._positive_decision_route_valid(checkpoint_row)
+        ):
+            continue
+        # Only the trusted hosted marker and its matching checkpoint heading count.
+        match = re.search(r"^#### Convergence checkpoint \(round ([0-9]{1,5}) of ([0-9]{1,5})\)\s*$", body, re.M)
+        head = meta["head"]
+        base, base_sha = meta.get("base"), meta.get("baseSha")
+        if (match and int(match[1]) == meta.get("round") and 0 < int(match[2]) <= int(match[1])
+                and SHA_RE.fullmatch(head) and _is_int(comment.get("id"))):
+            checkpoints.append({
+                "id": comment["id"], "head": head, "round": int(match[1]), "cap": int(match[2]),
+                "at": fmt_ts(parse_ts(comment.get("created_at"))),
+                "base_ref": base if isinstance(base, str) else None,
+                "base_sha": base_sha if isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha) else None,
+            })
     return {
+        "trust_contract_version": COLLECTION_EVIDENCE_TRUST_VERSION,
         "timeline_available": timeline_available,
         "comments_available": comments_available,
         "lifecycle": lifecycle,
         "checkpoints": checkpoints,
+        "benchmark_attempts": benchmark_attempts,
         "abandoned": pr.get("state_reason") == "not_planned",
     }
 
@@ -4479,6 +4733,19 @@ def collect_pr_live(
     if com_err is not None:
         endpoint_errors.append({"section": "review_evidence", "field": "comments", **com_err})
         comments = []
+    comment_edit_statuses: dict[str, str | None] | None = None
+    comment_edit_statuses_available = False
+    if comments_available:
+        try:
+            comment_edit_statuses = REV._comment_edit_statuses(repo, number)
+            comment_edit_statuses_available = True
+        except (subprocess.CalledProcessError, OSError, ValueError, TypeError) as error:
+            endpoint_errors.append({
+                "section": "review_evidence",
+                "field": "comment_edit_statuses",
+                "reason": "unavailable",
+                "detail": sanitize_detail(str(error)),
+            })
 
     issue_events, iev_err = _gh_api_json(f"repos/{repo}/issues/{number}/events?per_page=100", paginate=True)
     issue_events_available = iev_err is None
@@ -4513,7 +4780,7 @@ def collect_pr_live(
     if resolved_central is None:
         resolved_central = REV.resolve_review_bot(repo, review_bot)
     bot_login = _resolve_bot_login(review_bot, resolved_central)
-    trusted_bots = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
+    trusted_bots = _trusted_review_comment_publishers(bot_login)
 
     # Collect check runs for the final head and (optionally) up to PRIOR_CHECKS_CAP prior revision heads,
     # discovering prior SHAs from the exact same canonical revision sources used in the join.
@@ -4531,7 +4798,16 @@ def collect_pr_live(
     for rev in reviews or []:
         _add_extra_sha(rev.get("commit_id"))
     for c in comments or []:
-        status, _marker_kind, meta, _body = _parse_trusted_review_comment_meta(c, trusted_bots)
+        if not isinstance(c, dict):
+            continue
+        annotated_comment = _comment_with_edit_status(
+            c, comment_edit_statuses, comment_edit_statuses_available
+        )
+        if not REV._comment_is_unedited(annotated_comment):
+            continue
+        status, _marker_kind, meta, _body = _parse_trusted_review_comment_meta(
+            annotated_comment, trusted_bots
+        )
         if status == "ok" and meta is not None:
             _add_extra_sha(meta.get("head"))
     for ev in list(issue_events or []) + list(timeline_events or []):
@@ -4597,6 +4873,8 @@ def collect_pr_live(
         inventory=inventory,
         central_reviewer=resolved_central,
         review_bot=review_bot,
+        comment_edit_statuses=comment_edit_statuses,
+        comment_edit_statuses_available=comment_edit_statuses_available,
         owner_logins=owner_logins,
         agent_spans=agent_spans,
         endpoint_errors=endpoint_errors,
@@ -4645,6 +4923,14 @@ def build_from_snapshot(
 
     raw_checked = snapshot.get("checked_revisions")
     checked_revs = {str(s) for s in raw_checked if isinstance(s, str)} if isinstance(raw_checked, list) else None
+    raw_comment_edit_statuses = snapshot.get("comment_edit_statuses")
+    comment_edit_statuses = (
+        raw_comment_edit_statuses if isinstance(raw_comment_edit_statuses, dict) else None
+    )
+    comment_edit_statuses_available = (
+        snapshot.get("comment_edit_statuses_available") is True
+        and comment_edit_statuses is not None
+    )
 
     return build_delivery_record(
         repo,
@@ -4663,6 +4949,8 @@ def build_from_snapshot(
         inventory=inv,
         central_reviewer=snapshot.get("central_reviewer") if isinstance(snapshot.get("central_reviewer"), dict) else None,
         review_bot=review_bot or (snapshot.get("review_bot") if isinstance(snapshot.get("review_bot"), str) else None),
+        comment_edit_statuses=comment_edit_statuses,
+        comment_edit_statuses_available=comment_edit_statuses_available,
         owner_logins=owners,
         agent_spans=spans,
         collected_at=snapshot.get("collected_at") if isinstance(snapshot.get("collected_at"), str) else None,

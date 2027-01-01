@@ -33,6 +33,7 @@ H2 = "2" * 40
 H3 = "3" * 40
 BASE = "b" * 40
 MERGE_COMMIT = "c" * 40
+MERGED = "2026-01-02T00:00:00Z"
 
 
 def _make_provenance_block(
@@ -146,6 +147,7 @@ def _custom_review_comment(
     mode: str = "full",
     trigger: str | None = None,
     handled_comment_id: int | None = None,
+    coverage: str | None = None,
 ) -> dict:
     prov = {
         "schema_version": 1,
@@ -184,6 +186,9 @@ def _custom_review_comment(
         "mode": mode,
         "succeededModel": "azure/gpt-6.3-astra",
     }
+    if coverage is not None:
+        meta["coverage"] = coverage
+        prov["coverage"] = coverage
     body = (
         "<h3>Code Review Summary</h3>\n"
         "Summary text that must never be leaked into baseline records.\n"
@@ -192,7 +197,11 @@ def _custom_review_comment(
     )
     return {
         "id": cid,
+        "node_id": f"IC_kw_{cid}",
         "created_at": created_at,
+        "updated_at": created_at,
+        "_commentEditStatusKnown": True,
+        "_commentLastEditedAt": None,
         "user": {"login": user, "type": "Bot"},
         "body": body,
     }
@@ -244,6 +253,18 @@ def _inventory_fixture(repo: str = "mv2sa/example") -> dict:
                 "unknowns": [{"field": "copilot.account_allowance", "reason": "not_exposed_by_api"}],
             }
         ],
+    }
+
+
+def _refresh_snapshot_comment_edit_statuses(snapshot: dict) -> None:
+    comments = snapshot.get("comments") or []
+    snapshot["comment_edit_statuses_available"] = True
+    snapshot["comment_edit_statuses"] = {
+        comment["node_id"]: comment.get("_commentLastEditedAt")
+        for comment in comments
+        if isinstance(comment, dict)
+        and isinstance(comment.get("node_id"), str)
+        and comment.get("_commentEditStatusKnown") is True
     }
 
 
@@ -454,6 +475,522 @@ def _full_snapshot(*, with_agent_spans: bool = False) -> dict:
 class DeliveryBaselineRecordTests(unittest.TestCase):
     """Item 4.1: Versioned record join by reference, privacy, deduplication, and missing data."""
 
+    def test_central_reviewer_fallback_requires_configured_status(self):
+        trusted = {"status": "configured", "login": "spell-decomposer[bot]"}
+        self.assertEqual(db._resolve_bot_login(None, trusted), "spell-decomposer[bot]")
+        for status in ("unverified", "unknown", "inactive", None):
+            with self.subTest(status=status):
+                reviewer = {"status": status, "login": "spell-decomposer[bot]"}
+                self.assertIsNone(db._resolve_bot_login(None, reviewer))
+
+    def test_technical_approval_eligibility_requires_valid_current_full_evidence(self):
+        eligible = {
+            "source": "comment",
+            "actor": "custom",
+            "head": H2,
+            "base": "main",
+            "baseSha": BASE,
+            "state": "approved",
+            "current": True,
+            "advisory": False,
+            "benchmark": False,
+            "mode": "full",
+            "coverage": "COMPLETE",
+            "provenance": "present",
+            "kind": None,
+            "route": {
+                "status": "present",
+                "revisionBinding": {"headSha": H2, "baseSha": BASE, "baseRef": "main"},
+            },
+        }
+        self.assertTrue(db._technical_approval_eligible(eligible))
+        summarized = db.summarize_review_evidence(
+            {"evidence": [dict(eligible, id=1, submitted="2026-01-01T10:00:00Z", round=2)]},
+            {"merged": False, "latest": {}},
+            {"status": "configured", "login": "spell-decomposer[bot]"},
+            include_cap_clear_eligibility=True,
+        )
+        self.assertTrue(summarized["entries"][0]["technical_approval_eligible"])
+        for case, changes in (
+            ("stale", {"current": False}),
+            ("other actor", {"actor": "copilot"}),
+            ("advisory", {"advisory": True}),
+            ("benchmark", {"benchmark": True}),
+            ("benchmark trigger", {"trigger": "benchmark"}),
+            ("incomplete", {"coverage": "INCOMPLETE"}),
+            ("missing coverage", {"coverage": None}),
+            ("delta", {"mode": "delta"}),
+            ("base sync", {"mode": "base-sync"}),
+            ("policy only", {"kind": "policy-only"}),
+            ("trust boundary", {"kind": "trust-boundary"}),
+            ("missing provenance", {"provenance": "absent", "route": {"status": "absent"}}),
+            (
+                "conflicting base",
+                {
+                    "route": {
+                        "status": "present",
+                        "revisionBinding": {"headSha": H2, "baseSha": H1, "baseRef": "main"},
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertFalse(db._technical_approval_eligible({**eligible, **changes}))
+
+    def test_shared_actions_identity_cannot_publish_review_evidence(self):
+        shared = _custom_review_comment(
+            5000,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T12:00:00Z",
+            user="github-actions[bot]",
+        )
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[shared],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(evidence["invalid"], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_markerless_edited_publisher_comment_invalidates_older_approval(self):
+        approval = _custom_review_comment(
+            5001,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T10:00:00Z",
+        )
+        edited = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="needs-changes",
+            round_num=2,
+            created_at="2026-01-01T11:00:00Z",
+        )
+        edited["body"] = "publisher comment with review markers removed"
+        edited["updated_at"] = "2026-01-01T11:30:00Z"
+        edited["_commentLastEditedAt"] = edited["updated_at"]
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[approval, edited],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["invalid"][0]["reason"], "edited_publisher_comment")
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_missing_or_truncated_review_metadata_invalidates_older_approval(self):
+        approval = _custom_review_comment(
+            5001,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T10:00:00Z",
+        )
+        malformed = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T11:00:00Z",
+        )
+        malformed["body"] = "<h3>Code Review Summary</h3>\nreport with truncated metadata <!-- pr-review-meta {"
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[approval, malformed],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["invalid"][0]["reason"], "malformed_review_meta")
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_missing_authoritative_comment_edit_status_invalidates_review_credit(self):
+        snapshot = _full_snapshot()
+        _refresh_snapshot_comment_edit_statuses(snapshot)
+        snapshot["comment_edit_statuses"].pop(snapshot["comments"][1]["node_id"])
+        record = db.build_from_snapshot(snapshot)
+
+        self.assertFalse(record["review_evidence"]["at_merge_summary"]["approved_on_final"])
+        self.assertIn(
+            "comment_edit_status_unavailable",
+            [item["reason"] for item in record["review_evidence"]["invalid"]],
+        )
+
+    def test_unsupported_later_verdict_cannot_leave_older_approval_credited(self):
+        approval = _custom_review_comment(
+            5001,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T10:00:00Z",
+        )
+        unsupported = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T11:00:00Z",
+        )
+        marker = "<!-- pr-review-meta "
+        prefix, metadata = unsupported["body"].rsplit(marker, 1)
+        metadata = json.loads(metadata.removesuffix(" -->"))
+        metadata["verdict"] = "approved-with-note"
+        unsupported["body"] = prefix + marker + json.dumps(metadata) + " -->"
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[approval, unsupported],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["invalid"][0]["reason"], "malformed_review_meta")
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_delivery_evidence_preserves_trust_boundary_kind_for_aggregate_coverage(self):
+        policy_only = _custom_review_comment(
+            5001,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T10:00:00Z",
+        )
+        marker = "<!-- pr-review-meta "
+        prefix, metadata = policy_only["body"].rsplit(marker, 1)
+        metadata = json.loads(metadata.removesuffix(" -->"))
+        metadata["kind"] = "trust-boundary"
+        policy_only["body"] = prefix + marker + json.dumps(metadata) + " -->"
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[policy_only],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+        aggregate = db.REV.report([(evidence, reconstruction)])
+
+        self.assertEqual(evidence["evidence"][0]["kind"], "trust-boundary")
+        self.assertEqual(aggregate["pairs"]["customOnly"], [])
+        self.assertEqual(aggregate["finalCoverage"]["covered"], 0)
+        self.assertEqual(aggregate["finalCoverage"]["uncovered"], [f"mv2sa/example#42@{H2[:7]}"])
+
+    def test_malformed_or_duplicate_review_provenance_is_not_legacy_absence(self):
+        for mutation in ("malformed", "duplicate"):
+            with self.subTest(mutation=mutation):
+                review = _custom_review_comment(
+                    5001,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T12:00:00Z",
+                )
+                marker = "<!-- pr-review-provenance:v1 "
+                if mutation == "malformed":
+                    start = review["body"].index(marker)
+                    end = review["body"].index(" -->", start) + len(" -->")
+                    review["body"] = (
+                        review["body"][:start]
+                        + marker
+                        + "{not-json} -->"
+                        + review["body"][end:]
+                    )
+                else:
+                    review["body"] = review["body"].replace(
+                        "<!-- pr-review-meta ",
+                        marker + "{} -->\n<!-- pr-review-meta ",
+                        1,
+                    )
+                pr = {
+                    "head": {"sha": H2},
+                    "base": {"sha": BASE, "ref": "main"},
+                    "state": "closed",
+                    "merged_at": MERGED,
+                    "merge_commit_sha": MERGE_COMMIT,
+                    "commits": 1,
+                    "user": {"type": "User"},
+                }
+                evidence, reconstruction = db.collect_review_evidence_from_payloads(
+                    "mv2sa/example",
+                    42,
+                    pr,
+                    reviews=[],
+                    comments=[review],
+                    statuses=[],
+                    events=[],
+                    review_bot="spell-decomposer[bot]",
+                    merge_base_sha=BASE,
+                )
+                self.assertEqual(evidence["invalid"][0]["reason"], "invalid_review_provenance_malformed")
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_invalid_provenance_edit_time_orders_merge_state(self):
+        approval = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T12:00:00Z",
+        )
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        for edited_at, approved_at_merge in (
+            ("2026-01-01T12:30:00Z", False),
+            ("2026-01-03T00:00:00Z", True),
+        ):
+            with self.subTest(edited_at=edited_at):
+                edited = _custom_review_comment(
+                    5003,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T11:00:00Z",
+                )
+                edited["updated_at"] = edited_at
+                edited["last_edited_at"] = edited_at
+                edited["body"] = edited["body"].replace(
+                    '"verdict": "approved"',
+                    '"verdict": "needs-changes"',
+                    1,
+                )
+                _, reconstruction = db.collect_review_evidence_from_payloads(
+                    "mv2sa/example",
+                    42,
+                    pr,
+                    reviews=[],
+                    comments=[approval, edited],
+                    statuses=[],
+                    events=[],
+                    review_bot="spell-decomposer[bot]",
+                    merge_base_sha=BASE,
+                )
+                self.assertEqual(
+                    reconstruction["atMerge"]["approvedOnFinal"],
+                    approved_at_merge,
+                )
+                if edited_at > MERGED:
+                    self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_post_merge_verdict_edit_cannot_credit_the_report_at_creation_time(self):
+        edited = _custom_review_comment(
+            5003,
+            head=H2,
+            verdict="needs-changes",
+            round_num=2,
+            created_at="2026-01-01T18:00:00Z",
+        )
+        edited_at = "2026-01-03T00:00:00Z"
+        edited["updated_at"] = edited_at
+        edited["last_edited_at"] = edited_at
+        edited["body"] = edited["body"].replace(
+            '"verdict": "needs-changes"',
+            '"verdict": "approved"',
+        )
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[edited],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(
+            evidence["invalid"][0],
+            {
+                "id": 5003,
+                "actor": "custom",
+                "submitted": "2026-01-01T18:00:00Z",
+                "editedAt": edited_at,
+                "reason": "edited_publisher_comment",
+            },
+        )
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_edited_lookalike_from_untrusted_publisher_is_not_a_review_blocker(self):
+        lookalike = _custom_review_comment(
+            5004,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T18:00:00Z",
+            user="untrusted[bot]",
+        )
+        lookalike["updated_at"] = "2026-01-03T00:00:00Z"
+        lookalike["last_edited_at"] = lookalike["updated_at"]
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[lookalike],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(evidence["invalid"], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_post_merge_invalid_review_is_not_rewritten_into_merge_time_state(self):
+        post_merge = {
+            "id": 5003,
+            "created_at": "2026-01-03T00:00:00Z",
+            "updated_at": "2026-01-03T00:00:00Z",
+            "user": {"login": "spell-decomposer[bot]", "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta {not-json} -->"
+            ),
+        }
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[
+                _custom_review_comment(
+                    5002,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T12:00:00Z",
+                ),
+                post_merge,
+            ],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+        self.assertEqual(evidence["invalid"][0]["actor"], "custom")
+        self.assertEqual(
+            evidence["invalid"][0]["submitted"],
+            "2026-01-03T00:00:00Z",
+        )
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
     def test_joins_all_domains_by_reference_and_respects_privacy(self):
         # 1. Real inventory-rules.py shape (context names without app bindings) reports matched_unattested, never verified.
         snap_real_inv = _full_snapshot(with_agent_spans=True)
@@ -495,6 +1032,10 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
 
         # Review evidence reuses review-evidence.py (Copilot stub -> failures, custom + Copilot -> entries).
         self.assertEqual(len(rec["review_evidence"]["entries"]), 3)
+        self.assertTrue(all(
+            "technical_approval_eligible" not in row
+            for row in rec["review_evidence"]["entries"]
+        ))
         self.assertEqual(len(rec["review_evidence"]["failures"]), 1)
         self.assertTrue(rec["review_evidence"]["at_merge_summary"]["approved_on_final"])
 
@@ -2604,6 +3145,125 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         oh_unk = rec_unk_oh["timing"]["per_review_overhead"]
         self.assertIsNone(oh_unk["total_known_overhead_seconds"])
         self.assertIsNone(oh_unk["by_reviewer"]["copilot-pull-request-reviewer[bot]"]["total_known_overhead_seconds"])
+
+    def test_incomplete_coverage_approval_does_not_supersede_same_head_blocker(self):
+        # 1. Same-HEAD approval marked INCOMPLETE must NOT close a blocking correction window or accrue merge_wait.
+        snap_inc = _full_snapshot(with_agent_spans=True)
+        snap_inc["issue_events"] = [e for e in snap_inc["issue_events"] if e.get("event") == "merged"]
+        snap_inc["statuses"] = [snap_inc["statuses"][0]]
+        snap_inc["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap_inc["comments"].insert(
+            1,
+            _custom_review_comment(
+                50015, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:33:00Z", mode="delta"
+            ),
+        )
+        snap_inc["comments"][2] = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T10:35:00Z",
+            mode="delta",
+            coverage="INCOMPLETE",
+        )
+        rec_inc = db.build_from_snapshot(snap_inc)
+        by_id_inc = {
+            (r["review_ref"]["source"], r["review_ref"]["id"]): r
+            for r in rec_inc["timing"]["per_review_overhead"]["reviews"]
+        }
+        # Blocking review remains open through merge at 11:00 (27m = 1620s), not closed at 10:35 (120s).
+        self.assertEqual(by_id_inc[("comment", 50015)]["follow_up_correction_seconds"], 1620)
+        self.assertEqual(rec_inc["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+        self.assertFalse(rec_inc["merge"]["approved_on_final_at_merge"])
+
+        # 2. Positive control: a subsequent COMPLETE approval on the same HEAD supersedes the blocker cleanly.
+        snap_comp = _full_snapshot(with_agent_spans=True)
+        snap_comp["issue_events"] = [e for e in snap_comp["issue_events"] if e.get("event") == "merged"]
+        snap_comp["statuses"] = [snap_comp["statuses"][0]]
+        snap_comp["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap_comp["comments"].insert(
+            1,
+            _custom_review_comment(
+                50015, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:33:00Z", mode="delta"
+            ),
+        )
+        snap_comp["comments"][2] = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T10:35:00Z",
+            mode="delta",
+            coverage="COMPLETE",
+        )
+        rec_comp = db.build_from_snapshot(snap_comp)
+        by_id_comp = {
+            (r["review_ref"]["source"], r["review_ref"]["id"]): r
+            for r in rec_comp["timing"]["per_review_overhead"]["reviews"]
+        }
+        self.assertEqual(by_id_comp[("comment", 50015)]["follow_up_correction_seconds"], 120)
+        self.assertEqual(rec_comp["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1500)
+        self.assertTrue(rec_comp["merge"]["approved_on_final_at_merge"])
+
+    def test_disputed_and_policy_only_approvals_do_not_close_correction_windows(self):
+        scenarios = ("conflicting_provenance", "incomplete_provenance", "trust_boundary")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                snap = _full_snapshot(with_agent_spans=True)
+                snap["issue_events"] = [e for e in snap["issue_events"] if e.get("event") == "merged"]
+                snap["statuses"] = [snap["statuses"][0]]
+                snap["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+                blocker = _custom_review_comment(
+                    50015,
+                    head=H2,
+                    verdict="needs-changes",
+                    round_num=2,
+                    created_at="2026-01-01T10:33:00Z",
+                    mode="delta",
+                )
+                approval = _custom_review_comment(
+                    5002,
+                    head=H2,
+                    verdict="approved",
+                    round_num=3,
+                    created_at="2026-01-01T10:35:00Z",
+                    mode="delta",
+                )
+
+                if scenario == "conflicting_provenance":
+                    marker = "<!-- pr-review-provenance:v1 "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    provenance = json.loads(payload)
+                    provenance["verdict"] = "needs-changes"
+                    approval["body"] = prefix + marker + json.dumps(provenance) + " -->" + suffix
+                elif scenario == "incomplete_provenance":
+                    marker = "<!-- pr-review-provenance:v1 "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    provenance = json.loads(payload)
+                    provenance.pop("base_sha")
+                    approval["body"] = prefix + marker + json.dumps(provenance) + " -->" + suffix
+                else:
+                    marker = "<!-- pr-review-meta "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    metadata = json.loads(payload)
+                    metadata["kind"] = "trust-boundary"
+                    approval["body"] = prefix + marker + json.dumps(metadata) + " -->" + suffix
+
+                snap["comments"].insert(1, blocker)
+                snap["comments"][2] = approval
+                record = db.build_from_snapshot(snap)
+                by_id = {
+                    (row["review_ref"]["source"], row["review_ref"]["id"]): row
+                    for row in record["timing"]["per_review_overhead"]["reviews"]
+                }
+
+                self.assertEqual(by_id[("comment", 50015)]["follow_up_correction_seconds"], 1620)
+                self.assertFalse(record["merge"]["approved_on_final_at_merge"])
+                self.assertEqual(record["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
 
 
 if __name__ == "__main__":

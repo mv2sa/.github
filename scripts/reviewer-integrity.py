@@ -258,10 +258,13 @@ def _valid_report_metadata(meta):
     verdict = meta.get("verdict")
     mode = meta.get("mode")
     round_number = meta.get("round")
+    coverage = meta.get("coverage")
     reviewed_paths = meta.get("reviewedPaths")
+    reviewed_paths_status = meta.get("reviewedPathsStatus")
+    reviewed_paths_source = meta.get("reviewedPathsSource")
     return (
         isinstance(meta.get("head"), str) and bool(meta["head"])
-        and verdict in ("approved", "needs-changes")
+        and verdict in ("approved", "needs-changes", "incomplete")
         and (meta.get("base") is None or isinstance(meta.get("base"), str)
              and bool(meta["base"]))
         and (meta.get("baseSha") is None or isinstance(meta.get("baseSha"), str)
@@ -272,6 +275,23 @@ def _valid_report_metadata(meta):
             or isinstance(round_number, int)
             and not isinstance(round_number, bool)
             and round_number > 0
+        )
+        and (
+            coverage is None
+            or isinstance(coverage, str) and coverage.upper() in ("COMPLETE", "INCOMPLETE")
+        )
+        and (
+            reviewed_paths_status is None
+            or reviewed_paths_status in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
+            and reviewed_paths is None
+        )
+        and (
+            reviewed_paths_source is None
+            or reviewed_paths_source == "reviewer_inspection_attestation_v1"
+            and isinstance(reviewed_paths, list)
         )
         and (
             reviewed_paths is None
@@ -292,7 +312,10 @@ def _valid_report_row(row):
         base=row.get("base"),
         baseSha=row.get("baseSha"),
         round=row.get("round"),
+        coverage=row.get("coverage"),
         reviewedPaths=row.get("reviewedPaths"),
+        reviewedPathsSource=row.get("reviewedPathsSource"),
+        reviewedPathsStatus=row.get("reviewedPathsStatus"),
     )
     return (
         _valid_report_metadata(metadata)
@@ -304,6 +327,20 @@ def _valid_report_row(row):
         and (row.get("model") is None or isinstance(row.get("model"), str))
         and (row.get("provenance") is None or isinstance(row.get("provenance"), str))
         and (row.get("trigger") is None or isinstance(row.get("trigger"), str))
+        and (row.get("coverage") is None or row.get("coverage") in ("COMPLETE", "INCOMPLETE"))
+        and (
+            row.get("reviewedPathsStatus") is None
+            or row.get("reviewedPathsStatus") in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
+            and row.get("reviewedPaths") is None
+        )
+        and (
+            row.get("reviewedPathsSource") is None
+            or row.get("reviewedPathsSource") == "reviewer_inspection_attestation_v1"
+            and isinstance(row.get("reviewedPaths"), list)
+        )
         and (
             row.get("reviewedPaths") is None
             or isinstance(row.get("reviewedPaths"), list)
@@ -331,8 +368,8 @@ def _annotate_comment_edit_statuses(comments, *status_maps):
     for comment in comments or []:
         if not isinstance(comment, dict):
             continue
-        comment_id = comment.get("id")
-        key = str(comment_id) if comment_id is not None else None
+        node_id = comment.get("node_id")
+        key = node_id if isinstance(node_id, str) and node_id else None
         known = bool(status_maps) and key is not None
         values = []
         for statuses in status_maps:
@@ -387,9 +424,13 @@ def _comment_report_revision_observations(comments, review_bot=None):
 
 
 def _platform_comment_route(comment, meta):
+    return REV["route"](_platform_comment_provenance(comment), meta)
+
+
+def _platform_comment_provenance(comment):
     body = comment.get("body")
     if not isinstance(body, str):
-        return REV["route"]("", meta)
+        return ""
     body = body.replace("\r\n", "\n")
     marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
     match = re.search(
@@ -406,7 +447,7 @@ def _platform_comment_route(comment, meta):
                 provenance = json.loads(match[1])
             except (ValueError, TypeError, RecursionError):
                 provenance = ""
-    return REV["route"](provenance, meta)
+    return provenance
 
 
 def _report_route_matches_comment(row, platform_route):
@@ -430,8 +471,11 @@ def _report_signature(row):
         row.get("base"),
         row.get("baseSha"),
         row.get("round"),
+        row.get("coverage"),
         row.get("kind"),
         tuple(row.get("reviewedPaths") or []),
+        row.get("reviewedPathsSource"),
+        row.get("reviewedPathsStatus"),
         row.get("advisory"),
         row.get("benchmark"),
         row.get("provenance"),
@@ -492,7 +536,8 @@ def _report_route_binding_matches(row):
 
 
 def _verified_comment_report_ids(
-    evidence_rows, comments, collection_complete, reparsed_rows=None, review_bot=None
+    evidence_rows, comments, collection_complete, reparsed_rows=None, review_bot=None,
+    invalid_rows=None, current_head=None,
 ):
     if not collection_complete:
         return set(), {
@@ -559,6 +604,8 @@ def _verified_comment_report_ids(
             unverified.add(report_id)
             continue
         platform_route = _platform_comment_route(comment, meta)
+        platform_provenance = _platform_comment_provenance(comment)
+        coverage = REV["_normalized_coverage"](meta, platform_provenance)
         reparsed = reparsed_by_id.get(report_id)
         evidence_signatures = {_report_signature(row) for row in rows}
         matches = len(evidence_signatures) == 1 and reparsed is not None
@@ -572,7 +619,10 @@ def _verified_comment_report_ids(
                 and meta.get("base") == row.get("base")
                 and meta.get("baseSha") == row.get("baseSha")
                 and meta.get("round") == row.get("round")
+                and coverage == row.get("coverage")
                 and meta.get("reviewedPaths") == row.get("reviewedPaths")
+                and meta.get("reviewedPathsSource") == row.get("reviewedPathsSource")
+                and meta.get("reviewedPathsStatus") == row.get("reviewedPathsStatus")
                 and _report_signature(row) == _report_signature(reparsed)
                 and _report_route_binding_matches(row)
                 and _report_route_matches_comment(row, platform_route)
@@ -583,6 +633,192 @@ def _verified_comment_report_ids(
             verified.add(report_id)
         else:
             unverified.add(report_id)
+    def report_revision(row):
+        revision = (row.get("head"), row.get("baseSha"), row.get("base"))
+        return revision if all(isinstance(value, str) and value for value in revision) else None
+
+    def is_blocking_report(row):
+        return (
+            isinstance(row, dict)
+            and row.get("kind") != "trust-boundary"
+            and row.get("advisory") is not True
+            and row.get("benchmark") is not True
+            and str(row.get("state") or "").lower() in ("needs-changes", "changes_requested")
+        )
+
+    raw_blocking_observations = []
+    raw_invalid_observations = []
+    trusted_login = REV["_trusted_review_bot"](review_bot)
+    parsed_report_ids = set(evidence_groups) | set(reparsed_groups)
+    for report_id, raw_comments in comment_groups.items():
+        if report_id in parsed_report_ids:
+            continue
+        for comment in raw_comments:
+            user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+            login = user.get("login")
+            if (
+                trusted_login is None
+                or not isinstance(login, str)
+                or login.lower() != trusted_login.lower()
+            ):
+                continue
+            body = comment.get("body")
+            if not isinstance(body, str):
+                body = ""
+            body = body.replace("\r\n", "\n")
+            parsed = _comment_meta(comment)
+            recognizable = REV["_recognizable_review_report"](body)
+            assignment_receipt = ASSIGNMENT_RE.match(body) is not None
+            dispatch_receipt = DISPATCH_RE.match(body) is not None
+            edit_time = (
+                comment.get("_commentLastEditedAt")
+                if comment.get("_commentEditStatusKnown") is True
+                else None
+            )
+            if not isinstance(edit_time, str) or not edit_time:
+                created = comment.get("created_at")
+                updated = comment.get("updated_at")
+                edit_time = (
+                    updated
+                    if isinstance(created, str)
+                    and isinstance(updated, str)
+                    and updated != created
+                    else None
+                )
+            edited = isinstance(edit_time, str) and bool(edit_time)
+            if not recognizable and (
+                not edited or assignment_receipt or dispatch_receipt
+            ):
+                continue
+            unverified.add(report_id)
+            observed_at = _timestamp(edit_time) or _timestamp(comment.get("created_at"))
+            if edited or parsed is None:
+                raw_invalid_observations.append((None, observed_at))
+                continue
+            marker, meta = parsed
+            provenance = _platform_comment_provenance(comment)
+            route = REV["route"](provenance, meta)
+            raw_row = dict(
+                source="comment",
+                actor="custom",
+                head=meta.get("head"),
+                baseSha=meta.get("baseSha"),
+                base=meta.get("base"),
+                state=meta.get("verdict"),
+                provenance=route["status"],
+                route=route,
+            )
+            metadata_valid = (
+                _valid_report_metadata(meta)
+                and REV["_valid_review_meta"](meta)
+            )
+            route_valid = (
+                route["status"] in ("absent", "present")
+                and REV["_positive_decision_route_valid"](raw_row)
+            )
+            if not metadata_valid or not route_valid:
+                raw_invalid_observations.append((None, observed_at))
+                continue
+            if meta.get("kind") == "trust-boundary":
+                trust_boundary.add(report_id)
+                continue
+            raw_row.update(
+                id=comment.get("id"),
+                submitted=comment.get("created_at"),
+                advisory=marker == "advisory",
+                benchmark=meta.get("benchmark") is True,
+                kind=meta.get("kind"),
+            )
+            if is_blocking_report(raw_row):
+                raw_blocking_observations.append(
+                    (report_revision(raw_row), observed_at)
+                )
+
+    blocking_observations = []
+    new_report_ids = set(reparsed_groups) - set(evidence_groups)
+    for report_id in new_report_ids:
+        rows = reparsed_groups[report_id]
+        reparsed = reparsed_by_id.get(report_id)
+        if reparsed is None:
+            unverified.add(report_id)
+            blocking_observations.extend(
+                (report_revision(row), _timestamp(row.get("submitted")))
+                for row in rows if is_blocking_report(row)
+            )
+            continue
+        unverified.add(report_id)
+        if reparsed.get("kind") == "trust-boundary":
+            trust_boundary.add(report_id)
+            continue
+        if is_blocking_report(reparsed):
+            blocking_observations.append(
+                (report_revision(reparsed), _timestamp(reparsed.get("submitted")))
+            )
+
+    # A first-read blocker that no longer reconciles on the second read is still
+    # capable of superseding an older approval. Keep its revision and event time
+    # for conservative decision reconciliation rather than silently dropping it.
+    for report_id, rows in evidence_groups.items():
+        if report_id not in verified:
+            blocking_observations.extend(
+                (report_revision(row), _timestamp(row.get("submitted")))
+                for row in rows if is_blocking_report(row)
+            )
+
+    invalid_observations = []
+    for invalid in invalid_rows or []:
+        if not isinstance(invalid, dict):
+            continue
+        invalid_id = (
+            str(invalid["id"]) if invalid.get("id") is not None else "__missing_id__"
+        )
+        unverified.add(invalid_id)
+        associated_rows = evidence_groups.get(invalid_id, [])
+        if associated_rows:
+            verified.discard(invalid_id)
+        observed_at = (
+            _timestamp(invalid.get("editedAt"))
+            or _timestamp(invalid.get("submitted"))
+        )
+        associated_revisions = {
+            report_revision(row) for row in associated_rows
+            if report_revision(row) is not None
+        }
+        invalid_observations.extend(
+            (revision, observed_at) for revision in associated_revisions
+        )
+        if not associated_revisions:
+            invalid_observations.append((None, observed_at))
+
+    for revision, observed_at in (
+        blocking_observations + invalid_observations + raw_blocking_observations
+        + raw_invalid_observations
+    ):
+        for report_id, rows in evidence_groups.items():
+            if report_id not in verified:
+                continue
+            if not any(
+                row.get("head") == current_head
+                and str(row.get("state") or "").lower() == "approved"
+                for row in rows
+            ):
+                continue
+            if revision is not None and not any(
+                report_revision(row) == revision for row in rows
+            ):
+                continue
+            approved_times = [
+                _timestamp(row.get("submitted"))
+                for row in rows
+                if row.get("head") == current_head
+                and str(row.get("state") or "").lower() == "approved"
+            ]
+            if observed_at is None or not approved_times or any(
+                approved_at is None or approved_at <= observed_at
+                for approved_at in approved_times
+            ):
+                verified.discard(report_id)
+                unverified.add(report_id)
     return verified, unverified, trust_boundary
 
 
@@ -746,24 +982,35 @@ def _pr_base(pr):
 def _complete_paths(items):
     if not isinstance(items, list):
         return None
-    paths = []
+    destinations = set()
+    previous_paths = set()
+    paths = set()
     for item in items:
         if not isinstance(item, dict):
             return None
         path = item.get("filename")
-        if not isinstance(path, str) or not path:
+        if not isinstance(path, str) or not path or path in destinations:
             return None
-        paths.append(path)
+        destinations.add(path)
+        paths.add(path)
         previous = item.get("previous_filename")
         if item.get("status") == "renamed":
-            if not isinstance(previous, str) or not previous:
+            if (
+                not isinstance(previous, str) or not previous
+                or previous == path or previous in previous_paths
+            ):
                 return None
-            paths.append(previous)
+            previous_paths.add(previous)
+            paths.add(previous)
         elif previous is not None:
-            if not isinstance(previous, str) or not previous:
+            if (
+                not isinstance(previous, str) or not previous
+                or previous == path or previous in previous_paths
+            ):
                 return None
-            paths.append(previous)
-    return paths if len(paths) == len(set(paths)) else None
+            previous_paths.add(previous)
+            paths.add(previous)
+    return sorted(paths)
 
 
 def _compare_scope_paths(repo, base_sha, head_sha):
@@ -800,7 +1047,7 @@ def _assignment(snapshot, events, comments, review_bot=None):
     names = set(explicit.get("reviewers") or [])
     sources = set(explicit.get("sources") or [])
     records = []
-    dispatches = []
+    dispatch_observations = []
     current_digest = _current_revision_digest(snapshot)
     repo_id = snapshot.get("repoId")
     number = snapshot.get("number")
@@ -829,15 +1076,64 @@ def _assignment(snapshot, events, comments, review_bot=None):
         ):
             reviewer = LABEL_REVIEWERS.get(dispatch[3])
             if reviewer:
-                dispatches.append(dict(
+                status_line = body.splitlines()[1] if len(body.splitlines()) > 1 else ""
+                if status_line.startswith("Dispatch recorded."):
+                    receipt_kind = "recorded"
+                elif status_line.startswith("Dispatch pending for "):
+                    receipt_kind = "pending"
+                else:
+                    receipt_kind = "malformed"
+                run_match = re.search(r"(?m)^Run: ([1-9][0-9]*)$", body)
+                dispatch_observations.append(dict(
                     id=comment.get("id"),
                     reviewer=reviewer,
                     revisionDigest=dispatch[4],
                     currentRevisionMatch=(dispatch[4] == current_digest) if current_digest else None,
-                    recorded="Dispatch recorded." in body,
+                    receiptKind=receipt_kind,
+                    runId=run_match.group(1) if run_match else None,
                     at=comment.get("created_at"),
                 ))
                 sources.add("dispatch_receipt")
+
+    dispatch_groups = {}
+    for row in dispatch_observations:
+        dispatch_groups.setdefault(
+            (row["reviewer"], row["revisionDigest"]), []
+        ).append(row)
+    dispatches = []
+    dispatch_conflict = False
+    for (reviewer, revision_digest), observations in dispatch_groups.items():
+        pending = [row for row in observations if row["receiptKind"] == "pending"]
+        recorded = [row for row in observations if row["receiptKind"] == "recorded"]
+        malformed = [row for row in observations if row["receiptKind"] == "malformed"]
+        valid = (
+            not malformed
+            and (
+                len(observations) == 1
+                and (len(pending) == 1 or len(recorded) == 1)
+                or len(observations) == 2
+                and len(pending) == 1
+                and len(recorded) == 1
+                and pending[0].get("runId") is not None
+                and pending[0].get("runId") == recorded[0].get("runId")
+            )
+        )
+        if not valid:
+            dispatch_conflict = True
+        representative = (recorded or pending or observations)[-1]
+        dispatches.append(dict(
+            id=representative.get("id"),
+            reviewer=reviewer,
+            revisionDigest=revision_digest,
+            currentRevisionMatch=representative.get("currentRevisionMatch"),
+            recorded=bool(recorded) and valid,
+            receiptIds=[row.get("id") for row in observations],
+            receiptStatus=(
+                "conflict" if not valid else
+                "recorded" if recorded else "pending"
+            ),
+            at=representative.get("at"),
+        ))
 
     current_labels = snapshot.get("labels") or []
     for label in current_labels:
@@ -869,7 +1165,8 @@ def _assignment(snapshot, events, comments, review_bot=None):
     })
     label_secondaries = sorted({name for name in names if name != "copilot"})
     receipt_conflict = (
-        len(receipt_secondaries) > 1
+        dispatch_conflict
+        or len(receipt_secondaries) > 1
         or (
             bool(receipt_secondaries)
             and bool(dispatch_secondaries)
@@ -960,8 +1257,11 @@ def _normalized_reviews(snapshot, review_bot=None):
             mode=row.get("mode"),
             base=row.get("base"),
             baseSha=row.get("baseSha"),
+            coverage=row.get("coverage"),
             current=row.get("current"),
             reviewedPaths=row.get("reviewedPaths"),
+            reviewedPathsSource=row.get("reviewedPathsSource"),
+            reviewedPathsStatus=row.get("reviewedPathsStatus"),
             trigger=row.get("trigger"),
             route=row.get("route"),
         ))
@@ -974,10 +1274,20 @@ def _normalized_reviews(snapshot, review_bot=None):
 
 def _scope_paths(path_map, head, base_sha=None, base_ref=None):
     if base_sha and base_ref:
-        return path_map.get(f"{head}@{base_sha}@{base_ref}") or []
+        return path_map.get(f"{head}@{base_sha}@{base_ref}")
     if base_sha:
-        return path_map.get(f"{head}@{base_sha}") or []
-    return path_map.get(head) or []
+        return path_map.get(f"{head}@{base_sha}")
+    return path_map.get(head)
+
+
+def _validated_scope_paths(value):
+    if (
+        not isinstance(value, list)
+        or any(not isinstance(path, str) or not path for path in value)
+        or len(value) != len(set(value))
+    ):
+        return None
+    return sorted(value)
 
 
 def _scope_inventory_key(head, base_sha=None, base_ref=None):
@@ -1014,6 +1324,8 @@ def _scope_for(
         r for r in rows if r["reviewer"] == reviewer and r["head"] == head
         and r.get("source") == "comment" and not r.get("executionOnly")
         and r.get("mode") == "full"
+        and str(r.get("state") or "").lower() != "incomplete"
+        and r.get("coverage") in (None, "COMPLETE")
         and r.get("baseSha") == target_base_sha and r.get("base") == target_base_ref
     ]
     is_current_revision = (
@@ -1021,14 +1333,58 @@ def _scope_for(
         and target_base_sha == current_base
         and target_base_ref == current_base_ref
     )
-    report = next((
+    eligible_reports = [
         r for r in full_reports
         if not is_current_revision or r.get("current") is True
-    ), None)
-    expected = sorted(set(_scope_paths(path_map, head, target_base_sha, target_base_ref)))
-    inventory_present = _scope_inventory_key(
-        head, target_base_sha, target_base_ref
-    ) in path_map
+    ]
+    expected = _validated_scope_paths(
+        _scope_paths(path_map, head, target_base_sha, target_base_ref)
+    )
+    inventory_present = expected is not None
+    if expected is None:
+        expected = []
+    attested_reports = [
+        report for report in eligible_reports
+        if isinstance(report.get("reviewedPaths"), list)
+        and report.get("reviewedPathsSource") == "reviewer_inspection_attestation_v1"
+    ]
+    complete_report = next(
+        (
+            report for report in attested_reports
+            if set(expected).issubset(set(report["reviewedPaths"]))
+        ),
+        None,
+    )
+    report = complete_report or max(
+        attested_reports,
+        key=lambda item: len(set(expected) & set(item["reviewedPaths"])),
+        default=None,
+    )
+    if (
+        report is None
+        and any(
+            item.get("reviewedPathsStatus") in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
+            for item in eligible_reports
+        )
+    ):
+        return dict(
+            status="unknown",
+            source=(
+                "publisher_scope_attestation_omitted_size_limit"
+                if any(
+                    item.get("reviewedPathsStatus") == "unknown_size_limit"
+                    for item in eligible_reports
+                )
+                else "publisher_scope_attestation_missing_or_invalid"
+            ),
+            expectedFiles=len(expected) if inventory_present else None,
+            coveredFiles=0,
+            coveredPaths=[],
+            uncoveredPaths=None,
+        )
     if report and inventory_present:
         inspected = report.get("reviewedPaths")
         if isinstance(inspected, list):
@@ -1223,6 +1579,7 @@ def analyze(snapshot):
         if r.get("round") == 1
         and r.get("mode") != "trust-boundary"
         and not r.get("executionOnly")
+        and not REV["_is_incomplete_row"](r)
     ]
     if not first_head:
         anchored_rows = [
@@ -1260,51 +1617,81 @@ def analyze(snapshot):
             first_head_source = first_head_source or "custom_round_metadata"
     first_revision_known = bool(first_head and first_base_sha and first_base_ref)
 
-    path_map = snapshot.get("scopePathsByHead") or {}
-    supplied_final_paths = snapshot.get("changedPaths")
+    raw_path_map = snapshot.get("scopePathsByHead")
+    path_map = {
+        key: validated
+        for key, value in (raw_path_map.items() if isinstance(raw_path_map, dict) else [])
+        if isinstance(key, str)
+        and (validated := _validated_scope_paths(value)) is not None
+    }
+    supplied_final_paths = _validated_scope_paths(snapshot.get("changedPaths"))
     final_inventory_key = (
         _scope_inventory_key(head, base_sha, base_ref)
         if isinstance(head, str) and isinstance(base_sha, str) and isinstance(base_ref, str)
         else None
     )
-    exact_mapped_paths = (
+    exact_mapped_paths = _validated_scope_paths(
         path_map.get(final_inventory_key)
         if final_inventory_key is not None else None
     )
-    exact_mapped_inventory = (
-        final_inventory_key is not None
-        and final_inventory_key in path_map
-        and isinstance(exact_mapped_paths, list)
-    )
+    exact_mapped_inventory = exact_mapped_paths is not None
     final_paths = (
         supplied_final_paths
-        if isinstance(supplied_final_paths, list)
-        else exact_mapped_paths if exact_mapped_inventory else None
+        if supplied_final_paths is not None
+        else exact_mapped_paths
     )
     inventory_complete = snapshot.get("changedPathsComplete")
     if inventory_complete is None:
         inventory_complete = (
-            isinstance(supplied_final_paths, list)
+            supplied_final_paths is not None
             or exact_mapped_inventory
         )
-    if head and base_sha and base_ref and inventory_complete is True and final_paths is not None:
-        path_map.setdefault(head, final_paths)
-        path_map.setdefault(f"{head}@{base_sha}@{base_ref}", final_paths)
+    inventory_complete = inventory_complete is True
+    if final_inventory_key is not None:
+        if inventory_complete and final_paths is not None:
+            path_map[final_inventory_key] = final_paths
+            if isinstance(head, str) and head:
+                path_map.setdefault(head, final_paths)
+                if isinstance(base_sha, str) and base_sha:
+                    path_map.setdefault(f"{head}@{base_sha}", final_paths)
+        else:
+            # A saved path list cannot override an explicitly incomplete current
+            # collection, even when it was keyed to the same current revision.
+            path_map.pop(final_inventory_key, None)
 
     requests = []
     for event in events:
         if event.get("event") == "review_requested":
             reviewer = _reviewer(event.get("requested_reviewer"), review_bot)
+            event_base_sha = event.get("base_sha") or event.get("baseSha")
+            event_base_ref = event.get("base_ref") or event.get("baseRef")
             requests.append(dict(
                 id=event.get("id"),
                 reviewer=reviewer,
                 at=event.get("created_at"),
                 head=event.get("head_sha"),
+                baseSha=event_base_sha,
+                baseRef=event_base_ref,
             ))
     for login in snapshot.get("requestedReviewers") or []:
         reviewer = _reviewer(login, review_bot)
         if reviewer:
             requests.append(dict(id=None, reviewer=reviewer, at=None, source="current_state"))
+    if all(isinstance(value, str) and value for value in (head, base_sha, base_ref)):
+        for dispatch in assignment["dispatches"]:
+            if (
+                dispatch.get("recorded") is True
+                and dispatch.get("currentRevisionMatch") is True
+            ):
+                requests.append(dict(
+                    id=dispatch.get("id"),
+                    reviewer=dispatch.get("reviewer"),
+                    at=dispatch.get("at"),
+                    head=head,
+                    baseSha=base_sha,
+                    baseRef=base_ref,
+                    source="dispatch_receipt",
+                ))
     starts = list(workflow_starts)
     for event in events:
         if event.get("event") == "copilot_work_started":
@@ -1363,7 +1750,7 @@ def analyze(snapshot):
 
     def request_matches_final_revision(row):
         return (
-            final_head_known
+            final_revision_known
             and row.get("head") == head
             and row.get("baseSha") == base_sha
             and row.get("baseRef") == base_ref
@@ -1373,6 +1760,7 @@ def analyze(snapshot):
         reviewer: [
             r for r in reviews
             if r["reviewer"] == reviewer and not r.get("executionOnly")
+            and not REV["_is_incomplete_row"](r)
             and matches_first_round(r)
         ]
         for reviewer in reviewer_names
@@ -1412,15 +1800,42 @@ def analyze(snapshot):
         final_reports = [
             r for r in own
             if not r.get("executionOnly") and r.get("current") is True
+            and not REV["_is_incomplete_row"](r)
             and matches_final_revision(r)
         ]
         final_execution_only_reports = [
             r for r in own
             if r.get("executionOnly") and r.get("current") is True
+            and not REV["_is_incomplete_row"](r)
             and matches_final_revision(r)
         ]
         first_execution_only_reports = [
-            r for r in own if r.get("executionOnly") and matches_first_round(r)
+            r for r in own
+            if r.get("executionOnly") and not REV["_is_incomplete_row"](r)
+            and matches_first_round(r)
+        ]
+        first_incomplete_reports = [
+            r for r in own if REV["_is_incomplete_row"](r)
+            and (
+                matches_first_round(r)
+                or not first_revision_known and r.get("round") == 1
+            )
+        ]
+        final_incomplete_reports = [
+            r for r in own
+            if r.get("current") is True
+            and REV["_is_incomplete_row"](r)
+            and matches_final_revision(r)
+        ]
+        first_incomplete_blockers = [
+            r for r in first_incomplete_reports
+            if not r.get("executionOnly")
+            and str(r.get("state") or "").lower() in ("needs-changes", "changes_requested")
+        ]
+        final_incomplete_blockers = [
+            r for r in final_incomplete_reports
+            if not r.get("executionOnly")
+            and str(r.get("state") or "").lower() in ("needs-changes", "changes_requested")
         ]
         final_advisory_reports = [
             r for r in final_execution_only_reports if r.get("advisory")
@@ -1542,22 +1957,34 @@ def analyze(snapshot):
             for report in final_reports + final_execution_only_reports
             if _timestamp(report.get("submitted")) is not None
         ]
+        incomplete_times = [
+            _timestamp(report.get("submitted"))
+            for report in final_incomplete_reports
+            if _timestamp(report.get("submitted")) is not None
+        ]
+        status_report_times = completion_times + incomplete_times
+        incomplete_is_newest = bool(final_incomplete_reports) and (
+            not completion_times
+            or bool(incomplete_times) and max(incomplete_times) > max(completion_times)
+        )
         running_is_latest = running and (
             not failure_times
             or not start_times
             or max(start_times) >= max(failure_times)
+        ) and (
+            not status_report_times
+            or not start_times
+            or max(start_times) >= max(status_report_times)
         )
         failure_is_newest = bool(failure_times) and (
             not start_times or max(failure_times) > max(start_times)
         ) and (
-            not final_reports and not final_execution_only_reports
-            or bool(completion_times) and max(failure_times) > max(completion_times)
+            not status_report_times or max(failure_times) > max(status_report_times)
         )
         start_is_newest = bool(start_times) and (
             not failure_times or max(start_times) >= max(failure_times)
         ) and (
-            not final_reports and not final_execution_only_reports
-            or bool(completion_times) and max(start_times) > max(completion_times)
+            not status_report_times or max(start_times) > max(status_report_times)
         )
         latest_failure_times = [
             (_timestamp(failure.get("at")), failure)
@@ -1582,12 +2009,16 @@ def analyze(snapshot):
         newest_failure_status = (
             "quota" if latest_failure_categories == {"quota"} else "failed"
         )
-        if (final_reports or final_execution_only_reports) and failure_is_newest:
+        if (
+            final_reports or final_execution_only_reports or final_incomplete_reports
+        ) and failure_is_newest:
             final_status = newest_failure_status
-        elif final_reports and start_is_newest:
+        elif (
+            final_reports or final_execution_only_reports or final_incomplete_reports
+        ) and start_is_newest:
             final_status = "started"
-        elif final_execution_only_reports and start_is_newest:
-            final_status = "started"
+        elif final_incomplete_reports and incomplete_is_newest:
+            final_status = "incomplete"
         elif final_reports:
             final_status = "completed"
         elif final_execution_only_reports:
@@ -1597,6 +2028,8 @@ def analyze(snapshot):
                 final_status = "benchmark_completed"
             else:
                 final_status = "advisory_completed"
+        elif final_incomplete_reports:
+            final_status = "incomplete"
         elif running_is_latest:
             final_status = "started"
         elif confirmed_final_failures:
@@ -1624,10 +2057,22 @@ def analyze(snapshot):
             startCount=start_count,
             finalStartCount=final_start_count,
             unboundStartCount=unbound_start_count,
-            completionCount=len(own),
-            eligibleCompletionCount=sum(not r.get("executionOnly") for r in own),
-            advisoryCompletionCount=sum(bool(r.get("advisory")) for r in own),
-            benchmarkCompletionCount=sum(bool(r.get("benchmark")) for r in own),
+            completionCount=sum(
+                not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
+            eligibleCompletionCount=sum(
+                not r.get("executionOnly") and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
+            advisoryCompletionCount=sum(
+                bool(r.get("advisory")) and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
+            benchmarkCompletionCount=sum(
+                bool(r.get("benchmark")) and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
             firstRound=dict(
                 head=first_head,
                 baseSha=first_base_sha,
@@ -1647,7 +2092,15 @@ def analyze(snapshot):
                 reviewIds=[r.get("id") for r in first_reports],
                 decisions=[
                     dict(id=r.get("id"), state=r.get("state"), mode=r.get("mode"))
-                    for r in first_reports + first_execution_only_reports
+                    for r in (
+                        first_reports
+                        + first_execution_only_reports
+                        + first_incomplete_reports
+                    )
+                ],
+                incompleteReviewIds=[r.get("id") for r in first_incomplete_reports],
+                incompleteBlockerReviewIds=[
+                    r.get("id") for r in first_incomplete_blockers
                 ],
                 advisoryReviewIds=[r.get("id") for r in first_advisory_reports],
                 benchmarkReviewIds=[r.get("id") for r in first_benchmark_reports],
@@ -1665,7 +2118,15 @@ def analyze(snapshot):
                 reviewIds=[r.get("id") for r in final_reports],
                 decisions=[
                     dict(id=r.get("id"), state=r.get("state"), mode=r.get("mode"))
-                    for r in final_reports + final_execution_only_reports
+                    for r in (
+                        final_reports
+                        + final_execution_only_reports
+                        + final_incomplete_reports
+                    )
+                ],
+                incompleteReviewIds=[r.get("id") for r in final_incomplete_reports],
+                incompleteBlockerReviewIds=[
+                    r.get("id") for r in final_incomplete_blockers
                 ],
                 advisoryReviewIds=[r.get("id") for r in final_advisory_reports],
                 benchmarkReviewIds=[r.get("id") for r in final_benchmark_reports],
@@ -1763,6 +2224,20 @@ def analyze(snapshot):
         )
     ) if final_revision_known else False
     final_denominator = denominator if expected_final == pair_expected else 0
+    first_round_missing = bool(
+        denominator and first_revision_known and not first_pair
+    )
+    final_expected_missing = bool(
+        denominator
+        and final_revision_known
+        and expected_final
+        and any(
+            reviewer not in reviewer_by_name
+            or not reviewer_by_name[reviewer]["final"]["completed"]
+            or reviewer_by_name[reviewer]["final"]["scope"]["status"] != "complete"
+            for reviewer in expected_final
+        )
+    )
     fallback_rows = [r for r in reviews if r.get("trigger") == "copilot_fallback"]
     corrections = snapshot.get("acceptedCorrections")
     linked_corrections, unresolved_corrections = [], []
@@ -1800,6 +2275,8 @@ def analyze(snapshot):
         unknowns.append("assignment_expectation")
     if unverified_comment_reports:
         unknowns.append("comment_report_reconciliation")
+    if assignment.get("receiptConflict"):
+        unknowns.append("assignment_receipt_conflict")
     if not first_revision_known:
         unknowns.append("first_round_revision")
     if any(row.get("reviewer") == "custom" and row.get("head") == head and row.get("current") is None
@@ -1808,6 +2285,14 @@ def analyze(snapshot):
     if any(
         (row["final"]["completed"] and row["final"]["scope"]["status"] != "complete")
         or (row["firstRound"]["completed"] and row["firstRound"]["scope"]["status"] != "complete")
+        or (
+            row["final"]["incompleteReviewIds"]
+            and row["final"]["scope"]["status"] != "complete"
+        )
+        or (
+            row["firstRound"]["incompleteReviewIds"]
+            and row["firstRound"]["scope"]["status"] != "complete"
+        )
         for row in reviewer_rows
     ):
         unknowns.append("exact_scope")
@@ -1970,6 +2455,7 @@ def analyze(snapshot):
         unknowns=sorted(set(unknowns)),
         incomplete=bool(unknowns or extras or third_candidates or assignment_mismatch or
                         (final_denominator and not final_pair) or
+                        first_round_missing or final_expected_missing or
                         any(
                             (row["final"]["completed"] and row["final"]["scope"]["status"] != "complete")
                             or (row["firstRound"]["completed"] and row["firstRound"]["scope"]["status"] != "complete")
@@ -2335,10 +2821,56 @@ def collect(repo, number, review_bot=None):
             optional_complete.get("comments", False) and comment_recheck_complete,
             reparsed_rows,
             review_bot=verified_bot,
+            invalid_rows=[
+                item
+                for source_evidence in (evidence, reparsed_evidence)
+                if isinstance(source_evidence, dict)
+                for item in source_evidence.get("invalid") or []
+                if isinstance(item, dict)
+            ],
+            current_head=(
+                reparsed_evidence.get("head")
+                if isinstance(reparsed_evidence, dict)
+                else _pr_head_sha(pr)
+            ),
         )
     )
     if unverified_comment_ids:
         collection_unknowns.append("comment_report_reconciliation_incomplete")
+    if any(
+        isinstance(comment, dict)
+        and comment.get("id") is not None
+        and str(comment.get("id")) in unverified_comment_ids
+        and isinstance(comment.get("user"), dict)
+        and isinstance(comment["user"].get("login"), str)
+        and verified_bot is not None
+        and comment["user"]["login"].lower() == verified_bot.lower()
+        and not (
+            isinstance(comment.get("body"), str)
+            and (
+                comment["body"].replace("\r\n", "\n").startswith(
+                    "<h3>Code Review Summary</h3>"
+                )
+                or META_RE.search(comment["body"]) is not None
+            )
+        )
+        and not (
+            isinstance(comment.get("body"), str)
+            and (
+                ASSIGNMENT_RE.match(comment["body"]) is not None
+                or DISPATCH_RE.match(comment["body"]) is not None
+            )
+        )
+        and (
+            isinstance(comment.get("_commentLastEditedAt"), str)
+            and bool(comment["_commentLastEditedAt"])
+            or isinstance(comment.get("created_at"), str)
+            and isinstance(comment.get("updated_at"), str)
+            and comment["created_at"] != comment["updated_at"]
+        )
+        for comment in comments
+    ):
+        collection_unknowns.append("invalid_publisher_comment_evidence")
     if any(
         isinstance(item, dict)
         for source_evidence in (evidence, reparsed_evidence)
@@ -2365,14 +2897,47 @@ def collect(repo, number, review_bot=None):
         )
         for review_id, rows in raw_review_groups.items()
     }
-    retained_evidence = []
+    retained_evidence = [
+        row for row in evidence.get("evidence") or []
+        if row.get("source") != "review"
+    ]
     native_review_gap = False
-    for row in evidence.get("evidence") or []:
-        if row.get("source") != "review":
-            retained_evidence.append(row)
-            continue
+    native_observation_groups = {}
+    first_native_rows = [
+        row for row in evidence.get("evidence") or []
+        if isinstance(row, dict) and row.get("source") == "review"
+    ]
+    reparsed_native_rows = [
+        row for row in reparsed_rows
+        if isinstance(row, dict) and row.get("source") == "review"
+    ] if comment_recheck_complete else []
+    for is_first, rows in ((True, first_native_rows), (False, reparsed_native_rows)):
+        for row in rows:
+            review_id = row.get("id")
+            if review_id is None:
+                native_review_gap = True
+                continue
+            entry = native_observation_groups.setdefault(
+                str(review_id), dict(rows=[], first=False)
+            )
+            entry["rows"].append(row)
+            entry["first"] = entry["first"] or is_first
+
+    def native_observation_signature(row):
+        return (
+            row.get("actor"),
+            row.get("head"),
+            str(row.get("state") or "").upper(),
+            row.get("submitted"),
+        )
+
+    def matching_final_native_review(row):
         raw = raw_reviews_by_id.get(str(row.get("id")))
-        user = raw.get("user") if isinstance(raw, dict) and isinstance(raw.get("user"), dict) else {}
+        user = (
+            raw.get("user")
+            if isinstance(raw, dict) and isinstance(raw.get("user"), dict)
+            else {}
+        )
         raw_state = str(raw.get("state") or "").upper() if isinstance(raw, dict) else ""
         matches = (
             native_recheck_complete
@@ -2386,9 +2951,52 @@ def collect(repo, number, review_bot=None):
         )
         if matches and row.get("actor") == "copilot-pull-request-reviewer[bot]":
             matches = not REV["UNABLE"].match(str(raw.get("body") or "").strip())
-        if matches:
+        return matches
+
+    for review_id, observation in native_observation_groups.items():
+        rows = observation["rows"]
+        if len({native_observation_signature(row) for row in rows}) != 1:
+            native_review_gap = True
+            continue
+        row = rows[0]
+        if not matching_final_native_review(row):
+            native_review_gap = True
+            continue
+        if observation["first"]:
             retained_evidence.append(row)
         else:
+            retained_evidence.append(dict(row, current=None))
+            native_review_gap = True
+
+    def final_raw_native_row(review_id, raw):
+        user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+        state = str(raw.get("state") or "").upper()
+        login = user.get("login")
+        if (
+            user.get("type") != "Bot"
+            or not isinstance(login, str)
+            or state in ("PENDING", "DISMISSED")
+            or REV["_matches_inline_wrapper"](raw)
+            or login == "copilot-pull-request-reviewer[bot]"
+            and REV["UNABLE"].match(str(raw.get("body") or "").strip())
+        ):
+            return None
+        return dict(
+            source="review",
+            actor=login,
+            head=raw.get("commit_id"),
+            id=raw.get("id", review_id),
+            submitted=raw.get("submitted_at"),
+            state=state,
+            current=None,
+        )
+
+    for review_id, raw in raw_reviews_by_id.items():
+        if review_id in native_observation_groups or not isinstance(raw, dict):
+            continue
+        row = final_raw_native_row(review_id, raw)
+        if row is not None:
+            retained_evidence.append(row)
             native_review_gap = True
     evidence["evidence"] = retained_evidence
     if native_review_gap:
