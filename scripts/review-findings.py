@@ -1168,8 +1168,9 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         members.sort(
             key=lambda row: (
-                row["round"] or 0,
                 _timestamp_instant(row["submitted"]) or datetime.min.replace(tzinfo=timezone.utc),
+                _scope(row)[0] or "",
+                row["round"] or 0,
                 row["index"],
                 row["finding_id"],
             )

@@ -322,6 +322,58 @@ class ReviewFindings(unittest.TestCase):
             ["comment:101:0", "comment:101:2", "comment:101:3"],
         )
 
+    def test_duplicate_representative_uses_timestamps_across_base_refs(self):
+        fixture = load_records(FIXTURE)[0]
+        source = next(row for row in fixture["findings"] if row["finding_id"] == "comment:105:0")
+        event = next(
+            row for row in fixture["evidence"]
+            if row["source"] == "comment" and row["id"] == 105
+        )
+        coverage = next(row for row in fixture["findingCoverage"] if row["finding_id"] == "comment:105")
+        later_time = "2026-03-06T10:00:00Z"
+        fixture["evidence"].append({
+            **event,
+            "id": 108,
+            "submitted": later_time,
+            "round": 1,
+            "base": "main",
+            "baseSha": "b" * 40,
+        })
+        fixture["findingCoverage"].append({
+            **coverage,
+            "finding_id": "comment:108",
+            "submitted": later_time,
+            "round": 1,
+            "status": "present",
+            "finding_count": 1,
+            "invalid_count": 0,
+            "verdict": event["state"],
+        })
+        later = dict(source)
+        later.update(
+            finding_id="comment:108:0",
+            source_id=108,
+            submitted=later_time,
+            round=1,
+            base_ref="main",
+            base_sha="b" * 40,
+            relationship=None,
+            related_finding=None,
+        )
+        fixture["findings"].append(later)
+
+        report = analyze([fixture])
+        cluster = next(
+            cluster for cluster in report["duplicate_clusters"]
+            if any(member["finding_id"] == "comment:108:0" for member in cluster["members"])
+        )
+        self.assertEqual(
+            [member["finding_id"] for member in cluster["members"]],
+            ["comment:105:0", "comment:108:0"],
+        )
+        later_finding = next(row for row in report["findings"] if row["finding_id"] == "comment:108:0")
+        self.assertEqual(later_finding["duplicate_of"], "comment:105:0")
+
     def test_regression_rejects_unknown_or_changed_intervening_scope(self):
         for change in ("head", "scope"):
             with self.subTest(change=change):

@@ -241,6 +241,27 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(embedded["findingCoverage"][0]["status"], "present")
         self.assertEqual(len(embedded["findings"]), 1)
 
+    def test_findings_marker_inside_fenced_code_does_not_establish_coverage(self):
+        row = comment(83, meta(verdict="needs-changes"), None)
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P1",
+            category="security",
+            title="A blocker",
+            evidence="The access check can be skipped.",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        row["body"] = row["body"].replace(
+            "<!-- pr-review-meta ",
+            "```html\n" + marker + "\n```\n<!-- pr-review-meta ",
+        )
+        result = run_collect([row])
+        self.assertEqual(result["findingCoverage"][0]["status"], "missing")
+        self.assertEqual(result["findings"], [])
+
     def test_invalid_finding_path_is_diagnostic_not_emitted(self):
         row = comment(9, meta(), prov())
         marker = "<!-- pr-review-findings:v1 " + json.dumps(

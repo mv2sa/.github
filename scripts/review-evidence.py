@@ -44,6 +44,8 @@ FINDING_RELATIONSHIPS = {
 DECISION_STATES = {"approved", "changes_requested", "needs-changes"}
 BLOCKING_STATES = {"changes_requested", "needs-changes"}
 FINDING_MARKER_VERDICTS = {"approved", "needs-changes"}
+FENCED_CODE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCED_CODE_CLOSE = re.compile(r"^ {0,3}(`+|~+)[ \t]*$")
 
 
 def approved(row):
@@ -253,23 +255,47 @@ def _finding_digest(item):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _mask_fenced_code(body):
+    masked, fence_char, fence_length = [], None, 0
+    for line in body.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            content = line[:-2]
+        elif line.endswith(("\r", "\n")):
+            content = line[:-1]
+        else:
+            content = line
+        if fence_char is not None:
+            closing = FENCED_CODE_CLOSE.fullmatch(content)
+            if closing and closing[1][0] == fence_char and len(closing[1]) >= fence_length:
+                fence_char, fence_length = None, 0
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
+        opening = FENCED_CODE_OPEN.fullmatch(content)
+        if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+            fence_char, fence_length = opening[1][0], len(opening[1])
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
+        masked.append(line)
+    return "".join(masked)
+
+
 def _finding_marker_payloads(body):
     if body is None:
         return []
     if not isinstance(body, str):
         return [None]
+    source = _mask_fenced_code(body)
     payloads, cursor = [], 0
     while True:
-        start = body.find("<!--", cursor)
+        start = source.find("<!--", cursor)
         if start < 0:
             break
-        end = body.find("-->", start + 4)
-        content = body[start + 4:] if end < 0 else body[start + 4:end]
+        end = source.find("-->", start + 4)
+        content = source[start + 4:] if end < 0 else source[start + 4:end]
         declaration = content.lstrip()
         if declaration.startswith(FINDINGS_MARKER_PREFIX):
             suffix = declaration[len(FINDINGS_MARKER_PREFIX):]
-            if not suffix or suffix[0].isspace() or suffix[0] in "{[":
-                payloads.append(suffix.strip() if end >= 0 else None)
+            payloads.append(suffix.strip() if end >= 0 else None)
         if end < 0:
             break
         cursor = end + 3

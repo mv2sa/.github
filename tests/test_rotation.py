@@ -270,6 +270,9 @@ class Rotation(unittest.TestCase):
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->\n<!-- pr-review-findings:v1"
         self.assertEqual(scope["prior_findings"](item), [])
 
+        item["body"] = "```json\n<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->\n```\n"
+        self.assertEqual(scope["prior_findings"](item), [])
+
         payload["findings"][0]["path"] = "../outside"
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
         self.assertEqual(scope["prior_findings"](item), [])

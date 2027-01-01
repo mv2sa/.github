@@ -205,6 +205,29 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertEqual(out["findingStatus"], "present")
         self.assertEqual(out["reviewFindings"], [finding])
 
+    def test_findings_marker_inside_fenced_code_is_ignored_and_preserved(self):
+        marker = {
+            "schema_version": 1,
+            "status": "present",
+            "findings": [{
+                "path": "src/app.ts",
+                "line": 42,
+                "severity": "P2",
+                "category": "correctness",
+                "title": "Example",
+                "evidence": "Shown as documentation only.",
+            }],
+        }
+        example = "<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
+        body = f"<h3>Code Review Summary</h3>\n```html\n{example}\n```\n"
+        out = run_js(
+            "extractInlineAnnotations(payload.body, 'approved')",
+            {"body": body},
+        )
+        self.assertEqual(out["findingStatus"], "missing")
+        self.assertEqual(out["reviewFindings"], [])
+        self.assertIn(example, out["body"])
+
     def test_structured_finding_presence_must_match_review_verdict(self):
         blocker = {
             "path": "src/app.ts",
