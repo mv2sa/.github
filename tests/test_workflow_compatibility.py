@@ -330,6 +330,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
         ):
             self.assertIn(expected, diff_kinds)
         self.assertEqual([d["kind"] for d in by_job["compliant"]["interface_differences"] if d["severity"] == "breaking"], [])
+        self.assertIn("newly_required_secret_inherited", {d["kind"] for d in by_job["compliant"]["interface_differences"]})
 
     def test_changed_default_distinguishes_omitted_vs_overridden_caller_input(self):
         revs = _rev_source({
@@ -710,6 +711,282 @@ class WorkflowCompatibilityTests(unittest.TestCase):
         self.assertEqual(r_missing["target_revision"], SHA_MISSING)
         self.assertIn("target_revision_unavailable", {u["code"] for u in r_missing["callers"][0]["uncertainty"]})
         self.assertTrue(any("could not be resolved" in e for e in wc.validate_catalog_against_revisions(catalog, revs, target_rev="nonexistent")))
+
+    def test_missing_central_head_never_uses_local_git_head_and_unavailable_matching_target_stays_unknown(self):
+        # Real GitRevisionSource(ROOT) has a valid local HEAD, yet unknown central head_sha must NOT fall back to it!
+        git_src = wc.GitRevisionSource(ROOT)
+        inv = _inventory([_repo_record("acme/no-head", [_caller(ref=SHA_1, pin_status="unknown")])], head_sha="unknown")
+        report = wc.evaluate_workflow_compatibility(inv, rev_source=git_src, inventory_source="synthetic_fixture")
+        self.assertEqual(report["target_revision"], "unknown")
+        self.assertEqual(report["callers"][0]["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("missing_target_revision", {u["code"] for u in report["callers"][0]["uncertainty"]})
+
+        # Matching target SHA unavailable in revision source must NOT be promoted to compatible_unchanged/keep_pin.
+        empty_revs = _rev_source({})
+        inv_match = _inventory([_repo_record("acme/unavail", [_caller(ref=SHA_1, pin_status="current")])], head_sha=SHA_1)
+        r_match = wc.evaluate_workflow_compatibility(inv_match, rev_source=empty_revs, inventory_source="synthetic_fixture")
+        c_match = r_match["callers"][0]
+        self.assertEqual(c_match["revision_freshness"], "current")
+        self.assertEqual(c_match["compatibility"], "unknown")
+        self.assertEqual(c_match["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("target_revision_unavailable", {u["code"] for u in c_match["uncertainty"]})
+
+    def test_missing_dependencies_tree_failures_git_errors_and_missing_catalog_milestones_fail_closed(self):
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V1, "README.md": "doc\n"}},
+            SHA_3: {"parents": [SHA_2], "files": {".github/workflows/pr-intake.yml": WF_V2_OPTIONAL}},
+        })
+        # 1. Declared dependency absent at both revisions must NOT compare None == None as verified unchanged.
+        cat_missing_dep = _compat_catalog({"pr-intake.yml": _wf_spec(dependencies=["scripts/nonexistent.py"], assessed_through=SHA_2)})
+        self.assertTrue(any("nonexistent.py" in e for e in wc.validate_catalog_against_revisions(cat_missing_dep, revs, target_rev=SHA_2)))
+        c_dep = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/dep-missing", [_caller(ref=SHA_1)])], head_sha=SHA_2),
+            compatibility_catalog=cat_missing_dep, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_dep["compatibility"], "unknown")
+        self.assertEqual(c_dep["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("declared_dependency_missing", {u["code"] for u in c_dep["uncertainty"]})
+        self.assertFalse(any(e.startswith("catalog:dependencies_verified") for e in c_dep["evidence_references"]))
+
+        # 2. Failed git log (returning None) on a changed workflow must report history_unavailable, NEVER keep_pin.
+        cat_v3 = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_3)})
+        with mock.patch.object(revs, "list_touching_commits", return_value=None):
+            c_err = wc.evaluate_workflow_compatibility(
+                _inventory([_repo_record("acme/git-err", [_caller(ref=SHA_1)])], head_sha=SHA_3),
+                compatibility_catalog=cat_v3, rev_source=revs, inventory_source="synthetic_fixture",
+            )["callers"][0]
+        self.assertEqual(c_err["compatibility"], "unknown")
+        self.assertEqual(c_err["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("history_unavailable", {u["code"] for u in c_err["uncertainty"]})
+
+        # 3. Missing tree SHA on undeclared workflow fails closed instead of None == None.
+        with mock.patch.object(revs, "get_tree_sha", return_value=None):
+            c_tree = wc.evaluate_workflow_compatibility(
+                _inventory([_repo_record("acme/tree-err", [_caller(ref=SHA_1)])], head_sha=SHA_2),
+                compatibility_catalog=_compat_catalog({}), rev_source=revs, inventory_source="synthetic_fixture",
+            )["callers"][0]
+        self.assertEqual(c_tree["compatibility"], "unknown")
+        self.assertIn("tree_revision_unavailable", {u["code"] for u in c_tree["uncertainty"]})
+
+        # 4. Catalog milestone commit absent from revision source records uncertainty and blocks keep_pin.
+        cat_missing_milestone = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_3,
+                changes=[_change("ghost", SHA_MISSING, "Missing milestone.", "required_fix", "required", "incompatible_missing_required", ["approval"], ["acme/.github#999"])],
+            )
+        })
+        c_ms = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/ghost", [_caller(ref=SHA_1)])], head_sha=SHA_3),
+            compatibility_catalog=cat_missing_milestone, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_ms["compatibility"], "unknown")
+        self.assertEqual(c_ms["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("catalog_change_commit_unavailable", {u["code"] for u in c_ms["uncertainty"]})
+
+    def test_unsupported_overrides_unchanged_and_current_pin_shortcuts(self):
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1, "README.md": "v1"}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V1, "README.md": "v2"}},
+        })
+        # Unchanged workflow where SHA_1 is explicitly declared unsupported -> must NOT return keep_pin!
+        cat_unsup_old = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                supported_revisions=[{"commit_sha": SHA_1, "status": "unsupported", "rationale": "Retired pin.", "evidence": ["acme/.github#901"]}],
+            )
+        })
+        c_old = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/old", [_caller(ref=SHA_1)])], head_sha=SHA_2),
+            compatibility_catalog=cat_unsup_old, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_old["compatibility"], "incompatible_missing_required")
+        self.assertEqual(c_old["migration_recommendation"], "migration_required")
+
+        # Current pin (pinned == target) where target itself is declared unsupported -> review_required_before_migration!
+        cat_unsup_cur = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                supported_revisions=[{"commit_sha": SHA_2, "status": "unsupported", "rationale": "Broken target.", "evidence": ["acme/.github#902"]}],
+            )
+        })
+        c_cur = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/cur", [_caller(ref=SHA_2, pin_status="current")])], head_sha=SHA_2),
+            compatibility_catalog=cat_unsup_cur, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_cur["compatibility"], "incompatible_missing_required")
+        self.assertEqual(c_cur["migration_recommendation"], "review_required_before_migration")
+
+    def test_potential_required_fix_unverified_prereqs_and_unassessed_commit_precedence(self):
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V3_DEFAULT_CHANGED}},
+            SHA_3: {"parents": [SHA_2], "files": {".github/workflows/pr-intake.yml": WF_V3_DEFAULT_CHANGED + "# extra\n"}},
+        })
+        # 1. Potential-only required_fix (dynamic applies_when) must report unknown + review_required (not confirmed incompatible).
+        cat_pot = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                changes=[_change("pot-req", SHA_2, "Scoped fix.", "required_fix", "required", "incompatible_missing_required", ["approval"], ["acme/.github#910"], applies_when={"inputs": {"provenance-only": False}})],
+            )
+        })
+        c_pot = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/pot", [_caller(ref=SHA_1, with_map={"pr-number": {"kind": "literal", "value": 1}, "provenance-only": {"kind": "expression", "expression": "${{ vars.P }}"}, "soft-size-limit": {"kind": "literal", "value": 4000}})])], head_sha=SHA_2),
+            compatibility_catalog=cat_pot, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_pot["compatibility"], "unknown")
+        self.assertEqual(c_pot["migration_recommendation"], "review_required_before_migration")
+
+        # 2. Confirmed required_fix with unobserved trigger prerequisite must require review, not bare migration_required.
+        cat_trig = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                changes=[_change("trig-req", SHA_2, "Requires closed trigger.", "required_fix", "required", "incompatible_missing_required", ["triggers"], ["acme/.github#911"], required_triggers={"pull_request_target": ["closed"]})],
+            )
+        })
+        caller_no_triggers = _caller(ref=SHA_1, with_map={"pr-number": {"kind": "literal", "value": 1}, "soft-size-limit": {"kind": "literal", "value": 4000}})
+        del caller_no_triggers["caller_interface"]["triggers"]
+        c_trig = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/trig", [caller_no_triggers])], head_sha=SHA_2),
+            compatibility_catalog=cat_trig, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_trig["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("caller_triggers_unobserved", {u["code"] for u in c_trig["uncertainty"]})
+
+        # 3. Review-level default diff + unassessed commit (SHA_3 > assessed_through SHA_2) must NOT claim compatible_with_behavior_differences.
+        cat_review_unass = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_2)})
+        c_ru = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/ru", [_caller(ref=SHA_1)])], head_sha=SHA_3),
+            compatibility_catalog=cat_review_unass, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_ru["compatibility"], "unknown")
+        self.assertEqual(c_ru["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("unassessed_workflow_changes", {u["code"] for u in c_ru["uncertainty"]})
+
+    def test_secrets_inherit_negative_control_and_unobserved_removed_secret(self):
+        wf_sec_req = WF_V1.replace("API_KEY: {required: false}", "API_KEY: {required: true}")
+        wf_sec_removed = WF_V1.replace("    secrets:\n      API_KEY: {required: false}\n", "    secrets: {}\n")
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": wf_sec_req}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": wf_sec_req + "# opt\n"}},
+            SHA_3: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": wf_sec_removed}},
+        })
+        cat = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_2)})
+        # Negative control: API_KEY was ALREADY required at SHA_1, so secrets: inherit at SHA_2 is clean.
+        c_ok = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/ok", [_caller(ref=SHA_1, secrets={"mode": "inherit"})])], head_sha=SHA_2),
+            compatibility_catalog=cat, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_ok["migration_recommendation"], "keep_pin")
+        self.assertEqual(c_ok["interface_differences"], [])
+
+        # Unobserved caller_interface when target removes a secret -> workflow_secret_removed (unverified_breaking).
+        cat3 = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_3)})
+        c_rem = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/rem", [_caller(ref=SHA_1, include_interface=False)])], head_sha=SHA_3),
+            compatibility_catalog=cat3, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_rem["compatibility"], "unknown")
+        self.assertEqual(c_rem["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("workflow_secret_removed", {d["kind"] for d in c_rem["interface_differences"]})
+
+    def test_malformed_caller_interface_checks_only_policy_contradictory_pin_and_public_retired_redaction(self):
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V2_OPTIONAL}},
+        })
+        compat = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_2)})
+        malformed_caller = _caller(ref=SHA_1)
+        malformed_caller["caller_interface"] = {
+            "with": {"pr-number": "not-a-dict", "provenance-only": {"kind": "literal"}},
+            "secrets": {"mode": "explicit", "names": [123]},
+            "permissions": {"mode": "explicit", "scopes": ["not-a-dict"]},
+            "triggers": {"pull_request_target": "not-a-list"},
+            "referenced_outputs": [456],
+        }
+        contradictory_caller = _caller(job="bad-pin", ref_kind="sha", ref=SHA_1, pin_status="local")
+        policy_checks_only = {
+            "schema_version": 1, "policy_id": "checks-only",
+            "repositories": {
+                "acme/checks-only": {"checks": {"required_contexts": ["ci"]}},
+                "acme/bad-pin-repo": {"pins": {"approved_workflow_revisions": {"pr-intake.yml": [SHA_1]}}},
+            },
+        }
+        inv = _inventory([
+            _repo_record("acme/checks-only", [malformed_caller]),
+            _repo_record("acme/bad-pin-repo", [contradictory_caller]),
+        ], head_sha=SHA_2)
+        report = wc.evaluate_workflow_compatibility(
+            inv, compatibility_catalog=compat, policy=policy_checks_only, rev_source=revs, inventory_source="synthetic_fixture"
+        )
+        by_repo = {c["repo"]: c for c in report["callers"]}
+
+        co = by_repo["acme/checks-only"]
+        self.assertEqual(co["policy_approval_status"], "not_configured")
+        self.assertEqual(co["policy_drift_status"], "not_evaluated")
+        self.assertEqual(co["compatibility"], "unknown")
+        self.assertEqual(co["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("malformed_caller_interface", {u["code"] for u in co["uncertainty"]})
+
+        bp = by_repo["acme/bad-pin-repo"]
+        self.assertEqual(bp["policy_approval_status"], "unknown")
+        self.assertEqual(bp["policy_drift_status"], "indeterminate")
+        self.assertIn("malformed_caller_observation", {u["code"] for u in bp["uncertainty"]})
+
+        # Public-scope redaction of retired_repositories reason & private replaced_by.
+        raw_cat = {
+            "schema_version": 1, "policy_id": "ret-cat",
+            "categories": {
+                **{n: {"description": n, "enrollment": "active", "defaults": {"pins": {"required_workflows": ["pr-intake.yml"]}}} for n in ("infrastructure", "applications", "extensions", "research", "profile")},
+                "retired": {"description": "retired", "enrollment": "excluded"},
+            },
+            "repositories": {},
+            "retired_repositories": {
+                "acme/pub-retired": {
+                    "category": "retired",
+                    "reason": "migrated to internal confidential platform",
+                    "replaced_by": "acme/secret-private-successor",
+                }
+            },
+        }
+        r_ret = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/pub-retired", [_caller(ref=SHA_1)])], head_sha=SHA_2, scope="public-participating"),
+            compatibility_catalog=compat, policy_catalog=raw_cat, rev_source=revs, inventory_source="provided_snapshot",
+        )
+        dumped = json.dumps(r_ret) + wc.format_markdown(r_ret)
+        self.assertNotIn("secret-private-successor", dumped)
+        self.assertNotIn("internal confidential platform", dumped)
+        self.assertEqual(
+            r_ret["retired_repositories_observed"],
+            [{"repo": "acme/pub-retired", "reason": "retired", "replaced_by_redacted": True}],
+        )
+
+    def test_deep_snapshot_history_iterative_and_no_pep701_nested_fstring_quotes(self):
+        # 1,500-commit chain exceeds Python's default recursion limit (~1000) if recursive.
+        commits: dict[str, dict] = {}
+        prev: str | None = None
+        for i in range(1500):
+            sha = f"{i:040x}"
+            commits[sha] = {"parents": [prev] if prev else [], "files": {".github/workflows/pr-intake.yml": WF_V1}}
+            prev = sha
+        deep_revs = _rev_source(commits)
+        first, last = f"{0:040x}", f"{1499:040x}"
+        self.assertEqual(deep_revs.latest_touching_commit(last, [".github/workflows/pr-intake.yml"]), first)
+        self.assertEqual(deep_revs.list_touching_commits(first, last, [".github/workflows/pr-intake.yml"]), [])
+
+        # Guard Python <= 3.11 syntax compatibility: no same-quote nesting inside f-strings.
+        import re
+        for script_name in ("inventory-rules.py", "report-drift.py", "workflow-compatibility.py"):
+            src = (ROOT / "scripts" / script_name).read_text(encoding="utf-8")
+            for idx, line in enumerate(src.splitlines(), 1):
+                self.assertIsNone(
+                    re.search(r"f'([^'\n]*\{[^}\n]*'[^}\n]*\}[^'\n]*)'", line),
+                    f"PEP 701 single-quoted nested f-string in {script_name}:{idx}",
+                )
+                self.assertIsNone(
+                    re.search(r'f"([^"\n]*\{[^}\n]*"[^}\n]*\}[^"\n]*)"', line),
+                    f"PEP 701 double-quoted nested f-string in {script_name}:{idx}",
+                )
 
 
 if __name__ == "__main__":

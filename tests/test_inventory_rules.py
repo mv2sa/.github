@@ -1317,6 +1317,65 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertIs(by_job["review"]["executable"], False)
         self.assertEqual(by_job["review"]["inactive_reason"], "workflow_disabled_manually")
 
+    def test_cyclic_yaml_anchors_alias_dag_and_deep_nesting_are_bounded(self):
+        snap = _sanitized_snapshot()
+        # 1. Self-referencing YAML anchor + exponential alias fan-out ("billion laughs") must finish cleanly.
+        alias_lines = ["    env:", "      a0: &a0 ['x', 'x']"]
+        for i in range(1, 22):
+            alias_lines.append(f"      a{i}: &a{i} [*a{i - 1}, *a{i - 1}]")
+        cyclic_wf = (
+            "name: Cyclic\n"
+            "on: pull_request_target\n"
+            "jobs:\n"
+            "  intake:\n"
+            f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+            "  other:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: echo ${{ needs.intake.outputs.out1 }}\n"
+            "    with: &cycle\n"
+            "      self: *cycle\n"
+            + "\n".join(alias_lines)
+            + "\n"
+        )
+        # 2. Deeply nested non-aliased list (> MAX_OUTPUT_WALK_DEPTH) triggers yaml_complexity_limit gracefully.
+        deep_nested = "[" * 40 + "'${{ needs.intake.outputs.hidden }}'" + "]" * 40
+        deep_wf = (
+            "name: Deep\n"
+            "on: pull_request_target\n"
+            "jobs:\n"
+            "  intake:\n"
+            f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+            "  other:\n"
+            "    runs-on: ubuntu-latest\n"
+            f"    env: {{payload: {deep_nested}}}\n"
+        )
+        snap["repos"]["acme/yaml-stress"] = {
+            "meta": _make_repo_meta("yaml-stress"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True},
+            "actions_workflow_permissions": {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
+            "actions_workflows": [
+                {"path": ".github/workflows/cyclic.yml", "state": "active"},
+                {"path": ".github/workflows/deep.yml", "state": "active"},
+            ],
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/cyclic.yml": cyclic_wf,
+                ".github/workflows/deep.yml": deep_wf,
+            },
+        }
+        res = inv.collect_inventory(inv.SnapshotClient(snap), owner="acme", repos=["acme/yaml-stress"])
+        rec = res["repositories"][0]
+        by_file = {c["caller_file"]: c for c in rec["workflows"]["reusable_callers"]}
+        self.assertEqual(by_file[".github/workflows/cyclic.yml"]["caller_interface"]["referenced_outputs"], ["out1"])
+        self.assertNotIn("referenced_outputs", by_file[".github/workflows/deep.yml"]["caller_interface"])
+        self.assertIn("deep.yml", rec["workflows"]["parse_errors"])
+        self.assertIs(rec["workflows"]["complete"], False)
+        self.assertTrue(any(u["reason"] == "yaml_complexity_limit" for u in rec["unknowns"]))
+
 
 if __name__ == "__main__":
     unittest.main()

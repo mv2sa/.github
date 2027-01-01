@@ -679,26 +679,43 @@ def _normalize_caller_triggers(doc: dict[str, Any]) -> dict[str, list[str]]:
     return dict(sorted(triggers.items()))
 
 
-def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> list[str]:
+MAX_OUTPUT_WALK_DEPTH = 32
+MAX_OUTPUT_WALK_NODES = 10_000
+
+
+def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> tuple[list[str] | None, bool]:
     pattern = re.compile(rf"\bneeds\.{re.escape(target_job_id)}\.outputs\.([A-Za-z0-9_-]+)\b")
     found: set[str] = set()
+    seen_containers: set[int] = set()
+    stack: list[tuple[Any, int]] = [
+        (other_job, 0) for other_id, other_job in jobs.items() if str(other_id) != target_job_id
+    ]
+    nodes_visited = 0
 
-    def _walk(node: Any) -> None:
+    while stack:
+        node, depth = stack.pop()
+        nodes_visited += 1
+        if depth > MAX_OUTPUT_WALK_DEPTH or nodes_visited > MAX_OUTPUT_WALK_NODES:
+            return None, True
         if isinstance(node, str):
             for match in pattern.finditer(node):
                 found.add(match.group(1))
         elif isinstance(node, list):
+            nid = id(node)
+            if nid in seen_containers:
+                continue
+            seen_containers.add(nid)
             for item in node:
-                _walk(item)
+                stack.append((item, depth + 1))
         elif isinstance(node, dict):
+            nid = id(node)
+            if nid in seen_containers:
+                continue
+            seen_containers.add(nid)
             for val in node.values():
-                _walk(val)
+                stack.append((val, depth + 1))
 
-    for other_id, other_job in jobs.items():
-        if str(other_id) == target_job_id:
-            continue
-        _walk(other_job)
-    return sorted(found)
+    return sorted(found), False
 
 
 def _extract_caller_interface(
@@ -707,14 +724,17 @@ def _extract_caller_interface(
     job_id: str,
     job: dict[str, Any],
     triggers: dict[str, list[str]],
-) -> dict[str, Any]:
-    return {
+) -> tuple[dict[str, Any], bool]:
+    ref_outputs, truncated = _collect_referenced_outputs(jobs, job_id)
+    iface: dict[str, Any] = {
         "with": _normalize_caller_with(job.get("with")),
         "secrets": _normalize_caller_secrets(job.get("secrets")),
         "permissions": _normalize_caller_permissions(doc, job),
         "triggers": dict(triggers),
-        "referenced_outputs": _collect_referenced_outputs(jobs, job_id),
     }
+    if ref_outputs is not None:
+        iface["referenced_outputs"] = ref_outputs
+    return iface, truncated
 
 
 def _is_job_statically_disabled(job: dict[str, Any]) -> bool:
@@ -980,6 +1000,17 @@ def _inspect_workflows(
             parsed_uses = _parse_reusable_uses(uses, owner, slug) if isinstance(uses, str) else None
             if parsed_uses:
                 pin_status = _classify_pin(parsed_uses["ref_kind"], parsed_uses["ref"], source_head_sha)
+                caller_iface, iface_truncated = _extract_caller_interface(
+                    doc, jobs, str(job_id), job, wf_triggers
+                )
+                if iface_truncated and fname not in parse_errors:
+                    parse_errors.append(fname)
+                    _add_unknown(
+                        unknowns,
+                        f"workflows.{fname}.referenced_outputs",
+                        "yaml_complexity_limit",
+                        "Workflow YAML exceeded bounded output-reference traversal limit.",
+                    )
                 caller_entry = {
                     "caller_file": fpath,
                     "job": str(job_id),
@@ -989,9 +1020,7 @@ def _inspect_workflows(
                     "ref": parsed_uses["ref"],
                     "pin_status": pin_status,
                     "job_disabled": job_disabled,
-                    "caller_interface": _extract_caller_interface(
-                        doc, jobs, str(job_id), job, wf_triggers
-                    ),
+                    "caller_interface": caller_iface,
                 }
                 reusable_callers.append(caller_entry)
 

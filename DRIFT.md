@@ -314,16 +314,32 @@ Incomplete evidence is never coerced into compatibility or approval, and remains
 distinct from an observed incompatibility:
 
 - Missing or unavailable revisions emit `missing_target_revision`,
-  `target_revision_unavailable`, or `pinned_revision_unavailable`.
+  `target_revision_unavailable`, or `pinned_revision_unavailable` (unknown
+  central `head_sha` never falls back silently to a local checkout `HEAD`, and
+  unavailable target commits stay `unknown` even when the configured SHA
+  matches).
 - Older inventory snapshots without `caller_interface` emit
-  `caller_interface_unobserved`; potentially breaking workflow contract changes
-  stay `compatibility: "unknown"` with `review_required_before_migration`.
+  `caller_interface_unobserved`; malformed nested `caller_interface` shapes emit
+  `malformed_caller_interface` without aborting the report; potentially breaking
+  workflow contract changes (including newly required `secrets: inherit` secrets
+  or removed secrets with unobserved mappings) stay `compatibility: "unknown"`
+  with `review_required_before_migration`.
 - Dynamic expressions (`${{ ... }}`) on inputs used by `applies_when` fail closed:
-  changes remain conservatively included (`dynamic_or_unobserved_input_for_change`)
-  while conditional `supported_revisions` exemptions do not match
-  (`support_condition_unverified`).
-- Undeclared workflows with central-repository tree changes emit
-  `missing_dependency_declaration` instead of assuming zero external dependencies.
+  changes remain conservatively included (`dynamic_or_unobserved_input_for_change`),
+  potential-only required fixes stay `compatibility: "unknown"` with
+  `review_required_before_migration`, and conditional `supported_revisions`
+  exemptions do not match (`support_condition_unverified`).
+- Missing declared dependencies (`declared_dependency_missing`), unavailable Git
+  history or ancestry (`history_unavailable`, `ancestry_check_failed`), missing
+  catalog milestone commits (`catalog_change_commit_unavailable`), and undeclared
+  workflows with central-repository tree changes (`missing_dependency_declaration`)
+  all fail closed rather than assuming equivalence.
+- Repositories enrolled without a `pins` policy section report
+  `policy_approval_status: "not_configured"` and
+  `policy_drift_status: "not_evaluated"`. Under `public-participating` scope,
+  `retired_repositories_observed` strips free-form catalog reasons and redacts
+  `replaced_by` unless the replacement repository is affirmatively public in the
+  inventory.
 
 ### Authorized Future Migration and Rollback Procedure
 

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -96,6 +97,17 @@ DEFAULT_TRIGGER_TYPES: dict[str, frozenset[str]] = {
     "issue_comment": frozenset({"created", "edited", "deleted"}),
     "pull_request_review": frozenset({"submitted", "edited", "dismissed"}),
 }
+UNVERIFIED_PREREQ_CODES = frozenset(
+    {
+        "caller_triggers_unobserved",
+        "caller_trigger_types_unspecified",
+        "caller_permissions_unverified",
+        "caller_secrets_unverified",
+        "caller_outputs_unobserved",
+        "malformed_caller_interface",
+        "dynamic_or_unobserved_input_for_change",
+    }
+)
 SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9_./-]{0,239}$")
 SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,120}$")
 INPUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
@@ -420,7 +432,7 @@ class GitRevisionSource:
     def __init__(self, repo_root: Path | str) -> None:
         self.repo_root = Path(repo_root).resolve()
         self._commit_cache: dict[str, bool] = {}
-        self._ancestor_cache: dict[tuple[str, str], bool] = {}
+        self._ancestor_cache: dict[tuple[str, str], bool | None] = {}
         self._blob_cache: dict[tuple[str, str], str | None] = {}
         self._file_cache: dict[tuple[str, str], str | None] = {}
         self._tree_cache: dict[str, str | None] = {}
@@ -430,7 +442,7 @@ class GitRevisionSource:
         try:
             return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
-            return subprocess.CompletedProcess(cmd, 1, "", "git command failed")
+            return subprocess.CompletedProcess(cmd, 128, "", "git command failed")
 
     def resolve_rev(self, rev: str) -> str | None:
         if not isinstance(rev, str) or not rev or ".." in rev:
@@ -449,14 +461,20 @@ class GitRevisionSource:
             self._commit_cache[sha] = proc.returncode == 0 and proc.stdout.strip() == "commit"
         return self._commit_cache[sha]
 
-    def is_ancestor(self, older_sha: str, newer_sha: str) -> bool:
+    def is_ancestor(self, older_sha: str, newer_sha: str) -> bool | None:
         if not (self.has_commit(older_sha) and self.has_commit(newer_sha)):
             return False
         if older_sha == newer_sha:
             return True
         key = (older_sha, newer_sha)
         if key not in self._ancestor_cache:
-            self._ancestor_cache[key] = self._run_git(["merge-base", "--is-ancestor", older_sha, newer_sha]).returncode == 0
+            proc = self._run_git(["merge-base", "--is-ancestor", older_sha, newer_sha])
+            if proc.returncode == 0:
+                self._ancestor_cache[key] = True
+            elif proc.returncode == 1:
+                self._ancestor_cache[key] = False
+            else:
+                self._ancestor_cache[key] = None
         return self._ancestor_cache[key]
 
     def get_tree_sha(self, sha: str) -> str | None:
@@ -489,13 +507,13 @@ class GitRevisionSource:
             self._file_cache[key] = proc.stdout if proc.returncode == 0 else None
         return self._file_cache[key]
 
-    def list_touching_commits(self, base_sha: str, target_sha: str, paths: list[str]) -> list[str]:
+    def list_touching_commits(self, base_sha: str, target_sha: str, paths: list[str]) -> list[str] | None:
         if not (self.has_commit(base_sha) and self.has_commit(target_sha)) or not paths:
-            return []
+            return None
         safe_paths = [_require_safe_rel_path(p, "path") for p in paths]
         proc = self._run_git(["log", "--reverse", "--format=%H", f"{base_sha}..{target_sha}", "--", *safe_paths])
         if proc.returncode != 0:
-            return []
+            return None
         return [line.strip().lower() for line in proc.stdout.splitlines() if INV.SHA_RE.fullmatch(line.strip().lower())]
 
     def latest_touching_commit(self, target_sha: str, paths: list[str]) -> str | None:
@@ -605,21 +623,24 @@ class SnapshotRevisionSource:
     def _topo_ancestors_oldest_first(self, target_sha: str, stop_set: set[str]) -> list[str]:
         order: list[str] = []
         visited: set[str] = set()
-
-        def _dfs(node: str) -> None:
+        stack: list[tuple[str, bool]] = [(target_sha, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                order.append(node)
+                continue
             if node in visited or node in stop_set or node not in self._commits:
-                return
+                continue
             visited.add(node)
-            for parent in self._commits[node]["parents"]:
-                _dfs(parent)
-            order.append(node)
-
-        _dfs(target_sha)
+            stack.append((node, True))
+            for parent in reversed(self._commits[node]["parents"]):
+                if parent not in visited and parent not in stop_set:
+                    stack.append((parent, False))
         return order
 
-    def list_touching_commits(self, base_sha: str, target_sha: str, paths: list[str]) -> list[str]:
+    def list_touching_commits(self, base_sha: str, target_sha: str, paths: list[str]) -> list[str] | None:
         if not (self.has_commit(base_sha) and self.has_commit(target_sha)) or not paths:
-            return []
+            return None
         ordered = self._topo_ancestors_oldest_first(target_sha, self._ancestors(base_sha))
         return [sha for sha in ordered if self._commit_touched_paths(sha, paths)]
 
@@ -800,6 +821,120 @@ def _evaluate_applies_when(
     return "unknown" if has_unknown else "matched"
 
 
+def _validate_caller_with(raw_with: Any, uncertainty: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if raw_with is None:
+        return None
+    if not isinstance(raw_with, dict):
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.with must be a JSON object.")
+        return None
+    out: dict[str, Any] = {}
+    malformed = False
+    for key, entry in raw_with.items():
+        if not isinstance(key, str) or not key:
+            malformed = True
+            continue
+        if not isinstance(entry, dict):
+            out[key] = {"kind": "malformed"}
+            malformed = True
+            continue
+        kind = entry.get("kind")
+        if kind == "literal" and "value" in entry:
+            val = entry["value"]
+            if val is None or isinstance(val, (bool, int, str)) or (isinstance(val, float) and math.isfinite(val)):
+                out[key] = {"kind": "literal", "value": val}
+            else:
+                out[key] = {"kind": "malformed"}
+                malformed = True
+        elif kind == "expression" and isinstance(entry.get("expression"), str):
+            out[key] = {"kind": "expression", "expression": entry["expression"]}
+        elif kind == "complex":
+            out[key] = {"kind": "complex"}
+        else:
+            out[key] = {"kind": "malformed"}
+            malformed = True
+    if malformed:
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.with contains malformed input entries.")
+    return out
+
+
+def _validate_caller_secrets(raw_secrets: Any, uncertainty: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if raw_secrets is None:
+        return None
+    if not isinstance(raw_secrets, dict):
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.secrets must be a JSON object.")
+        return {"mode": "unknown"}
+    mode = raw_secrets.get("mode")
+    if mode in ("inherit", "unknown"):
+        return {"mode": mode}
+    if mode in ("explicit", "none"):
+        names = raw_secrets.get("names", [] if mode == "none" else None)
+        if isinstance(names, list) and all(isinstance(n, str) and n for n in names):
+            return {"mode": mode, "names": list(names)}
+    _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.secrets has an invalid shape.")
+    return {"mode": "unknown"}
+
+
+def _validate_caller_permissions(raw_perms: Any, uncertainty: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if raw_perms is None:
+        return None
+    if not isinstance(raw_perms, dict):
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.permissions must be a JSON object.")
+        return {"mode": "unknown"}
+    mode = raw_perms.get("mode")
+    if mode in ("default", "read-all", "write-all", "unknown"):
+        return {"mode": mode}
+    if mode == "explicit":
+        scopes = raw_perms.get("scopes")
+        if isinstance(scopes, dict) and all(
+            isinstance(k, str) and k and isinstance(v, str) and v.strip().lower() in PERM_LEVELS
+            for k, v in scopes.items()
+        ):
+            return {"mode": "explicit", "scopes": {k.strip().lower(): v.strip().lower() for k, v in scopes.items()}}
+    _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.permissions has an invalid shape.")
+    return {"mode": "unknown"}
+
+
+def _validate_caller_triggers(raw_triggers: Any, uncertainty: list[dict[str, Any]]) -> dict[str, list[str]] | None:
+    if raw_triggers is None:
+        return None
+    if not isinstance(raw_triggers, dict):
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.triggers must be a JSON object.")
+        return None
+    out: dict[str, list[str]] = {}
+    for ev, types in raw_triggers.items():
+        if not isinstance(ev, str) or not ev or not isinstance(types, list) or not all(isinstance(t, str) and t for t in types):
+            _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.triggers contains invalid event or type entries.")
+            return None
+        out[ev] = list(types)
+    return out
+
+
+def _validate_caller_outputs(raw_outputs: Any, present: bool, uncertainty: list[dict[str, Any]]) -> list[str] | None:
+    if not present:
+        _add_uncertainty(uncertainty, "caller_outputs_unobserved", "caller_interface omits referenced_outputs.")
+        return None
+    if isinstance(raw_outputs, list) and all(isinstance(item, str) and item for item in raw_outputs):
+        return list(raw_outputs)
+    _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface.referenced_outputs must be a list of strings.")
+    return None
+
+
+def _validate_caller_interface(raw: Any, uncertainty: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if raw is None:
+        _add_uncertainty(uncertainty, "caller_interface_unobserved", "Inventory snapshot does not include caller_interface metadata (with/secrets/permissions/triggers).")
+        return None
+    if not isinstance(raw, dict):
+        _add_uncertainty(uncertainty, "malformed_caller_interface", "caller_interface must be a JSON object.")
+        return None
+    return {
+        "with": _validate_caller_with(raw.get("with"), uncertainty),
+        "secrets": _validate_caller_secrets(raw.get("secrets"), uncertainty),
+        "permissions": _validate_caller_permissions(raw.get("permissions"), uncertainty),
+        "triggers": _validate_caller_triggers(raw.get("triggers"), uncertainty),
+        "referenced_outputs": _validate_caller_outputs(raw.get("referenced_outputs"), "referenced_outputs" in raw, uncertainty),
+    }
+
+
 def _diff_observed_caller_inputs(
     caller_with: dict[str, Any],
     pinned_inputs: dict[str, dict[str, Any]],
@@ -813,8 +948,11 @@ def _diff_observed_caller_inputs(
             prereqs.append(f"Remove or rename caller input '{name}' before migrating.")
             continue
         target_type = target_inputs[name]["type"]
-        kind = entry.get("kind") if isinstance(entry, dict) else "complex"
-        if kind == "literal" and not _literal_compatible_with_type(entry.get("value"), target_type):
+        kind = entry.get("kind") if isinstance(entry, dict) else "malformed"
+        if kind == "malformed":
+            _add_diff(diffs, "malformed_caller_input", "unverified_breaking", f"Caller observation for input '{name}' is malformed.", input=name)
+            prereqs.append(f"Verify caller input '{name}' matches target type '{target_type}'.")
+        elif kind == "literal" and not _literal_compatible_with_type(entry.get("value"), target_type):
             _add_diff(diffs, "input_type_incompatible", "breaking", f"Caller literal for '{name}' is incompatible with target type '{target_type}'.", input=name, expected_type=target_type)
             prereqs.append(f"Update caller input '{name}' to match target type '{target_type}'.")
         elif kind == "complex":
@@ -894,6 +1032,11 @@ def _diff_secrets(
     if caller_secrets is not None:
         mode = caller_secrets.get("mode")
         if mode == "inherit":
+            if pinned_contract is not None:
+                for name, spec in sorted(target_secrets.items()):
+                    if spec["required"] and (name not in pinned_secrets or not pinned_secrets[name]["required"]):
+                        _add_diff(diffs, "newly_required_secret_inherited", "unverified_breaking", f"Target workflow newly requires secret '{name}'; secrets: inherit does not prove it is configured.", secret=name)
+                        prereqs.append(f"Verify required secret '{name}' is configured in caller repository or environment (forwarded via secrets: inherit).")
             return
         if mode == "unknown":
             _add_uncertainty(uncertainty, "caller_secrets_unverified", "Caller secrets mapping could not be parsed.")
@@ -911,6 +1054,9 @@ def _diff_secrets(
             if spec["required"] and (name not in pinned_secrets or not pinned_secrets[name]["required"]):
                 _add_diff(diffs, "workflow_secret_newly_required", "unverified_breaking", f"Target workflow newly requires secret '{name}' (caller secrets unobserved).", secret=name)
                 prereqs.append(f"Verify caller passes newly required secret '{name}'.")
+        for name in sorted(set(pinned_secrets) - set(target_secrets)):
+            _add_diff(diffs, "workflow_secret_removed", "unverified_breaking", f"Target workflow removed secret '{name}' (caller secrets unobserved).", secret=name)
+            prereqs.append(f"Verify caller does not explicitly pass removed secret '{name}'.")
 
 
 def _diff_permissions(
@@ -1045,32 +1191,42 @@ def _lookup_policy_drift_for_caller(
     caller: dict[str, Any],
     repo_policy: dict[str, Any] | None,
     is_retired: bool,
+    source_head_unknown: bool,
 ) -> tuple[str, str]:
     if is_retired:
         return "retired_excluded", "retired_excluded"
     if repo_policy is None:
         return "unmanaged", "unmanaged"
 
-    pins_policy = repo_policy.get("pins") if isinstance(repo_policy.get("pins"), dict) else {}
+    pins_policy = repo_policy.get("pins")
+    if not isinstance(pins_policy, dict):
+        return "not_configured", "not_evaluated"
+
     target_wf, ref_kind, ref, pin_status = caller.get("target_workflow"), caller.get("ref_kind"), caller.get("ref"), caller.get("pin_status")
     approved_map = pins_policy.get("approved_workflow_revisions")
-    approved_shas = approved_map.get(target_wf) if isinstance(approved_map, dict) and isinstance(target_wf, str) else None
-
-    if ref_kind == "local":
-        approval = "local_allowed" if pins_policy.get("allow_local") is True else "not_approved"
+    allow_local = pins_policy.get("allow_local") is True
+    classified = DR._classify_caller(
+        caller,
+        approved_revisions=approved_map,
+        allow_local=allow_local,
+        complete=True,
+        incomplete_reason=None,
+        source_head_unknown=source_head_unknown,
+    )
+    if classified["outcome"] == "indeterminate":
+        approval = "unknown"
+    elif ref_kind == "local":
+        approval = "local_allowed" if allow_local else "not_approved"
     elif ref_kind == "sha" and isinstance(ref, str) and INV.SHA_RE.fullmatch(ref):
+        approved_shas = approved_map.get(target_wf) if isinstance(approved_map, dict) and isinstance(target_wf, str) else None
         if isinstance(approved_shas, list) and ref in approved_shas:
             approval = "approved_exception"
         elif pin_status == "current":
             approval = "current_allowed"
-        elif pin_status == "stale":
-            approval = "not_approved"
         else:
-            approval = "unknown"
-    elif ref_kind == "tag_or_branch":
-        approval = "not_approved"
+            approval = "not_approved"
     else:
-        approval = "unknown"
+        approval = "not_approved"
 
     if drift_report is None:
         return approval, "unknown"
@@ -1169,13 +1325,26 @@ def _evaluate_inactive_override(rec: dict[str, Any], is_retired: bool) -> None:
         rec["migration_recommendation"] = "not_applicable"
 
 
-def _evaluate_non_sha_caller(rec: dict[str, Any], repo_policy: dict[str, Any] | None, is_retired: bool) -> bool:
+def _evaluate_non_sha_caller(
+    rec: dict[str, Any], caller: dict[str, Any], repo_policy: dict[str, Any] | None, is_retired: bool
+) -> bool:
     if not DR._is_observed_workflow_name(rec["target_workflow"]):
         _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Caller target_workflow is missing or invalid.")
         _evaluate_inactive_override(rec, is_retired)
         return True
     ref_kind = rec["ref_kind"]
+    pin_status = rec["effective_pin_status"]
+    raw_ref = caller.get("ref")
+
+    if pin_status not in DR.CALLER_PIN_STATUSES or ref_kind not in DR.CALLER_REF_KINDS or "ref" not in caller:
+        _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Caller pin_status, ref_kind, or ref is missing or invalid.")
+        _evaluate_inactive_override(rec, is_retired)
+        return True
     if ref_kind == "local":
+        if pin_status != "local" or raw_ref is not None:
+            _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Contradictory local caller reference metadata.")
+            _evaluate_inactive_override(rec, is_retired)
+            return True
         rec["revision_freshness"] = "local"
         pins_policy = repo_policy.get("pins") if isinstance(repo_policy, dict) and isinstance(repo_policy.get("pins"), dict) else {}
         if not is_retired and pins_policy.get("allow_local") is False:
@@ -1185,15 +1354,19 @@ def _evaluate_non_sha_caller(rec: dict[str, Any], repo_policy: dict[str, Any] | 
             _set_outcome(rec, "not_applicable", "not_applicable", "not_applicable", "complete")
         _evaluate_inactive_override(rec, is_retired)
         return True
-    if ref_kind == "tag_or_branch" or rec["effective_pin_status"] == "unpinned":
+    if ref_kind == "tag_or_branch":
+        if pin_status != "unpinned" or not isinstance(raw_ref, str) or not raw_ref or INV.SHA_RE.fullmatch(raw_ref) is not None:
+            _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Contradictory mutable caller reference metadata.")
+            _evaluate_inactive_override(rec, is_retired)
+            return True
         rec["revision_freshness"] = "unpinned"
         _set_outcome(rec, "unknown", "required", "migration_required", "partial")
         rec["known_prerequisites"].append("Replace mutable branch or tag reference with an immutable 40-character commit SHA.")
         _add_uncertainty(rec["uncertainty"], "mutable_reference", "Mutable tag or branch references cannot bind a deterministic workflow revision.")
         _evaluate_inactive_override(rec, is_retired)
         return True
-    if ref_kind != "sha" or not rec["resolved_revision"]:
-        _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Caller reference kind or commit SHA is missing or invalid.")
+    if pin_status not in ("current", "stale", "unknown") or not rec["resolved_revision"]:
+        _add_uncertainty(rec["uncertainty"], "malformed_caller_observation", "Contradictory SHA caller reference or pin_status metadata.")
         _evaluate_inactive_override(rec, is_retired)
         return True
     return False
@@ -1252,7 +1425,7 @@ def _assess_revision_changes(
     wf_spec: dict[str, Any] | None,
     pinned_sha: str,
     target_sha: str,
-    touching_commits: list[str],
+    touching_commits: list[str] | None,
     workflow_changed: bool,
     changed_deps: list[str],
     caller_interface: dict[str, Any] | None,
@@ -1264,20 +1437,27 @@ def _assess_revision_changes(
     evidence: list[str],
     uncertainty: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    history_incomplete = False
+    if (workflow_changed or changed_deps) and (touching_commits is None or not touching_commits):
+        history_incomplete = True
+        _add_uncertainty(uncertainty, "history_unavailable", "Relevant commit history could not be enumerated for changed workflow or dependencies.")
+    commits_list = list(touching_commits or [])
+
     if wf_spec is None:
         _add_uncertainty(uncertainty, "missing_compatibility_declaration", "Workflow is not declared in the compatibility catalog.")
-        if touching_commits:
-            _add_uncertainty(uncertainty, "unassessed_workflow_changes", f"{len(touching_commits)} workflow commit(s) lack compatibility declarations.", commits=touching_commits)
+        if commits_list:
+            _add_uncertainty(uncertainty, "unassessed_workflow_changes", f"{len(commits_list)} workflow commit(s) lack compatibility declarations.", commits=commits_list)
         return {
-            "relevant_changes": [], "unassessed_commits": list(touching_commits),
+            "relevant_changes": [], "unassessed_commits": commits_list, "history_incomplete": history_incomplete,
             "intentionally_supported": False, "deprecated_revision": False,
             "explicitly_unsupported": False, "contradiction": False,
         }
 
-    touching_set = set(touching_commits)
+    touching_set = set(commits_list)
     assessed_through = wf_spec.get("assessed_through")
     assessed_valid = bool(assessed_through and rev_source.has_commit(assessed_through))
     if assessed_through and not assessed_valid:
+        history_incomplete = True
         _add_uncertainty(uncertainty, "assessed_through_unavailable", f"Catalog assessed_through commit {assessed_through[:12]} is unavailable in revision source.")
 
     declared_change_shas: set[str] = set()
@@ -1285,9 +1465,19 @@ def _assess_revision_changes(
     for change in wf_spec["changes"]:
         csha = change["commit_sha"]
         declared_change_shas.add(csha)
-        in_range = csha in touching_set or (
-            rev_source.has_commit(csha) and rev_source.is_ancestor(csha, target_sha) and not rev_source.is_ancestor(csha, pinned_sha)
-        )
+        if not rev_source.has_commit(csha):
+            history_incomplete = True
+            _add_uncertainty(uncertainty, "catalog_change_commit_unavailable", f"Catalog change '{change['id']}' commit {csha[:12]} is unavailable in revision source.")
+            continue
+        in_range = csha in touching_set
+        if not in_range:
+            anc_target = rev_source.is_ancestor(csha, target_sha)
+            anc_pinned = rev_source.is_ancestor(csha, pinned_sha)
+            if anc_target is None or anc_pinned is None:
+                history_incomplete = True
+                _add_uncertainty(uncertainty, "ancestry_check_failed", f"Could not verify ancestry for catalog change '{change['id']}'.")
+                continue
+            in_range = bool(anc_target and not anc_pinned)
         if not in_range:
             continue
         match = _evaluate_applies_when(change.get("applies_when"), caller_interface, pinned_contract, target_contract)
@@ -1310,14 +1500,23 @@ def _assess_revision_changes(
         if change.get("required_triggers"):
             _check_required_triggers(change["required_triggers"], caller_interface, diffs, prereqs, uncertainty)
 
-    unassessed_commits = [
-        csha for csha in touching_commits
-        if csha not in declared_change_shas and not (assessed_valid and rev_source.is_ancestor(csha, assessed_through))
-    ]
+    unassessed_commits: list[str] = []
+    for csha in commits_list:
+        if csha in declared_change_shas:
+            continue
+        if assessed_valid:
+            anc_assessed = rev_source.is_ancestor(csha, assessed_through)
+            if anc_assessed is True:
+                continue
+            if anc_assessed is None:
+                history_incomplete = True
+                _add_uncertainty(uncertainty, "ancestry_check_failed", f"Could not verify whether commit {csha[:12]} precedes assessed_through.")
+        unassessed_commits.append(csha)
+
     if unassessed_commits:
         code = "unassessed_dependency_changes" if (not workflow_changed and changed_deps) else "unassessed_workflow_changes"
         _add_uncertainty(uncertainty, code, f"{len(unassessed_commits)} commit(s) touching workflow or dependencies are not covered by compatibility evidence.", commits=unassessed_commits)
-    elif assessed_valid and touching_commits:
+    elif assessed_valid and commits_list and not history_incomplete:
         evidence.append(f"catalog:assessed_through:{assessed_through[:12]}")
 
     intentionally_supported, deprecated_revision, explicitly_unsupported, contradiction = _evaluate_supported_revisions(
@@ -1325,6 +1524,7 @@ def _assess_revision_changes(
     )
     return {
         "relevant_changes": relevant_changes, "unassessed_commits": unassessed_commits,
+        "history_incomplete": history_incomplete,
         "intentionally_supported": intentionally_supported, "deprecated_revision": deprecated_revision,
         "explicitly_unsupported": explicitly_unsupported, "contradiction": contradiction,
     }
@@ -1337,32 +1537,58 @@ def _decide_outcome(
     assessment: dict[str, Any],
     workflow_changed: bool,
     changed_deps: list[str],
+    missing_deps: list[str],
     wf_spec_present: bool,
     tree_changed: bool,
+    pinned_equals_target: bool = False,
 ) -> None:
     relevant_changes = assessment["relevant_changes"]
     unassessed = assessment["unassessed_commits"]
+    history_incomplete = assessment.get("history_incomplete", False)
     deprecated_revision = assessment.get("deprecated_revision", False)
 
     has_breaking_diff = any(d["severity"] == "breaking" for d in diffs)
     has_unverified_breaking = any(d["severity"] == "unverified_breaking" for d in diffs)
     has_review_diff = any(d["severity"] == "review" for d in diffs)
     has_breaking_change = any(c["impact"] == "breaking_caller_change" for c in relevant_changes)
-    has_required_fix = assessment["explicitly_unsupported"] or any(
-        c["impact"] == "required_fix" or c["compatibility_of_older_revisions"] == "incompatible_missing_required"
-        for c in relevant_changes
+    is_req_change = lambda c: c["impact"] == "required_fix" or c["compatibility_of_older_revisions"] == "incompatible_missing_required"
+    has_confirmed_required_fix = assessment["explicitly_unsupported"] or any(
+        c["applicability"] == "confirmed" and is_req_change(c) for c in relevant_changes
     )
+    has_potential_required_fix = any(c["applicability"] != "confirmed" and is_req_change(c) for c in relevant_changes)
     has_review_change = any(c["migration_necessity"] == "review_required" or c["impact"] == "behavior_change" for c in relevant_changes)
     has_optional_change = any(c["impact"] == "optional_feature" or c["migration_necessity"] == "optional" for c in relevant_changes)
-    completeness = "partial" if (unassessed or rec["uncertainty"]) else "complete"
+    has_unverified_prereq = any(u.get("code") in UNVERIFIED_PREREQ_CODES for u in rec["uncertainty"])
+    incomplete_coverage = bool(unassessed) or history_incomplete
+    completeness = "partial" if (incomplete_coverage or rec["uncertainty"]) else "complete"
 
     if assessment["contradiction"]:
         _set_outcome(rec, "unknown", "review_required", "review_required_before_migration", "insufficient")
         return
+    if has_breaking_diff or has_breaking_change:
+        necessity = "required" if has_confirmed_required_fix else "review_required"
+        _set_outcome(rec, "incompatible_caller_requirements", necessity, "review_required_before_migration", completeness)
+        return
+    if has_unverified_breaking:
+        necessity = "required" if has_confirmed_required_fix else "review_required"
+        _set_outcome(rec, "unknown", necessity, "review_required_before_migration", "insufficient")
+        return
+    if has_confirmed_required_fix:
+        if pinned_equals_target:
+            rec["known_prerequisites"].append("Target revision itself is declared unsupported; choose a supported target revision before migrating.")
+            _set_outcome(rec, "incompatible_missing_required", "required", "review_required_before_migration", completeness)
+        elif incomplete_coverage or has_review_diff or has_unverified_prereq:
+            _set_outcome(rec, "incompatible_missing_required", "required", "review_required_before_migration", "partial")
+        else:
+            _set_outcome(rec, "incompatible_missing_required", "required", "migration_required", completeness)
+        return
+    if has_potential_required_fix:
+        _set_outcome(rec, "unknown", "review_required", "review_required_before_migration", "insufficient")
+        return
 
     if not workflow_changed and not changed_deps:
-        if has_breaking_diff:
-            _set_outcome(rec, "incompatible_caller_requirements", "required", "review_required_before_migration", completeness)
+        if missing_deps or incomplete_coverage:
+            _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
             return
         if not wf_spec_present and tree_changed:
             _add_uncertainty(rec["uncertainty"], "missing_dependency_declaration", "Workflow file is unchanged, but the workflow has no compatibility/dependency declaration and other central repository files changed.")
@@ -1371,18 +1597,12 @@ def _decide_outcome(
         _set_outcome(rec, "compatible_unchanged", "optional" if deprecated_revision else "none", "optional_upgrade" if deprecated_revision else "keep_pin", completeness)
         return
 
-    if has_breaking_diff or has_breaking_change:
-        _set_outcome(rec, "incompatible_caller_requirements", "required" if has_required_fix else "review_required", "review_required_before_migration", completeness)
-    elif has_unverified_breaking:
-        _set_outcome(rec, "unknown", "required" if has_required_fix else "review_required", "review_required_before_migration", "insufficient")
-    elif has_required_fix:
-        if unassessed or has_review_diff:
-            _set_outcome(rec, "incompatible_missing_required", "required", "review_required_before_migration", "partial")
+    if has_review_diff or has_review_change:
+        if incomplete_coverage:
+            _set_outcome(rec, "unknown", "review_required", "review_required_before_migration", "insufficient")
         else:
-            _set_outcome(rec, "incompatible_missing_required", "required", "migration_required", completeness)
-    elif has_review_diff or has_review_change:
-        _set_outcome(rec, "compatible_with_behavior_differences", "review_required", "review_required_before_migration", completeness)
-    elif unassessed:
+            _set_outcome(rec, "compatible_with_behavior_differences", "review_required", "review_required_before_migration", completeness)
+    elif incomplete_coverage:
         _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
     elif has_optional_change or deprecated_revision:
         _set_outcome(rec, "compatible_missing_optional" if has_optional_change else "compatible", "optional", "optional_upgrade", completeness)
@@ -1426,7 +1646,17 @@ def _evaluate_non_ancestor_sha(
     prereqs: list[str],
     evidence: list[str],
 ) -> None:
-    if rev_source.is_ancestor(target_sha, pinned_sha):
+    rev_anc = rev_source.is_ancestor(target_sha, pinned_sha)
+    if rev_anc is None:
+        rec["revision_freshness"] = "unknown"
+        _add_uncertainty(rec["uncertainty"], "ancestry_check_failed", f"Could not determine commit ancestry between {target_sha[:12]} and {pinned_sha[:12]}.")
+        rec["workflow_file_changed"] = pinned_blob != target_blob
+        rec["interface_differences"] = diffs
+        rec["known_prerequisites"] = _dedupe_sorted(prereqs)
+        rec["evidence_references"] = _dedupe_sorted(evidence)
+        _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
+        return
+    if rev_anc:
         rec["revision_freshness"] = "ahead"
         _add_uncertainty(rec["uncertainty"], "pinned_revision_ahead_of_target", f"Pinned commit {pinned_sha[:12]} is ahead of target revision {target_sha[:12]}.")
     else:
@@ -1458,9 +1688,7 @@ def _evaluate_sha_caller(
     dep_paths: list[str] = list(wf_spec["dependencies"]) if wf_spec else []
     relevant_paths = [wf_path, *dep_paths]
 
-    caller_interface = caller.get("caller_interface") if isinstance(caller.get("caller_interface"), dict) else None
-    if caller_interface is None:
-        _add_uncertainty(rec["uncertainty"], "caller_interface_unobserved", "Inventory snapshot does not include caller_interface metadata (with/secrets/permissions/triggers).")
+    caller_interface = _validate_caller_interface(caller.get("caller_interface"), rec["uncertainty"])
 
     if not target_sha or not INV.SHA_RE.fullmatch(target_sha):
         _add_uncertainty(rec["uncertainty"], "missing_target_revision", "Central repository target revision SHA is unknown.")
@@ -1471,8 +1699,8 @@ def _evaluate_sha_caller(
         _add_uncertainty(rec["uncertainty"], "target_revision_unavailable", f"Target revision {target_sha[:12]} is unavailable in the revision source.")
         if pinned_sha == target_sha:
             rec["revision_freshness"] = "current"
-            rec["workflow_file_changed"] = False
-            _set_outcome(rec, "compatible_unchanged", "none", "keep_pin", "partial")
+            rec["evidence_references"] = [f"inventory:pinned_equals_target:{target_sha[:12]}"]
+        _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
         _evaluate_inactive_override(rec, is_retired)
         return
 
@@ -1498,28 +1726,58 @@ def _evaluate_sha_caller(
         rec["revision_freshness"] = "current"
         rec["workflow_file_changed"] = False
         evidence.append(f"git:pinned_equals_target:{target_sha[:12]}")
+        missing_deps = [dep for dep in dep_paths if rev_source.get_blob_sha(target_sha, dep) is None]
+        for dep in missing_deps:
+            _add_uncertainty(rec["uncertainty"], "declared_dependency_missing", f"Declared dependency '{dep}' is absent at target revision {target_sha[:12]}.")
+        if wf_spec is not None:
+            sup_ok, sup_dep, sup_unsup, sup_contra = _evaluate_supported_revisions(
+                wf_spec, pinned_sha, caller_interface, pinned_contract, target_contract, [], prereqs, evidence, rec["uncertainty"]
+            )
+        else:
+            sup_ok, sup_dep, sup_unsup, sup_contra = False, False, False, False
+        rec["intentionally_supported_revision"] = sup_ok
         rec["interface_differences"], rec["known_prerequisites"], rec["evidence_references"] = diffs, _dedupe_sorted(prereqs), _dedupe_sorted(evidence)
         _decide_outcome(
             rec=rec, diffs=diffs,
-            assessment={"relevant_changes": [], "unassessed_commits": [], "intentionally_supported": False, "deprecated_revision": False, "explicitly_unsupported": False, "contradiction": False},
-            workflow_changed=False, changed_deps=[], wf_spec_present=wf_spec is not None, tree_changed=False,
+            assessment={
+                "relevant_changes": [], "unassessed_commits": [], "history_incomplete": False,
+                "intentionally_supported": sup_ok, "deprecated_revision": sup_dep,
+                "explicitly_unsupported": sup_unsup, "contradiction": sup_contra,
+            },
+            workflow_changed=False, changed_deps=[], missing_deps=missing_deps,
+            wf_spec_present=wf_spec is not None, tree_changed=False, pinned_equals_target=True,
         )
         _evaluate_inactive_override(rec, is_retired)
         return
 
-    if not rev_source.is_ancestor(pinned_sha, target_sha):
+    ancestry = rev_source.is_ancestor(pinned_sha, target_sha)
+    if ancestry is None:
+        _add_uncertainty(rec["uncertainty"], "ancestry_check_failed", f"Could not determine commit ancestry between {pinned_sha[:12]} and {target_sha[:12]}.")
+        _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
+        _evaluate_inactive_override(rec, is_retired)
+        return
+    if not ancestry:
         _evaluate_non_ancestor_sha(rec, rev_source, pinned_sha, target_sha, pinned_blob, target_blob, diffs, prereqs, evidence)
         _evaluate_inactive_override(rec, is_retired)
         return
 
     workflow_changed = pinned_blob != target_blob
-    changed_deps = sorted(dep for dep in dep_paths if rev_source.get_blob_sha(pinned_sha, dep) != rev_source.get_blob_sha(target_sha, dep))
+    changed_deps: list[str] = []
+    missing_deps: list[str] = []
+    for dep in dep_paths:
+        p_dep, t_dep = rev_source.get_blob_sha(pinned_sha, dep), rev_source.get_blob_sha(target_sha, dep)
+        if p_dep is None and t_dep is None:
+            missing_deps.append(dep)
+            _add_uncertainty(rec["uncertainty"], "declared_dependency_missing", f"Declared dependency '{dep}' is absent at both pinned and target revisions.")
+        elif p_dep != t_dep:
+            changed_deps.append(dep)
+    changed_deps.sort()
     rec["workflow_file_changed"], rec["changed_dependencies"] = workflow_changed, changed_deps
 
     if not workflow_changed and not changed_deps:
         rec["revision_freshness"] = "repo_stale_workflow_current"
         evidence.append(f"git:blob_identical:{wf_path}@{pinned_blob[:12]}")
-        if wf_spec is not None:
+        if wf_spec is not None and not missing_deps:
             evidence.append(f"catalog:dependencies_verified:{len(dep_paths)}")
     elif not workflow_changed and changed_deps:
         rec["revision_freshness"] = "dependency_changed"
@@ -1535,7 +1793,13 @@ def _evaluate_sha_caller(
         pinned_contract=pinned_contract, target_contract=target_contract, rev_source=rev_source,
         diffs=diffs, prereqs=prereqs, evidence=evidence, uncertainty=rec["uncertainty"],
     )
-    tree_changed = rev_source.get_tree_sha(pinned_sha) != rev_source.get_tree_sha(target_sha)
+    p_tree, t_tree = rev_source.get_tree_sha(pinned_sha), rev_source.get_tree_sha(target_sha)
+    if p_tree is None or t_tree is None:
+        tree_changed = True
+        if wf_spec is None:
+            _add_uncertainty(rec["uncertainty"], "tree_revision_unavailable", "Could not compare central repository tree objects between pinned and target revisions.")
+    else:
+        tree_changed = p_tree != t_tree
     rec["intentionally_supported_revision"] = assessment["intentionally_supported"]
     rec["interface_differences"] = diffs
     rec["relevant_behavior_changes"] = assessment["relevant_changes"]
@@ -1543,7 +1807,7 @@ def _evaluate_sha_caller(
     rec["evidence_references"] = _dedupe_sorted(evidence)
     _decide_outcome(
         rec=rec, diffs=diffs, assessment=assessment, workflow_changed=workflow_changed,
-        changed_deps=changed_deps, wf_spec_present=wf_spec is not None, tree_changed=tree_changed,
+        changed_deps=changed_deps, missing_deps=missing_deps, wf_spec_present=wf_spec is not None, tree_changed=tree_changed,
     )
     _evaluate_inactive_override(rec, is_retired)
 
@@ -1614,7 +1878,26 @@ def _resolve_target_revision(target_rev: str | None, central: dict[str, Any], re
     raw_head = central.get("head_sha")
     if isinstance(raw_head, str) and INV.SHA_RE.fullmatch(raw_head):
         return raw_head
-    return rev_source.resolve_rev("HEAD") if rev_source is not None else None
+    return None
+
+
+def _sanitize_retired_entry(
+    repo: str,
+    is_archived: bool,
+    catalog_entry: dict[str, Any] | None,
+    public_scope: bool,
+    public_inventory_slugs: set[str],
+) -> dict[str, Any]:
+    if not public_scope:
+        return dict(catalog_entry) if catalog_entry is not None else {"repo": repo, "reason": "archived"}
+    sanitized: dict[str, Any] = {"repo": repo, "reason": "archived" if is_archived else "retired"}
+    if catalog_entry and "replaced_by" in catalog_entry:
+        rep = str(catalog_entry["replaced_by"])
+        if rep.lower() in public_inventory_slugs:
+            sanitized["replaced_by"] = rep
+        else:
+            sanitized["replaced_by_redacted"] = True
+    return sanitized
 
 
 def _evaluate_repo_record(
@@ -1628,16 +1911,22 @@ def _evaluate_repo_record(
     validated_compat: dict[str, Any] | None,
     rev_source: Any,
     resolved_target_sha: str | None,
+    source_head_unknown: bool,
+    public_scope: bool,
+    public_inventory_slugs: set[str],
     callers_out: list[dict[str, Any]],
     unavailable: list[dict[str, Any]],
     retired_observed: list[dict[str, Any]],
     unmanaged_observed: list[str],
 ) -> None:
     repo, slug = record["repo"], record["repo"].lower()
-    is_retired = slug in retired_map or record.get("is_archived") is True
+    is_archived = record.get("is_archived") is True
+    is_retired = slug in retired_map or is_archived
     if is_retired:
         category = "retired"
-        retired_observed.append(retired_map.get(slug, {"repo": repo, "reason": "archived"}))
+        retired_observed.append(
+            _sanitize_retired_entry(repo, is_archived, retired_map.get(slug), public_scope, public_inventory_slugs)
+        )
     elif slug in repo_categories:
         category = repo_categories[slug]
     elif policy_present and slug in policy_repos:
@@ -1677,9 +1966,11 @@ def _evaluate_repo_record(
         unavailable.append({"repo": repo, "reason": "malformed_caller_entries", "count": invalid_entries})
 
     for caller in sorted_callers:
-        approval, drift_status = _lookup_policy_drift_for_caller(effective_drift, repo, caller, repo_policy, is_retired)
+        approval, drift_status = _lookup_policy_drift_for_caller(
+            effective_drift, repo, caller, repo_policy, is_retired, source_head_unknown
+        )
         rec = _build_base_caller_record(repo, category, caller, resolved_target_sha, approval, drift_status)
-        if not _evaluate_non_sha_caller(rec, repo_policy, is_retired):
+        if not _evaluate_non_sha_caller(rec, caller, repo_policy, is_retired):
             _evaluate_sha_caller(
                 rec=rec, caller=caller, default_workflow_permissions=default_wf_perms,
                 compat_catalog=validated_compat, rev_source=rev_source, target_sha=resolved_target_sha, is_retired=is_retired,
@@ -1788,6 +2079,7 @@ def evaluate_workflow_compatibility(
         or f"{validated_inv.get('owner', INV.DEFAULT_OWNER)}/.github"
     )
     resolved_target_sha = _resolve_target_revision(target_rev, central, rev_source)
+    source_head_unknown = central.get("head_sha") in (None, "", "unknown")
     policy_repos = validated_policy["repositories"] if validated_policy else {}
     public_scope = validated_inv.get("scope") == "public-participating"
 
@@ -1798,6 +2090,11 @@ def evaluate_workflow_compatibility(
 
     seen_repo_slugs: set[str] = set()
     sorted_records = sorted(validated_inv["repositories"], key=lambda r: r["repo"].lower())
+    public_inventory_slugs = {
+        r["repo"].lower()
+        for r in sorted_records
+        if isinstance(r.get("visibility"), str) and r["visibility"].strip().lower() == "public"
+    }
     for record in sorted_records:
         slug = record["repo"].lower()
         if slug in seen_repo_slugs:
@@ -1807,7 +2104,9 @@ def evaluate_workflow_compatibility(
             record=record, repo_categories=repo_categories, retired_map=retired_map,
             policy_repos=policy_repos, policy_present=validated_policy is not None,
             effective_drift=effective_drift, validated_compat=validated_compat, rev_source=rev_source,
-            resolved_target_sha=resolved_target_sha, callers_out=callers_out, unavailable=unavailable,
+            resolved_target_sha=resolved_target_sha, source_head_unknown=source_head_unknown,
+            public_scope=public_scope, public_inventory_slugs=public_inventory_slugs,
+            callers_out=callers_out, unavailable=unavailable,
             retired_observed=retired_observed, unmanaged_observed=unmanaged_observed,
         )
 
@@ -1848,8 +2147,12 @@ def validate_catalog_against_revisions(catalog: dict[str, Any], rev_source: Any,
     if target_rev and not target_sha:
         errors.append(f"target revision '{target_rev}' could not be resolved")
     for wf_name, spec in catalog["workflows"].items():
-        if target_sha and rev_source.get_blob_sha(target_sha, spec["path"]) is None:
-            errors.append(f"{wf_name}: workflow path '{spec['path']}' not found at target {target_sha[:12]}")
+        if target_sha:
+            if rev_source.get_blob_sha(target_sha, spec["path"]) is None:
+                errors.append(f"{wf_name}: workflow path '{spec['path']}' not found at target {target_sha[:12]}")
+            for dep in spec["dependencies"]:
+                if rev_source.get_blob_sha(target_sha, dep) is None:
+                    errors.append(f"{wf_name}: dependency path '{dep}' not found at target {target_sha[:12]}")
         assessed = spec.get("assessed_through")
         if assessed and not rev_source.has_commit(assessed):
             errors.append(f"{wf_name}: assessed_through commit {assessed} not found")
@@ -1860,8 +2163,10 @@ def validate_catalog_against_revisions(catalog: dict[str, Any], rev_source: Any,
             csha = change["commit_sha"]
             if not rev_source.has_commit(csha):
                 errors.append(f"{wf_name}: change '{change['id']}' commit {csha} not found")
-            elif assessed and rev_source.has_commit(assessed) and not rev_source.is_ancestor(csha, assessed):
-                errors.append(f"{wf_name}: change '{change['id']}' commit {csha[:12]} is not an ancestor of assessed_through {assessed[:12]}")
+            elif assessed and rev_source.has_commit(assessed):
+                anc = rev_source.is_ancestor(csha, assessed)
+                if anc is not True:
+                    errors.append(f"{wf_name}: change '{change['id']}' commit {csha[:12]} is not an ancestor of assessed_through {assessed[:12]}")
     return errors
 
 
@@ -1893,9 +2198,11 @@ def _append_actionable_markdown(lines: list[str], h2: str, callers: list[dict[st
         if rec["known_prerequisites"]:
             lines.append(f"  - Prerequisites: {'; '.join(rec['known_prerequisites'])}")
         if rec["evidence_references"]:
-            lines.append(f"  - Evidence: {', '.join(f'`{e}`' for e in rec['evidence_references'])}")
+            evidence_str = ", ".join(f"`{e}`" for e in rec["evidence_references"])
+            lines.append(f"  - Evidence: {evidence_str}")
         if rec["uncertainty"]:
-            lines.append(f"  - Uncertainty: {', '.join(f'`{u['code']}`' for u in rec['uncertainty'])}")
+            codes_str = ", ".join(f"`{u['code']}`" for u in rec["uncertainty"])
+            lines.append(f"  - Uncertainty: {codes_str}")
 
 
 def _append_secondary_markdown(lines: list[str], h2: str, report: dict[str, Any]) -> None:
