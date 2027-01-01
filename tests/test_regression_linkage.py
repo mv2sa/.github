@@ -963,6 +963,481 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertFalse(any("inventory" in m for m in rec_tl_gap["missing_sources"]))
         self.assertEqual(rec_tl_gap["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
+    def test_live_collector_happy_path_truncation_security_and_observation_export(self):
+        # 1. API path allowlist rejects traversal, control chars, and arbitrary write/non-allowlisted endpoints!
+        for bad_path in (
+            "repos/mv2sa/example/../other/commits",
+            "repos/mv2sa/example/pulls\nGET /user",
+            "repos/mv2sa/example/settings",
+            "user",
+            "orgs/mv2sa/repos",
+            "",
+        ):
+            with self.assertRaises(rl.LinkageError):
+                rl._validate_api_path(bad_path)
+        self.assertEqual(
+            rl._validate_api_path("repos/mv2sa/example/commits?sha=release%2Fv1&since=2026-01-01T12:00:00Z&per_page=100&page=1"),
+            "repos/mv2sa/example/commits?sha=release%2Fv1&since=2026-01-01T12:00:00Z&per_page=100&page=1",
+        )
+
+        # 2. Happy path read-only live GitHub collection with same-repo & cross-repo issues, revert PR, deploy failure, check run, and incidents!
+        base = _baseline_pr(
+            linked_issues=[
+                {"repo": "mv2sa/example", "number": 100, "keyword": "fixes"},
+                {"repo": "mv2sa/tracker", "number": 55, "keyword": "closes"},
+            ]
+        )
+        seen_paths: list[str] = []
+
+        def fake_api_get(path: str):
+            rl._validate_api_path(path)
+            seen_paths.append(path)
+            if path.startswith("repos/mv2sa/example/commits?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([
+                    {
+                        "number": 99,
+                        "state": "closed",
+                        "merged_at": "2026-01-04T12:00:00Z",
+                        "created_at": "2026-01-04T10:00:00Z",
+                        "updated_at": "2026-01-04T12:00:00Z",
+                        "merge_commit_sha": "c" * 40,
+                        "base": {"ref": "main"},
+                        "title": "Revert \"feature #42\"",
+                        "body": f"Reverts mv2sa/example#42\nThis reverts commit {MERGE_SHA}.",
+                        "labels": [],
+                    },
+                    {
+                        "number": 105,
+                        "state": "closed",
+                        "merged_at": "2026-01-12T12:00:00Z",
+                        "created_at": "2026-01-12T09:00:00Z",
+                        "updated_at": "2026-01-12T12:00:00Z",
+                        "merge_commit_sha": "d" * 40,
+                        "base": {"ref": "main"},
+                        "title": "fix(auth): handle null session",
+                        "body": "Follow-up fix for #42",
+                        "labels": [{"name": "bug"}],
+                    },
+                ], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/pulls/99/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/pulls/105/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/issues/100/events?"):
+                return ([
+                    {"id": 1, "event": "closed", "created_at": "2026-01-01T12:00:00Z", "commit_id": MERGE_SHA},
+                ], None)
+            if path.startswith("repos/mv2sa/tracker/issues/55/events?"):
+                return ([
+                    {"id": 2, "event": "closed", "created_at": "2026-01-01T12:00:00Z", "commit_id": MERGE_SHA},
+                    {"id": 3, "event": "reopened", "created_at": "2026-01-05T12:00:00Z"},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/deployments?sha={MERGE_SHA}"):
+                return ([
+                    {"id": 8801, "sha": MERGE_SHA, "environment": "production", "created_at": "2026-01-01T12:15:00Z"},
+                ], None)
+            if path.startswith("repos/mv2sa/example/deployments/8801/statuses?"):
+                return ([
+                    {"id": 9001, "state": "failure", "environment": "production", "created_at": "2026-01-01T12:20:00Z"},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{MERGE_SHA}/check-runs?"):
+                self.assertIn("filter=all", path)
+                return ({"total_count": 2, "check_runs": [
+                    {"id": 7701, "name": "Deployment to Production", "conclusion": "failure",
+                     "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
+                    {"id": 7702, "name": "Publish Test Results", "conclusion": "failure",
+                     "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
+                ]}, None)
+            raise AssertionError(f"Unexpected API path: {path}")
+
+        live_now = rl.parse_ts("2026-01-20T00:00:00Z")
+        live_snap = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base],
+            evaluated_at="2026-01-20T00:00:00Z",
+            api_get=fake_api_get,
+            now_utc=live_now,
+        )
+        rec = rl.evaluate_pr_regressions(base, live_snap, evaluated_at="2026-01-20T00:00:00Z")
+        # d7 is mature & complete: confirmed revert (#99) + cross-repo reopened issue (#55) + failed deployment (8801) = 3!
+        # Name-heuristic check run ("Deployment to Production") lands in uncertain (never fabricates confirmed!),
+        # while "Publish Test Results" is ignored completely (0 links).
+        # d30 and d90 stay immature_open -> None escapes; PR #105 is probable regression_fix (kept separate!).
+        self.assertEqual(rec["windows"]["d7"]["status"], "mature_complete")
+        self.assertEqual(rec["windows"]["d7"]["confirmed_count"], 3)
+        self.assertEqual(rec["windows"]["d30"]["status"], "immature_open")
+        self.assertEqual(rec["follow_up_escapes"], {"7d": 3, "30d": None, "90d": None})
+        self.assertEqual(len(rec["links"]["probable"]), 1)
+        self.assertEqual(len(rec["links"]["uncertain"]), 1)
+        self.assertEqual(rec["links"]["uncertain"][0]["uncertainty_reason"], "check_run_name_heuristic_only")
+        self.assertTrue(any("mv2sa/tracker/issues/55/events" in p for p in seen_paths))
+
+        # 3. observation-escapes export envelope separates probable/uncertain from confirmed follow_up_escapes!
+        env = rl.export_observation_escapes([rec])
+        self.assertEqual(env["record_kind"], "observation_follow_up_escapes")
+        self.assertEqual(env["evaluated_at"], "2026-01-20T00:00:00Z")
+        entry = env["by_pr"]["mv2sa/example#42"]
+        self.assertEqual(entry["follow_up_escapes"], {"7d": 3, "30d": None, "90d": None})
+        self.assertEqual(entry["probable_counts"]["30d"], 1)
+        self.assertEqual(entry["immature_windows"], ["d30", "d90"])
+
+        # 4. API failure and max_pages truncation both fail closed -> incomplete windows with None escapes!
+        def failing_commits_api(path: str):
+            if path.startswith("repos/mv2sa/example/commits?"):
+                return (None, "forbidden")
+            return fake_api_get(path)
+
+        apr_now = rl.parse_ts("2026-04-15T00:00:00Z")
+        snap_err = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=failing_commits_api, now_utc=apr_now
+        )
+        rec_err = rl.evaluate_pr_regressions(base, snap_err, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("commits:unavailable", rec_err["missing_sources"])
+        self.assertEqual(rec_err["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        def truncated_commits_api(path: str):
+            if path.startswith("repos/mv2sa/example/commits?"):
+                full_page = [
+                    {"sha": f"{i:040x}", "commit": {"committer": {"date": "2026-01-03T00:00:00Z"}, "message": "chore: noise"}}
+                    for i in range(1, 101)
+                ]
+                return (full_page, None)
+            return fake_api_get(path)
+
+        snap_tr = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=truncated_commits_api, now_utc=apr_now
+        )
+        rec_tr = rl.evaluate_pr_regressions(base, snap_tr, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("commits:truncated", rec_tr["missing_sources"])
+        self.assertEqual(rec_tr["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 5. evaluated_at before merged_at OR in the future both fail closed in live collector!
+        with self.assertRaises(rl.LinkageError) as ctx_early:
+            rl.collect_repo_followup_live(
+                "mv2sa/example", [base], evaluated_at="2025-12-31T00:00:00Z", api_get=fake_api_get
+            )
+        self.assertEqual(ctx_early.exception.code, "evaluated_at_before_merge")
+        with self.assertRaises(rl.LinkageError) as ctx_fut:
+            rl.collect_repo_followup_live(
+                "mv2sa/example", [base], evaluated_at="2099-01-01T00:00:00Z", api_get=fake_api_get
+            )
+        self.assertEqual(ctx_fut.exception.code, "evaluated_at_in_future")
+
+        # 6. CLI --live --incidents --format observation-escapes works end-to-end with patched _gh_api_get,
+        #    and rejects future --evaluated-at AND --incidents with --snapshot!
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_path = Path(tmp) / "baseline.json"
+            inc_path = Path(tmp) / "incidents.json"
+            snap_path = Path(tmp) / "snap.json"
+            rec_path.write_text(json.dumps(base), encoding="utf-8")
+            snap_path.write_text(json.dumps(_complete_snapshot()), encoding="utf-8")
+            inc_path.write_text(
+                json.dumps([
+                    {
+                        "repo": "mv2sa/example",
+                        "id": "INC-900",
+                        "occurred_at": "2026-01-02T06:00:00Z",
+                        "status": "confirmed",
+                        "causal_pr": 42,
+                        "environment": "staging",
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            orig_get = rl._gh_api_get
+            try:
+                rl._gh_api_get = fake_api_get  # type: ignore[assignment]
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = rl.main([
+                        "--records", str(rec_path),
+                        "--live",
+                        "--incidents", str(inc_path),
+                        "--format", "observation-escapes",
+                    ])
+                self.assertEqual(rc, 0, err_buf.getvalue())
+                cli_env = json.loads(out_buf.getvalue())
+                # Evaluated at current live UTC (all 7d/30d/90d mature): 3 original + 1 staging incident = 4 confirmed escapes!
+                self.assertEqual(cli_env["by_pr"]["mv2sa/example#42"]["follow_up_escapes"], {"7d": 4, "30d": 4, "90d": 4})
+
+                # Future --evaluated-at in --live mode MUST fail closed with exit 2 (never certify future maturity!)
+                out_f, err_f = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_f), contextlib.redirect_stderr(err_f):
+                    rc_f = rl.main([
+                        "--records", str(rec_path),
+                        "--live",
+                        "--evaluated-at", "2099-01-01T00:00:00Z",
+                    ])
+                self.assertEqual(rc_f, 2)
+                self.assertIn("evaluated_at_in_future", err_f.getvalue())
+
+                # --incidents with --snapshot MUST fail closed with exit 2
+                out_s, err_s = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err_s):
+                    rc_s = rl.main([
+                        "--records", str(rec_path),
+                        "--snapshot", str(snap_path),
+                        "--incidents", str(inc_path),
+                        "--evaluated-at", "2026-01-20T00:00:00Z",
+                    ])
+                self.assertEqual(rc_s, 2)
+                self.assertIn("incidents_requires_live", err_s.getvalue())
+
+                # Single-record JSONL incident file (parses as a single JSON object) normalizes cleanly!
+                one_jsonl = Path(tmp) / "one-incident.jsonl"
+                one_jsonl.write_text(
+                    json.dumps({
+                        "repo": "mv2sa/example",
+                        "id": "INC-901",
+                        "occurred_at": "2026-01-02T08:00:00Z",
+                        "status": "confirmed",
+                        "causal_pr": 42,
+                        "environment": "staging",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                inc_map = rl._load_incidents_by_repo(one_jsonl)
+                self.assertEqual(len(inc_map["mv2sa/example"]), 1)
+                self.assertEqual(inc_map["mv2sa/example"][0]["id"], "INC-901")
+            finally:
+                rl._gh_api_get = orig_get  # type: ignore[assignment]
+
+        # 7. Failed or truncated PR file reads (target OR candidate PR) MUST mark pull_requests incomplete!
+        def fail_target_files_api(path: str):
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return (None, "api_error")
+            return fake_api_get(path)
+
+        snap_ftf = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=fail_target_files_api
+        )
+        rec_ftf = rl.evaluate_pr_regressions(base, snap_ftf, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("pull_requests:unavailable", rec_ftf["missing_sources"])
+        self.assertEqual(rec_ftf["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        def trunc_cand_files_api(path: str):
+            if path.startswith("repos/mv2sa/example/pulls/105/files?"):
+                return ([{"filename": f"src/f{i}.py"} for i in range(100)], None)
+            return fake_api_get(path)
+
+        snap_tcf = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=trunc_cand_files_api
+        )
+        rec_tcf = rl.evaluate_pr_regressions(base, snap_tcf, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("pull_requests:truncated", rec_tcf["missing_sources"])
+        self.assertEqual(rec_tcf["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+    def test_copilot_round2_all_seven_live_collector_and_export_findings(self):
+        # 1. Multi-branch revert commit (same SHA reachable from main & release/v1) preserves BOTH branches!
+        # 2. Direct fix commit fetches files so direct_fix_commit_with_ref_and_file_overlap works in live mode!
+        # 3. PR with FIX_BODY_RE + GitHub PR URL (no #N or fix: title) still triggers file fetch!
+        base_main = _baseline_pr(number=42, base_ref="main")
+        base_rel = _baseline_pr(number=43, base_ref="release/v1", merge_sha="e" * 40)
+        revert_sha = "9" * 40
+        direct_fix_sha = "8" * 40
+
+        def api_r2(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": revert_sha, "commit": {"committer": {"date": "2026-01-03T10:00:00Z"}, "message": "Revert #42\n\nReverts #42"}},
+                    {"sha": direct_fix_sha, "commit": {"committer": {"date": "2026-01-04T10:00:00Z"}, "message": "fix: patch auth (#42)"}},
+                ], None)
+            if path.startswith("repos/mv2sa/example/commits?sha=release%2Fv1"):
+                return ([
+                    {"sha": revert_sha, "commit": {"committer": {"date": "2026-01-03T10:00:00Z"}, "message": "Revert #43\n\nReverts #43"}},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{revert_sha}/pulls") or path.startswith(f"repos/mv2sa/example/commits/{direct_fix_sha}/pulls"):
+                return ([], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{revert_sha}?"):
+                return ({"sha": revert_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith(f"repos/mv2sa/example/commits/{direct_fix_sha}?"):
+                return ({"sha": direct_fix_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 200, "state": "closed", "merged_at": "2026-01-05T10:00:00Z", "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-05T10:00:00Z", "merge_commit_sha": "7" * 40, "base": {"ref": "main"},
+                    "title": "Handle session crash", "body": "Bug fix for https://github.com/mv2sa/example/pull/42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?") or path.startswith("repos/mv2sa/example/pulls/43/files?") or path.startswith("repos/mv2sa/example/pulls/200/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        apr_now = rl.parse_ts("2026-04-15T00:00:00Z")
+        snap_r2 = rl.collect_repo_followup_live("mv2sa/example", [base_main, base_rel], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r2, now_utc=apr_now)
+        rec_main = rl.evaluate_pr_regressions(base_main, snap_r2, evaluated_at="2026-04-15T00:00:00Z")
+        rec_rel = rl.evaluate_pr_regressions(base_rel, snap_r2, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertEqual(rec_main["windows"]["d7"]["confirmed_count"], 1)
+        self.assertEqual(rec_rel["windows"]["d7"]["confirmed_count"], 1)
+        # Direct fix commit + FIX_BODY_RE PR both got files -> 2 probable links exported with explicit probable_total=2!
+        self.assertEqual(len(rec_main["links"]["probable"]), 2)
+        env_r2 = rl.export_observation_escapes([rec_main])
+        self.assertEqual(env_r2["by_pr"]["mv2sa/example#42"]["probable_total"], 2)
+        self.assertEqual(env_r2["by_pr"]["mv2sa/example#42"]["uncertain_total"], 0)
+
+        # 4. Short/empty check-runs page below total_count marks deploy_check_runs truncated!
+        def short_check_runs_api(path: str):
+            if "/check-runs?" in path:
+                return ({"total_count": 101, "check_runs": []}, None)
+            return api_r2(path)
+
+        snap_scr = rl.collect_repo_followup_live("mv2sa/example", [base_main], evaluated_at="2026-04-15T00:00:00Z", api_get=short_check_runs_api, now_utc=apr_now)
+        rec_scr = rl.evaluate_pr_regressions(base_main, snap_scr, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("deploy_check_runs:truncated", rec_scr["missing_sources"])
+        self.assertEqual(rec_scr["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 5. Failed non-closing (refs) issue timeline marks issue_timelines unavailable -> incomplete window!
+        base_ref_iss = _baseline_pr(linked_issues=[{"repo": "mv2sa/example", "number": 77, "keyword": "refs"}])
+
+        def fail_ref_issue_api(path: str):
+            if path.startswith("repos/mv2sa/example/issues/77/events?"):
+                return (None, "forbidden")
+            return api_r2(path)
+
+        snap_fri = rl.collect_repo_followup_live("mv2sa/example", [base_ref_iss], evaluated_at="2026-04-15T00:00:00Z", api_get=fail_ref_issue_api, now_utc=apr_now)
+        rec_fri = rl.evaluate_pr_regressions(base_ref_iss, snap_fri, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("issue_timelines:unavailable", rec_fri["missing_sources"])
+        self.assertEqual(rec_fri["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 6. Round-3 fix: later baseline PR's merge commit (in target_merge_shas) AND later target PR itself
+        #    fixing an earlier target PR BOTH receive files so probable overlap links are never lost!
+        later_fix_sha = "6" * 40
+        base_earlier = _baseline_pr(number=42, base_ref="main", merged_at="2026-01-01T12:00:00Z")
+        base_later = _baseline_pr(number=44, base_ref="main", merged_at="2026-01-04T12:00:00Z", merge_sha=later_fix_sha)
+
+        def api_r3(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": later_fix_sha, "commit": {"committer": {"date": "2026-01-04T12:00:00Z"}, "message": "fix: patch auth (#42)"}},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{later_fix_sha}?"):
+                return ({"sha": later_fix_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 44, "state": "closed", "merged_at": "2026-01-04T12:00:00Z", "created_at": "2026-01-04T10:00:00Z",
+                    "updated_at": "2026-01-04T12:00:00Z", "merge_commit_sha": later_fix_sha, "base": {"ref": "main"},
+                    "title": "Follow-up cleanup", "body": "follow-up for #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?") or path.startswith("repos/mv2sa/example/pulls/44/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_r3 = rl.collect_repo_followup_live("mv2sa/example", [base_earlier, base_later], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r3, now_utc=apr_now)
+        rec_earlier = rl.evaluate_pr_regressions(base_earlier, snap_r3, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertEqual(len(rec_earlier["links"]["probable"]), 1)
+        self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["commits"][0]["files"], ["src/auth.py"])
+        self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["pull_requests"][0]["files"], ["src/auth.py"])
+
+        # 7. Round-4 fix: backdated historical --live run (evaluated_at=Jan 10, now_utc=Jan 25) MUST NOT count
+        #    a side-branch revert commit authored Jan 5 but merged Jan 20, and MUST mark commits incomplete!
+        pre_delivery_sha = "5" * 40
+
+        def api_hist(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": pre_delivery_sha, "commit": {"committer": {"date": "2026-01-05T10:00:00Z"}, "message": "Revert #42\n\nReverts #42"}},
+                ], None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 300, "state": "closed", "merged_at": "2026-01-20T10:00:00Z", "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-20T10:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"},
+                    "title": "Revert #42", "body": "Reverts #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_hist = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-01-10T00:00:00Z",
+            api_get=api_hist,
+            now_utc=rl.parse_ts("2026-01-25T00:00:00Z"),
+        )
+        rec_hist = rl.evaluate_pr_regressions(base_earlier, snap_hist, evaluated_at="2026-01-10T00:00:00Z")
+        self.assertEqual(rec_hist["links"]["confirmed"], [])
+        self.assertIn("commits:unavailable", rec_hist["missing_sources"])
+        self.assertEqual(rec_hist["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 8. Round-5 fix: normal live run correlates side-branch constituent revert commit (authored Jan 5,
+        #    merged via PR #300 on Jan 20) to PR #300's delivery timestamp (d7=0, d30=1 deduplicated, never 2!),
+        #    and fails closed when a constituent commit's owning PR cannot be verified!
+        merge_m_sha = "3" * 40
+        const_c_sha = "2" * 40
+
+        def api_constituent(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": merge_m_sha, "parents": [{"sha": MERGE_SHA}, {"sha": const_c_sha}],
+                     "commit": {"committer": {"date": "2026-01-20T10:00:00Z"}, "message": "Merge pull request #300"}},
+                    {"sha": const_c_sha, "parents": [{"sha": MERGE_SHA}],
+                     "commit": {"committer": {"date": "2026-01-05T10:00:00Z"}, "message": "Revert #42\n\nReverts #42"}},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}/pulls"):
+                return ([{"number": 300, "merged_at": "2026-01-20T10:00:00Z", "base": {"ref": "main"}}], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}?"):
+                return ({"sha": const_c_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 300, "state": "closed", "merged_at": "2026-01-20T10:00:00Z", "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-20T10:00:00Z", "merge_commit_sha": merge_m_sha, "base": {"ref": "main"},
+                    "title": "Revert #42", "body": "Reverts #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?") or path.startswith("repos/mv2sa/example/pulls/300/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_const = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-02-05T00:00:00Z",
+            api_get=api_constituent,
+            now_utc=rl.parse_ts("2026-02-05T00:00:00Z"),
+        )
+        rec_const = rl.evaluate_pr_regressions(base_earlier, snap_const, evaluated_at="2026-02-05T00:00:00Z")
+        self.assertEqual(rec_const["follow_up_escapes"], {"7d": 0, "30d": 1, "90d": None})
+        self.assertEqual(len(rec_const["links"]["confirmed"]), 1)
+        self.assertEqual(rec_const["links"]["confirmed"][0]["occurred_at"], "2026-01-20T10:00:00Z")
+
+        def api_constituent_unverified(path: str):
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}/pulls"):
+                return ([], None)
+            return api_constituent(path)
+
+        snap_unv = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-02-05T00:00:00Z",
+            api_get=api_constituent_unverified,
+            now_utc=rl.parse_ts("2026-02-05T00:00:00Z"),
+        )
+        rec_unv = rl.evaluate_pr_regressions(base_earlier, snap_unv, evaluated_at="2026-02-05T00:00:00Z")
+        self.assertIn("commits:unavailable", rec_unv["missing_sources"])
+        self.assertEqual(rec_unv["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
 
 if __name__ == "__main__":
     unittest.main()

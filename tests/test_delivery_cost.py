@@ -2425,6 +2425,26 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertIn("Subscription usage:", md_leg)
         self.assertIn("unknown=1", md_leg)
 
+        #    (e) Round-2 Copilot fix: same resolved revision with different revision_ref alias (`HEAD` vs `main`)
+        #        shares ONE cost pool digest and detects over-allocation across N=1 PRs!
+        up_head = dc.normalize_benchmark_upkeep({
+            "schema_version": 1, "scope": {"revision": "e" * 40, "revision_ref": "HEAD"},
+            "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 3.0, "partial_recorded_usd": None},
+                       "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"}},
+        })
+        up_main = dc.normalize_benchmark_upkeep({
+            "schema_version": 1, "scope": {"revision": "e" * 40, "revision_ref": "main"},
+            "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 3.0, "partial_recorded_usd": None},
+                       "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"}},
+        })
+        assert up_head is not None and up_main is not None
+        self.assertEqual(up_head["upkeep_digest"], up_main["upkeep_digest"])
+        rec_alias1 = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=31, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=up_head, amortization_prs=1)
+        rec_alias2 = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=32, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=up_main, amortization_prs=1)
+        roll_alias = dc.build_cohort_rollup([rec_alias1, rec_alias2])
+        self.assertEqual(len(roll_alias["overall"]["amortized_benchmark_summary"]["cost_pools_observed"]), 1)
+        self.assertTrue(roll_alias["overall"]["amortized_benchmark_summary"]["amortized_share_exceeds_denominator"])
+
 
 if __name__ == "__main__":
     unittest.main()

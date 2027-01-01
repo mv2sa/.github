@@ -663,9 +663,13 @@ def normalize_benchmark_upkeep(raw: Any) -> dict[str, Any] | None:
     scope = raw.get("scope") if isinstance(raw.get("scope"), dict) else {}
     revision = _safe_token(scope.get("revision"), UNKNOWN)
 
+    # Exclude non-canonical revision_ref alias (e.g. HEAD vs main) from cost-pool digest so identical resolved revisions share one pool!
+    canonical_upkeep = deepcopy(raw)
+    if isinstance(canonical_upkeep.get("scope"), dict):
+        canonical_upkeep["scope"].pop("revision_ref", None)
     return {
         "schema_version": 1,
-        "upkeep_digest": _canonical_digest12(raw),
+        "upkeep_digest": _canonical_digest12(canonical_upkeep),
         "revision": revision,
         "reports_total": n_reports,
         "reports_with_known_total": n_known,
