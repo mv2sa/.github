@@ -4475,6 +4475,118 @@ def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -
     return merged
 
 
+def _normalize_legacy_witness_wait_transition(old_timing, new_timing, terminal_at) -> bool:
+    """Normalize only the merge-wait interval made unknown by a removed legacy witness."""
+    if old_timing == new_timing:
+        return True
+    if not all(isinstance(value, dict) for value in (old_timing, new_timing)):
+        return False
+    old_totals = old_timing.get("category_totals")
+    new_totals = new_timing.get("category_totals")
+    old_partition = old_timing.get("timeline_partition")
+    new_partition = new_timing.get("timeline_partition")
+    old_unknown = old_timing.get("unknown_accounting")
+    new_unknown = new_timing.get("unknown_accounting")
+    if not all(
+        isinstance(value, dict)
+        for value in (
+            old_totals,
+            new_totals,
+            old_partition,
+            new_partition,
+            old_unknown,
+            new_unknown,
+        )
+    ):
+        return False
+    old_merge = old_totals.get("merge_wait")
+    old_partition_merge = old_partition.get("merge_wait")
+    new_partition_merge = new_partition.get("merge_wait")
+    old_merge_seconds = (
+        old_partition_merge.get("seconds") if isinstance(old_partition_merge, dict) else None
+    )
+    new_merge_seconds = (
+        new_partition_merge.get("seconds") if isinstance(new_partition_merge, dict) else None
+    )
+    old_unknown_partition = old_partition.get("unknown")
+    new_unknown_partition = new_partition.get("unknown")
+    old_unknown_seconds = (
+        old_unknown_partition.get("seconds")
+        if isinstance(old_unknown_partition, dict)
+        else None
+    )
+    new_unknown_seconds = (
+        new_unknown_partition.get("seconds")
+        if isinstance(new_unknown_partition, dict)
+        else None
+    )
+    old_unattributed = old_unknown.get("unattributed_pr_seconds")
+    new_unattributed = new_unknown.get("unattributed_pr_seconds")
+    old_intervals = old_unknown.get("unknown_intervals")
+    new_intervals = new_unknown.get("unknown_intervals")
+    if not (
+        _is_int(old_merge)
+        and old_merge > 0
+        and old_merge_seconds == old_merge
+        and new_totals.get("merge_wait") == 0
+        and new_merge_seconds == 0
+        and _is_int(old_unknown_seconds)
+        and _is_int(new_unknown_seconds)
+        and new_unknown_seconds == old_unknown_seconds + old_merge
+        and _is_int(old_unattributed)
+        and _is_int(new_unattributed)
+        and new_unattributed == old_unattributed + old_merge
+        and isinstance(old_intervals, list)
+        and isinstance(new_intervals, list)
+        and isinstance(terminal_at, str)
+    ):
+        return False
+
+    def interval_counts(intervals):
+        counts = {}
+        for interval in intervals:
+            if not isinstance(interval, dict):
+                return None
+            key = json.dumps(interval, sort_keys=True, separators=(",", ":"))
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    old_counts = interval_counts(old_intervals)
+    new_counts = interval_counts(new_intervals)
+    if old_counts is None or new_counts is None:
+        return False
+    if any(count > new_counts.get(key, 0) for key, count in old_counts.items()):
+        return False
+    extra = []
+    remaining = dict(old_counts)
+    for interval in new_intervals:
+        key = json.dumps(interval, sort_keys=True, separators=(",", ":"))
+        if remaining.get(key, 0):
+            remaining[key] -= 1
+        else:
+            extra.append(interval)
+    if (
+        not extra
+        or sum(item.get("seconds", 0) for item in extra if _is_int(item.get("seconds")))
+        != old_merge
+        or any(
+            item.get("reason") != "unattributed_pr_gap"
+            or item.get("end") != terminal_at
+            or not _is_int(item.get("seconds"))
+            or item["seconds"] <= 0
+            for item in extra
+        )
+    ):
+        return False
+
+    old_totals["merge_wait"] = 0
+    old_partition_merge["seconds"] = 0
+    old_unknown_partition["seconds"] = new_unknown_seconds
+    old_unknown["unattributed_pr_seconds"] = new_unattributed
+    old_unknown["unknown_intervals"] = json.loads(json.dumps(new_intervals))
+    return old_timing == new_timing
+
+
 def _legacy_witness_replay_compatible(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
     """Preserve only a prior verified record for an unchanged legacy long-base replay."""
     if _watermark(existing) != _watermark(incoming):
@@ -4553,6 +4665,53 @@ def _legacy_witness_replay_compatible(existing: dict[str, Any], incoming: dict[s
 
     old_normalized = without_witness_fields(existing, old_verified=True)
     new_normalized = without_witness_fields(incoming, old_verified=False)
+    old_verification = old_normalized.get("verification")
+    new_verification = new_normalized.get("verification")
+    old_policy = old_normalized.get("policy")
+    new_policy = new_normalized.get("policy")
+    coverage_transition = False
+    if all(
+        isinstance(value, dict)
+        for value in (old_verification, new_verification, old_policy, new_policy)
+    ):
+        required_checks = old_policy.get("required_checks")
+        old_coverage = old_verification.get("required_checks_coverage")
+        new_coverage = new_verification.get("required_checks_coverage")
+        if (
+            required_checks == new_policy.get("required_checks")
+            and isinstance(required_checks, list)
+            and REV.PROVENANCE_CONTEXT in required_checks
+            and old_verification.get("required_checks_source_attested") is True
+            and new_verification.get("required_checks_source_attested") is True
+            and old_coverage in ("verified", "verified_against_current_policy")
+            and new_coverage == "partial"
+        ):
+            # The only allowed coverage downgrade is the provenance check whose
+            # legacy witness is already proven by the old ledger record.
+            old_verification["required_checks_coverage"] = "legacy_witness_replay"
+            new_verification["required_checks_coverage"] = "legacy_witness_replay"
+            coverage_transition = True
+
+    if coverage_transition:
+        old_timing = old_normalized.get("timing")
+        new_timing = new_normalized.get("timing")
+        old_pr = old_normalized.get("pr")
+        terminal_at = (
+            (old_pr.get("merged_at") or old_pr.get("closed_at"))
+            if isinstance(old_pr, dict)
+            else None
+        )
+        if not _normalize_legacy_witness_wait_transition(old_timing, new_timing, terminal_at):
+            return False
+
+    for normalized in (old_normalized, new_normalized):
+        missing_data = normalized.get("missing_data")
+        timing = normalized.get("timing")
+        window = timing.get("window") if isinstance(timing, dict) else None
+        censored = window.get("censored") if isinstance(window, dict) else None
+        if isinstance(missing_data, list) and isinstance(censored, bool):
+            normalized["incomplete"] = bool(missing_data or censored)
+
     return bool(old_normalized and new_normalized) and record_digest(old_normalized) == record_digest(
         new_normalized
     )

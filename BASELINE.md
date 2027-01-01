@@ -48,7 +48,12 @@ collected record keeps them `unfinalized` and may carry a
 ledger merge preserves a pre-change verified record only when that hint matches
 both the old witness and the unchanged v1 body digest, and all other normalized
 record content is identical. The hint never grants verification to a new
-record.
+record. For a shared-head pending witness, the migration hint also requires a
+trusted same-run success with the same target URL and a clean intervening
+status chain. If the old witness was a source-bound required provenance check,
+the replay-only comparison also accounts for its derived coverage,
+completeness, and merge-wait-to-unknown changes. Unrelated timing or record
+changes remain conflicts.
 
 | Section | Trust Layer | Contents (by reference) |
 | --- | --- | --- |

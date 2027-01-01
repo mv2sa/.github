@@ -1341,7 +1341,7 @@ def _legacy_prov_status_digest(status, number, base_ref):
     """Return a non-verifying digest hint for the old plain-ellipsis prefix."""
     if (
         not isinstance(status, dict)
-        or status.get("state") != "success"
+        or status.get("state") not in ("pending", "success")
         or not isinstance(base_ref, str)
         or not base_ref
     ):
@@ -1361,6 +1361,30 @@ def _legacy_prov_status_digest(status, number, base_ref):
         return None
     digest = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
     return digest[1] if digest else None
+
+
+def _legacy_pending_chain_digest(trusted, effective, number, base_ref):
+    """Return a migration-only hint for a legacy pending witness finalized by its shared run."""
+    if not isinstance(effective.get("target_url"), str) or not effective["target_url"]:
+        return None
+    candidates = [
+        (idx, status, digest)
+        for idx, status in enumerate(trusted[:-1])
+        if status.get("state") == "pending"
+        and (digest := _legacy_prov_status_digest(status, number, base_ref)) is not None
+    ]
+    if not candidates:
+        return None
+    idx, witness, digest = candidates[-1]
+    run_url = effective["target_url"]
+    between = trusted[idx + 1:-1]
+    if (
+        witness.get("target_url") != run_url
+        or any(status.get("target_url") != run_url for status in between)
+        or not all(_prov_any_status_digest(status) is not None for status in between)
+    ):
+        return None
+    return digest
 
 
 def _prov_any_status_digest(status):
@@ -1451,6 +1475,10 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
         if witness is None and eff_view["state"] == "success"
         else None
     )
+    if witness is None and eff_view["state"] == "success" and legacy_witness_digest is None:
+        legacy_witness_digest = _legacy_pending_chain_digest(
+            trusted, effective, number, base_ref
+        )
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
