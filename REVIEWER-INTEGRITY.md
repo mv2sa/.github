@@ -40,6 +40,11 @@ never prints PR, review, annotation or check text.
   to an exact revision unless another platform record binds them.
   Dispatch receipt digests are checked against the current `(head, base SHA, base ref)` tuple when
   that tuple is available; a nonmatch is not assumed to be a failure because it may be historical.
+  Dispatch progress is written as separate unedited `pending` and `recorded` comments rather than
+  editing one receipt in place. One matching pending/recorded pair is a completed dispatch; a
+  pending-only receipt remains unconfirmed, while duplicate or malformed receipts stay unresolved.
+  Only a recorded receipt whose digest matches the exact current tuple enters request counts;
+  unbound timeline requests remain separate.
 - **A submitted review is completion, not scope proof.** Review comments are linked through their
   parent review ID and that review's `commit_id`; an inline comment's own commit ID is not used to
   move the review to another revision. A current custom report with platform metadata `mode: full`
@@ -65,14 +70,16 @@ never prints PR, review, annotation or check text.
   `(head, base SHA, base ref)` tuple. A same-head report from another base cannot lend its
   completion or changed-file inventory to round one. The first observed review is not silently
   promoted to the first-round revision. A Copilot `review_on_push: false` policy marks a later
-  missing Copilot review `not_expected_after_first_round`; it is not a failure and does not trigger
-  a fallback unless a verified request binds Copilot to the final revision. A later unbound explicit
-  request remains unbound. Native reviews and checks expose a head but not the review-time base
+   missing Copilot review `not_expected_after_first_round`; it is not a failure and does not trigger
+   a fallback unless a verified request binds Copilot to the final revision. A later unbound explicit
+   request remains unbound. Native reviews and checks expose a head but not the review-time base
   tuple. They remain visible as `headOnlyEvidence` but cannot establish exact first-round/final
-  completion, starts, failures or scope, even if no base-retarget event was recorded. Reports and
-  workflow markers with verified exact base bindings remain independently eligible. A partial
-  round-one anchor is compared only on the base fields it actually supplies; missing values are
-  never inferred.
+   completion, starts, failures or scope, even if no base-retarget event was recorded. Reports and
+   workflow markers with verified exact base bindings remain independently eligible. A partial
+   round-one anchor is compared only on the base fields it actually supplies; missing values are
+   never inferred. Missing eligible first-round reviews or still-expected final reviews keep the
+   reconciliation incomplete even when the first-round-only Copilot exception makes the final-pair
+   denominator zero.
 - **Results and routes stay distinct.** A review report establishes a reviewer completion. A check
   run can establish start, suppression or execution failure, but not review coverage by itself.
   Check runs require a reviewer-specific trusted app, an exact returned head, and a repository-
@@ -111,7 +118,9 @@ never prints PR, review, annotation or check text.
   from both report reads is reconciled by stable ID against that final read. Unmatched or conflicting
   failures remain visible with an evidence-gap reason rather than being dropped or duplicated.
   Report identities seen on only one of the two collector reads are retained as an evidence gap; a
-  newly observed same-revision blocker also invalidates older decision credit for that revision.
+  newly observed same-revision blocker or later malformed/edited publisher report also invalidates
+  older current-head approval and scope credit. Native reviews appearing only on the second read
+  are retained as head-only evidence and cannot earn exact-revision completion.
 - **Report identity is rechecked against the platform comment.** The report/advisory marker,
   verdict, head, base ref, base SHA, mode and round must match the upstream evidence parsed from the
   same comment ID. Only supported verdicts and well-typed optional revision metadata are accepted.
@@ -124,8 +133,12 @@ never prints PR, review, annotation or check text.
   in addition to matching REST `created_at` and `updated_at`, before trusting an App comment. This
   catches same-second edits without relying on a narrow numeric database ID. An edited,
   malformed or uncheckable publisher report remains an evidence gap and withholds approval rather
-  than exposing an older decision as current. The same rule applies to reports, revision
-  observations, receipts and workflow markers. Revision tuples from report rows and trusted
+   than exposing an older decision as current. A malformed observation older than a later verified
+   approval does not permanently suppress that approval; unknown event times remain conservative.
+   Merge-time reconstruction uses the original post time for visibility. An edit at or before the
+   merge cutoff can affect the historical decision; a post-merge edit leaves the pre-edit content
+   unknown and therefore keeps that report conservatively unresolved. The same rule applies to
+   reports, revision observations, receipts and workflow markers. Revision tuples from report rows and trusted
   platform comments across both
   reads are retained for reconciliation. Shared Actions comments cannot inject report revisions or
   turn an unbound native observation into exact-revision evidence.

@@ -108,6 +108,7 @@ def approved_on(final, unresolved_dismissals=False):
         (
             r for r in final
             if not r.get("advisory")
+            and not r.get("benchmark")
             and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
             and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
@@ -730,6 +731,16 @@ def _comment_is_unedited(comment):
     )
 
 
+def _recognizable_review_report(body):
+    if not isinstance(body, str):
+        return False
+    body = body.replace("\r\n", "\n")
+    return (
+        body.startswith("<h3>Code Review Summary</h3>")
+        or re.search(r"<!--\s*pr-review-(?:meta|advisory)\b", body) is not None
+    )
+
+
 def _comment_edit_statuses(repo, number):
     """Return authoritative GraphQL edit timestamps keyed by opaque REST node ID."""
     owner, name = repo.split("/", 1)
@@ -850,6 +861,9 @@ def collect(repo, number, review_bot=None):
         publisher = (comment.get("user") or {}).get("login")
         if not isinstance(publisher, str) or publisher.lower() not in trusted_bots:
             continue
+        raw_body = comment.get("body")
+        body = raw_body.replace("\r\n", "\n") if isinstance(raw_body, str) else ""
+        recognizable_report = _recognizable_review_report(body)
         comment_key = comment.get("node_id")
         if not isinstance(comment_key, str) or not comment_key:
             comment_key = None
@@ -866,31 +880,29 @@ def collect(repo, number, review_bot=None):
                 ),
             )
         ):
-            invalid.append(dict(
-                id=comment.get("id"),
-                submitted=comment.get("created_at"),
-                editedAt=(
-                    comment_edit_statuses.get(comment_key)
-                    if comment_edit_statuses is not None and comment_key in comment_edit_statuses
-                    else None
-                ),
-                reason=(
-                    "comment_edit_status_unavailable"
-                    if comment_edit_statuses is None or comment_key not in comment_edit_statuses
-                    else "edited_publisher_comment"
-                ),
-            ))
-            continue
-        body = (comment.get("body") or "").replace("\r\n", "\n")
-        match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', body)
-        if not match or not body.startswith("<h3>Code Review Summary</h3>"):
-            recognizable_report = (
-                body.startswith("<h3>Code Review Summary</h3>")
-                or re.search(r"<!--\s*pr-review-(?:meta|advisory)\b", body) is not None
-            )
             if recognizable_report:
                 invalid.append(dict(
                     id=comment.get("id"),
+                    actor="custom",
+                    submitted=comment.get("created_at"),
+                    editedAt=(
+                        comment_edit_statuses.get(comment_key)
+                        if comment_edit_statuses is not None and comment_key in comment_edit_statuses
+                        else None
+                    ),
+                    reason=(
+                        "comment_edit_status_unavailable"
+                        if comment_edit_statuses is None or comment_key not in comment_edit_statuses
+                        else "edited_publisher_comment"
+                    ),
+                ))
+            continue
+        match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', body)
+        if not match or not body.startswith("<h3>Code Review Summary</h3>"):
+            if recognizable_report:
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    actor="custom",
                     submitted=comment.get("created_at"),
                     reason="malformed_review_meta",
                 ))
@@ -899,13 +911,13 @@ def collect(repo, number, review_bot=None):
             meta = json.loads(match[2])
         except (json.JSONDecodeError, RecursionError):
             invalid.append(dict(
-                id=comment["id"], submitted=comment.get("created_at"),
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
                 reason="malformed_review_meta",
             ))
             continue
         if not isinstance(meta, dict):
             invalid.append(dict(
-                id=comment["id"], submitted=comment.get("created_at"),
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
                 reason="malformed_review_meta",
             ))
             continue
@@ -940,7 +952,7 @@ def collect(repo, number, review_bot=None):
                 report_revision_tuples.add(route_revision)
         if not _valid_review_meta(meta):
             invalid.append(dict(
-                id=comment["id"], submitted=comment.get("created_at"),
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
                 reason="malformed_review_meta",
             ))
             continue
@@ -1234,12 +1246,38 @@ def reconstruct(evidence, statuses, label_events):
     post_merge_base_changed = bool(merged_at and any(at > merged_at for at in base_changes))
     merge_base_ref = None if post_merge_base_changed else base_ref
 
+    def invalid_observation_time(item, until=None):
+        edited = item.get("editedAt")
+        if isinstance(edited, str) and edited:
+            if until is None or edited <= until:
+                return edited
+        submitted = item.get("submitted")
+        return submitted if isinstance(submitted, str) and submitted else None
+
+    def invalid_visible_at(item, until):
+        observed_at = invalid_observation_time(item, until)
+        return until is None or observed_at is None or observed_at <= until
+
+    def invalid_may_supersede_approval(item, final, until):
+        observed_at = invalid_observation_time(item, until)
+        actor = item.get("actor")
+        if observed_at is None or not isinstance(actor, str) or not actor:
+            return True
+        actor = actor.lower()
+        return not any(
+            isinstance(row.get("actor"), str)
+            and row["actor"].lower() == actor
+            and row.get("current") is True
+            and not row.get("advisory")
+            and not row.get("benchmark")
+            and approved(row)
+            and isinstance(row.get("submitted"), str)
+            and row["submitted"] > observed_at
+            for row in final
+        )
+
     def active_rows(until):
         out, unresolved_final = [], False
-        for invalid in evidence.get("invalid") or []:
-            submitted = invalid.get("submitted")
-            if until is None or not isinstance(submitted, str) or submitted <= until:
-                unresolved_final = True
         for r in rows:
             if until is not None and r["submitted"] > until:
                 continue
@@ -1266,15 +1304,23 @@ def reconstruct(evidence, statuses, label_events):
         prov = _prov_status_at(statuses, number, effective_base_ref, until)
         scoped, unresolved_final = active_rows(until)
         final = [r for r in scoped if r["head"] == head]
-        invalid_publisher_comments = [
-            dict(id=item.get("id"), reason=item.get("reason"), submitted=item.get("submitted"))
-            for item in evidence.get("invalid") or []
-            and (
-                until is None
-                or not isinstance(item.get("submitted"), str)
-                or item["submitted"] <= until
-            )
+        visible_invalid = [
+            item for item in evidence.get("invalid") or []
+            if invalid_visible_at(item, until)
         ]
+        invalid_publisher_comments = [
+            dict(
+                id=item.get("id"),
+                reason=item.get("reason"),
+                submitted=item.get("submitted"),
+                **({"editedAt": item["editedAt"]} if item.get("editedAt") else {}),
+            )
+            for item in visible_invalid
+        ]
+        unresolved_invalid = any(
+            invalid_may_supersede_approval(item, final, until)
+            for item in visible_invalid
+        )
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
             finalRevision=[
@@ -1288,7 +1334,10 @@ def reconstruct(evidence, statuses, label_events):
                 )
                 for r in final
             ],
-            approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
+            approvedOnFinal=approved_on(
+                final,
+                unresolved_dismissals=unresolved_final or unresolved_invalid,
+            ),
             invalidPublisherComments=invalid_publisher_comments,
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
                                                   for r in scoped if r["head"] == h])

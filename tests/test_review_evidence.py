@@ -347,7 +347,7 @@ class RouteEvidence(unittest.TestCase):
         result = run_collect([comment(5, "{bad}", None), comment(6, meta(), prov())])
         self.assertEqual(
             result["invalid"],
-            [dict(id=5, submitted=BEFORE, reason="malformed_review_meta")],
+            [dict(id=5, actor="custom", submitted=BEFORE, reason="malformed_review_meta")],
         )
         self.assertEqual(len(result["evidence"]), 1)
 
@@ -777,6 +777,7 @@ class RouteEvidence(unittest.TestCase):
                     result["invalid"],
                     [dict(
                         id=50,
+                        actor="custom",
                         submitted=BEFORE,
                         reason="malformed_review_meta",
                     )],
@@ -979,6 +980,24 @@ class BlockerRegressions(unittest.TestCase):
             "edited_publisher_comment",
         )
 
+    def test_edited_non_report_dispatch_receipt_is_not_an_approval_blocker(self):
+        receipt = {
+            "id": 20,
+            "node_id": "IC_kw_20",
+            "created_at": BEFORE,
+            "updated_at": "2026-01-01T12:01:00Z",
+            "user": {"login": REVIEW_BOT},
+            "body": (
+                "<!-- mv2sa-dispatch:123:7:v1:custom:"
+                + ("a" * 64)
+                + " -->\nDispatch recorded."
+            ),
+            "_graphql_last_edited_at": "2026-01-01T12:01:00Z",
+        }
+        evidence = run_collect([receipt])
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(evidence["invalid"], [])
+
     def test_unparseable_later_publisher_report_withholds_older_approval(self):
         malformed = comment(
             3,
@@ -993,6 +1012,97 @@ class BlockerRegressions(unittest.TestCase):
         reconstruction = reconstruct(evidence, [], [])
         self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
         self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_earlier_malformed_report_does_not_suppress_newer_verified_approval(self):
+        malformed = comment(
+            3,
+            "{not-json}",
+            None,
+            created="2026-01-01T10:00:00Z",
+        )
+        evidence = run_collect([
+            malformed,
+            comment(1, meta(), prov(), created=BEFORE),
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertTrue(reconstruction["latest"]["approvedOnFinal"])
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["latest"]["invalidPublisherComments"]), 1)
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+
+    def test_post_merge_edit_keeps_merge_time_state_conservative(self):
+        edited = comment(4, meta(), prov(), created=BEFORE)
+        edited["updated_at"] = AFTER
+        edited["_graphql_last_edited_at"] = AFTER
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            edited,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+        self.assertEqual(
+            reconstruction["latest"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+
+    def test_post_merge_edit_of_pre_merge_blocker_stays_unresolved_at_merge(self):
+        blocker = comment(
+            4,
+            meta(verdict="needs-changes"),
+            prov(verdict="needs-changes"),
+            created="2026-01-01T18:00:00Z",
+        )
+        blocker["updated_at"] = AFTER
+        blocker["_graphql_last_edited_at"] = AFTER
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocker,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+
+    def test_advisory_and_benchmark_approvals_cannot_clear_invalid_reports(self):
+        malformed = comment(
+            2,
+            "{not-json}",
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        later_advisory = comment(
+            3,
+            meta(),
+            prov(),
+            created="2026-01-01T20:00:00Z",
+            marker="advisory",
+        )
+        later_benchmark = comment(
+            4,
+            meta(benchmark=True),
+            prov(),
+            created="2026-01-01T20:00:00Z",
+        )
+        for later in (later_advisory, later_benchmark):
+            with self.subTest(comment_id=later["id"]):
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed,
+                    later,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
 
     def test_missing_or_truncated_later_report_metadata_withholds_approval(self):
         malformed_bodies = (
@@ -1015,6 +1125,18 @@ class BlockerRegressions(unittest.TestCase):
                     reconstruction["atMerge"]["invalidPublisherComments"][0]["reason"],
                     "malformed_review_meta",
                 )
+
+    def test_post_merge_invalid_report_is_excluded_from_merge_time_view(self):
+        malformed = comment(4, "{not-json}", None, created=AFTER)
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            malformed,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(reconstruction["atMerge"]["invalidPublisherComments"], [])
+        self.assertEqual(len(reconstruction["latest"]["invalidPublisherComments"]), 1)
 
     def test_blocker2_undated_dismissal_and_base_change_mark_unknown_and_incomplete(self):
         # Undated dismissal

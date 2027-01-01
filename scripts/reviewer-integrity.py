@@ -517,7 +517,8 @@ def _report_route_binding_matches(row):
 
 
 def _verified_comment_report_ids(
-    evidence_rows, comments, collection_complete, reparsed_rows=None, review_bot=None
+    evidence_rows, comments, collection_complete, reparsed_rows=None, review_bot=None,
+    invalid_rows=None, current_head=None,
 ):
     if not collection_complete:
         return set(), {
@@ -616,47 +617,95 @@ def _verified_comment_report_ids(
         revision = (row.get("head"), row.get("baseSha"), row.get("base"))
         return revision if all(isinstance(value, str) and value for value in revision) else None
 
+    def is_blocking_report(row):
+        return (
+            isinstance(row, dict)
+            and row.get("kind") != "trust-boundary"
+            and row.get("advisory") is not True
+            and row.get("benchmark") is not True
+            and str(row.get("state") or "").lower() in ("needs-changes", "changes_requested")
+        )
+
+    blocking_observations = []
     new_report_ids = set(reparsed_groups) - set(evidence_groups)
-    new_blocking_revisions = set()
     for report_id in new_report_ids:
         rows = reparsed_groups[report_id]
         reparsed = reparsed_by_id.get(report_id)
         if reparsed is None:
             unverified.add(report_id)
+            blocking_observations.extend(
+                (report_revision(row), _timestamp(row.get("submitted")))
+                for row in rows if is_blocking_report(row)
+            )
             continue
         unverified.add(report_id)
         if reparsed.get("kind") == "trust-boundary":
             trust_boundary.add(report_id)
             continue
-        if (
-            reparsed.get("advisory") is True
-            or reparsed.get("benchmark") is True
-            or str(reparsed.get("state") or "").lower() not in ("needs-changes", "changes_requested")
-        ):
-            continue
-        revision = report_revision(reparsed)
-        if revision is not None:
-            new_blocking_revisions.add(revision)
+        if is_blocking_report(reparsed):
+            blocking_observations.append(
+                (report_revision(reparsed), _timestamp(reparsed.get("submitted")))
+            )
 
-        # The second collector read independently authenticated publisher comments and
-        # parsed this report. The intermediate raw-comment snapshot is only required to
-        # grant positive decision credit, not to honor a newly observed blocker.
-        comment = comments_by_id.get(report_id)
-        if not _trusted_report_comment(comment, review_bot):
+    # A first-read blocker that no longer reconciles on the second read is still
+    # capable of superseding an older approval. Keep its revision and event time
+    # for conservative decision reconciliation rather than silently dropping it.
+    for report_id, rows in evidence_groups.items():
+        if report_id not in verified:
+            blocking_observations.extend(
+                (report_revision(row), _timestamp(row.get("submitted")))
+                for row in rows if is_blocking_report(row)
+            )
+
+    invalid_observations = []
+    for invalid in invalid_rows or []:
+        if not isinstance(invalid, dict):
             continue
-        parsed = _comment_meta(comment)
-        if not parsed:
-            continue
-        _marker, meta = parsed
-        if (
-            meta.get("kind") == "trust-boundary"
-            or any(row.get("kind") == "trust-boundary" for row in rows)
-        ):
-            trust_boundary.add(report_id)
-            continue
-    if new_blocking_revisions:
+        invalid_id = (
+            str(invalid["id"]) if invalid.get("id") is not None else "__missing_id__"
+        )
+        unverified.add(invalid_id)
+        associated_rows = evidence_groups.get(invalid_id, [])
+        if associated_rows:
+            verified.discard(invalid_id)
+        observed_at = (
+            _timestamp(invalid.get("editedAt"))
+            or _timestamp(invalid.get("submitted"))
+        )
+        associated_revisions = {
+            report_revision(row) for row in associated_rows
+            if report_revision(row) is not None
+        }
+        invalid_observations.extend(
+            (revision, observed_at) for revision in associated_revisions
+        )
+        if not associated_revisions:
+            invalid_observations.append((None, observed_at))
+
+    for revision, observed_at in blocking_observations + invalid_observations:
         for report_id, rows in evidence_groups.items():
-            if any(report_revision(row) in new_blocking_revisions for row in rows):
+            if report_id not in verified:
+                continue
+            if not any(
+                row.get("head") == current_head
+                and str(row.get("state") or "").lower() == "approved"
+                for row in rows
+            ):
+                continue
+            if revision is not None and not any(
+                report_revision(row) == revision for row in rows
+            ):
+                continue
+            approved_times = [
+                _timestamp(row.get("submitted"))
+                for row in rows
+                if row.get("head") == current_head
+                and str(row.get("state") or "").lower() == "approved"
+            ]
+            if observed_at is None or not approved_times or any(
+                approved_at is None or approved_at <= observed_at
+                for approved_at in approved_times
+            ):
                 verified.discard(report_id)
                 unverified.add(report_id)
     return verified, unverified, trust_boundary
@@ -822,24 +871,35 @@ def _pr_base(pr):
 def _complete_paths(items):
     if not isinstance(items, list):
         return None
-    paths = []
+    destinations = set()
+    previous_paths = set()
+    paths = set()
     for item in items:
         if not isinstance(item, dict):
             return None
         path = item.get("filename")
-        if not isinstance(path, str) or not path:
+        if not isinstance(path, str) or not path or path in destinations:
             return None
-        paths.append(path)
+        destinations.add(path)
+        paths.add(path)
         previous = item.get("previous_filename")
         if item.get("status") == "renamed":
-            if not isinstance(previous, str) or not previous:
+            if (
+                not isinstance(previous, str) or not previous
+                or previous == path or previous in previous_paths
+            ):
                 return None
-            paths.append(previous)
+            previous_paths.add(previous)
+            paths.add(previous)
         elif previous is not None:
-            if not isinstance(previous, str) or not previous:
+            if (
+                not isinstance(previous, str) or not previous
+                or previous == path or previous in previous_paths
+            ):
                 return None
-            paths.append(previous)
-    return paths if len(paths) == len(set(paths)) else None
+            previous_paths.add(previous)
+            paths.add(previous)
+    return sorted(paths)
 
 
 def _compare_scope_paths(repo, base_sha, head_sha):
@@ -876,7 +936,7 @@ def _assignment(snapshot, events, comments, review_bot=None):
     names = set(explicit.get("reviewers") or [])
     sources = set(explicit.get("sources") or [])
     records = []
-    dispatches = []
+    dispatch_observations = []
     current_digest = _current_revision_digest(snapshot)
     repo_id = snapshot.get("repoId")
     number = snapshot.get("number")
@@ -905,15 +965,64 @@ def _assignment(snapshot, events, comments, review_bot=None):
         ):
             reviewer = LABEL_REVIEWERS.get(dispatch[3])
             if reviewer:
-                dispatches.append(dict(
+                status_line = body.splitlines()[1] if len(body.splitlines()) > 1 else ""
+                if status_line.startswith("Dispatch recorded."):
+                    receipt_kind = "recorded"
+                elif status_line.startswith("Dispatch pending for "):
+                    receipt_kind = "pending"
+                else:
+                    receipt_kind = "malformed"
+                run_match = re.search(r"(?m)^Run: ([1-9][0-9]*)$", body)
+                dispatch_observations.append(dict(
                     id=comment.get("id"),
                     reviewer=reviewer,
                     revisionDigest=dispatch[4],
                     currentRevisionMatch=(dispatch[4] == current_digest) if current_digest else None,
-                    recorded="Dispatch recorded." in body,
+                    receiptKind=receipt_kind,
+                    runId=run_match.group(1) if run_match else None,
                     at=comment.get("created_at"),
                 ))
                 sources.add("dispatch_receipt")
+
+    dispatch_groups = {}
+    for row in dispatch_observations:
+        dispatch_groups.setdefault(
+            (row["reviewer"], row["revisionDigest"]), []
+        ).append(row)
+    dispatches = []
+    dispatch_conflict = False
+    for (reviewer, revision_digest), observations in dispatch_groups.items():
+        pending = [row for row in observations if row["receiptKind"] == "pending"]
+        recorded = [row for row in observations if row["receiptKind"] == "recorded"]
+        malformed = [row for row in observations if row["receiptKind"] == "malformed"]
+        valid = (
+            not malformed
+            and (
+                len(observations) == 1
+                and (len(pending) == 1 or len(recorded) == 1)
+                or len(observations) == 2
+                and len(pending) == 1
+                and len(recorded) == 1
+                and pending[0].get("runId") is not None
+                and pending[0].get("runId") == recorded[0].get("runId")
+            )
+        )
+        if not valid:
+            dispatch_conflict = True
+        representative = (recorded or pending or observations)[-1]
+        dispatches.append(dict(
+            id=representative.get("id"),
+            reviewer=reviewer,
+            revisionDigest=revision_digest,
+            currentRevisionMatch=representative.get("currentRevisionMatch"),
+            recorded=bool(recorded) and valid,
+            receiptIds=[row.get("id") for row in observations],
+            receiptStatus=(
+                "conflict" if not valid else
+                "recorded" if recorded else "pending"
+            ),
+            at=representative.get("at"),
+        ))
 
     current_labels = snapshot.get("labels") or []
     for label in current_labels:
@@ -945,7 +1054,8 @@ def _assignment(snapshot, events, comments, review_bot=None):
     })
     label_secondaries = sorted({name for name in names if name != "copilot"})
     receipt_conflict = (
-        len(receipt_secondaries) > 1
+        dispatch_conflict
+        or len(receipt_secondaries) > 1
         or (
             bool(receipt_secondaries)
             and bool(dispatch_secondaries)
@@ -1101,15 +1211,37 @@ def _scope_for(
         and target_base_sha == current_base
         and target_base_ref == current_base_ref
     )
-    report = next((
+    eligible_reports = [
         r for r in full_reports
         if not is_current_revision or r.get("current") is True
-    ), None)
+    ]
     expected = sorted(set(_scope_paths(path_map, head, target_base_sha, target_base_ref)))
     inventory_present = _scope_inventory_key(
         head, target_base_sha, target_base_ref
     ) in path_map
-    if report and report.get("reviewedPathsStatus") == "unknown_size_limit":
+    attested_reports = [
+        report for report in eligible_reports
+        if isinstance(report.get("reviewedPaths"), list)
+    ]
+    complete_report = next(
+        (
+            report for report in attested_reports
+            if set(expected).issubset(set(report["reviewedPaths"]))
+        ),
+        None,
+    )
+    report = complete_report or max(
+        attested_reports,
+        key=lambda item: len(set(expected) & set(item["reviewedPaths"])),
+        default=None,
+    )
+    if (
+        report is None
+        and any(
+            item.get("reviewedPathsStatus") == "unknown_size_limit"
+            for item in eligible_reports
+        )
+    ):
         return dict(
             status="unknown",
             source="publisher_scope_attestation_omitted_size_limit",
@@ -1384,16 +1516,35 @@ def analyze(snapshot):
     for event in events:
         if event.get("event") == "review_requested":
             reviewer = _reviewer(event.get("requested_reviewer"), review_bot)
+            event_base_sha = event.get("base_sha") or event.get("baseSha")
+            event_base_ref = event.get("base_ref") or event.get("baseRef")
             requests.append(dict(
                 id=event.get("id"),
                 reviewer=reviewer,
                 at=event.get("created_at"),
                 head=event.get("head_sha"),
+                baseSha=event_base_sha,
+                baseRef=event_base_ref,
             ))
     for login in snapshot.get("requestedReviewers") or []:
         reviewer = _reviewer(login, review_bot)
         if reviewer:
             requests.append(dict(id=None, reviewer=reviewer, at=None, source="current_state"))
+    if all(isinstance(value, str) and value for value in (head, base_sha, base_ref)):
+        for dispatch in assignment["dispatches"]:
+            if (
+                dispatch.get("recorded") is True
+                and dispatch.get("currentRevisionMatch") is True
+            ):
+                requests.append(dict(
+                    id=dispatch.get("id"),
+                    reviewer=dispatch.get("reviewer"),
+                    at=dispatch.get("at"),
+                    head=head,
+                    baseSha=base_sha,
+                    baseRef=base_ref,
+                    source="dispatch_receipt",
+                ))
     starts = list(workflow_starts)
     for event in events:
         if event.get("event") == "copilot_work_started":
@@ -1452,7 +1603,7 @@ def analyze(snapshot):
 
     def request_matches_final_revision(row):
         return (
-            final_head_known
+            final_revision_known
             and row.get("head") == head
             and row.get("baseSha") == base_sha
             and row.get("baseRef") == base_ref
@@ -1852,6 +2003,20 @@ def analyze(snapshot):
         )
     ) if final_revision_known else False
     final_denominator = denominator if expected_final == pair_expected else 0
+    first_round_missing = bool(
+        denominator and first_revision_known and not first_pair
+    )
+    final_expected_missing = bool(
+        denominator
+        and final_revision_known
+        and expected_final
+        and any(
+            reviewer not in reviewer_by_name
+            or not reviewer_by_name[reviewer]["final"]["completed"]
+            or reviewer_by_name[reviewer]["final"]["scope"]["status"] != "complete"
+            for reviewer in expected_final
+        )
+    )
     fallback_rows = [r for r in reviews if r.get("trigger") == "copilot_fallback"]
     corrections = snapshot.get("acceptedCorrections")
     linked_corrections, unresolved_corrections = [], []
@@ -1889,6 +2054,8 @@ def analyze(snapshot):
         unknowns.append("assignment_expectation")
     if unverified_comment_reports:
         unknowns.append("comment_report_reconciliation")
+    if assignment.get("receiptConflict"):
+        unknowns.append("assignment_receipt_conflict")
     if not first_revision_known:
         unknowns.append("first_round_revision")
     if any(row.get("reviewer") == "custom" and row.get("head") == head and row.get("current") is None
@@ -2059,6 +2226,7 @@ def analyze(snapshot):
         unknowns=sorted(set(unknowns)),
         incomplete=bool(unknowns or extras or third_candidates or assignment_mismatch or
                         (final_denominator and not final_pair) or
+                        first_round_missing or final_expected_missing or
                         any(
                             (row["final"]["completed"] and row["final"]["scope"]["status"] != "complete")
                             or (row["firstRound"]["completed"] and row["firstRound"]["scope"]["status"] != "complete")
@@ -2424,6 +2592,18 @@ def collect(repo, number, review_bot=None):
             optional_complete.get("comments", False) and comment_recheck_complete,
             reparsed_rows,
             review_bot=verified_bot,
+            invalid_rows=[
+                item
+                for source_evidence in (evidence, reparsed_evidence)
+                if isinstance(source_evidence, dict)
+                for item in source_evidence.get("invalid") or []
+                if isinstance(item, dict)
+            ],
+            current_head=(
+                reparsed_evidence.get("head")
+                if isinstance(reparsed_evidence, dict)
+                else _pr_head_sha(pr)
+            ),
         )
     )
     if unverified_comment_ids:
@@ -2456,6 +2636,11 @@ def collect(repo, number, review_bot=None):
     }
     retained_evidence = []
     native_review_gap = False
+    first_native_ids = {
+        str(row.get("id"))
+        for row in evidence.get("evidence") or []
+        if row.get("source") == "review" and row.get("id") is not None
+    }
     for row in evidence.get("evidence") or []:
         if row.get("source") != "review":
             retained_evidence.append(row)
@@ -2478,6 +2663,16 @@ def collect(repo, number, review_bot=None):
         if matches:
             retained_evidence.append(row)
         else:
+            native_review_gap = True
+    if comment_recheck_complete:
+        for row in reparsed_rows:
+            if (
+                not isinstance(row, dict)
+                or row.get("source") != "review"
+                or row.get("id") is not None and str(row.get("id")) in first_native_ids
+            ):
+                continue
+            retained_evidence.append(dict(row, current=None))
             native_review_gap = True
     evidence["evidence"] = retained_evidence
     if native_review_gap:

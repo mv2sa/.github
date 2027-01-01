@@ -565,7 +565,12 @@ jobs:
             }).at(-1);
             if (!central) await label('reviewer:copilot');
             if (attempts.length) {
-              if (attempts.at(-1).body.includes('Dispatch recorded.')) return;
+              const pending = attempts.filter(c =>
+                c.body.startsWith(`${marker}\nDispatch pending for ${selected} on ${pr.head.sha}.`));
+              const recorded = attempts.filter(c =>
+                c.body.startsWith(`${marker}\nDispatch recorded.`));
+              if (attempts.length === 1 && recorded.length === 1 ||
+                  attempts.length === 2 && pending.length === 1 && recorded.length === 1) return;
               return await block('Dispatch unconfirmed. Inspect the previous run without resending this revision.');
             }
             if (records.length && !manual && (!central || notes.some(c => c.body.startsWith(dispatchPrefix)) ||
@@ -617,8 +622,7 @@ jobs:
             if (selected === 'heydeer') await comment('@heydeer review standard');
             if (selected === 'sourcery') await label('sourcery-review');
             await requireLabels(true);
-            await github.rest.issues.updateComment({...repo,comment_id:receipt.data.id,
-              body:`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.${revisionEvidence}${commandMarker}`});
+            await comment(`${marker}\nDispatch recorded. Check ${selected} results separately for ${pr.head.sha}.${revisionEvidence}${commandMarker}`);
             if (selected === 'custom') {
               core.setOutput('head',pr.head.sha);
               core.setOutput('baseRef',pr.base.ref);
@@ -1225,9 +1229,14 @@ jobs:
                 owner,repo,issue_number:prNumber,per_page:100,
               })).filter(c => trustedBots.has(c.user?.login));
               const receipts = comments.filter(c => c.body?.startsWith(marker));
-              if (receipts.length !== 1 || receipts[0].id !== Number(process.env.RECEIPT_ID) ||
-                  !receipts[0].body.startsWith(`${marker}\nDispatch recorded.`) ||
-                  !receipts[0].body.split("\n").includes(`Run: ${context.runId}`) ||
+              const pendingReceipts = receipts.filter(c =>
+                c.body.startsWith(`${marker}\nDispatch pending for custom on ${pr.head.sha}.`));
+              const recordedReceipts = receipts.filter(c =>
+                c.body.startsWith(`${marker}\nDispatch recorded. Check custom results separately for ${pr.head.sha}.`));
+              if (receipts.length !== 2 || pendingReceipts.length !== 1 || recordedReceipts.length !== 1 ||
+                  pendingReceipts[0].id !== Number(process.env.RECEIPT_ID) ||
+                  !pendingReceipts[0].body.split("\n").includes(`Run: ${context.runId}`) ||
+                  !recordedReceipts[0].body.split("\n").includes(`Run: ${context.runId}`) ||
                   comments.some(c => c.body?.startsWith(`<!-- mv2sa-legacy-custom:${seed} -->`)))
                 throw Error("Custom dispatch lacks a unique receipt owned by this run");
               const alreadyStarted = comments.some(c => {

@@ -28,6 +28,16 @@ NOTICE = """<!-- coderabbit-ai-generated:v1 -->
 > Auto reviews are disabled on this repository.
 
 <!-- end of auto-generated comment: skip review by coderabbit.ai -->"""
+
+
+def receipt_bodies(calls):
+    return [
+        body for body in calls
+        if isinstance(body, str)
+        and body.startswith(("<!-- mv2sa-assignment:", "<!-- mv2sa-dispatch:"))
+    ]
+
+
 HARNESS = r"""
 const data = JSON.parse(process.env.CASE);
 const calls = [], outputs = {};
@@ -163,8 +173,9 @@ class Rotation(unittest.TestCase):
             self.assertEqual(out, {})
             self.assertEqual(calls[0], "reviewer:copilot")
             self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:"))
-            self.assertIn("Dispatch recorded.",calls[2])
-            self.assertEqual(calls[3:], ["reviewer:"+name] + ([trigger] if trigger else []))
+            self.assertIn("Dispatch pending", calls[2])
+            self.assertIn("Dispatch recorded.", calls[-1])
+            self.assertEqual(calls[3:-1], ["reviewer:"+name] + ([trigger] if trigger else []))
         calls, out = self.run_route("codeant")
         self.assertEqual(calls, [])
         self.assertIn("unavailable", out["error"])
@@ -185,12 +196,28 @@ class Rotation(unittest.TestCase):
 
     def test_revision_dispatch_receipt(self):
         calls, _ = self.run_route("heydeer", comments=[{"user":None}])
-        comments = [dict(user=dict(login="github-actions[bot]"),body=c) for c in calls[1:3]]
+        comments = [
+            dict(user=dict(login="github-actions[bot]"), body=c)
+            for c in receipt_bodies(calls)
+        ]
         again, out = self.run_route("heydeer", comments=comments,manual=True,prior="heydeer")
         self.assertEqual(again,["reviewer:copilot"])
         self.assertFalse(out)
         comments[-1]["body"] = comments[-1]["body"].replace("Dispatch recorded.","Dispatch pending.")
         self.assertIn("unconfirmed",self.run_route("heydeer",comments=comments,manual=True)[1]["error"])
+        duplicate_receipts = receipt_bodies(calls)
+        duplicate_receipts.append(duplicate_receipts[-1])
+        self.assertIn(
+            "unconfirmed",
+            self.run_route(
+                "heydeer",
+                comments=[
+                    {"user": {"login": "github-actions[bot]"}, "body": body}
+                    for body in duplicate_receipts
+                ],
+                manual=True,
+            )[1]["error"],
+        )
         calls, out = self.run_route("heydeer", stale=True,changeAt=3)
         self.assertIn("changed",out["error"])
         self.assertNotIn("@heydeer review standard",calls)
@@ -214,8 +241,11 @@ class Rotation(unittest.TestCase):
     def test_same_revision_cannot_be_retried_even_after_a_reported_failure(self):
         calls, _ = self.run_route("azure", central=True)
         actor = {"login": "github-actions[bot]"}
-        comments = [{"id": i, "user": actor, "body": body} for i, body in enumerate(calls[1:3], 20)]
-        comments.append({"id": 22, "user": actor, "body":
+        comments = [
+            {"id": i, "user": actor, "body": body}
+            for i, body in enumerate(receipt_bodies(calls), 20)
+        ]
+        comments.append({"id": len(comments) + 20, "user": actor, "body":
                          '<!-- pr-review-attempt {"head":"abc","baseSha":"def","base":"main","outcome":"failed"} -->'})
         calls, output = self.run_route("azure", central=True, prior="custom", commandId=50,
                                        command="/review abc def retry", role="admin", comments=comments)
@@ -238,7 +268,19 @@ class Rotation(unittest.TestCase):
     def test_locked_worker_requires_its_own_current_receipt(self):
         pin = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "pr")
         calls, route = self.run_route("azure", central=True)
-        receipt = {"id": int(route["receiptId"]), "user": {"login": "github-actions[bot]"}, "body": calls[2]}
+        receipts = receipt_bodies(calls)
+        pending_body = next(body for body in receipts if "Dispatch pending" in body)
+        recorded_body = next(body for body in receipts if "Dispatch recorded." in body)
+        pending_receipt = {
+            "id": int(route["receiptId"]),
+            "user": {"login": "github-actions[bot]"},
+            "body": pending_body,
+        }
+        recorded_receipt = {
+            "id": int(route["receiptId"]) + 2,
+            "user": {"login": "github-actions[bot]"},
+            "body": recorded_body,
+        }
         script = HARNESS + pin + """
         })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
         """
@@ -247,14 +289,16 @@ class Rotation(unittest.TestCase):
                    ROUTE_REPO_ID="42", ROUTE_EXPIRES=route["expires"], RECEIPT_ID=route["receiptId"],
                    ENABLE_REVIEW_GATE="false", GITHUB_RUN_ATTEMPT="1")
         for record, options, overrides, allowed in (
-            ([receipt], {}, {}, True),
+            ([pending_receipt, recorded_receipt], {}, {}, True),
             ([], {}, {}, False),
-            ([receipt, {**receipt, "id": 100}], {}, {}, False),
-            ([{**receipt, "body": receipt["body"].replace("Run: 19", "Run: 99")}], {}, {}, False),
-            ([receipt], {"private": True}, {}, False),
-            ([receipt], {"highRisk": True}, {}, False),
-            ([receipt], {}, {"ROUTE_EXPIRES": "1700000000000"}, False),
-            ([receipt, {**receipt, "body": '<!-- pr-review-progress {"head":"abc","base":"main","baseSha":"def"} -->'}],
+            ([pending_receipt], {}, {}, False),
+            ([pending_receipt, recorded_receipt, {**recorded_receipt, "id": 100}], {}, {}, False),
+            ([{**pending_receipt, "body": pending_body.replace("Run: 19", "Run: 99")}, recorded_receipt], {}, {}, False),
+            ([pending_receipt, {**recorded_receipt, "body": recorded_body.replace("Run: 19", "Run: 99")}], {}, {}, False),
+            ([pending_receipt, recorded_receipt], {"private": True}, {}, False),
+            ([pending_receipt, recorded_receipt], {"highRisk": True}, {}, False),
+            ([pending_receipt, recorded_receipt], {}, {"ROUTE_EXPIRES": "1700000000000"}, False),
+            ([pending_receipt, recorded_receipt, {**pending_receipt, "body": '<!-- pr-review-progress {"head":"abc","base":"main","baseSha":"def"} -->'}],
              {}, {}, False),
         ):
             with self.subTest(records=record, options=options, overrides=overrides):
@@ -269,7 +313,8 @@ class Rotation(unittest.TestCase):
         """
         actor = {"login": "github-actions[bot]"}
         calls, _ = self.run_route("sourcery", central=True)
-        rotation = [{"id": i, "user": actor, "body": body} for i, body in enumerate(calls[1:3], 20)]
+        rotation = [{"id": i, "user": actor, "body": body}
+                    for i, body in enumerate(receipt_bodies(calls), 20)]
         for entry in ("", "manual", "copilot_fallback", "benchmark"):
             for comments in ([], rotation):
                 env = dict(PATH=os.environ["PATH"], CASE=json.dumps({
@@ -494,8 +539,9 @@ class Rotation(unittest.TestCase):
         self.assertEqual(calls,[
             "reviewer:copilot",
             "<!-- mv2sa-assignment:42:1:v1:sourcery -->\nAssigned Copilot + sourcery (low). Assignment alone does not confirm coverage.",
+            f"<!-- mv2sa-dispatch:42:1:v1:sourcery:{revision} -->\nDispatch pending for sourcery on abc.\nBase: main at def\nRun: 19",
+            "reviewer:sourcery","sourcery-review",
             f"<!-- mv2sa-dispatch:42:1:v1:sourcery:{revision} -->\nDispatch recorded. Check sourcery results separately for abc.\nBase: main at def\nRun: 19",
-            "reviewer:sourcery","sourcery-review"
         ])
 
     def assert_blocked(self, comments, **kwargs):
@@ -539,7 +585,7 @@ class Rotation(unittest.TestCase):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"),body=body)
         calls,out = self.run_route("coderabbit",comments=[rabbit])
         self.assertEqual(out,{})
-        self.assertEqual(calls[3:],["reviewer:coderabbit"])
+        self.assertEqual(calls[3:-1],["reviewer:coderabbit"])
         self.assert_sourcery_dispatch(self.run_route("sourcery",comments=[rabbit])[0])
         for invalid in (body.replace("reviewer:coderabbit","other"),
                         body.replace("one): 1","one): 2"),
@@ -581,10 +627,10 @@ class Rotation(unittest.TestCase):
                 self.assertEqual(calls[3:],{"sourcery":["reviewer:sourcery"],"coderabbit":[],"azure":["reviewer:custom"]}[provider])
         calls, out = self.run_route("coderabbit", comments=comments)
         self.assertEqual(out,{})
-        self.assertEqual(calls[3:],["reviewer:coderabbit"])
+        self.assertEqual(calls[3:-1],["reviewer:coderabbit"])
         calls,out = self.run_route("coderabbit",prior="coderabbit",manual=True)
         self.assertEqual(out,{})
-        self.assertEqual(calls[2:],["@coderabbitai review"])
+        self.assertEqual(calls[2:-1],["@coderabbitai review"])
         for bot in comments:
             for extra in (dict(reviews=[bot]),dict(comments=[*comments,dict(bot,body="Review findings")])):
                 args = {"comments":comments,**extra}
@@ -596,7 +642,7 @@ class Rotation(unittest.TestCase):
         self.assertEqual(self.run_route("azure", "sourcery", prior="sourcery")[0],
                          ["reviewer:copilot"])
         calls, out = self.run_route("azure", "sourcery", prior="sourcery", manual=True)
-        self.assertEqual(calls[-1], "sourcery-review")
+        self.assertIn("sourcery-review", calls)
         self.assertEqual(out, {})
         calls, out = self.run_route("azure", prior="sourcery", manual=True)
         self.assertIn("unavailable", out["error"])
@@ -638,12 +684,18 @@ class Rotation(unittest.TestCase):
         calls, _ = self.run_route("sourcery", central=True)
         self.assertEqual(calls.count("sourcery-review"), 1)
         assignment = {"id": 10, "user": {"login": "github-actions[bot]"}, "body": calls[1]}
-        receipt = {**assignment, "id": 11, "body": calls[2]}
+        pending = {**assignment, "id": 11, "body": calls[2]}
+        recorded = {
+            **assignment,
+            "id": 12,
+            "body": next(body for body in receipt_bodies(calls) if "Dispatch recorded." in body),
+        }
         # A duplicate worker gets the persisted PR state after the serialized assignment step.
-        calls, _ = self.run_route("sourcery", central=True, prior="sourcery", comments=[assignment, receipt])
+        calls, _ = self.run_route("sourcery", central=True, prior="sourcery",
+                                  comments=[assignment, pending, recorded])
         self.assertEqual(calls, ["reviewer:copilot"])
         # A successful GitHub mutation with no subsequent vendor review is still not retried.
-        uncertain = {**receipt, "body": receipt["body"].replace("Dispatch recorded.", "Dispatch pending.")}
+        uncertain = pending
         calls, out = self.run_route("sourcery", central=True, prior="sourcery", comments=[assignment, uncertain])
         self.assertNotIn("sourcery-review", calls)
         self.assertIn("Dispatch unconfirmed", calls[-1])
@@ -674,7 +726,10 @@ class Rotation(unittest.TestCase):
     def test_rotation_rerequest_keeps_vendor_and_bounds_ambiguous_failures(self):
         calls, _ = self.run_route("sourcery", central=True)
         actor = {"login": "github-actions[bot]"}
-        comments = [{"id": 10, "user": actor, "body": calls[1]}, {"id": 11, "user": actor, "body": calls[2]}]
+        comments = [
+            {"id": 10 + i, "user": actor, "body": body}
+            for i, body in enumerate(receipt_bodies(calls))
+        ]
         calls, out = self.run_route(
             "azure", "sourcery", central=True, commandId=50, head="new", expectedHead="new",
             prior="sourcery", comments=comments,
