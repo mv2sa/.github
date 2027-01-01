@@ -322,3 +322,6 @@ For 30–50 PRs track accepted, unique, duplicated and false-positive findings,
 latency, failure rate, usage, incremental spend and maintainer minutes. Match head
 SHAs and distinguish trial/OSS, policy, model and effort cohorts. Keep unknowns
 explicit. Stop on unexpected spend, unselected activity or mismatched coverage.
+
+See [offline reviewer comparisons](REVIEW-COMPARISON.md) for inactive
+registrations, protocol adapters, exact-scope pairing and qualification rehearsal.

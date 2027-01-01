@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "azure": {
+      "protocol": "opencode-cli",
+      "models": {
+        "gpt-6.2-sol": {"efforts": ["medium", "xhigh"]},
+        "gpt-6.3-astra": {"efforts": ["medium"]}
+      }
+    },
+    "openai": {
+      "protocol": "opencode-cli",
+      "models": {
+        "gpt-6.2-sol": {"efforts": ["medium"]},
+        "gpt-6.3-astra": {"efforts": ["medium"]}
+      }
+    },
+    "opencode": {"protocol": "opencode-cli", "models": {}},
+    "opencode-go": {"protocol": "opencode-cli", "models": {}},
+    "openrouter": {
+      "protocol": "opencode-cli",
+      "models": {
+        "~z-ai/glm-latest:free": {"efforts": [null], "alias": true}
+      }
+    }
+  }
+}
