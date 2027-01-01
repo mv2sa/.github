@@ -624,22 +624,10 @@ def _verified_comment_report_ids(
         if reparsed is None:
             unverified.add(report_id)
             continue
-        comment = comments_by_id.get(report_id)
-        if not _trusted_report_comment(comment, review_bot):
-            unverified.add(report_id)
-            continue
-        parsed = _comment_meta(comment)
-        if not parsed:
-            unverified.add(report_id)
-            continue
-        _marker, meta = parsed
-        if (
-            meta.get("kind") == "trust-boundary"
-            or reparsed.get("kind") == "trust-boundary"
-        ):
+        unverified.add(report_id)
+        if reparsed.get("kind") == "trust-boundary":
             trust_boundary.add(report_id)
             continue
-        unverified.add(report_id)
         if (
             reparsed.get("advisory") is True
             or reparsed.get("benchmark") is True
@@ -649,6 +637,23 @@ def _verified_comment_report_ids(
         revision = report_revision(reparsed)
         if revision is not None:
             new_blocking_revisions.add(revision)
+
+        # The second collector read independently authenticated publisher comments and
+        # parsed this report. The intermediate raw-comment snapshot is only required to
+        # grant positive decision credit, not to honor a newly observed blocker.
+        comment = comments_by_id.get(report_id)
+        if not _trusted_report_comment(comment, review_bot):
+            continue
+        parsed = _comment_meta(comment)
+        if not parsed:
+            continue
+        _marker, meta = parsed
+        if (
+            meta.get("kind") == "trust-boundary"
+            or any(row.get("kind") == "trust-boundary" for row in rows)
+        ):
+            trust_boundary.add(report_id)
+            continue
     if new_blocking_revisions:
         for report_id, rows in evidence_groups.items():
             if any(report_revision(row) in new_blocking_revisions for row in rows):

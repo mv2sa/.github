@@ -2189,7 +2189,7 @@ class ReadOnlyCollector(unittest.TestCase):
         )
         result, _ = self.collect(
             2,
-            raw_comment_rows=comments,
+            raw_comment_rows=comments[:1],
             reparsed_extra_rows=[second_read_blocker],
         )
         self.assertEqual(result["reviewers"], [])

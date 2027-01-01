@@ -994,6 +994,28 @@ class BlockerRegressions(unittest.TestCase):
         self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
         self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
 
+    def test_missing_or_truncated_later_report_metadata_withholds_approval(self):
+        malformed_bodies = (
+            "<h3>Code Review Summary</h3>\nreview finished without metadata",
+            "<h3>Code Review Summary</h3>\n<!-- pr-review-meta {\"head\":",
+            "<h3>Code Review Summary</h3>\n<!-- pr-review-meta [\"approved\"] -->",
+        )
+        for body in malformed_bodies:
+            with self.subTest(body=body):
+                malformed = comment(3, meta(), prov(), created="2026-01-01T18:00:00Z")
+                malformed["body"] = body
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+                self.assertEqual(
+                    reconstruction["atMerge"]["invalidPublisherComments"][0]["reason"],
+                    "malformed_review_meta",
+                )
+
     def test_blocker2_undated_dismissal_and_base_change_mark_unknown_and_incomplete(self):
         # Undated dismissal
         ev_d = run_collect([], reviews=[native(10, H2, state="DISMISSED", at=BEFORE)])

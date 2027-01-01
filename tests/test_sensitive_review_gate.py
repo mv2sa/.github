@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -572,9 +573,16 @@ class SensitiveReviewGateTests(unittest.TestCase):
             git("config", "user.email", "review-test@example.invalid")
             git("checkout", "-b", "base")
             (root / "deleted.txt").write_text("merge-base deletion\n", encoding="utf-8")
+            (root / ".gitattributes").write_text("*.marked -diff\n", encoding="utf-8")
+            (root / "deleted.marked").write_text(
+                "text deleted with binary-style diff attributes\n", encoding="utf-8"
+            )
             (root / "huge-source.txt").write_bytes(b"x" * 1_000_000 + b"\n")
             (root / "small-source.txt").write_text(
                 "small source marker\n" * 40, encoding="utf-8"
+            )
+            (root / "old.marked").write_text(
+                "text renamed with binary-style diff attributes\n", encoding="utf-8"
             )
             git("add", "--all")
             git("commit", "-q", "-m", "merge base")
@@ -584,7 +592,9 @@ class SensitiveReviewGateTests(unittest.TestCase):
             (root / "huge-source.txt").rename(root / "huge-renamed.txt")
             (root / "huge-renamed.txt").write_bytes(b"x" * 999_999 + b"\n")
             (root / "small-source.txt").rename(root / "small-renamed.txt")
+            (root / "old.marked").rename(root / "new.marked")
             (root / "deleted.txt").unlink()
+            (root / "deleted.marked").unlink()
             git("add", "--all")
             git("commit", "-q", "-m", "PR changes")
             head_sha = git("rev-parse", "HEAD")
@@ -615,10 +625,20 @@ class SensitiveReviewGateTests(unittest.TestCase):
             reviewable = set(json.loads((ctx / "reviewable-paths.json").read_text(encoding="utf-8")))
             self.assertIn("deleted.txt", changed)
             self.assertIn("deleted.txt", reviewable)
+            self.assertIn("deleted.marked", reviewable)
+            self.assertIn("old.marked", reviewable)
             self.assertIn("small-source.txt", reviewable)
             self.assertIn("small-renamed.txt", reviewable)
             self.assertIn("huge-renamed.txt", reviewable)
             self.assertNotIn("huge-source.txt", reviewable)
+            self.assertEqual(
+                (ctx / "linked" / "base" / "deleted.marked").read_text(encoding="utf-8"),
+                "text deleted with binary-style diff attributes\n",
+            )
+            self.assertEqual(
+                (ctx / "linked" / "base" / "old.marked").read_text(encoding="utf-8"),
+                "text renamed with binary-style diff attributes\n",
+            )
 
     def test_oversized_reviewed_paths_preserve_verdict_and_mark_scope_unknown(self):
         paths = [
@@ -639,6 +659,29 @@ class SensitiveReviewGateTests(unittest.TestCase):
         self.assertEqual(metadata["verdict"], "approved")
         self.assertEqual(metadata["reviewedPathsStatus"], "unknown_size_limit")
         self.assertNotIn("reviewedPaths", metadata)
+
+    def test_braces_in_reviewed_paths_remain_compatible_with_metadata_readers(self):
+        path = "docs/{policy}.md"
+        posted = run_post_step(
+            make_review_body(verdict="approved", coverage="COMPLETE"),
+            changed_paths=[path],
+            sensitive_paths=[],
+            sensitive_hit=False,
+            reviewable_paths=[path],
+        )
+        self.assertIsNone(posted["error"])
+        body = posted["comments"][0]["body"]
+        self.assertIn(r"\u007bpolicy\u007d", body)
+        final_line = body.splitlines()[-1]
+        for reader_pattern in (
+            r"<!-- pr-review-meta (\{[^\n]*\}) -->\s*$",
+            r"^\s*<!-- pr-review-meta (\{[^{}\n]*\}) -->\s*$",
+            r"^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$",
+        ):
+            match = re.search(reader_pattern, final_line)
+            self.assertIsNotNone(match)
+            metadata = json.loads(match.group(1))
+            self.assertEqual(metadata["reviewedPaths"], [path])
 
     def test_pr_review_workflow_never_skips_technical_review_on_sensitive_paths(self):
         for step in REVIEW_STEPS:

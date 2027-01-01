@@ -884,6 +884,16 @@ def collect(repo, number, review_bot=None):
         body = (comment.get("body") or "").replace("\r\n", "\n")
         match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', body)
         if not match or not body.startswith("<h3>Code Review Summary</h3>"):
+            recognizable_report = (
+                body.startswith("<h3>Code Review Summary</h3>")
+                or re.search(r"<!--\s*pr-review-(?:meta|advisory)\b", body) is not None
+            )
+            if recognizable_report:
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    submitted=comment.get("created_at"),
+                    reason="malformed_review_meta",
+                ))
             continue
         try:
             meta = json.loads(match[2])

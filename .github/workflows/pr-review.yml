@@ -1533,6 +1533,7 @@ jobs:
           head_sha = os.environ["REVIEW_HEAD_SHA"]
           ctx = pathlib.Path(".review-context")
           head_root = (ctx / "head").resolve()
+          base_root = (ctx / "linked" / "base").resolve()
 
           raw = subprocess.check_output(
               ["git", "-c", "core.quotePath=false", "diff", "-z", "--name-status", "-M", f"{base_sha}...{head_sha}"]
@@ -1598,13 +1599,19 @@ jobs:
               ["git", "merge-base", base_sha, head_sha], text=True
           ).strip()
 
-          # Deleted text files are represented completely in pr.patch, so admit them only
-          # when their merge-base content is readable, text, and within the context limit.
+          # Admit deleted and renamed source paths only when their merge-base content is
+          # readable, text, and within the context limit. Materialize it too: Git attributes
+          # can mark text as -diff, making the patch omit it even though the blob is reviewable.
           for rel in deleted_paths:
               if not safe_relative_path(rel):
                   continue
               res = subprocess.run(["git", "show", f"{merge_base_sha}:{rel}"], capture_output=True)
               if res.returncode == 0 and reviewable_blob(res.stdout):
+                  target = (base_root / rel).resolve()
+                  if not str(target).startswith(str(base_root) + os.sep):
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(res.stdout)
                   materialized_paths.add(rel)
 
           for old_path, new_path in rename_pairs:
@@ -1614,6 +1621,11 @@ jobs:
                   ["git", "show", f"{merge_base_sha}:{old_path}"], capture_output=True
               )
               if res.returncode == 0 and reviewable_blob(res.stdout):
+                  target = (base_root / old_path).resolve()
+                  if not str(target).startswith(str(base_root) + os.sep):
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(res.stdout)
                   materialized_paths.add(old_path)
 
           (ctx / "reviewable-paths.json").write_text(
@@ -2512,6 +2524,7 @@ jobs:
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
           - \`prior-reviews.json\` → \`priorReviews[].findings[]\`: sanitized structured finding observations with stable \`finding_id\` references from earlier passes
           - \`head/<path>\`: full changed files at HEAD \`${REVIEW_HEAD_SHA}\`
+          - \`linked/base/<path>\`: merge-base contents for reviewable deleted files and renamed source paths
           - \`linked/<number>.json\`: referenced issues/PRs
 
           Review workflow:
@@ -2523,7 +2536,7 @@ jobs:
              - **If mode is \`base-sync\`:** Prior HEAD \`${PRIOR_HEAD_SHA:-none}\` was already approved and \`${REVIEW_HEAD_SHA}\` is a verified clean sync with \`${BASE_REF}\` with zero author edits outside base. Inspect the complete base diff in \`base-sync-base.patch\` (and affected dependencies in the base checkout) strictly for incompatibilities with the PR's changed files (renamed/removed symbols, changed contracts). Do not re-audit unchanged approved PR logic.
           3. **Strict NO-NITS policy & anti-hallucination verification:**
              - **ZERO NITS:** NEVER report formatting, whitespace, naming taste, comment wording, trivial style preferences, minor refactor suggestions, speculative micro-optimizations, or hypothetical edge cases ruled out by codebase invariants. If it is not a concrete defect or real operational hazard, leave it out.
-             - **VERIFY EVERY CITATION:** Before emitting ANY finding, open \`.review-context/head/<path>\` (and base files via \`read\`/\`grep\`) to confirm the exact file path, exact 1-based line number(s), and exact offending code/symbol. Quote the verified symbol or short expression in every finding. Drop any candidate finding you cannot prove directly from the checked-out files.
+              - **VERIFY EVERY CITATION:** Before emitting ANY finding, open \`.review-context/head/<path>\` (and \`.review-context/linked/base/<path>\` for deleted files or renamed source paths) to confirm the exact file path, exact 1-based line number(s), and exact offending code/symbol. Quote the verified symbol or short expression in every finding. Drop any candidate finding you cannot prove directly from the checked-out files.
           4. **Priority & blocker rubric (must be unambiguous):**
              - **\`🔴 BLOCKER · P0 Critical\`** — security vulnerability, trust-boundary bypass, silent data loss/corruption, crash/unhandled fatal error, or race/deadlock causing broken state. **Blocks merge** (\`verdict: "needs-changes"\`).
              - **\`🟠 BLOCKER · P1 High\`** — concrete functional bug, regression, broken API/contract, logic defect, or missing behavioral test covering new/changed risky logic. **Blocks merge** (\`verdict: "needs-changes"\`).
@@ -3753,7 +3766,36 @@ jobs:
                 }
               }
 
-              const safeJson = (obj) => JSON.stringify(obj).replace(/-->/g, "--\\u003e");
+              const safeJson = (obj) => {
+                const json = JSON.stringify(obj).replace(/-->/g, "--\\u003e");
+                let out = "";
+                let inString = false;
+                let escaped = false;
+                for (const char of json) {
+                  if (inString) {
+                    if (escaped) {
+                      out += char;
+                      escaped = false;
+                    } else if (char === "\\") {
+                      out += char;
+                      escaped = true;
+                    } else if (char === '"') {
+                      out += char;
+                      inString = false;
+                    } else if (char === "{") {
+                      out += "\\u007b";
+                    } else if (char === "}") {
+                      out += "\\u007d";
+                    } else {
+                      out += char;
+                    }
+                  } else {
+                    out += char;
+                    if (char === '"') inString = true;
+                  }
+                }
+                return out;
+              };
               const provenancePayload = {
                 schema_version: 1,
                 trust: "platform_verified",
