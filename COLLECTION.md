@@ -106,4 +106,6 @@ snapshot cannot re-certify historical references from a digest-invalid record.
 Sample risk and expected unknowns are reported without failing the run.
 
 `--export-health` emits checkpoint reports for private inspection. The report data shares the
-ledger's existing expiry. No additional scheduler, storage, or review dispatch is required.
+ledger's existing expiry. Every collector run checks retained digests, even after the final
+checkpoint. The export includes unresolved integrity failures found between checkpoints.
+No additional scheduler, storage, or review dispatch is required.

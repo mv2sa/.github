@@ -432,6 +432,11 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if checkpoint and checkpoint > now:
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
+        corrupt_pulls, unverified_history = HEALTH.repository_integrity(bucket, BASE.record_digest)
+        if unverified_history:
+            bucket["unverified_history"] = sorted(unverified_history, key=int)
+            failed = True
+            counts["repositories_with_unverified_history"] += 1
         pending = set(bucket.get("pending_pulls", []))
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
@@ -453,10 +458,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
 
         for number in sorted(numbers, key=int):
             prior = pulls.get(number)
-            corrupt = bool(prior and BASE.record_digest(prior["record"]) != prior["record"].get("record_digest"))
+            corrupt = number in corrupt_pulls
             if corrupt:
-                lost = set(bucket.get("unverified_history", []))
-                bucket["unverified_history"] = sorted(lost | {number}, key=int)
                 prior = None
             try:
                 snapshot = fetch(repo, int(number))
@@ -574,7 +577,15 @@ def main(argv=None):
                                   for item in repo["pulls"].values()], sort_keys=True))
                 return 0
             if args.export_health:
-                print(json.dumps(state.get("health", {}), sort_keys=True))
+                health = dict(state.get("health", {}))
+                blockers = {}
+                for repo, bucket in state["repositories"].items():
+                    _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest)
+                    if damaged:
+                        blockers[repo] = sorted(damaged, key=int)
+                if blockers:
+                    health["current_integrity_blockers"] = blockers
+                print(json.dumps(health, sort_keys=True))
                 return 0
             missing_collectors = set(repos) - set(state["repositories"])
             if missing_collectors:

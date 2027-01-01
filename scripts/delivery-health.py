@@ -215,6 +215,13 @@ def _record_gaps(entry, bucket, base, validate_capture):
     return sorted(gaps)
 
 
+def repository_integrity(bucket, record_digest):
+    """Return currently corrupt records and historical damage that still cannot be certified."""
+    corrupt = {number for number, entry in bucket["pulls"].items()
+               if record_digest(entry["record"]) != entry["record"].get("record_digest")}
+    return corrupt, corrupt | set(bucket.get("unverified_history", []))
+
+
 def _verified_refs(record, entry, outcome, cutoff, parse):
     evidence = record["review_evidence"]
     if outcome["state"] in {"closed", "merged"}:
@@ -249,12 +256,20 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs,
         return at and start <= at and (at < cutoff or (inclusive and at == cutoff))
 
     reviews = [row for row in record["review_evidence"]["entries"] if in_scope(parse(row["submitted"]))]
+    historical_native = []
+    if outcome["state"] in {"closed", "merged"}:
+        historical_native = [
+            dict(row, source="review") for row in record["review_evidence"].get("dismissed_refs", [])
+            if row["actor"] == "copilot-pull-request-reviewer[bot]" and in_scope(parse(row["submitted"]))
+        ]
     candidate_model = sorted({row["succeeded_model"] for row in reviews if row.get("succeeded_model")})
     model = candidate_model[0] if len(candidate_model) == 1 else "unknown"
     key = (repo_config["category"], normalized["scope_bucket"], normalized["risk_tier"], model)
     counts = cohorts[key]
     counts["starts"] += 1
-    if not any(in_scope(at) for at in normalized["attributed_review_times"]):
+    native = [row for row in reviews if row["actor"] == "copilot-pull-request-reviewer[bot]"] + historical_native
+    verified_native = {row["head"] for row in native if refs is not None and (row["source"], row["id"]) in refs}
+    if not verified_native and not any(in_scope(at) for at in normalized["attributed_review_times"]):
         counts["attribution_unknown"] += 1
     def revision(row):
         return row["head"], row.get("base_ref"), row.get("base_sha")
@@ -267,8 +282,6 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs,
     assignments = set(benchmarks) | failed
     if not assignments:
         counts["pair_assignment_unknown_or_not_selected"] += 1
-    native = [row for row in reviews if row["actor"] == "copilot-pull-request-reviewer[bot]"]
-    verified_native = {row["head"] for row in native if refs is not None and (row["source"], row["id"]) in refs}
     for key in assignments:
         counts["pairs_observed_assigned"] += 1
         candidates = [row for row in benchmarks.get(key, []) if row.get("provenance_status") == "present"]
@@ -341,14 +354,17 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             # A record frozen before a later label/scope change need not match current metadata.
             unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
+        corrupt, unverified_history = repository_integrity(bucket, base.record_digest)
         for number, entry in bucket["pulls"].items():
             gaps = _record_gaps(entry, bucket, base, validate_capture)
-            if number in bucket.get("unverified_history", []):
+            if number in unverified_history and number not in corrupt:
                 gaps.append("unverified_history_after_digest_failure")
             if gaps:
                 digests[number] = gaps
             elif number in observed and primary:
                 _count_cohort(cohorts, entry, config, protocol, cutoff, inclusive, obs, parse)
+        for number in unverified_history - set(bucket["pulls"]):
+            digests[number] = ["unverified_history_after_digest_failure"]
         if digests:
             defects["digest_discrepancies"] = digests
         if defects:

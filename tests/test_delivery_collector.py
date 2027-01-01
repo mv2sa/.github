@@ -783,6 +783,15 @@ class CollectorTests(unittest.TestCase):
             report, _ = self.health_report([merged], after, starts={"1": START})
             self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), int(result == "matched"))
             self.assertEqual(report["cohorts"][0].get("pair_coverage_unknown", 0), int(result == "unknown"))
+        evidence["entries"] = [benchmark]
+        evidence["dismissed_refs"] = [native]
+        merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+        report, _ = self.health_report([merged], after, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+        evidence["at_merge_summary"]["final_revision_refs"] = [dict(benchmark, current=True)]
+        merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+        report, _ = self.health_report([merged], after, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
 
     def test_trusted_failed_benchmark_attempt_counts_once_and_survives_replay(self):
         payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
@@ -852,6 +861,55 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual([row["head_sha"] for row in refreshed["revisions"]], [H2])
         self.assertEqual(refreshed["record_digest"], C.BASE.record_digest(refreshed))
         self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"1": ["unverified_history_after_digest_failure"]})
+
+    def test_quiet_corruption_blocks_ordinary_runs_after_completed_window_close(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        state = C.new_state(self.window, [REPO, other])
+        mark = C.fmt_ts(cutoff)
+        for bucket in state["repositories"].values():
+            bucket.update(scanned_through=mark, last_success_at=mark)
+        old = self.observe(record(state="closed", closed_at=READY), now=NOW)
+        old["record"]["revisions"].append({"head_sha": H2, "review_refs": [{"id": 99}]})
+        state["repositories"][REPO]["pulls"]["1"] = old
+        state["health"] = {"window_close": {"status": "complete"}}
+        now = cutoff + timedelta(days=2)
+        inventory = self.inventory
+        inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C.INV, "collect_inventory", return_value=inventory), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                    patch.object(C.HEALTH, "collect_independent", side_effect=AssertionError("not due")), \
+                    patch.object(C.BASE, "collect_pr_live", side_effect=AssertionError("quiet and unlisted")), \
+                    redirect_stdout(io.StringIO()) as output:
+                clock.now.return_value = now
+                self.assertEqual(C.main(["--day-zero", START, "--state-dir", str(path)]), 2)
+                self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_history"], 1)
+            with C.locked_directory(path) as fd:
+                restart = C.read_state(fd)
+
+        affected, healthy = (restart["repositories"][key] for key in (REPO, other))
+        self.assertEqual(affected["unverified_history"], ["1"])
+        self.assertEqual(affected["last_success_at"], mark)
+        self.assertEqual(affected["scanned_through"], mark)
+        self.assertEqual(healthy["last_success_at"], C.fmt_ts(now))
+        self.assertEqual(restart["health"], state["health"])
+        C.collect_with_health(
+            restart, self.protocol, inventory, set(), now,
+            lambda *_: record(at=now, state="closed", closed_at=READY),
+            lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None, backfill=True,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        self.assertEqual([row["head_sha"] for row in affected["pulls"]["1"]["record"]["revisions"]], [H1])
+        self.assertTrue(affected["failed"])
+        self.assertEqual(affected["scanned_through"], mark)
+        self.assertEqual(healthy["scanned_through"], C.fmt_ts(now))
 
 
 if __name__ == "__main__":
