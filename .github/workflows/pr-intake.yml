@@ -932,7 +932,10 @@ jobs:
                 );
               }
 
-              if (freshPr.draft) return;
+              if (freshPr.draft) {
+                if (action === "converted_to_draft") await removeLabel(liveLabels, "review:needed");
+                return;
+              }
 
               // Pre-re-review invalidation requested by pr-review.yml before running the model.
               // Publish invalidation status FIRST so a failed label call cannot lose revocation.
@@ -1773,9 +1776,7 @@ jobs:
             // 4. Draft review-state lifecycle (non-draft stale approvals/requests are reset by
             //    (PR, base, head) SHA-bound provenance in publishReviewGate so delayed synchronize
             //    runs can never revoke a valid approval already granted for the current HEAD).
-            if (action === "converted_to_draft") {
-              await removeLabel(currentLabels, "review:needed");
-            } else if (action === "synchronize" && pr.draft) {
+            if (action === "synchronize" && pr.draft) {
               const draftReview = await latestReviewBotMeta(pr.head.sha, pr.base.ref);
               const history = await readGateStatuses(pr.head.sha, prNumber, pr.base.ref);
               const status = typeof stripGatePrefix === "function"
