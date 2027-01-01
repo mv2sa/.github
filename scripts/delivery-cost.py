@@ -43,6 +43,9 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 RECORD_KIND = "delivery_cost"
+ROLLUP_RECORD_KIND = "delivery_cost_rollup"
+DIRECT_CATEGORY_KEYS = ("author", "specialist", "hosted_review", "retries", "ci")
+ALL_CATEGORY_KEYS = ("author", "specialist", "hosted_review", "retries", "ci", "amortized_benchmark")
 UNKNOWN = "unknown"
 MAX_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB fail-closed read limit
 MAX_MONEY_DECIMAL = Decimal("1000000000000")  # 1e12 USD overflow guard
@@ -466,6 +469,7 @@ def normalize_billing_config(raw: Any) -> dict[str, Any]:
             },
             "hosted_usage": {},
             "invoice_overrides": {},
+            "benchmark_upkeep": {},
             "private_pricing": None,
         }
     if not isinstance(raw, dict):
@@ -566,6 +570,23 @@ def normalize_billing_config(raw: Any) -> dict[str, Any]:
                 parsed_cats[cat_name] = _to_nonneg_decimal(usd_val, f"invoice_overrides.{norm_k}.{cat_name}")
             invoice_overrides[norm_k] = parsed_cats
 
+    benchmark_upkeep_cfg: dict[str, Any] = {}
+    raw_bu = raw.get("benchmark_upkeep")
+    if raw_bu is not None:
+        if not isinstance(raw_bu, dict):
+            raise CostError("invalid_billing_config", "benchmark_upkeep must be an object")
+        if raw_bu.get("actual_usd") is not None:
+            benchmark_upkeep_cfg["actual_usd"] = _to_nonneg_decimal(raw_bu["actual_usd"], "benchmark_upkeep.actual_usd")
+        if raw_bu.get("amortization_prs") is not None:
+            aprs = _to_nonneg_int(raw_bu["amortization_prs"], "benchmark_upkeep.amortization_prs")
+            if aprs < 1:
+                raise CostError("invalid_billing_config", "benchmark_upkeep.amortization_prs must be >= 1")
+            benchmark_upkeep_cfg["amortization_prs"] = aprs
+        if raw_bu.get("includes_active_effort") is not None:
+            if not isinstance(raw_bu["includes_active_effort"], bool):
+                raise CostError("invalid_billing_config", "benchmark_upkeep.includes_active_effort must be boolean")
+            benchmark_upkeep_cfg["includes_active_effort"] = raw_bu["includes_active_effort"]
+
     private_pricing = None
     if raw.get("pricing") is not None:
         private_pricing = normalize_pricing_table(raw["pricing"], source_kind="private")
@@ -584,7 +605,75 @@ def normalize_billing_config(raw: Any) -> dict[str, Any]:
         },
         "hosted_usage": hosted_usage,
         "invoice_overrides": invoice_overrides,
+        "benchmark_upkeep": benchmark_upkeep_cfg,
         "private_pricing": private_pricing,
+    }
+
+
+def normalize_benchmark_upkeep(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize toolkit benchmark-upkeep --format json (schema_version 1)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise CostError("invalid_benchmark_upkeep", "Benchmark upkeep report must be a JSON object")
+    if raw.get("schema_version") != 1:
+        raise CostError("unsupported_benchmark_upkeep_schema", "Benchmark upkeep schema_version must be 1")
+    totals = raw.get("totals")
+    if not isinstance(totals, dict):
+        raise CostError("invalid_benchmark_upkeep", "Benchmark upkeep totals must be an object")
+    inf = totals.get("inference")
+    if not isinstance(inf, dict):
+        raise CostError("invalid_benchmark_upkeep", "Benchmark upkeep totals.inference must be an object")
+
+    n_known = _to_nonneg_int(inf.get("reports_with_known_total"), "benchmark_upkeep.totals.inference.reports_with_known_total")
+    n_partial = _to_nonneg_int(inf.get("reports_with_partial_total"), "benchmark_upkeep.totals.inference.reports_with_partial_total")
+    n_unknown = _to_nonneg_int(inf.get("reports_with_unknown_total"), "benchmark_upkeep.totals.inference.reports_with_unknown_total")
+    if totals.get("reports") is not None:
+        n_reports = _to_nonneg_int(totals.get("reports"), "benchmark_upkeep.totals.reports")
+        if n_reports != n_known + n_partial + n_unknown:
+            raise CostError("invalid_benchmark_upkeep", "totals.reports disagrees with inference report counts")
+    else:
+        n_reports = n_known + n_partial + n_unknown
+
+    known_usd = (
+        _to_nonneg_decimal(inf["known_estimated_usd"], "benchmark_upkeep.totals.inference.known_estimated_usd")
+        if inf.get("known_estimated_usd") is not None
+        else None
+    )
+    partial_usd = (
+        _to_nonneg_decimal(inf["partial_recorded_usd"], "benchmark_upkeep.totals.inference.partial_recorded_usd")
+        if inf.get("partial_recorded_usd") is not None
+        else None
+    )
+    if n_known > 0 and known_usd is None:
+        raise CostError("invalid_benchmark_upkeep", "known_estimated_usd required when reports_with_known_total > 0")
+    if n_partial > 0 and partial_usd is None:
+        raise CostError("invalid_benchmark_upkeep", "partial_recorded_usd required when reports_with_partial_total > 0")
+    if n_known == 0 and known_usd is not None and known_usd > 0:
+        raise CostError("invalid_benchmark_upkeep", "non-zero known_estimated_usd with reports_with_known_total == 0")
+    if n_partial == 0 and partial_usd is not None and partial_usd > 0:
+        raise CostError("invalid_benchmark_upkeep", "non-zero partial_recorded_usd with reports_with_partial_total == 0")
+
+    dev_up = totals.get("development_upkeep") if isinstance(totals.get("development_upkeep"), dict) else {}
+    active_effort = dev_up.get("active_agent_effort_recorded", False)
+    if not isinstance(active_effort, bool):
+        raise CostError("invalid_benchmark_upkeep", "development_upkeep.active_agent_effort_recorded must be boolean")
+    git_hist_status = _safe_token(dev_up.get("git_history_status"), UNKNOWN)
+    scope = raw.get("scope") if isinstance(raw.get("scope"), dict) else {}
+    revision = _safe_token(scope.get("revision"), UNKNOWN)
+
+    return {
+        "schema_version": 1,
+        "upkeep_digest": _canonical_digest12(raw),
+        "revision": revision,
+        "reports_total": n_reports,
+        "reports_with_known_total": n_known,
+        "reports_with_partial_total": n_partial,
+        "reports_with_unknown_total": n_unknown,
+        "known_estimated_usd": known_usd,
+        "partial_recorded_usd": partial_usd,
+        "active_agent_effort_recorded": active_effort,
+        "git_history_status": git_hist_status,
     }
 
 
@@ -3160,7 +3249,118 @@ def _account_ci_and_ci_retries(
 # Totals aggregation, missing_data propagation & record assembly
 # ---------------------------------------------------------------------------
 
-def _aggregate_totals(categories: dict[str, dict[str, Any]], *, active_keys: tuple[str, ...]) -> dict[str, Any]:
+def _account_amortized_benchmark(
+    benchmark_upkeep: dict[str, Any] | None,
+    billing_cfg: dict[str, Any],
+    amortization_prs: int | None,
+    bench_acc: CategoryAccumulator,
+) -> None:
+    """Amortize benchmark upkeep costs across an explicit PR denominator without conflating estimates and invoices."""
+    if amortization_prs is not None:
+        if not _is_int(amortization_prs) or amortization_prs < 1 or amortization_prs > MAX_COUNT_VALUE:
+            raise CostError("invalid_amortization_prs", "amortization_prs must be a positive integer")
+    cfg_bu = billing_cfg.get("benchmark_upkeep") or {}
+    cfg_prs = cfg_bu.get("amortization_prs")
+    if amortization_prs is not None and cfg_prs is not None and amortization_prs != cfg_prs:
+        raise CostError("conflicting_amortization_prs", "CLI --amortization-prs conflicts with billing_config.benchmark_upkeep.amortization_prs")
+    eff_prs = amortization_prs if amortization_prs is not None else cfg_prs
+    denom_from_private = (amortization_prs is None and cfg_prs is not None)
+
+    if benchmark_upkeep is None and not cfg_bu:
+        bench_acc.add_actual_unknown("benchmark_upkeep", "benchmark_upkeep_not_supplied")
+        bench_acc.add_estimate_unknown("benchmark_upkeep", "benchmark_upkeep_not_supplied")
+        bench_acc.counts = {
+            "upkeep_supplied": False,
+            "amortization_prs": eff_prs,
+            "amortization_prs_private": denom_from_private,
+        }
+        return
+
+    if eff_prs is None:
+        bench_acc.add_actual_unknown("benchmark_upkeep", "amortization_denominator_not_supplied")
+        bench_acc.add_estimate_unknown("benchmark_upkeep", "amortization_denominator_not_supplied")
+        bench_acc.counts = {
+            "upkeep_supplied": benchmark_upkeep is not None,
+            "amortization_prs": None,
+            "amortization_prs_private": False,
+        }
+        return
+
+    denom = Decimal(eff_prs)
+    # 1. Actual incremental spend (requires explicit private billing invoice/ledger; never fabricated from benchmark estimates!)
+    if cfg_bu.get("actual_usd") is not None:
+        per_pr_act = cfg_bu["actual_usd"] / denom
+        bench_acc.add_actual(per_pr_act, "private_billing_config")
+        if not cfg_bu.get("includes_active_effort", False):
+            bench_acc.add_actual_unknown("benchmark_upkeep_effort", "active_agent_effort_unrecorded")
+    else:
+        bench_acc.add_actual_unknown("benchmark_upkeep", "benchmark_upkeep_invoice_not_provided")
+
+    # 2. Equivalent API / historical inference estimate from toolkit benchmark-upkeep --format json
+    est_source = "private_pricing_config" if denom_from_private else "benchmark_upkeep_json"
+    if benchmark_upkeep is not None:
+        n_k = benchmark_upkeep["reports_with_known_total"]
+        n_p = benchmark_upkeep["reports_with_partial_total"]
+        n_u = benchmark_upkeep["reports_with_unknown_total"]
+        tot_rec = (benchmark_upkeep["known_estimated_usd"] or Decimal("0")) + (benchmark_upkeep["partial_recorded_usd"] or Decimal("0"))
+        if n_k + n_p > 0:
+            per_pr_est = tot_rec / denom
+            bench_acc.add_estimate(
+                per_pr_est,
+                per_pr_est,
+                per_pr_est,
+                basis="benchmark_upkeep_amortized",
+                source=est_source,
+                pricing_digest=benchmark_upkeep["upkeep_digest"],
+            )
+            if n_p > 0:
+                bench_acc.add_estimate_unknown("benchmark_inference_partial", "benchmark_upkeep_partial_reports", str(n_p))
+            if n_u > 0:
+                bench_acc.add_estimate_unknown("benchmark_inference_unknown", "benchmark_upkeep_unknown_reports", str(n_u))
+        elif n_u > 0:
+            bench_acc.add_estimate_unknown("benchmark_inference", "benchmark_upkeep_inference_unknown", str(n_u))
+        else:
+            bench_acc.add_estimate(
+                Decimal("0"),
+                Decimal("0"),
+                Decimal("0"),
+                basis="benchmark_upkeep_amortized",
+                source=est_source,
+                pricing_digest=benchmark_upkeep["upkeep_digest"],
+            )
+        if not benchmark_upkeep["active_agent_effort_recorded"]:
+            bench_acc.add_estimate_unknown("benchmark_upkeep_effort", "active_agent_effort_unrecorded")
+            bench_acc.mark_subscription_unknown("benchmark_upkeep", "benchmark_upkeep_subscription_not_recorded")
+        elif n_u > 0:
+            bench_acc.mark_subscription_unknown("benchmark_upkeep", "benchmark_upkeep_subscription_not_recorded")
+        bench_acc.counts = {
+            "upkeep_supplied": True,
+            "amortization_prs": eff_prs,
+            "amortization_prs_private": denom_from_private,
+            "upkeep_revision": benchmark_upkeep["revision"],
+            "upkeep_digest": benchmark_upkeep["upkeep_digest"],
+            "reports_total": benchmark_upkeep["reports_total"],
+            "reports_with_known_total": n_k,
+            "reports_with_partial_total": n_p,
+            "reports_with_unknown_total": n_u,
+            "active_agent_effort_recorded": benchmark_upkeep["active_agent_effort_recorded"],
+            "git_history_status": benchmark_upkeep["git_history_status"],
+        }
+    else:
+        bench_acc.add_estimate_unknown("benchmark_upkeep", "benchmark_upkeep_not_supplied")
+        bench_acc.counts = {
+            "upkeep_supplied": False,
+            "amortization_prs": eff_prs,
+            "amortization_prs_private": denom_from_private,
+        }
+
+
+def _aggregate_totals(
+    categories: dict[str, dict[str, Any]],
+    *,
+    active_keys: tuple[str, ...],
+    direct_keys: tuple[str, ...] = DIRECT_CATEGORY_KEYS,
+) -> dict[str, Any]:
     actual_usd = Decimal("0")
     actual_known = 0
     actual_unknown = 0
@@ -3308,6 +3508,23 @@ def _aggregate_totals(categories: dict[str, dict[str, Any]], *, active_keys: tup
         else ("observed" if sub_observed else (UNKNOWN if sub_unknown else "none"))
     )
     est_basis = None if not est_bases else (next(iter(est_bases)) if len(est_bases) == 1 else "mixed")
+    direct_complete = True
+    for dk in direct_keys:
+        dcat = categories.get(dk)
+        if not isinstance(dcat, dict):
+            direct_complete = False
+            break
+        if dcat.get("status") == "not_applicable":
+            continue
+        if (
+            dcat["actual_incremental_spend"]["status"] not in ("known", "not_applicable")
+            or dcat["equivalent_api_estimate"]["status"] not in ("known", "not_applicable")
+            or dcat["subscription_usage"]["status"] in (UNKNOWN, "partial")
+            or bool(dcat.get("unknown_components"))
+        ):
+            direct_complete = False
+            break
+
     overall_complete = (
         actual_status in ("known", "not_applicable")
         and est_status in ("known", "not_applicable")
@@ -3318,12 +3535,8 @@ def _aggregate_totals(categories: dict[str, dict[str, Any]], *, active_keys: tup
 
     return {
         "status": "known" if overall_complete else ("partial" if (actual_known > 0 or est_known > 0 or sub_observed) else UNKNOWN),
-        "scope_a_categories_complete": (
-            actual_status in ("known", "not_applicable")
-            and est_status in ("known", "not_applicable")
-            and not sub_unknown
-            and not unknown_costs
-        ),
+        "scope_a_categories_complete": direct_complete,
+        "all_categories_complete": overall_complete,
         "deferred_categories": sorted(deferred_categories),
         "actual_incremental_spend": {
             "status": actual_status,
@@ -3471,6 +3684,8 @@ def build_cost_record(
     provenance_payload: dict[str, Any] | None = None,
     review_evidence: dict[str, Any] | None = None,
     ci_billing_map: dict[int, dict[str, Any]] | None = None,
+    benchmark_upkeep: dict[str, Any] | None = None,
+    amortization_prs: int | None = None,
     computed_at: str | None = None,
 ) -> dict[str, Any]:
     """Build a versioned private delivery_cost v1 record from a delivery_baseline v1 record."""
@@ -3563,23 +3778,22 @@ def build_cost_record(
     for cat_name, inv_usd in overrides.items():
         _apply_invoice_override(acc_map[cat_name], inv_usd)
 
+    bench_acc = CategoryAccumulator("amortized_benchmark")
+    _account_amortized_benchmark(benchmark_upkeep, bcfg, amortization_prs, bench_acc)
+
     categories = {
         "author": author_acc.finalize(),
         "specialist": specialist_acc.finalize(),
         "hosted_review": hosted_acc.finalize(),
         "retries": retries_acc.finalize(),
         "ci": ci_acc.finalize(),
-        "amortized_benchmark": {
-            "status": "deferred_4_3_b",
-            "deferred_item": "4.3_scope_b",
-            "note": "Amortized benchmark cost attribution is implemented in 4.3 Scope B.",
-        },
+        "amortized_benchmark": bench_acc.finalize(),
     }
 
-    active_keys = ("author", "specialist", "hosted_review", "retries", "ci")
-    totals = _aggregate_totals(categories, active_keys=active_keys)
+    totals = _aggregate_totals(categories, active_keys=ALL_CATEGORY_KEYS, direct_keys=DIRECT_CATEGORY_KEYS)
 
     now_iso = _fmt_ts(_parse_ts(computed_at) or datetime.now(timezone.utc))
+    auth_mode_out = _safe_token((baseline.get("authorship") or {}).get("authorship_mode"), UNKNOWN)
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "record_kind": RECORD_KIND,
@@ -3595,6 +3809,7 @@ def build_cost_record(
         "pr": {
             "number": number,
             "state": _safe_token(pr_sec.get("state")),
+            "authorship_mode": auth_mode_out,
             "head_sha": pr_sec.get("head_sha") if isinstance(pr_sec.get("head_sha"), str) and SHA_RE.fullmatch(pr_sec["head_sha"]) else None,
             "merged": bool(pr_sec.get("merged")),
             "merged_at": pr_sec.get("merged_at"),
@@ -3673,6 +3888,13 @@ def _redact_plane_dict(obj: dict[str, Any]) -> None:
     elif isinstance(counts, dict) and "billable_minutes_private" in counts:
         counts["billable_minutes_redacted"] = False
         counts.pop("billable_minutes_private", None)
+    if isinstance(counts, dict) and counts.get("amortization_prs_private"):
+        counts["amortization_prs"] = None
+        counts["amortization_prs_redacted"] = True
+        counts.pop("amortization_prs_private", None)
+    elif isinstance(counts, dict) and "amortization_prs_private" in counts:
+        counts["amortization_prs_redacted"] = False
+        counts.pop("amortization_prs_private", None)
 
 
 def _assert_no_privacy_leak(value: Any, path: str = "root") -> None:
@@ -3701,6 +3923,319 @@ def to_public_safe(record: dict[str, Any]) -> dict[str, Any]:
     _assert_no_privacy_leak(pub)
     pub["record_digest"] = record_digest(pub)
     return pub
+
+
+# ---------------------------------------------------------------------------
+# Cohort rollups (4.3 Scope B)
+# ---------------------------------------------------------------------------
+
+def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate one 4-plane bucket across PRs (category or totals) without ever conflating or leaking private planes."""
+    act_sum = Decimal("0")
+    act_known = act_partial = act_unknown = act_na = act_vzero = act_redacted = 0
+    act_has_num = False
+
+    est_sum = Decimal("0")
+    est_lo = Decimal("0")
+    est_hi = Decimal("0")
+    est_known = est_partial = est_unknown = est_na = est_redacted = 0
+    est_has_num = False
+
+    sub_obs = sub_partial = sub_unknown = sub_none = 0
+    sub_reqs = 0
+    sub_mins = Decimal("0")
+    sub_mins_redacted = False
+
+    for obj in objs:
+        act = obj.get("actual_incremental_spend") or {}
+        ast = str(act.get("status") or UNKNOWN)
+        if ast == "known":
+            act_known += 1
+        elif ast == "partial":
+            act_partial += 1
+        elif ast == "not_applicable":
+            act_na += 1
+        else:
+            act_unknown += 1
+        if act.get("verified_zero"):
+            act_vzero += 1
+        if act.get("redacted_private_billing"):
+            act_redacted += 1
+        elif act.get("usd") is not None:
+            act_sum += _to_nonneg_decimal(act["usd"], "rollup.actual_incremental_spend.usd")
+            act_has_num = True
+
+        est = obj.get("equivalent_api_estimate") or {}
+        est_st = str(est.get("status") or UNKNOWN)
+        if est_st == "known":
+            est_known += 1
+        elif est_st == "partial":
+            est_partial += 1
+        elif est_st == "not_applicable":
+            est_na += 1
+        else:
+            est_unknown += 1
+        if est.get("redacted_private_billing"):
+            est_redacted += 1
+        elif est.get("usd") is not None:
+            est_sum += _to_nonneg_decimal(est["usd"], "rollup.equivalent_api_estimate.usd")
+            lo_v = est.get("usd_low") if est.get("usd_low") is not None else est["usd"]
+            hi_v = est.get("usd_high") if est.get("usd_high") is not None else est["usd"]
+            est_lo += _to_nonneg_decimal(lo_v, "rollup.equivalent_api_estimate.usd_low")
+            est_hi += _to_nonneg_decimal(hi_v, "rollup.equivalent_api_estimate.usd_high")
+            est_has_num = True
+
+        sub = obj.get("subscription_usage") or {}
+        sst = str(sub.get("status") or "none")
+        if sst == "observed":
+            sub_obs += 1
+        elif sst == "partial":
+            sub_partial += 1
+        elif sst == UNKNOWN:
+            sub_unknown += 1
+        else:
+            sub_none += 1
+        sub_reqs += _to_nonneg_int(sub.get("requests") if sub.get("requests") is not None else 0, "rollup.subscription_usage.requests")
+        if sub.get("minutes_redacted"):
+            sub_mins_redacted = True
+        elif sub.get("runner_minutes") is not None:
+            sub_mins += _to_nonneg_decimal(sub["runner_minutes"], "rollup.subscription_usage.runner_minutes")
+
+    total_n = len(objs)
+    if total_n == 0:
+        act_status = "not_applicable"
+        est_status = "not_applicable"
+        sub_status = "none"
+    else:
+        if act_redacted > 0:
+            act_status = "redacted"
+        elif act_unknown == 0 and act_partial == 0:
+            act_status = "not_applicable" if act_known == 0 else "known"
+        elif act_known > 0 or act_partial > 0:
+            act_status = "partial"
+        else:
+            act_status = UNKNOWN
+
+        if est_redacted > 0:
+            est_status = "redacted"
+        elif est_unknown == 0 and est_partial == 0:
+            est_status = "not_applicable" if est_known == 0 else "known"
+        elif est_known > 0 or est_partial > 0:
+            est_status = "partial"
+        else:
+            est_status = UNKNOWN
+
+        if sub_mins_redacted:
+            sub_status = "redacted"
+        elif (sub_obs > 0 or sub_partial > 0) and (sub_unknown > 0 or sub_partial > 0):
+            sub_status = "partial"
+        elif sub_obs > 0:
+            sub_status = "observed"
+        elif sub_unknown > 0:
+            sub_status = UNKNOWN
+        else:
+            sub_status = "none"
+
+    return {
+        "actual_incremental_spend": {
+            "status": act_status,
+            "sum_known_and_partial_usd": None if (act_redacted > 0 or not act_has_num) else _dec_to_float(act_sum),
+            "redacted_private_billing": act_redacted > 0,
+            "known_pr_count": act_known,
+            "partial_pr_count": act_partial,
+            "unknown_pr_count": act_unknown,
+            "not_applicable_pr_count": act_na,
+            "verified_zero_pr_count": act_vzero,
+            "redacted_pr_count": act_redacted,
+        },
+        "equivalent_api_estimate": {
+            "status": est_status,
+            "sum_known_and_partial_usd": None if (est_redacted > 0 or not est_has_num) else _dec_to_float(est_sum),
+            "sum_usd_low": None if (est_redacted > 0 or not est_has_num) else _dec_to_float(est_lo, rounding=ROUND_FLOOR),
+            "sum_usd_high": None if (est_redacted > 0 or not est_has_num) else _dec_to_float(est_hi, rounding=ROUND_CEILING),
+            "redacted_private_billing": est_redacted > 0,
+            "known_pr_count": est_known,
+            "partial_pr_count": est_partial,
+            "unknown_pr_count": est_unknown,
+            "not_applicable_pr_count": est_na,
+            "redacted_pr_count": est_redacted,
+        },
+        "subscription_usage": {
+            "status": sub_status,
+            "observed_pr_count": sub_obs,
+            "partial_pr_count": sub_partial,
+            "unknown_pr_count": sub_unknown,
+            "none_pr_count": sub_none,
+            "total_requests": sub_reqs,
+            "total_runner_minutes": None if sub_mins_redacted else float(sub_mins.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "minutes_redacted": sub_mins_redacted,
+        },
+    }
+
+
+def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
+    totals_objs = [r["totals"] for r in group]
+    planes = _rollup_plane_bucket(totals_objs)
+    by_category: dict[str, dict[str, Any]] = {}
+    for cat_key in ALL_CATEGORY_KEYS:
+        cat_objs = [
+            r["categories"][cat_key]
+            for r in group
+            if isinstance((r.get("categories") or {}).get(cat_key), dict)
+            and "actual_incremental_spend" in r["categories"][cat_key]
+        ]
+        by_category[cat_key] = _rollup_plane_bucket(cat_objs)
+
+    reason_counts: dict[str, int] = {}
+    unknown_pr_count = 0
+    for r in group:
+        ucs = (r.get("totals") or {}).get("unknown_costs") or []
+        if ucs:
+            unknown_pr_count += 1
+        for uc in ucs:
+            rsn = str(uc.get("reason") or UNKNOWN)
+            reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
+
+    # Detect amortized benchmark over-allocation when K PRs in cohort exceed amortization_prs denominator N.
+    amort_denoms: set[int] = set()
+    amort_supplied_prs = 0
+    amort_redacted_prs = 0
+    for r in group:
+        bcat = (r.get("categories") or {}).get("amortized_benchmark") or {}
+        bc = bcat.get("counts") if isinstance(bcat.get("counts"), dict) else {}
+        if bc.get("amortization_prs_redacted"):
+            amort_redacted_prs += 1
+        if bc.get("upkeep_supplied") or bc.get("amortization_prs") is not None or bc.get("amortization_prs_redacted"):
+            amort_supplied_prs += 1
+            if _is_int(bc.get("amortization_prs")):
+                amort_denoms.add(int(bc["amortization_prs"]))
+    over_allocated: bool | None
+    if amort_redacted_prs > 0:
+        over_allocated = None
+    else:
+        over_allocated = bool(len(amort_denoms) == 1 and amort_supplied_prs > next(iter(amort_denoms)))
+
+    return {
+        "pr_count": len(group),
+        "complete_direct_pr_count": sum(1 for r in group if bool((r.get("totals") or {}).get("scope_a_categories_complete"))),
+        "complete_all_pr_count": sum(1 for r in group if bool((r.get("totals") or {}).get("all_categories_complete"))),
+        "unknown_cost_pr_count": unknown_pr_count,
+        "unknown_reason_counts": dict(sorted(reason_counts.items())),
+        "amortized_benchmark_summary": {
+            "prs_with_amortization": amort_supplied_prs,
+            "denominators_observed": sorted(amort_denoms),
+            "denominators_redacted": amort_redacted_prs > 0,
+            "amortized_share_exceeds_denominator": over_allocated,
+        },
+        **planes,
+        "by_category": by_category,
+    }
+
+
+def _merge_state_bucket(rec: dict[str, Any]) -> str:
+    pr = rec.get("pr") or {}
+    if pr.get("merged"):
+        return "merged"
+    if str(pr.get("state") or "").lower() == "open":
+        return "open"
+    return "closed_unmerged"
+
+
+def build_cohort_rollup(
+    records: list[dict[str, Any]],
+    *,
+    computed_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a versioned cohort cost rollup from private OR public_safe delivery_cost v1 records."""
+    if not isinstance(records, list):
+        raise CostError("invalid_cost_records", "Rollup input must be a list of delivery_cost v1 records")
+    seen_prs: set[str] = set()
+    modes: set[str] = set()
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict) or rec.get("schema_version") != SCHEMA_VERSION or rec.get("record_kind") != RECORD_KIND:
+            raise CostError("invalid_cost_record", f"records[{idx}] must be a delivery_cost schema_version 1 object")
+        if not isinstance(rec.get("totals"), dict) or not isinstance(rec.get("categories"), dict):
+            raise CostError("invalid_cost_record", f"records[{idx}] requires totals and categories objects")
+        pm = str(rec.get("privacy_mode") or "")
+        if pm not in ("private", "public_safe"):
+            raise CostError("invalid_cost_record", f"records[{idx}] has unsupported privacy_mode")
+        modes.add(pm)
+        repo = validate_repo_slug((rec.get("repository") or {}).get("repo"))
+        num = _to_nonneg_int((rec.get("pr") or {}).get("number"), f"records[{idx}].pr.number")
+        if num < 1:
+            raise CostError("invalid_pr_number", f"records[{idx}].pr.number must be >= 1")
+        pk = _normalize_pr_key(repo, num)
+        if pk in seen_prs:
+            raise CostError("duplicate_cost_record", f"Duplicate delivery_cost record in rollup: {pk}")
+        seen_prs.add(pk)
+    if len(modes) > 1:
+        raise CostError("mixed_privacy_modes", "Cannot mix private and public_safe delivery_cost records in one rollup")
+    privacy_mode = next(iter(modes)) if modes else "public_safe"
+
+    by_repo_groups: dict[str, list[dict[str, Any]]] = {}
+    by_auth_groups: dict[str, list[dict[str, Any]]] = {}
+    by_state_groups: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        by_repo_groups.setdefault(rec["repository"]["repo"].lower(), []).append(rec)
+        amode = _safe_token((rec.get("pr") or {}).get("authorship_mode"), UNKNOWN)
+        by_auth_groups.setdefault(amode, []).append(rec)
+        by_state_groups.setdefault(_merge_state_bucket(rec), []).append(rec)
+
+    now_iso = _fmt_ts(_parse_ts(computed_at) or datetime.now(timezone.utc))
+    rollup: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": ROLLUP_RECORD_KIND,
+        "privacy_mode": privacy_mode,
+        "computed_at": now_iso,
+        "overall": _rollup_records_group(records),
+        "by_repository": {k: _rollup_records_group(by_repo_groups[k]) for k in sorted(by_repo_groups)},
+        "by_authorship_mode": {k: _rollup_records_group(by_auth_groups[k]) for k in sorted(by_auth_groups)},
+        "by_merge_state": {k: _rollup_records_group(by_state_groups[k]) for k in sorted(by_state_groups)},
+    }
+    _assert_no_privacy_leak(rollup)
+    rollup["record_digest"] = record_digest(rollup)
+    return rollup
+
+
+def format_rollup_markdown(rollup: dict[str, Any]) -> str:
+    ov = rollup["overall"]
+    act = ov["actual_incremental_spend"]
+    est = ov["equivalent_api_estimate"]
+    sub = ov["subscription_usage"]
+    sub_mins_str = "redacted" if sub.get("minutes_redacted") else f"{sub['total_runner_minutes']:.1f}m"
+    lines = [
+        f"# Delivery Cost Cohort Rollup (`v1`, `{rollup['privacy_mode']}`)",
+        "",
+        f"- **PRs:** {ov['pr_count']} (`complete_direct={ov['complete_direct_pr_count']}`, `complete_all={ov['complete_all_pr_count']}`, `with_unknowns={ov['unknown_cost_pr_count']}`)",
+        f"- **Actual incremental spend:** {_fmt_usd(act.get('sum_known_and_partial_usd'), redacted=bool(act.get('redacted_private_billing')))} (`status={act['status']}`, `known={act['known_pr_count']}`, `partial={act['partial_pr_count']}`, `unknown={act['unknown_pr_count']}`)",
+        f"- **Equivalent API estimate:** {_fmt_usd(est.get('sum_known_and_partial_usd'), redacted=bool(est.get('redacted_private_billing')))} (`status={est['status']}`, `known={est['known_pr_count']}`, `partial={est['partial_pr_count']}`, `unknown={est['unknown_pr_count']}`)",
+        f"- **Subscription usage:** `{sub['total_requests']} req` / `{sub_mins_str}`",
+        "",
+        "## By Category",
+        "",
+        "| Category | Actual USD | Actual Status | Equiv. API Estimate | Estimate Status |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for cat_key in ALL_CATEGORY_KEYS:
+        cb = ov["by_category"][cat_key]
+        ca = cb["actual_incremental_spend"]
+        ce = cb["equivalent_api_estimate"]
+        lines.append(
+            f"| `{cat_key}` "
+            f"| {_fmt_usd(ca.get('sum_known_and_partial_usd'), redacted=bool(ca.get('redacted_private_billing')))} | `{ca['status']}` "
+            f"| {_fmt_usd(ce.get('sum_known_and_partial_usd'), redacted=bool(ce.get('redacted_private_billing')))} | `{ce['status']}` |"
+        )
+    if rollup["by_repository"]:
+        lines.extend(["", "## By Repository", "", "| Repository | PRs | Complete Direct | Actual USD | Equiv. API Estimate |", "| --- | ---: | ---: | --- | --- |"])
+        for repo, rb in rollup["by_repository"].items():
+            ra = rb["actual_incremental_spend"]
+            re_ = rb["equivalent_api_estimate"]
+            lines.append(
+                f"| `{repo}` | {rb['pr_count']} | {rb['complete_direct_pr_count']} "
+                f"| {_fmt_usd(ra.get('sum_known_and_partial_usd'), redacted=bool(ra.get('redacted_private_billing')))} "
+                f"| {_fmt_usd(re_.get('sum_known_and_partial_usd'), redacted=bool(re_.get('redacted_private_billing')))} |"
+            )
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -3771,9 +4306,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--billing-config", help="Optional private 0600 billing config JSON.")
     p.add_argument("--local-ledger", help="Optional private 0600 pr-provenance.jsonl ledger.")
     p.add_argument("--ci-billing", help="Optional private 0600 CI runner billing JSON.")
-    p.add_argument("--private-output", help="Optional atomic 0600 output path inside a 0700 directory for full private records.")
+    p.add_argument("--benchmark-upkeep", help="Optional toolkit benchmark-upkeep --format json (schema_version 1) report for amortized_benchmark.")
+    p.add_argument("--amortization-prs", type=int, help="Explicit positive PR count denominator used to amortize benchmark upkeep costs.")
+    p.add_argument("--private-output", help="Optional atomic 0600 output path inside a 0700 directory for full private records or rollup.")
     p.add_argument("--computed-at", help="Optional explicit UTC ISO-8601 timestamp for deterministic output.")
-    p.add_argument("--format", choices=("json", "jsonl", "markdown"), default="json", help="Stdout format (always public-safe).")
+    p.add_argument(
+        "--format",
+        choices=("json", "jsonl", "markdown", "rollup", "rollup-markdown"),
+        default="json",
+        help="Stdout format (always public-safe).",
+    )
     return p
 
 
@@ -3812,6 +4354,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.ci_billing
             else {}
         )
+        bench_upkeep = (
+            normalize_benchmark_upkeep(read_json_or_jsonl(Path(args.benchmark_upkeep), require_private=False))
+            if args.benchmark_upkeep
+            else None
+        )
 
         private_records: list[dict[str, Any]] = []
         public_records: list[dict[str, Any]] = []
@@ -3825,17 +4372,29 @@ def main(argv: list[str] | None = None) -> int:
                 provenance_payload=prov_idx.get(pr_key),
                 review_evidence=rev_idx.get(pr_key),
                 ci_billing_map=ci_idx.get(pr_key),
+                benchmark_upkeep=bench_upkeep,
+                amortization_prs=args.amortization_prs,
                 computed_at=args.computed_at,
             )
             _assert_no_privacy_leak(priv)
             private_records.append(priv)
             public_records.append(to_public_safe(priv))
 
+        is_rollup = args.format in ("rollup", "rollup-markdown")
         if args.private_output:
-            out_payload: Any = private_records[0] if len(private_records) == 1 else private_records
+            if is_rollup:
+                out_payload: Any = build_cohort_rollup(private_records, computed_at=args.computed_at)
+            else:
+                out_payload = private_records[0] if len(private_records) == 1 else private_records
             write_private_json(Path(args.private_output), out_payload)
 
-        if args.format == "markdown":
+        if args.format == "rollup-markdown":
+            pub_rollup = build_cohort_rollup(public_records, computed_at=args.computed_at)
+            sys.stdout.write(format_rollup_markdown(pub_rollup))
+        elif args.format == "rollup":
+            pub_rollup = build_cohort_rollup(public_records, computed_at=args.computed_at)
+            sys.stdout.write(json.dumps(pub_rollup, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        elif args.format == "markdown":
             sys.stdout.write(format_markdown(public_records))
         elif args.format == "jsonl":
             for rec in public_records:

@@ -264,8 +264,9 @@ class DeliveryCostAccountingTests(unittest.TestCase):
         self.assertEqual(rec["totals"]["actual_incremental_spend"]["usd"], 1.28)
         self.assertEqual(rec["totals"]["equivalent_api_estimate"]["usd"], 1.433)
         self.assertTrue(rec["totals"]["scope_a_categories_complete"])
-        self.assertEqual(rec["totals"]["deferred_categories"], ["amortized_benchmark"])
-        self.assertTrue(rec["incomplete"])  # deferred Scope B remains explicit
+        self.assertFalse(rec["totals"]["all_categories_complete"])
+        self.assertEqual(rec["totals"]["deferred_categories"], [])
+        self.assertTrue(rec["incomplete"])  # amortized_benchmark not supplied remains explicitly unknown
 
     def test_pr_aggregate_ledger_dedupes_same_head_and_avoids_double_counting_specialist(self):
         base = _baseline_fixture(
@@ -2165,6 +2166,221 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertEqual(rec_ir_role["categories"]["specialist"]["actual_incremental_spend"]["usd"], 0.002)
         self.assertEqual(rec_ir_role["categories"]["author"]["actual_incremental_spend"]["usd"], 0.012)
         self.assertTrue(rec_ir_role["totals"]["scope_a_categories_complete"])
+
+    def test_amortized_benchmark_upkeep_and_privacy_isolation(self):
+        upkeep_raw = {
+            "schema_version": 1,
+            "read_only": True,
+            "scope": {"revision": "a" * 40, "revision_ref": "HEAD"},
+            "totals": {
+                "reports": 3,
+                "families": 2,
+                "inference": {
+                    "reports_with_known_total": 1,
+                    "reports_with_partial_total": 1,
+                    "reports_with_unknown_total": 1,
+                    "known_estimated_usd": 4.0,
+                    "partial_recorded_usd": 1.0,
+                },
+                "development_upkeep": {
+                    "active_agent_effort_recorded": False,
+                    "git_history_status": "complete",
+                },
+            },
+        }
+        upkeep = dc.normalize_benchmark_upkeep(upkeep_raw)
+        assert upkeep is not None
+
+        # 1. Supplying upkeep WITHOUT --amortization-prs fails closed to unknown (never guesses N=1!)
+        base = _baseline_fixture(authorship_mode="manual_only", dev_entries=[])
+        rec_no_den = dc.build_cost_record(base, benchmark_upkeep=upkeep)
+        ab_nd = rec_no_den["categories"]["amortized_benchmark"]
+        self.assertEqual(ab_nd["status"], "unknown")
+        self.assertTrue(any(u["reason"] == "amortization_denominator_not_supplied" for u in ab_nd["unknown_components"]))
+
+        # 2. Public upkeep + explicit amortization_prs=50: (4.0 + 1.0) / 50 = $0.10 estimate (partial due to partial/unknown reports & unrecorded effort!),
+        #    actual_incremental_spend stays unknown (estimates are NOT invoices!), public_safe keeps public estimate visible!
+        rec_pub_up = dc.build_cost_record(base, benchmark_upkeep=upkeep, amortization_prs=50)
+        ab = rec_pub_up["categories"]["amortized_benchmark"]
+        self.assertEqual(ab["equivalent_api_estimate"]["usd"], 0.1)
+        self.assertEqual(ab["equivalent_api_estimate"]["status"], "partial")
+        self.assertIsNone(ab["actual_incremental_spend"]["usd"])
+        reasons = {u["reason"] for u in ab["unknown_components"]}
+        self.assertTrue({
+            "benchmark_upkeep_invoice_not_provided",
+            "benchmark_upkeep_partial_reports",
+            "benchmark_upkeep_unknown_reports",
+            "active_agent_effort_unrecorded",
+        }.issubset(reasons))
+        pub_view = dc.to_public_safe(rec_pub_up)
+        self.assertEqual(pub_view["categories"]["amortized_benchmark"]["equivalent_api_estimate"]["usd"], 0.1)
+        self.assertFalse(pub_view["categories"]["amortized_benchmark"]["equivalent_api_estimate"]["redacted_private_billing"])
+
+        # 3. Complete upkeep (active_agent_effort_recorded=True, 0 partial/unknown) + private actual_usd + private denominator ->
+        #    private record achieves all_categories_complete=True & incomplete=False, while public_safe redacts BOTH USD AND private denominator!
+        upkeep_complete = dc.normalize_benchmark_upkeep({
+            "schema_version": 1,
+            "scope": {"revision": "b" * 40},
+            "totals": {
+                "reports": 1,
+                "inference": {
+                    "reports_with_known_total": 1,
+                    "reports_with_partial_total": 0,
+                    "reports_with_unknown_total": 0,
+                    "known_estimated_usd": 10.0,
+                    "partial_recorded_usd": None,
+                },
+                "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"},
+            },
+        })
+        billing_priv_bu = dc.normalize_billing_config({
+            "benchmark_upkeep": {"actual_usd": 9.0, "amortization_prs": 3, "includes_active_effort": True}
+        })
+        rec_full = dc.build_cost_record(base, billing_config=billing_priv_bu, benchmark_upkeep=upkeep_complete)
+        ab_f = rec_full["categories"]["amortized_benchmark"]
+        self.assertEqual(ab_f["actual_incremental_spend"]["usd"], 3.0)
+        # 10 / 3 = 3.333333... -> outward bounds [3.333333, 3.333334]!
+        self.assertEqual(ab_f["equivalent_api_estimate"]["usd_low"], 3.333333)
+        self.assertEqual(ab_f["equivalent_api_estimate"]["usd_high"], 3.333334)
+        self.assertTrue(rec_full["totals"]["all_categories_complete"])
+        self.assertFalse(rec_full["incomplete"])
+
+        pub_full = dc.to_public_safe(rec_full)
+        self.assertIsNone(pub_full["categories"]["amortized_benchmark"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(pub_full["categories"]["amortized_benchmark"]["actual_incremental_spend"]["redacted_private_billing"])
+        self.assertIsNone(pub_full["categories"]["amortized_benchmark"]["equivalent_api_estimate"]["usd"])
+        self.assertTrue(pub_full["categories"]["amortized_benchmark"]["counts"]["amortization_prs_redacted"])
+        self.assertIsNone(pub_full["categories"]["amortized_benchmark"]["counts"]["amortization_prs"])
+
+        # 4. Fail-closed validation: conflicting amortization_prs, invalid_amortization_prs, inconsistent report counts!
+        with self.assertRaises(dc.CostError) as ctx_conf:
+            dc.build_cost_record(base, billing_config=billing_priv_bu, benchmark_upkeep=upkeep_complete, amortization_prs=5)
+        self.assertEqual(ctx_conf.exception.code, "conflicting_amortization_prs")
+        with self.assertRaises(dc.CostError):
+            dc.build_cost_record(base, benchmark_upkeep=upkeep_complete, amortization_prs=0)
+        for bad_up in (
+            {"schema_version": 2, "totals": {"inference": {}}},
+            {"schema_version": 1, "totals": {"reports": 5, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 1.0, "partial_recorded_usd": None}}},
+            {"schema_version": 1, "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": None, "partial_recorded_usd": None}}},
+            {"schema_version": 1, "totals": {"reports": 0, "inference": {"reports_with_known_total": 0, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 1.0, "partial_recorded_usd": None}}},
+        ):
+            with self.assertRaises(dc.CostError):
+                dc.normalize_benchmark_upkeep(bad_up)
+
+    def test_cohort_rollups_stratification_redaction_and_cli_modes(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "ci": {"default_runner_os": "linux", "default_runner_tier": "standard", "public_standard_runners_free": True, "rates_per_minute": {"linux": 0.008}},
+        })
+        upkeep = dc.normalize_benchmark_upkeep({
+            "schema_version": 1,
+            "scope": {"revision": "c" * 40},
+            "totals": {
+                "reports": 1,
+                "inference": {
+                    "reports_with_known_total": 1,
+                    "reports_with_partial_total": 0,
+                    "reports_with_unknown_total": 0,
+                    "known_estimated_usd": 2.0,
+                    "partial_recorded_usd": None,
+                },
+                "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"},
+            },
+        })
+        base_1 = _baseline_fixture(repo="mv2sa/Alpha", number=1, authorship_mode="ai_assisted", merged=True)
+        base_2 = _baseline_fixture(repo="mv2sa/alpha", number=2, authorship_mode="manual_only", dev_entries=[], merged=False)
+        ledger_1 = [{
+            "pr_ref": "mv2sa/alpha#1",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [{
+                "role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                "tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0}, "actual_cost_usd": 0.12,
+            }]},
+        }]
+        priv_1 = dc.build_cost_record(base_1, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_1, benchmark_upkeep=upkeep, amortization_prs=1, computed_at="2026-01-01T12:00:00Z")
+        priv_2 = dc.build_cost_record(base_2, public_pricing=pricing, billing_config=billing, benchmark_upkeep=upkeep, amortization_prs=1, computed_at="2026-01-01T12:00:00Z")
+
+        # 1. Private rollup sums exact spend & detects amortized over-allocation (2 PRs > denominator 1)!
+        priv_rollup = dc.build_cohort_rollup([priv_1, priv_2], computed_at="2026-01-01T12:00:00Z")
+        self.assertEqual(priv_rollup["record_kind"], "delivery_cost_rollup")
+        self.assertEqual(priv_rollup["overall"]["pr_count"], 2)
+        self.assertEqual(priv_rollup["overall"]["complete_direct_pr_count"], 2)
+        self.assertEqual(priv_rollup["overall"]["actual_incremental_spend"]["sum_known_and_partial_usd"], 0.12)
+        # Estimate: PR1 (0.12 author + 2.0 bench) + PR2 (2.0 bench) = 4.12
+        self.assertEqual(priv_rollup["overall"]["equivalent_api_estimate"]["sum_known_and_partial_usd"], 4.12)
+        self.assertTrue(priv_rollup["overall"]["amortized_benchmark_summary"]["amortized_share_exceeds_denominator"])
+        # Case-insensitive repo grouping merges mv2sa/Alpha and mv2sa/alpha into one cohort!
+        self.assertEqual(list(priv_rollup["by_repository"].keys()), ["mv2sa/alpha"])
+        self.assertEqual(set(priv_rollup["by_authorship_mode"].keys()), {"ai_assisted", "manual_only"})
+        self.assertEqual(set(priv_rollup["by_merge_state"].keys()), {"merged", "open"})
+
+        # 2. Public-safe rollup redacts overall/author sums when ANY PR has redacted private billing,
+        #    while keeping purely public amortized_benchmark category estimate visible!
+        pub_1 = dc.to_public_safe(priv_1)
+        pub_2 = dc.to_public_safe(priv_2)
+        pub_rollup = dc.build_cohort_rollup([pub_1, pub_2], computed_at="2026-01-01T12:00:00Z")
+        self.assertEqual(pub_rollup["overall"]["actual_incremental_spend"]["status"], "redacted")
+        self.assertIsNone(pub_rollup["overall"]["actual_incremental_spend"]["sum_known_and_partial_usd"])
+        self.assertIsNone(pub_rollup["overall"]["equivalent_api_estimate"]["sum_known_and_partial_usd"])
+        self.assertEqual(pub_rollup["overall"]["by_category"]["amortized_benchmark"]["equivalent_api_estimate"]["sum_known_and_partial_usd"], 4.0)
+
+        # 3. Reject mixed privacy modes and duplicate PRs fail-closed!
+        with self.assertRaises(dc.CostError) as ctx_mix:
+            dc.build_cohort_rollup([priv_1, pub_2])
+        self.assertEqual(ctx_mix.exception.code, "mixed_privacy_modes")
+        with self.assertRaises(dc.CostError) as ctx_dup:
+            dc.build_cohort_rollup([priv_1, priv_1])
+        self.assertEqual(ctx_dup.exception.code, "duplicate_cost_record")
+
+        # 4. CLI --format rollup & --format rollup-markdown write private rollup to 0600 file and public-safe rollup to stdout!
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_dir = Path(tmp) / "priv"
+            priv_dir.mkdir(mode=0o700)
+            os.chmod(priv_dir, 0o700)
+            rec_file = _write_file(Path(tmp) / "baselines.jsonl", [base_1, base_2], mode=0o644, jsonl=True)
+            up_file = _write_file(Path(tmp) / "upkeep.json", {
+                "schema_version": 1, "scope": {"revision": "c" * 40},
+                "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 2.0, "partial_recorded_usd": None},
+                           "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"}},
+            }, mode=0o644)
+            pricing_file = _write_file(Path(tmp) / "pricing.json", PUBLIC_PRICING_RAW, mode=0o644)
+            bcfg_file = _write_file(priv_dir / "billing.json", {"providers": {"openai": {"billing_mode": "api_payg"}}}, mode=0o600)
+            led_file = _write_file(priv_dir / "ledger.jsonl", ledger_1, mode=0o600, jsonl=True)
+            priv_out = priv_dir / "rollup-private.json"
+
+            out_j, err_j = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_j), contextlib.redirect_stderr(err_j):
+                rc = dc.main([
+                    "--records", str(rec_file),
+                    "--pricing", str(pricing_file),
+                    "--benchmark-upkeep", str(up_file),
+                    "--amortization-prs", "10",
+                    "--billing-config", str(bcfg_file),
+                    "--local-ledger", str(led_file),
+                    "--private-output", str(priv_out),
+                    "--format", "rollup",
+                ])
+            self.assertEqual(rc, 0, err_j.getvalue())
+            stdout_roll = json.loads(out_j.getvalue())
+            priv_roll = json.loads(priv_out.read_text(encoding="utf-8"))
+            self.assertEqual(stdout_roll["privacy_mode"], "public_safe")
+            self.assertIsNone(stdout_roll["overall"]["actual_incremental_spend"]["sum_known_and_partial_usd"])
+            self.assertEqual(priv_roll["privacy_mode"], "private")
+            self.assertEqual(priv_roll["overall"]["actual_incremental_spend"]["sum_known_and_partial_usd"], 0.12)
+            self.assertEqual(stat.S_IMODE(priv_out.stat().st_mode), 0o600)
+
+            out_m, err_m = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_m), contextlib.redirect_stderr(err_m):
+                rc_m = dc.main([
+                    "--records", str(rec_file),
+                    "--benchmark-upkeep", str(up_file),
+                    "--amortization-prs", "10",
+                    "--format", "rollup-markdown",
+                ])
+            self.assertEqual(rc_m, 0, err_m.getvalue())
+            self.assertIn("Delivery Cost Cohort Rollup", out_m.getvalue())
+            self.assertIn("amortized_benchmark", out_m.getvalue())
 
 
 if __name__ == "__main__":

@@ -86,6 +86,17 @@ See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics,
 
 See [`COLLECTION.md`](COLLECTION.md) for scheduled evidence collection, restart and backfill, and the private ledger's retention rules.
 
+## Delivery cost accounting
+
+Compute offline, versioned PR delivery cost records (`schema_version: 1`) and cohort rollups covering author, specialist, hosted review, retries, CI, and amortized benchmark upkeep while keeping marginal spend, equivalent API estimates, subscription usage, and unknown costs strictly separated and isolating private `0600`/`0700` billing data:
+
+```sh
+python3 scripts/delivery-cost.py --records baseline.jsonl --pricing pricing.json --provenance provenance-map.json --format markdown
+python3 scripts/delivery-cost.py --records baseline.jsonl --benchmark-upkeep benchmark-upkeep.json --amortization-prs 50 --format rollup-markdown
+```
+
+See [`COST.md`](COST.md) for the four-plane schema, amortized benchmark upkeep rules, cohort rollups, and privacy contract.
+
 ## 30-day observation protocol
 
 Validate the versioned pre-day-zero observation protocol, generate a frozen day-zero baseline manifest with exact UTC boundaries, and generate 30-day observation reports without mutating settings or mixing historical feasibility data into prospective cohorts:
