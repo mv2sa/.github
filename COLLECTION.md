@@ -81,7 +81,9 @@ retention. This is not needed for routine collection.
 
 ## Collection health (2.8)
 
-The same scheduled process checks day zero, UTC days 7/14/21/28, and window close. A missed
+The same scheduled process verifies repository visibility and collector readiness before day zero,
+then checks day zero, UTC days 7/14/21/28, and window close. Preflight does not certify prospective
+starts or sample size. A missed
 checkpoint is recorded with the actual check time; a later result does not stand in for a
 measurement on the missed date. A failed check retries on the next scheduled run until it
 passes or the next checkpoint becomes due.
@@ -99,6 +101,8 @@ attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair 
 assignments with a benchmark evidence marker. A missing marker or an unverified head or base
 never proves coverage. Current GitHub metadata cannot always confirm eligibility frozen before a
 retarget or label change, so those cases stay unknown rather than becoming false missing starts.
+Recorded benchmark failures without a matching successful retry count toward attrition. A new
+snapshot cannot re-certify historical references from a digest-invalid record.
 Sample risk and expected unknowns are reported without failing the run.
 
 `--export-health` emits checkpoint reports for private inspection. The report data shares the

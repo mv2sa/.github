@@ -241,8 +241,8 @@ def preserve_history(previous, record):
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
     # No title, text, or arbitrary GitHub payload becomes a historical key.
-    for field in ("lifecycle", "checkpoints"):
-        unique = {json.dumps(item, sort_keys=True): item for item in old[field] + new[field]}
+    for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
+        unique = {json.dumps(item, sort_keys=True): item for item in old.get(field, []) + new.get(field, [])}
         new[field] = sorted(unique.values(), key=lambda item: (item["at"] or "", item["id"] or 0))
     current_refs = {(row["source"], row["id"], row["head"]) for row in record["review_evidence"]["entries"]}
     for revision in latest["revisions"]:
@@ -330,6 +330,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         else ("capped" if capped else "open") if pr["state"] == "open" else pr["state"],
         "head_sha": pr["head_sha"],
         "base_sha": pr["base_sha"],
+        "base_ref": pr["base_ref"],
         "draft": pr["draft"],
     }
     record["observation"] = {"convergence_cap_reached": bool(checkpoints)}
@@ -337,7 +338,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     record["last_observed_at"] = fmt_ts(now)
     record["record_digest"] = BASE.record_digest(record)
     observations = list(prior["observations"]) if prior else []
-    if not observations or any(observations[-1][key] != value for key, value in outcome.items()):
+    if not observations or any(observations[-1].get(key) != value for key, value in outcome.items()):
         observations.append(dict(outcome, observed_at=fmt_ts(now)))
 
     follow_up, captures = {}, {}
@@ -425,7 +426,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         else:
             policy_available = False
             counts["repositories_without_inventory"] += 1
-        failed = not policy_available
+        failed = not policy_available or (repair is not None and bucket.get("failed", False))
 
         checkpoint = parse_ts(bucket["scanned_through"])
         if checkpoint and checkpoint > now:
@@ -435,11 +436,10 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         replay = backfill or bucket.get("backfill_pending", False)
-        should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
-        numbers = pending | {number for number, item in pulls.items()
-                             if due_for_refresh(item, window, now, lifecycle_pending=should_scan)}
-        if repair is not None:
-            numbers.update(repair[repo])
+        should_scan = repair is None and now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
+        numbers = set(repair[repo]) if repair is not None else pending | {
+            number for number, item in pulls.items() if due_for_refresh(item, window, now, lifecycle_pending=should_scan)
+        }
         if should_scan:
             floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
             try:
@@ -452,6 +452,12 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 counts["failed_listings"] += 1
 
         for number in sorted(numbers, key=int):
+            prior = pulls.get(number)
+            corrupt = bool(prior and BASE.record_digest(prior["record"]) != prior["record"].get("record_digest"))
+            if corrupt:
+                lost = set(bucket.get("unverified_history", []))
+                bucket["unverified_history"] = sorted(lost | {number}, key=int)
+                prior = None
             try:
                 snapshot = fetch(repo, int(number))
             except (RuntimeError, OSError):
@@ -460,7 +466,6 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 counts["failed_pulls"] += 1
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
-            prior = pulls.get(number)
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
                 failed = True
                 pending.add(number)
@@ -470,7 +475,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 failed = True
                 pending.add(number)
                 counts["partial_pulls"] += 1
-                if prior and not prior["source_failed"]:
+                if corrupt or (prior and not prior["source_failed"]):
                     # Keep the last successful snapshot and its confirmed cutoffs while retrying.
                     continue
             else:
@@ -488,7 +493,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         bucket["last_attempt_at"] = fmt_ts(now)
         bucket["failed"] = failed
         bucket["pending_pulls"] = sorted(pending, key=int)
-        bucket["backfill_pending"] = bool(replay and should_scan and failed)
+        if repair is None:
+            bucket["backfill_pending"] = bool(replay and should_scan and failed)
         persist(state)
     return counts
 

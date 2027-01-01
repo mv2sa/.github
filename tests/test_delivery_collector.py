@@ -664,7 +664,7 @@ class CollectorTests(unittest.TestCase):
         args = (state, self.protocol, self.inventory, set(), close, lambda *_: None, lambda *_: {}, lambda _: None)
         _, blocked = C.collect_with_health(*args, enumerate_repo=unavailable)
         self.assertEqual(blocked["checkpoint"], "window_close")
-        self.assertEqual(blocked["missed_checkpoints"], ["day_zero", "week_1", "week_2", "week_3", "week_4"])
+        self.assertEqual(blocked["missed_checkpoints"], ["preflight", "day_zero", "week_1", "week_2", "week_3", "week_4"])
         self.assertEqual(blocked["stale_before_recovery"], [REPO])
         self.assertTrue(blocked["was_late"])
         self.assertEqual(blocked["blockers"], {REPO: {"independent_enumeration_failed": True}})
@@ -721,7 +721,7 @@ class CollectorTests(unittest.TestCase):
                        other: {"starts": {}, "unknown": set()}}
         report, repairs = C.HEALTH.reconcile(state, self.protocol, independent, NOW, C.OBS, C.BASE,
                                             C.valid_capture, C.parse_ts, C.fmt_ts)
-        self.assertEqual(repairs, {})
+        self.assertEqual(repairs, {REPO: {"3"}})
         self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"3": ["record_digest"]})
         self.assertEqual(report["blockers"][other], {"collector_missing": True})
         self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
@@ -729,6 +729,129 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual((cohort["starts"], cohort["pairs_observed_assigned"], cohort["pairs_matched"],
                           cohort["pair_attrition"]), (2, 2, 1, 1))
         self.assertTrue(cohort["sample_size_risk"])
+
+    def health_report(self, entries, now=NOW, **independent):
+        state = C.new_state(self.window, [REPO])
+        state["repositories"][REPO]["pulls"] = {str(entry["record"]["pr"]["number"]): entry for entry in entries}
+        return C.HEALTH.reconcile(state, self.protocol, {REPO: {"unknown": set(), **independent}}, now,
+                                  C.OBS, C.BASE, C.valid_capture, C.parse_ts, C.fmt_ts)
+
+    def test_health_preflight_verifies_visibility_without_prospective_counts(self):
+        state = C.new_state(self.window, [REPO])
+        before = C.parse_ts(START) - timedelta(hours=1)
+        _, report = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), before, Mock(side_effect=AssertionError("no pull fetch")),
+            Mock(side_effect=AssertionError("no update scan")), lambda _: None,
+            enumerate_repo=lambda *_: {"starts": {}, "unknown": set()},
+        )
+        self.assertEqual(report["checkpoint"], "preflight")
+        self.assertEqual(report["status"], "complete")
+        self.assertIsNone(report["sample_size_risk"])
+        self.assertEqual(report["cohorts"], [])
+        self.assertIsNone(state["repositories"][REPO]["scanned_through"])
+        self.assertEqual(C.HEALTH.due_checkpoint(state, NOW, C.parse_ts, C.fmt_ts)["checkpoint"], "day_zero")
+
+    def test_frozen_exclusion_does_not_mask_genuine_missing_start(self):
+        synthetic = self.observe(record(labels=[{"name": "pilot:synthetic"}]))
+        self.assertEqual(self.observe(record(), previous=synthetic)["eligibility"], "pilot_or_synthetic")
+        report, repairs = self.health_report([synthetic], starts={"1": START, "2": START})
+        self.assertEqual(report["independent_primary_starts"], 1)
+        self.assertEqual(report["expected_unknowns"]["frozen_eligibility_conflicts"], 1)
+        self.assertEqual(report["blockers"][REPO]["missing_starts"], ["2"])
+        self.assertEqual(repairs, {REPO: {"2"}})
+
+    def test_interim_health_respects_creation_time_readiness_rule(self):
+        self.protocol["window"]["eligible_start_timestamp_rule"] = "created_at_utc"
+        self.window = C._window(self.protocol, START)
+        eligible = self.observe(record(events=[event("ready_for_review")]))
+        report, _ = self.health_report([eligible], C.parse_ts(START) + timedelta(minutes=10), starts={})
+        self.assertEqual(report["cohorts"], [])
+
+    def test_historical_pair_requires_the_verified_benchmark_row(self):
+        after = NOW + timedelta(days=2)
+        merged = self.observe(record(at=after, state="closed", closed_at=READY, merged_at=READY), now=after)
+        evidence = merged["record"]["review_evidence"]
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "current": False, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"}
+        ordinary = dict(benchmark, id=92, current=True, benchmark=False)
+        native = dict(benchmark, id=93, source="review", actor="copilot-pull-request-reviewer[bot]")
+        evidence["entries"] = [benchmark, ordinary, native]
+        for result in ("unknown", "matched"):
+            verified = ordinary if result == "unknown" else benchmark
+            evidence["at_merge_summary"]["final_revision_refs"] = [dict(row, current=True) for row in (verified, native)]
+            merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+            report, _ = self.health_report([merged], after, starts={"1": START})
+            self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), int(result == "matched"))
+            self.assertEqual(report["cohorts"][0].get("pair_coverage_unknown", 0), int(result == "unknown"))
+
+    def test_trusted_failed_benchmark_attempt_counts_once_and_survives_replay(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
+        comment = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+                   "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
+        forged = dict(comment, id=52, user={"login": "fixture-human"})
+        original = self.observe(record(comments=[comment, comment, forged]))
+        replay = self.observe(record(), previous=original)
+        attempts = replay["record"]["collection_evidence"]["benchmark_attempts"]
+        self.assertEqual([row["id"] for row in attempts], [51])
+        report, _ = self.health_report([replay], starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
+        self.assertEqual(report["cohorts"][0]["pair_attrition"], 1)
+        replay["record"]["review_evidence"]["entries"] = [
+            {"id": 91, "source": "comment", "actor": "custom", "head": H1, "base_ref": "main", "base_sha": BASE,
+             "submitted": READY, "current": True, "benchmark": True, "provenance_status": "present",
+             "succeeded_model": "fixture/model"},
+            {"id": 92, "source": "review", "actor": "copilot-pull-request-reviewer[bot]", "head": H1,
+             "submitted": READY, "current": True},
+        ]
+        replay["record"]["record_digest"] = C.BASE.record_digest(replay["record"])
+        report, _ = self.health_report([replay], starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
+        self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+
+    def test_post_cutoff_revision_change_cannot_confirm_a_historical_pair(self):
+        end = C.parse_ts(self.window["end"])
+        later = end + timedelta(days=2)
+        prior = self.observe(record())
+        changed = self.observe(record(at=later, head=H2), previous=prior, now=later)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H2, "submitted": READY,
+                     "current": True, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"}
+        native = dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]")
+        changed["record"]["review_evidence"]["entries"] = [benchmark, native]
+        changed["record"]["record_digest"] = C.BASE.record_digest(changed["record"])
+        report, _ = self.health_report([changed], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), 0)
+
+    def test_health_ignores_reviews_after_a_close_followed_by_post_window_reopen(self):
+        end = C.parse_ts(self.window["end"])
+        closed = C.fmt_ts(end - timedelta(days=2))
+        submitted = C.fmt_ts(end - timedelta(days=1))
+        later = end + timedelta(days=2)
+        reopened = self.observe(record(at=later, events=[event("closed", closed), event("reopened", C.fmt_ts(later), 6)]),
+                                now=later)
+        reopened["record"]["review_evidence"]["entries"] = [
+            {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": submitted,
+             "current": True, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"},
+        ]
+        reopened["record"]["record_digest"] = C.BASE.record_digest(reopened["record"])
+        report, _ = self.health_report([reopened], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["attribution_unknown"], 1)
+        self.assertEqual(report["cohorts"][0].get("pairs_observed_assigned", 0), 0)
+
+    def test_refresh_cannot_reseal_corrupted_historical_references(self):
+        state = C.new_state(self.window, [REPO])
+        bucket = state["repositories"][REPO]
+        corrupt = self.observe(record(head=H2))
+        corrupt["record"]["revisions"].append({"head_sha": H1, "review_refs": [{"source": "review", "id": 99}]})
+        bucket["pulls"]["1"] = corrupt
+        _, report = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), NOW, lambda *_: record(head=H2),
+            lambda *_: {"1": {}}, lambda _: None, enumerate_repo=lambda *_: {"starts": {"1": START}, "unknown": set()},
+        )
+        refreshed = bucket["pulls"]["1"]["record"]
+        self.assertEqual([row["head_sha"] for row in refreshed["revisions"]], [H2])
+        self.assertEqual(refreshed["record_digest"], C.BASE.record_digest(refreshed))
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"1": ["unverified_history_after_digest_failure"]})
 
 
 if __name__ == "__main__":
