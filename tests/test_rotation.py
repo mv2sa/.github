@@ -107,7 +107,7 @@ class Rotation(unittest.TestCase):
         source = workflow["jobs"]["intake"]["steps"][0]["with"]["script"]
         parser = source[source.index("const latestReviewBotMeta ="):source.index("// Read latest non-pending")]
         ready = source[source.index("const reviewBotApproved ="):source.index("const explicitNeedsChangesOnHead =")]
-        draft = source.split('else if (action === "synchronize" && pr.draft) {', 1)[1].split("} else if (!pr.draft)",1)[0]
+        draft = source.split('if (action === "synchronize" && pr.draft) {', 1)[1].split("} else if (!pr.draft)",1)[0]
         # Force push B -> A (manual approval) -> B. A failure is not an approval witness.
         script = """
         const assert = require('node:assert/strict');
