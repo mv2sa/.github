@@ -2062,8 +2062,10 @@ def build_report(
                 exchange = EXCHANGE.evaluate(source, r, outcome,
                                              max(start_dt, earliest) if earliest else None, cutoff,
                                              inclusive=not window_complete, expected=expected)
+                observed_by_name = {}
                 if exchange is not None:
                     primary, observed_reviewers, diagnostics, failures = exchange
+                    observed_by_name = {row["reviewer"]: row for row in observed_reviewers}
                     exchange_diagnostics.update(diagnostics)
                     exchange_failures.update(failures)
                     for reviewer in observed_reviewers:
@@ -2072,21 +2074,6 @@ def build_report(
                         bucket["first_pass_clean"] += reviewer["first_pass_clean"] is True
                         bucket["eventual_clean"] += reviewer["first_clean_achieved"] is True
                         bucket["unknown_outcomes"] += reviewer["first_clean_achieved"] is None
-                    if expected is not None:
-                        observed_by_name = {row["reviewer"]: row for row in observed_reviewers}
-                        if not r["reviewer_observations"]:
-                            r["reviewer_observations"] = [observed_by_name.get(name, {
-                                "reviewer": name, "model_cohort": UNKNOWN, "head_sha": None,
-                                "scope_verified": False, "first_pass_clean": None,
-                                "first_clean_achieved": None, "first_clean_at": None,
-                                "substantive_exchanges": None, "final_coverage_invalidated": False,
-                            }) for name in expected]
-                        if len(expected) == 2:
-                            r["paired_eligible"] = True
-                            expected_observed = [observed_by_name[name] for name in expected if name in observed_by_name]
-                            r["same_revision_pair"] = _derive_same_revision_pair(
-                                r["head_sha"], r["compromised_pair"], expected_observed,
-                            )
                     if primary and state != UNKNOWN and frozen_eligible:
                         exchange_diagnostics["verified_sole_reviewer_records"] += 1
                         if r["first_clean_achieved"] is None and r["substantive_exchanges"] is None:
@@ -2099,6 +2086,30 @@ def build_report(
                                                   or primary["final_coverage_invalidated"]))
                 else:
                     exchange_diagnostics["unusable_projection_records"] += 1
+                if expected is None:
+                    exchange_diagnostics["unknown_expected_reviewer_records"] += 1
+                else:
+                    exchange_diagnostics["verified_expected_starts"] += len(expected)
+                    exchange_diagnostics["expected_starts_without_result"] += len(set(expected) - observed_by_name.keys())
+                    represented = {row["reviewer"].lower() for row in r["reviewer_observations"]}
+                    r["reviewer_observations"].extend(
+                        observed_by_name.get(name, {
+                            "reviewer": name, "model_cohort": UNKNOWN, "head_sha": None,
+                            "scope_verified": False, "first_pass_clean": None,
+                            "first_clean_achieved": None, "first_clean_at": None,
+                            "substantive_exchanges": None, "final_coverage_invalidated": False,
+                        }) for name in expected if name not in represented
+                    )
+                    if len(expected) == 2:
+                        r["paired_eligible"] = True
+                        expected_observed = [observed_by_name[name] for name in expected if name in observed_by_name]
+                        r["same_revision_pair"] = _derive_same_revision_pair(
+                            r["head_sha"], r["compromised_pair"], expected_observed,
+                        )
+                if state in ("closed", "merged") and (
+                    r["first_clean_achieved"] is None or r["substantive_exchanges"] is None
+                ):
+                    r["complete"] = False
         else:
             capped = r["convergence_cap_reached"]
         is_censored = state == "open" or (not merged_in_cutoff and not closed_in_cutoff)

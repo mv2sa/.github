@@ -63,6 +63,9 @@ separates observed reviewer evidence from the primary PR denominator and clips
 reviews to the eligible start, actual lifecycle outcome, and report cutoff.
 Identical replays count once; conflicting IDs, failed reviewers and uncertain
 scope remain visible. Head-only native reviews do not earn exact scope credit.
+An execution failure without an assessment has an unknown exchange outcome.
+An earlier scoped result survives a base advance, but final coverage requires
+the cutoff head and base together.
 An explicit first-pass verdict is separate from a zero exchange count after a
 same-revision follow-up.
 
@@ -80,7 +83,8 @@ Use a verified sole expected reviewer when the evidence supports a PR outcome.
 Otherwise the PR result stays unknown unless an independent PR outcome already
 exists; aggregation across multiple reviewers is undefined. The report retains
 every eligible PR, as well as separately reported expected reviewers lacking an
-observed result. Unverifiable final coverage cannot improve record completeness.
+observed result, even when the current revision or review projection is unavailable.
+Unverifiable final coverage cannot improve record completeness.
 The current hosted APIs may leave reviewer expectations or exact scope unknown
 even when collection succeeds.
 

@@ -156,18 +156,18 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     head_at_cutoff = normalized["head_sha"] if (
         state == "merged" or observed_at == timestamp(record.get("collected_at")) == (terminal_at or cutoff)
     ) else None
-    # A retarget in the observation can invalidate the base; a later retarget cannot retroactively
-    # disprove a first clean which was observed on a verified scope before the change.
+    # Pre-start retargets do not establish a different base during the eligible interval.
     retargets = [timestamp(event.get("at")) for event in normalized["collection_evidence"]["lifecycle"]
                  if event["kind"] == "base_ref_changed"]
-    base_at_cutoff_known = not any(at is None or at >= start for at in retargets)
-    if not base_at_cutoff_known:
+    retargets = [at for at in retargets if at is None or at >= start]
+    if retargets:
         head_at_cutoff = None
     if state == "merged":
         merge = record.get("merge", {})
         base = merge.get("merge_base_sha") if merge.get("merge_base_verified") is True else None
     else:
         base = pr.get("base_sha") if head_at_cutoff else None
+    final_revision = (head_at_cutoff, pr.get("base_ref"), base) if head_at_cutoff else None
 
     def inside(row):
         at = timestamp(row.get("submitted"))
@@ -203,11 +203,7 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
             scoped = scoped and row.get("base") == pr.get("base_ref")
         else:
             submitted = timestamp(row.get("submitted"))
-            scoped = scoped and submitted is not None and all(
-                at is not None and (at < start or submitted < at) for at in retargets
-            )
-        if row.get("head") == head_at_cutoff:
-            scoped = scoped and row.get("base") == pr.get("base_ref") and row.get("baseSha") == base and base is not None
+            scoped = scoped and submitted is not None and all(at is not None and submitted < at for at in retargets)
         if source in ("invalid", "dismissed") or disputed or row.get("missing_on_read"):
             scoped = False
         counter_source = {"dismissed": "review", "invalid": "comment"}.get(source, source)
@@ -218,15 +214,13 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
         if isinstance(label, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}", label):
             actual_models.setdefault(actor, set()).add(label)
 
-    if normalized["head_sha"] is None:
-        return None
     result = COUNTER["analyze"]([{
         "repo": normalized["repo"], "number": normalized["pr_number"],
         "head": normalized["head_sha"], "state": state,
         "merged": state == "merged", "mergedAt": outcome["at"] if state == "merged" else None,
         "closedAt": outcome["at"] if state == "closed" else None,
         "evidence": review_rows, "failures": failed,
-        "observation_final_head": head_at_cutoff,
+        "observation_final_revision": final_revision,
     }], require_scope=True)
     pairs = result["pairs"]
     reviewers = []
@@ -248,7 +242,7 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     scoped = None
     expected_names = expected
     if (len(reviewers) == 1 and expected_names == [reviewers[0]["reviewer"]]
-            and data_complete
+            and data_complete and normalized["head_sha"] is not None
             and reviewers[0]["first_clean_achieved"] is not None
             and reviewers[0]["substantive_exchanges"] is not None):
         scoped = reviewers[0]
@@ -266,10 +260,4 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
         diagnostics["first_clean_final_revision_unknown"] += (pair["eventual_clean"] is True
                                                               and pair["final_coverage"] == "unknown")
         failure_categories.update(pair["failure_categories"])
-    observed = {row["reviewer"] for row in reviewers}
-    if expected_names is not None:
-        diagnostics["verified_expected_starts"] += len(set(expected_names))
-        diagnostics["expected_starts_without_result"] += len(set(expected_names) - observed)
-    else:
-        diagnostics["unknown_expected_reviewer_records"] += 1
     return scoped, reviewers, diagnostics, failure_categories

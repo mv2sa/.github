@@ -191,6 +191,7 @@ def _event(
         "id": row.get("id"),
         "actor": actor,
         "head": head,
+        **({"revision": (head, row.get("base"), row.get("baseSha"))} if require_scope else {}),
         "submitted": row.get("submitted") if isinstance(row.get("submitted"), str) else None,
         "_at": _timestamp(row.get("submitted")),
         "decision": decision,
@@ -664,7 +665,8 @@ def _analyze_pair(
         else:
             round_outcomes.append("not_clean")
 
-    if terminal_time_unknown:
+    no_assessment = require_scope and review_rounds == 0
+    if terminal_time_unknown or no_assessment:
         eventual_clean: bool | None = None
     elif candidate and clean_history_complete:
         eventual_clean = True
@@ -730,7 +732,7 @@ def _analyze_pair(
         if head:
             seen_heads.add(head)
 
-    if has_conflict or exchange_history_ambiguous or unknown_before_stop:
+    if no_assessment or has_conflict or exchange_history_ambiguous or unknown_before_stop:
         exchange_value: int | None = None
         exchange_status = "unknown"
         repeats_value: int | None = None
@@ -781,12 +783,23 @@ def _analyze_pair(
     final_head = record.get("head")
     if isinstance(reconstruction, dict) and reconstruction.get("merged") is True:
         final_head = reconstruction.get("finalHead") or final_head
+    final_revision = record.get("observation_final_revision") if require_scope else None
     if require_scope:
-        final_head = record.get("observation_final_head")
+        final_head = final_revision[0] if final_revision is not None else None
     if not isinstance(final_head, str) or not final_head:
         final_head = None
 
-    final_candidates = [event for event in ordered if final_head and event.get("head") == final_head]
+    def matches_final(event):
+        if not final_head or event.get("head") != final_head:
+            return False
+        if require_scope:
+            revision = event["revision"]
+            # A head-only result is ambiguous at this cutoff; a known different base is historical.
+            return all(actual is None or expected is None or actual == expected
+                       for actual, expected in zip(revision[1:], final_revision[1:]))
+        return True
+
+    final_candidates = [event for event in ordered if matches_final(event)]
     last_verified_decision = next((
         event for event in reversed(final_candidates)
         if event["scope_status"] == "verified" and event["decision"] in ("clean", "changes_requested")
@@ -814,10 +827,10 @@ def _analyze_pair(
         )
         for event in ordered
     )
-    if terminal_time_unknown or has_conflict or not final_head:
+    if terminal_time_unknown or has_conflict or not final_head or (require_scope and None in final_revision[1:]):
         final_coverage = "unknown"
     elif any(
-        event["decision"] == "dismissed" and event.get("head") == final_head
+        event["decision"] == "dismissed" and matches_final(event)
         for event in ordered
     ):
         # Evidence retains the review's original submitted_at, not its dismissal
@@ -849,10 +862,10 @@ def _analyze_pair(
                 final_coverage = "unknown"
     elif unknown_events:
         final_coverage = "unknown"
-    elif candidate and candidate.get("head") != final_head:
+    elif candidate and not matches_final(candidate):
         final_coverage = "invalidated_by_revision"
     elif any(
-        event.get("head") == final_head and event["decision"] == "commented"
+        matches_final(event) and event["decision"] == "commented"
         for event in ordered
     ):
         final_coverage = "not_clean"
@@ -952,7 +965,7 @@ def _analyze_pair(
     }
 
 
-def _validate_record(record: Any) -> dict[str, Any]:
+def _validate_record(record: Any, *, require_scope=False) -> dict[str, Any]:
     if not isinstance(record, dict):
         raise ValueError("Each evidence record must be a JSON object.")
     repo = record.get("repo")
@@ -960,9 +973,9 @@ def _validate_record(record: Any) -> dict[str, Any]:
     head = record.get("head")
     if not isinstance(repo, str) or not repo or not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise ValueError("Evidence record must include a repository and positive PR number.")
-    if not _valid_commit_sha(head):
+    if not _valid_commit_sha(head) and not (require_scope and head is None):
         raise ValueError(f"{repo}#{number} must include a full 40-character current commit SHA.")
-    record["head"] = head.lower()
+    record["head"] = head.lower() if head is not None else None
     for key in ("evidence", "failures", "dismissedReviews"):
         if key in record and not isinstance(record[key], list):
             raise ValueError(f"{repo}#{number} field {key} must be a list.")
@@ -1015,7 +1028,7 @@ def analyze(records: list[dict[str, Any]], *, require_scope=False) -> dict[str, 
     record_fingerprints: dict[tuple[str, int], str] = {}
     duplicate_record_snapshots = 0
     for raw_record in records:
-        record = _validate_record(raw_record)
+        record = _validate_record(raw_record, require_scope=require_scope)
         key = (record["repo"], record["number"])
         fingerprint = json.dumps(record, sort_keys=True, separators=(",", ":"))
         if key in record_fingerprints:
@@ -1048,7 +1061,7 @@ def analyze(records: list[dict[str, Any]], *, require_scope=False) -> dict[str, 
     post_terminal_only_events = 0
 
     for raw_record in records:
-        record = _validate_record(raw_record)
+        record = _validate_record(raw_record, require_scope=require_scope)
         repo, number = record["repo"], record["number"]
         pr_index[(repo, number)] = record
         events, counts = _record_events(record, require_scope=require_scope)
