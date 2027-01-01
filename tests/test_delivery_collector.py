@@ -997,6 +997,71 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(bucket["failed"])
         self.assertEqual(bucket["unverified_history"], ["1"])
 
+    def test_captures_survive_a_second_refresh_after_rebuilt_record_becomes_ineligible(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(first, now=week)
+        saved = json.loads(json.dumps(original["captures"]["7"]))
+        metadata = dict(original["follow_up"]["7"])
+        original["record"]["pr"]["additions"] = 999
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = original
+        for days in (30, 31):
+            now = C.parse_ts(READY) + timedelta(days=days)
+            snapshot = record(at=now, state="closed", closed_at=READY, merged_at=READY,
+                              labels=[{"name": "pilot:synthetic"}])
+            C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                      lambda *_: {"1": {}}, lambda _: None)
+            refreshed = bucket["pulls"]["1"]
+            self.assertEqual(refreshed["eligibility"], "pilot_or_synthetic")
+            self.assertEqual(refreshed["captures"], {"7": saved})
+            self.assertEqual(refreshed["follow_up"]["7"], metadata)
+            self.assertTrue(C.valid_capture(refreshed, "7"))
+            self.assertTrue(bucket["failed"])
+
+    def test_damaged_and_verified_milestones_outlive_rebuild_and_later_ineligibility(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        quarter = C.parse_ts(READY) + timedelta(days=90)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(first, now=week)
+        month_record = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(month_record, previous=original, now=month)
+        original["captures"]["30"]["pr"]["deletions"] = 999
+        original["record"]["pr"]["additions"] = 999
+        history = json.loads(json.dumps(original["captures"]))
+        metadata = json.loads(json.dumps(original["follow_up"]))
+        state["repositories"][REPO]["pulls"]["1"] = original
+        eligible = record(at=quarter, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), quarter, lambda *_: eligible,
+                  lambda *_: {"1": {}}, lambda _: None)
+        restart = json.loads(json.dumps(state))
+        rebuilt = restart["repositories"][REPO]["pulls"]["1"]
+        self.assertEqual(rebuilt["captures"]["7"], history["7"])
+        self.assertEqual(rebuilt["captures"]["30"], history["30"])
+        self.assertEqual(rebuilt["follow_up"]["7"], metadata["7"])
+        self.assertEqual(rebuilt["follow_up"]["30"], metadata["30"])
+        self.assertEqual(rebuilt["follow_up"]["90"]["captured_at"], C.fmt_ts(quarter))
+        self.assertTrue(C.valid_capture(rebuilt, "90"))
+
+        later = quarter + timedelta(hours=6)
+        no_longer_merged = record(at=later, state="closed", closed_at=READY)
+        C.collect(restart, self.protocol, self.inventory, set(), later, lambda *_: no_longer_merged,
+                  lambda *_: self.fail("explicit repair must not enumerate"), lambda _: None, repair={REPO: {"1"}})
+        bucket = restart["repositories"][REPO]
+        replaced = bucket["pulls"]["1"]
+        self.assertEqual(replaced["record"]["pr"]["state"], "closed")
+        self.assertEqual(replaced["captures"], rebuilt["captures"])
+        self.assertEqual(replaced["follow_up"], rebuilt["follow_up"])
+        self.assertTrue(C.valid_capture(replaced, "7"))
+        self.assertFalse(C.valid_capture(replaced, "30"))
+        self.assertTrue(C.valid_capture(replaced, "90"))
+        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture)
+        self.assertEqual(invalid, {"1": {"30"}})
+        self.assertEqual(unverified, {"1"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -494,10 +494,10 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             observation = save_observation(prior, record, window, protocol, excluded, observed,
                                            policy_available=policy_available)
             if observation is not None:
-                # A later read cannot recreate a milestone. Captures have their own digest
-                # and can survive even if the latest record that holds them is corrupt.
+                # A later read cannot recreate a milestone. Captures belong to the ledger,
+                # independently of current record integrity or eligibility.
                 retained = set(bad_captures.get(number, ()))
-                if corrupt:
+                if original is not None:
                     retained.update(original.get("captures", {}))
                 for key in retained:
                     observation["follow_up"].pop(key, None)
