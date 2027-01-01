@@ -2709,6 +2709,7 @@ class ReadOnlyCollector(unittest.TestCase):
             "base": "main",
             "baseSha": BASE,
             "reviewedPaths": ["src/a.py", "src/b.py"],
+            "reviewedPathsSource": "reviewer_inspection_attestation_v1",
         }
         blocker_meta = dict(first_meta, verdict="needs-changes", coverage="INCOMPLETE")
         comments = [
@@ -2747,8 +2748,18 @@ class ReadOnlyCollector(unittest.TestCase):
             baseSha=BASE,
             coverage="INCOMPLETE",
             reviewedPaths=["src/a.py", "src/b.py"],
+            reviewedPathsSource="reviewer_inspection_attestation_v1",
             current=True,
         )
+        result, _ = self.collect(
+            2,
+            raw_comment_rows=comments[:1],
+        )
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertTrue(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["scope"]["status"], "complete")
+        self.assertIn("custom", result["routes"]["successfulFinal"])
+
         result, _ = self.collect(
             2,
             raw_comment_rows=comments[:1],
@@ -2786,6 +2797,7 @@ class ReadOnlyCollector(unittest.TestCase):
                 "baseSha": BASE,
                 "round": None,
                 "reviewedPaths": ["src/a.py", "src/b.py"],
+                "reviewedPathsSource": "reviewer_inspection_attestation_v1",
             }
             body = (
                 "<h3>Code Review Summary</h3>\n"
@@ -2805,6 +2817,21 @@ class ReadOnlyCollector(unittest.TestCase):
 
         approval = raw_report(1, "approved", submitted)
         intermediate_blocker = raw_report(2, "needs-changes", blocker_time)
+
+        def assert_approval_receives_credit():
+            result, _ = self.collect(
+                2,
+                report_submitted=submitted,
+                raw_comment_rows=[approval],
+            )
+            custom = next(
+                item for item in result["reviewers"] if item["reviewer"] == "custom"
+            )
+            self.assertTrue(custom["final"]["completed"])
+            self.assertEqual(custom["final"]["scope"]["status"], "complete")
+            self.assertIn("custom", result["routes"]["successfulFinal"])
+
+        assert_approval_receives_credit()
         result, _ = self.collect(
             2,
             report_submitted=submitted,
@@ -2815,6 +2842,7 @@ class ReadOnlyCollector(unittest.TestCase):
 
         markerless_edit = raw_report(3, "approved", submitted, edited=True)
         markerless_edit["body"] = "Review content removed"
+        assert_approval_receives_credit()
         result, _ = self.collect(
             2,
             report_submitted=submitted,
@@ -2827,6 +2855,7 @@ class ReadOnlyCollector(unittest.TestCase):
         headingless_approval["body"] = headingless_approval["body"].replace(
             "<h3>Code Review Summary</h3>\n", ""
         )
+        assert_approval_receives_credit()
         result, _ = self.collect(
             2,
             report_submitted=submitted,
