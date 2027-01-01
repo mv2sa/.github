@@ -1400,6 +1400,48 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(integrity.bad_captures, {"1": {"30"}})
         self.assertEqual(integrity.unverified_history, {"1"})
 
+    def test_partial_read_preserves_an_explicit_merge_conflict_across_restart(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        later = week + timedelta(days=1)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        changed_merge = C.fmt_ts(C.parse_ts(READY) + timedelta(hours=1))
+        for reported in (changed_merge, None, READY):
+            with self.subTest(reported=reported), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
+                clock.now.return_value = later
+                state = C.new_state(self.window, [REPO])
+                bucket = state["repositories"][REPO]
+                bucket["pulls"]["1"] = self.observe(first, now=week)
+                before = json.loads(json.dumps(bucket["pulls"]["1"]))
+                partial = record(at=later, state="closed", closed_at=reported or READY, merged_at=reported)
+                partial["missing_data"].append({"section": "review_evidence", "field": "reviews", "reason": "api_timeout"})
+                C.collect(state, self.protocol, self.inventory, set(), later, lambda *_: partial,
+                          lambda *_: {"1": {}}, lambda _: None)
+                self.assertEqual(bucket["pulls"]["1"], before)
+                self.assertTrue(bucket["failed"])
+                if reported == changed_merge:
+                    self.assertEqual(bucket["conflict_evidence"], {"1": {
+                        "kind": "merge", "reported_at": changed_merge,
+                        "observed_at": C.fmt_ts(later), "event_id": None,
+                    }})
+                else:
+                    self.assertNotIn("conflict_evidence", bucket)
+                    self.assertEqual(bucket["pending_pulls"], ["1"])
+
+                path = Path(temporary) / "ledger"
+                with C.locked_directory(path) as fd:
+                    C.save_state(path, fd, state)
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    result = C.main(["--day-zero", START, "--state-dir", str(path), "--export-records"])
+                    if reported == changed_merge:
+                        self.assertEqual(result, 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
+                    else:
+                        self.assertEqual(result, 0)
+                        self.assertEqual(json.loads(output.getvalue()), [before["record"]])
+
     def test_missing_contradictory_event_on_a_later_read_cannot_clear_export_quarantine(self):
         cutoff = C.parse_ts(self.window["lifecycle_until"])
         merge = cutoff - timedelta(days=10)
