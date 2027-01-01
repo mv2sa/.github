@@ -1423,9 +1423,19 @@ def _normalize_regression_linkage_inputs(
             if entry.get("schema_version") != 1:
                 raise ProtocolError(f"regression_records[{idx}] requires schema_version 1")
             repo = _require_repo_slug((entry.get("repository") or {}).get("repo"), f"regression_records[{idx}].repository.repo")
-            pr_num = _require_int((entry.get("pr") or {}).get("number"), f"regression_records[{idx}].pr.number", min_val=1)
+            pr_obj = entry.get("pr")
+            if not isinstance(pr_obj, dict):
+                raise ProtocolError(f"regression_records[{idx}].pr must be a JSON object")
+            pr_num = _require_int(pr_obj.get("number"), f"regression_records[{idx}].pr.number", min_val=1)
+            pr_merged = pr_obj.get("merged")
+            if not isinstance(pr_merged, bool):
+                raise ProtocolError(f"regression_records[{idx}].pr.merged must be boolean")
+            pr_merged_dt = _parse_utc_ts(pr_obj.get("merged_at"), f"regression_records[{idx}].pr.merged_at") if pr_obj.get("merged_at") is not None else None
             rec_eval = _parse_utc_ts(entry.get("evaluated_at"), f"regression_records[{idx}].evaluated_at")
             escapes = _normalize_follow_up_escapes(entry.get("follow_up_escapes"))
+            if any(v is not None for v in escapes.values()):
+                if not pr_merged or pr_merged_dt is None:
+                    raise ProtocolError(f"regression_records[{idx}] cannot supply non-null follow_up_escapes for unmerged PR")
             wins = entry.get("windows")
             if not isinstance(wins, dict):
                 raise ProtocolError(f"regression_records[{idx}].windows must be a JSON object")

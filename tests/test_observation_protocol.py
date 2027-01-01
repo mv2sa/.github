@@ -1626,11 +1626,12 @@ class ObservationReportTests(unittest.TestCase):
                 regression_records=bad_unmerged,
             )
 
-        # 4. Raw v1 record rejects missing window metadata, confirmed_count mismatch, and explicit incomplete_windows!
+        # 4. Raw v1 record rejects missing window metadata, confirmed_count mismatch, explicit incomplete_windows, and unmerged PR with non-null escapes!
         for bad_raw in (
             {**raw_reg, "windows": {"d30": {"status": "immature_open", "confirmed_count": 0}, "d90": {"status": "immature_open", "confirmed_count": 0}}},
             {**raw_reg, "windows": {**raw_reg["windows"], "d7": {"status": "mature_complete", "confirmed_count": 0}}},
             {**raw_reg, "incomplete_windows": ["d7"]},
+            {**raw_reg, "pr": {"number": 1, "merged": False, "merged_at": None}},
         ):
             with self.assertRaises(OP.ProtocolError):
                 OP.build_report(
