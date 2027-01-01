@@ -1229,6 +1229,157 @@ class SensitiveReviewGateTests(unittest.TestCase):
         self.assertIn(HEAD_2, bot_witnesses_after[0]["body"])
         self.assertNotIn("(trade-off approved)", bot_witnesses_after[0]["body"])
 
+    def test_queued_owner_tradeoff_approval_after_bot_review_survives_dispatched_intake_race(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        clean_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(clean_post["error"])
+        clean_body = clean_post["comments"][0]["body"]
+
+        for enable_gate in (True, False):
+            for had_review_label in (True, False):
+                with self.subTest(enable_review_gate=enable_gate, had_review_label=had_review_label):
+                    intake = IntakeHarness(files=files, enable_review_gate=enable_gate)
+                    intake.run(event_name="pull_request_target", action="opened")
+                    self.assertIn("human:tradeoff-review", intake.labels)
+
+                    # Bot posts clean review comment and dispatches workflow_dispatch.
+                    intake.add_comment("mv2sa-pr-reviewer[bot]", clean_body)
+
+                    # Owner clicks human:tradeoff-approved BEFORE the dispatched intake runs;
+                    # its labeled webhook event is queued behind workflow_dispatch.
+                    if not had_review_label:
+                        intake.labels = [l for l in intake.labels if l != "human:tradeoff-review"]
+                    intake.labels.append("human:tradeoff-approved")
+                    eid = intake._tick_id()
+                    intake.timeline.append({
+                        "event": "labeled",
+                        "id": eid,
+                        "created_at": intake._ts(eid),
+                        "label": {"name": "human:tradeoff-approved"},
+                        "actor": {"login": "mv2sa", "type": "User"},
+                    })
+
+                    # 1. Dispatched intake runs first: preserves human:tradeoff-approved while staying fail-closed!
+                    intake.run(event_name="workflow_dispatch")
+                    self.assertIn("review:approved", intake.labels)
+                    self.assertIn("human:tradeoff-approved", intake.labels)
+                    expected_mid = (
+                        "conflicting trade-off labels (human:tradeoff-review, human:tradeoff-approved)"
+                        if had_review_label
+                        else "unverified human:tradeoff-approved"
+                    )
+                    if enable_gate:
+                        gate_mid = intake.latest_gate_status()
+                        self.assertEqual(gate_mid["state"], "failure")
+                        self.assertIn("Code approved; blocked by:", gate_mid["description"])
+                        self.assertIn(expected_mid, gate_mid["description"])
+                        self.assertNotIn("(trade-off approved)", gate_mid["description"])
+                    else:
+                        witness = [
+                            c for c in intake.comments
+                            if c["user"]["login"] == "github-actions[bot]"
+                            and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+                        ][-1]["body"]
+                        self.assertIn("Code approved; blocked by:", witness)
+                        self.assertIn(expected_mid, witness)
+                        self.assertNotIn("(trade-off approved)", witness)
+
+                    # 2. Queued labeled: human:tradeoff-approved event runs on exact HEAD -> clears gate!
+                    intake.run(
+                        event_name="pull_request_target",
+                        action="labeled",
+                        changed_label="human:tradeoff-approved",
+                        event_head=HEAD_1,
+                    )
+                    self.assertIn("review:approved", intake.labels)
+                    self.assertIn("human:tradeoff-approved", intake.labels)
+                    self.assertNotIn("human:tradeoff-review", intake.labels)
+                    if enable_gate:
+                        gate_done = intake.latest_gate_status()
+                        self.assertEqual(gate_done["state"], "success")
+                        self.assertIn("(trade-off approved)", gate_done["description"])
+                    else:
+                        witness_done = [
+                            c for c in intake.comments
+                            if c["user"]["login"] == "github-actions[bot]"
+                            and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+                        ][-1]["body"]
+                        self.assertIn("(trade-off approved)", witness_done)
+                        # Follow-up refresh on unchanged H1 preserves both approvals.
+                        intake.run(event_name="pull_request_target", action="edited")
+                        self.assertIn("review:approved", intake.labels)
+                        self.assertIn("human:tradeoff-approved", intake.labels)
+                        self.assertNotIn("human:tradeoff-review", intake.labels)
+
+    def test_long_base_ref_preserves_invalidation_and_never_resurrects_approval_after_failed_rereview(self):
+        long_base = (
+            "release/2026-q4-platform-hardening-and-sensitive-review-gate-"
+            "rollout-validation-branch-with-long-name-0001"
+        )
+        sibling_long_base = long_base[:-4] + "0002"
+        self.assertGreater(len(long_base), 100)
+
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        clean_post = run_post_step(
+            make_review_body(head=HEAD_1, base=long_base, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+            base_ref=long_base,
+        )
+        self.assertIsNone(clean_post["error"])
+        clean_body = clean_post["comments"][0]["body"]
+
+        for enable_gate in (True, False):
+            with self.subTest(enable_review_gate=enable_gate):
+                intake = IntakeHarness(files=files, base_ref=long_base, enable_review_gate=enable_gate)
+                intake.run(event_name="pull_request_target", action="opened")
+                intake.add_comment("mv2sa-pr-reviewer[bot]", clean_body)
+                intake.run(event_name="workflow_dispatch")
+                intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+
+                self.assertIn("review:approved", intake.labels)
+                self.assertIn("human:tradeoff-approved", intake.labels)
+                if enable_gate:
+                    gate_ok = intake.latest_gate_status()
+                    self.assertEqual(gate_ok["state"], "success")
+                    self.assertLessEqual(len(gate_ok["description"]), 140)
+                    self.assertIn("(trade-off approved)", gate_ok["description"])
+
+                # Pre-re-review invalidation on long base ref with existing owner sign-off.
+                intake.run(event_name="workflow_dispatch", invalidate_approval=True)
+                self.assertIn("review:needed", intake.labels)
+                self.assertNotIn("review:approved", intake.labels)
+                self.assertIn("human:tradeoff-approved", intake.labels)
+                if enable_gate:
+                    gate_inv = intake.latest_gate_status()
+                    self.assertEqual(gate_inv["state"], "failure")
+                    self.assertLessEqual(len(gate_inv["description"]), 140)
+                    self.assertIn("Re-review in progress", gate_inv["description"])
+                    self.assertIn("(trade-off approved)", gate_inv["description"])
+
+                # Re-review fails (no new review comment posted); subsequent refresh must NOT
+                # resurrect the earlier technical approval from before invalidation!
+                intake.run(event_name="pull_request_target", action="edited")
+                self.assertIn("review:needed", intake.labels)
+                self.assertNotIn("review:approved", intake.labels)
+                self.assertIn("human:tradeoff-approved", intake.labels)
+                if enable_gate:
+                    gate_after = intake.latest_gate_status()
+                    self.assertEqual(gate_after["state"], "failure")
+                    self.assertLessEqual(len(gate_after["description"]), 140)
+                    self.assertIn("(trade-off approved)", gate_after["description"])
+
+                # Retargeting to a sibling long base branch with identical leading prefix must
+                # NOT match the old witness (collision-resistant hash suffix).
+                intake.base_ref = sibling_long_base
+                intake.run(event_name="pull_request_target", action="edited")
+                self.assertIn("human:tradeoff-review", intake.labels)
+                self.assertNotIn("human:tradeoff-approved", intake.labels)
+
 
 if __name__ == "__main__":
     unittest.main()

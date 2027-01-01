@@ -196,6 +196,7 @@ jobs:
           SENSITIVE_PATH_REGEX: ${{ inputs.sensitive-path-regex }}
         with:
           script: |
+            const crypto = require("node:crypto");
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER);
@@ -455,6 +456,43 @@ jobs:
               return latest;
             };
 
+            // Build and parse exact (PR, baseRef)-bound status prefixes that stay within GitHub's
+            // 140-character Commit Status limit without truncating critical markers (such as
+            // "Re-review in progress" or "(trade-off approved)") on long base branch names.
+            const formatGatePrefix = (num, baseRef, reservedChars = 0) => {
+              const fullPrefix = `#${num}@${baseRef} | `;
+              if (fullPrefix.length + reservedChars <= 140) return fullPrefix;
+              const baseHash = crypto
+                .createHash("sha256")
+                .update(String(baseRef), "utf8")
+                .digest("hex")
+                .slice(0, 12);
+              const head = `#${num}@`;
+              const tail = `…~${baseHash} | `;
+              const maxPrefixLen = Math.max(head.length + tail.length, 140 - reservedChars);
+              const keepBase = Math.max(0, maxPrefixLen - head.length - tail.length);
+              return `${head}${String(baseRef).slice(0, keepBase)}${tail}`;
+            };
+
+            const stripGatePrefix = (description, num, baseRef) => {
+              if (typeof description !== "string") return null;
+              const fullPrefix = `#${num}@${baseRef} | `;
+              if (description.startsWith(fullPrefix)) return description.slice(fullPrefix.length);
+              const baseHash = crypto
+                .createHash("sha256")
+                .update(String(baseRef), "utf8")
+                .digest("hex")
+                .slice(0, 12);
+              const head = `#${num}@`;
+              const tail = `…~${baseHash} | `;
+              if (!description.startsWith(head)) return null;
+              const tailIdx = description.indexOf(tail, head.length);
+              if (tailIdx < 0) return null;
+              const prefixBase = description.slice(head.length, tailIdx);
+              if (!String(baseRef).startsWith(prefixBase)) return null;
+              return description.slice(tailIdx + tail.length);
+            };
+
             // Read/write a trusted github-actions[bot] SHA-bound approval witness comment when
             // enable-review-gate=false (label-only mode) so valid owner/maintainer approvals survive
             // same-HEAD refreshes while still invalidating stale approvals on HEAD/base changes.
@@ -472,7 +510,6 @@ jobs:
             };
 
             const readLabelWitness = async (headSha, num, baseRef) => {
-              const prefix = `#${num}@${baseRef} | `;
               const comments = num === prNumber
                 ? await listComments()
                 : await github.paginate(github.rest.issues.listComments, {
@@ -493,7 +530,7 @@ jobs:
                 parsed.base !== baseRef ||
                 parsed.head !== headSha ||
                 typeof parsed.description !== "string" ||
-                !parsed.description.startsWith(prefix) ||
+                stripGatePrefix(parsed.description, num, baseRef) === null ||
                 !["success", "failure"].includes(parsed.state)
               ) {
                 return { latest: null, latestInvalidatedAt: null };
@@ -510,21 +547,21 @@ jobs:
               };
             };
 
-            const writeLabelWitness = async (sha, state, baseRef, description) => {
-              const prefix = `#${prNumber}@${baseRef} | `;
-              const bodyPart = description.startsWith(prefix) ? description.slice(prefix.length) : description;
+            const writeLabelWitness = async (sha, state, baseRef, description, { invalidated = false } = {}) => {
+              const bodyPart = stripGatePrefix(description, prNumber, baseRef) ?? description;
               const existing = await findBotMarkerComment([WITNESS_MARKER]);
+              const isInvalidation = invalidated || bodyPart.startsWith("Re-review in progress");
               const worthWitnessing =
+                isInvalidation ||
                 state === "success" ||
                 /^(Approved\b|Code approved\b)/.test(bodyPart) ||
                 bodyPart.includes(TRADEOFF_TAG) ||
-                bodyPart.startsWith("Re-review in progress") ||
                 bodyPart.includes("review:needs-changes");
               if (!worthWitnessing && !existing) return;
 
               const prior = parseLabelWitnessComment(existing);
               const nowIso = new Date().toISOString();
-              const invalidatedAt = bodyPart.startsWith("Re-review in progress")
+              const invalidatedAt = isInvalidation
                 ? nowIso
                 : prior &&
                     prior.pr === prNumber &&
@@ -540,6 +577,7 @@ jobs:
                 state,
                 description,
                 updatedAt: nowIso,
+                ...(isInvalidation ? { invalidated: true } : {}),
                 ...(invalidatedAt ? { invalidatedAt } : {}),
               };
               const safeJson = JSON.stringify(payload).replace(/-->/g, "--\\u003e");
@@ -572,7 +610,6 @@ jobs:
               if (!enableReviewGate) {
                 return readLabelWitness(headSha, num, baseRef);
               }
-              const prefix = `#${num}@${baseRef} | `;
               const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
                 owner,
                 repo,
@@ -585,9 +622,10 @@ jobs:
                 if (s.context !== GATE_CONTEXT) continue;
                 if (s.creator?.login !== "github-actions[bot]") continue;
                 if (s.state === "pending") continue;
-                if (typeof s.description !== "string" || !s.description.startsWith(prefix)) continue;
+                const stripped = stripGatePrefix(s.description, num, baseRef);
+                if (stripped === null) continue;
                 if (!latest || s.id > latest.id) latest = s;
-                if (s.description.slice(prefix.length).startsWith("Re-review in progress")) {
+                if (stripped.startsWith("Re-review in progress")) {
                   if (!latestInvalidatedAt || s.created_at > latestInvalidatedAt) {
                     latestInvalidatedAt = s.created_at;
                   }
@@ -682,14 +720,22 @@ jobs:
               return { touchedSensitive, touchedWorkflows, truncated };
             };
 
-            const publishStatus = async (sha, state, baseRef, body, { includeTradeoffTag = false } = {}) => {
-              const prefix = `#${prNumber}@${baseRef} | `;
+            const publishStatus = async (
+              sha,
+              state,
+              baseRef,
+              body,
+              { includeTradeoffTag = false, invalidated = false } = {},
+            ) => {
               const suffix = includeTradeoffTag ? TRADEOFF_TAG : "";
+              const minBodyBudget = invalidated ? body.length : Math.min(body.length, 64);
+              const reservedChars = Math.min(110, minBodyBudget + suffix.length);
+              const prefix = formatGatePrefix(prNumber, baseRef, reservedChars);
               const maxBody = Math.max(0, 140 - prefix.length - suffix.length);
-              const description = `${prefix}${body.slice(0, maxBody)}${suffix}`;
+              const description = `${prefix}${body.slice(0, maxBody)}${suffix}`.slice(0, 140);
               if (!enableReviewGate) {
                 if (state !== "pending") {
-                  await writeLabelWitness(sha, state, baseRef, description);
+                  await writeLabelWitness(sha, state, baseRef, description, { invalidated });
                 }
                 return;
               }
@@ -889,7 +935,7 @@ jobs:
                     priorOwnerEv && (await isOwnerAdmin(priorOwnerEv.actor?.login, priorOwnerEv.actor?.type)),
                   );
                   const priorBody = priorStatusHistory.latest
-                    ? priorStatusHistory.latest.description.slice(`#${prNumber}@${baseRef} | `.length)
+                    ? (stripGatePrefix(priorStatusHistory.latest.description, prNumber, baseRef) || "")
                     : "";
                   if (priorOwnerOk && priorBody.includes(TRADEOFF_TAG)) {
                     preserveTradeoffTag = true;
@@ -897,6 +943,7 @@ jobs:
                 }
                 await publishStatus(headSha, "failure", baseRef, "Re-review in progress; review:needed", {
                   includeTradeoffTag: preserveTradeoffTag,
+                  invalidated: true,
                 });
                 await removeLabel(liveLabels, "review:approved");
                 await removeLabel(liveLabels, "review:needs-changes");
@@ -943,7 +990,7 @@ jobs:
                 tradeoffApprovedByOwner;
 
               const statusBody = latestStatus
-                ? latestStatus.description.slice(`#${prNumber}@${baseRef} | `.length)
+                ? (stripGatePrefix(latestStatus.description, prNumber, baseRef) || "")
                 : "";
               const statusWitnessApproved = /^(Approved\b|Code approved\b)/.test(statusBody);
               const statusWitnessNeedsChanges = statusBody.includes("review:needs-changes");
@@ -963,6 +1010,8 @@ jobs:
               // 1. Apply pending /review bot verdict strictly inside this serialized writer
               //    (always applying blockers BEFORE approval, using strict timeline index order).
               let botAppliedApprovalInRun = false;
+              let ownerApprovedAfterBot = false;
+              let reviewApprovedAfterBot = false;
               if (latestBotReview) {
                 const botIdx = commentTimelineIndex(timeline, latestBotReview.id);
                 const lastManualReviewEvent = REVIEW_STATE_NAMES
@@ -973,10 +1022,17 @@ jobs:
                   .filter((ev) => ev && ev.actor?.login !== "github-actions[bot]")
                   .sort((a, b) => b._idx - a._idx)[0];
                 const lastOwnerTradeoffApproved = latestTimelineLabel(timeline, "labeled", TRADEOFF_APPROVED_NAME);
-                const ownerApprovedAfterBot = Boolean(
+                ownerApprovedAfterBot = Boolean(
                   lastOwnerTradeoffApproved &&
                     (botIdx >= 0 ? lastOwnerTradeoffApproved._idx > botIdx : lastOwnerTradeoffApproved.created_at > latestBotReview.createdAt) &&
                     (await isOwnerAdmin(lastOwnerTradeoffApproved.actor?.login, lastOwnerTradeoffApproved.actor?.type)),
+                );
+                const lastHumanReviewApproved = latestTimelineLabel(timeline, "labeled", "review:approved");
+                reviewApprovedAfterBot = Boolean(
+                  lastHumanReviewApproved &&
+                    lastHumanReviewApproved.actor?.login !== "github-actions[bot]" &&
+                    (botIdx >= 0 ? lastHumanReviewApproved._idx > botIdx : lastHumanReviewApproved.created_at > latestBotReview.createdAt) &&
+                    (await isMaintainerUser(lastHumanReviewApproved.actor?.login, "", lastHumanReviewApproved.actor?.type)),
                 );
                 const lastManualEvidenceRemoved = latestTimelineLabel(timeline, "unlabeled", "needs:evidence");
                 const evidenceRemovedAfterBot = Boolean(
@@ -1092,8 +1148,11 @@ jobs:
 
               let reviewApprovalUnverified = false;
               if (liveLabels.has("review:approved") && !explicitStillValid && !headAlreadyApproved) {
-                if (action === "labeled" && changedLabel === TRADEOFF_APPROVED_NAME) {
-                  // Co-applied label event may still be queued: stay fail-closed without deleting review:approved yet.
+                if (
+                  (action === "labeled" && changedLabel === TRADEOFF_APPROVED_NAME) ||
+                  (action === "workflow_dispatch" && reviewApprovedAfterBot)
+                ) {
+                  // Co-applied or queued label event may still be pending: stay fail-closed without deleting review:approved yet.
                   reviewApprovalUnverified = true;
                 } else {
                   core.notice(
@@ -1141,8 +1200,14 @@ jobs:
                 !explicitTradeoffStillValid &&
                 !statusWitnessTradeoffApproved
               ) {
-                if (action === "labeled" && changedLabel === "review:approved" && liveLabels.has(TRADEOFF_APPROVED_NAME)) {
-                  // Co-applied human:tradeoff-approved event may still be queued: stay fail-closed without deleting it yet.
+                if (
+                  liveLabels.has(TRADEOFF_APPROVED_NAME) &&
+                  tradeoffApprovedByOwner &&
+                  ((action === "labeled" && changedLabel === "review:approved") ||
+                    (isDispatch && ownerApprovedAfterBot))
+                ) {
+                  // Co-applied or queued human:tradeoff-approved event may still be pending:
+                  // stay fail-closed without deleting the authorized label yet.
                   sensitiveSignoffUnverified = true;
                 } else {
                   if (liveLabels.has(TRADEOFF_APPROVED_NAME)) {
@@ -1206,7 +1271,7 @@ jobs:
                     ? await latestNonPendingStatus(headSha, peer.number, peer.base.ref)
                     : null;
                   const peerBody = peerStatus
-                    ? peerStatus.description.slice(`#${peer.number}@${peer.base.ref} | `.length)
+                    ? (stripGatePrefix(peerStatus.description, peer.number, peer.base.ref) || "")
                     : "";
                   const peerProven = Boolean(
                     peerStatus &&
@@ -1679,7 +1744,9 @@ jobs:
             } else if (action === "synchronize" && pr.draft) {
               const draftReview = await latestReviewBotMeta(pr.head.sha, pr.base.ref);
               const history = await readGateStatuses(pr.head.sha, prNumber, pr.base.ref);
-              const status = history.latest?.description.slice(`#${prNumber}@${pr.base.ref} | `.length) || "";
+              const status = typeof stripGatePrefix === "function"
+                ? (stripGatePrefix(history.latest?.description, prNumber, pr.base.ref) || "")
+                : (history.latest?.description.slice(`#${prNumber}@${pr.base.ref} | `.length) || "");
               const draftIncomplete = Boolean(
                 draftReview &&
                   (draftReview.meta.verdict === "incomplete" ||
