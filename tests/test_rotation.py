@@ -34,24 +34,34 @@ const user = {login:"owner",type:"User"};
 const repo = data.repo || {owner:'owner',repo:'repo'};
 const fullName = repo.owner + '/' + (process.env.TARGET_REPO || repo.repo);
 const number = Number(process.env.NUMBER);
-const payload = {repository:{id:42,private:false,default_branch:'main',full_name:fullName},
+const payload = {repository:{id:42,private:false,visibility:'public',default_branch:'main',full_name:fullName},
   sender:user,action:data.action || 'opened',pull_request:{number,draft:false,
     head:{sha:data.eventHead || 'abc'},base:{sha:'def',ref:'main'}}};
 const context = {payload,repo,eventName:'pull_request_target',runId:19};
 if (data.manual) {
   context.eventName = 'issue_comment';
-  Object.assign(payload,{action:'created',issue:{number,pull_request:{}},comment:{user,id:data.commandId,body:data.command||'/review'}});
+  Object.assign(payload,{action:'created',issue:{number,pull_request:{}},comment:{user,id:data.commandId||50,body:data.command||'/review abc def'}});
 }
 const pr = {created_at:'2026-01-01',draft:Boolean(data.draft),state:data.state || 'open',
   head:{sha:data.head || 'abc',repo:{full_name:data.fork ? 'fork/repo' : fullName}},
   user:{login:data.author || 'owner',type:data.authorType || 'User'},
-  base:{sha:'def',ref:'main'},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
+  base:{sha:'def',ref:'main',repo:{id:42}},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
 if (data.holdTrigger) pr.labels.push({name:'sourcery-review'});
-let count = 0, reads = 0, reviewReads = 0;
+if (data.worker) pr.labels.push({name:'reviewer:copilot'}, {name:'reviewer:custom'});
+let count = 0, reads = 0, reviewReads = 0, repoReads = 0, requestReads = 0;
 const github = {paginate:async fn=>typeof fn === 'function' ? fn() : data.rules ?? [{
   type:'copilot_code_review',parameters:{review_on_push:false,review_draft_pull_requests:false},
 }],rest:{
-  repos:{get:async()=>({data:payload.repository}),
+  repos:{get:async()=>({data:(++repoReads > 1 && data.becomesPrivate) || data.private ? {...payload.repository,private:true} : payload.repository}),
+    getContent:async()=>({data:[{path:'.github/workflows',type:'dir',sha:data.workflowTree||'1'.repeat(40)}]}),
+    getBranch:async()=>({data:{protected:true,commit:{sha:'def'},protection:{
+      required_status_checks:{contexts:data.classicChecks||[]},
+    }}}),
+    compareCommitsWithBasehead:async({basehead,per_page})=>{
+      if (basehead !== `def...${pr.head.sha}` || per_page !== 1) throw Error('unbound comparison');
+      return {data:{base_commit:{sha:'def'},files:data.incomplete ? [] :
+        [{filename:data.path||'main.js',previous_filename:data.renamedFrom,additions:3,deletions:0}]}};
+    },
     getCollaboratorPermissionLevel:async({username})=>({data:{permission:data.roles?.[username] || data.role || 'write'}})},
   pulls:{get:async()=>{
     ++count;
@@ -63,9 +73,13 @@ const github = {paginate:async fn=>typeof fn === 'function' ? fn() : data.rules 
     {...pr,head:{sha:'moved'}} : data.retarget && count>1 ? {...pr,base:{ref:'other',sha:'def'}} : structuredClone(pr)};
   },
     listReviews:()=>++reviewReads > 1 && data.nextReviews ? data.nextReviews : data.reviews || (data.unknown?[{user:{login:'unknown[bot]',type:'Bot'}}]:
-      data.other?[{user:{login:'heydeer[bot]'}}]:[]),
-    listFiles:()=>[{filename:data.path||'main.js'}]},
-  issues:{
+       data.other?[{user:{login:'heydeer[bot]'}}]:[])},
+   issues:{
+     getComment:async()=>{
+       if (++requestReads > 1 && data.withdrawn) throw Error('request unavailable');
+       return {data:{user,issue_url:`https://api.github.com/repos/${fullName}/issues/${data.wrongPr ? 2 : number}`,
+         body:data.command||`/review ${pr.head.sha} ${pr.base.sha}`,created_at:'today',updated_at:data.edited?'later':'today'}};
+     },
     listComments:()=>++reads > 1 && data.nextComments ? data.nextComments : data.comments|| (data.prior?[{user:{login:'github-actions[bot]'},
       body:`<!-- mv2sa-assignment:42:1:v1:${data.prior} -->`}]:[]),
     listEvents:()=>data.history?[{event:'labeled',label:{name:'reviewer:'+data.history}}]:[],
@@ -116,24 +130,24 @@ class Rotation(unittest.TestCase):
         settings = dict(enabled=True, start="2025-01-01",
                         coveredUntil={k: FUTURE for k in keys},
                         qualified={k: "github-actions[bot]" for k in keys},
-                        reviewMode="advisory")
+                        reviewMode="advisory", workflowTreeSha="1" * 40, requiredChecks=[])
         settings.update(policy or {})
         script = HARNESS + ROUTE["with"]["script"] + """
         })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
         """
         env = dict(CASE=json.dumps(case), POLICY=json.dumps(settings), NUMBER=str(case.get("number",1)),
-                   OPENAI="true", OPENROUTER="true", AZURE="true", PATH=os.environ["PATH"])
+                   OPENAI="true", OPENROUTER="true", AZURE="true", PATH=os.environ["PATH"],
+                   ENABLE_REVIEW_GATE="true" if case.get("required") else "false",
+                   GITHUB_RUN_ATTEMPT=str(case.get("attempt", 1)))
         if case.get("central"):
             target = case.get("targetRepo", "")
             env.update(
                 CENTRAL_TRIGGER="rotation", CENTRAL_COMMENT_ID=str(case.get("commandId", 0)),
-                COMMENTER="owner", COMMENT_BODY=case.get("command", "/review"),
                 TARGET_REPO=target, APP_SLUG=case.get("appSlug", ""),
                 ROTATION_POLICIES=json.dumps({target or "repo": settings}),
+                ROTATION_PROTECTED="true",
                 EXPECTED_HEAD=case.get("expectedHead", "abc"), EXPECTED_BASE_SHA="def", EXPECTED_BASE_REF="main",
-                ENABLE_REVIEW_GATE="true" if case.get("required") else "false",
                 SENSITIVE_PATH_REGEX=r"^(\.github/workflows/|CONTRIBUTING\.md$)",
-                GITHUB_RUN_ATTEMPT=str(case.get("attempt", 1)),
             )
         res = subprocess.run(["node", "-e", script], env=env, capture_output=True,
                              text=True, check=True)
@@ -195,26 +209,79 @@ class Rotation(unittest.TestCase):
         self.assertEqual(list(out),["error"])
         self.assertIn("Dispatch pending",calls[-1])
 
-    def test_retry_needs_maintainer_and_receipt(self):
-        calls, _ = self.run_route("heydeer")
-        comments = [dict(user=dict(login="github-actions[bot]"),body=c) for c in calls[1:3]]
-        for role, history in (("write", []), ("write", comments), ("maintain", [])):
-            calls, out = self.run_route("heydeer",manual=True,command="/review retry",role=role,comments=history)
-            self.assertIn("error",out)
-            self.assertFalse(calls)
-        calls, out = self.run_route("heydeer",manual=True,command="/review retry",role="maintain",comments=comments)
-        self.assertFalse(out)
-        self.assertEqual(calls.count("@heydeer review standard"),1)
+    def test_same_revision_cannot_be_retried_even_after_a_reported_failure(self):
+        calls, _ = self.run_route("azure", central=True)
+        actor = {"login": "github-actions[bot]"}
+        comments = [{"id": i, "user": actor, "body": body} for i, body in enumerate(calls[1:3], 20)]
+        comments.append({"id": 22, "user": actor, "body":
+                         '<!-- pr-review-attempt {"head":"abc","baseSha":"def","base":"main","outcome":"failed"} -->'})
+        calls, output = self.run_route("azure", central=True, prior="custom", commandId=50,
+                                       command="/review abc def retry", role="admin", comments=comments)
+        self.assertEqual(calls, [])
+        self.assertIn("never retries", output["error"])
+        calls, out = self.run_route("azure", central=True, prior="custom", commandId=51, comments=comments)
+        self.assertNotIn("models", out)
+        self.assertFalse(any("Dispatch pending" in call for call in calls))
 
     def test_pin_before_invalidation(self):
         pin = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "pr")
-        check = pin[pin.index("if (process.env.ROTATE"):pin.index("if (pr.state")]
+        check = pin[pin.index("if (rotation ||"):pin.index("if (pr.state")]
         env = dict(PATH=os.environ["PATH"], ROTATE="true", ROUTED_HEAD="abc", ROUTED_BASE_REF="main",
                    ROUTED_BASE_SHA="def", GITHUB_RUN_ATTEMPT="1")
         for key in (None,"ROUTED_HEAD","ROUTED_BASE_REF","ROUTED_BASE_SHA","GITHUB_RUN_ATTEMPT"):
-            script = "const pr={head:{sha:'abc'},base:{ref:'main',sha:'def'}};\n"+check
+            script = "const rotation=true,pr={head:{sha:'abc'},base:{ref:'main',sha:'def'}};\n"+check
             res = subprocess.run(["node","-e",script],env={**env,**({key:"2"} if key else {})},capture_output=True)
             self.assertEqual(res.returncode==0,key is None,res.stderr)
+
+    def test_locked_worker_requires_its_own_current_receipt(self):
+        pin = next(s["with"]["script"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "pr")
+        calls, route = self.run_route("azure", central=True)
+        receipt = {"id": int(route["receiptId"]), "user": {"login": "github-actions[bot]"}, "body": calls[2]}
+        script = HARNESS + pin + """
+        })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
+        """
+        env = dict(PATH=os.environ["PATH"], ROTATE="true", PR_NUMBER="1", NUMBER="1",
+                   ROUTED_HEAD="abc", ROUTED_BASE_REF="main", ROUTED_BASE_SHA="def",
+                   ROUTE_REPO_ID="42", ROUTE_EXPIRES=route["expires"], RECEIPT_ID=route["receiptId"],
+                   ENABLE_REVIEW_GATE="false", GITHUB_RUN_ATTEMPT="1")
+        for record, options, overrides, allowed in (
+            ([receipt], {}, {}, True),
+            ([], {}, {}, False),
+            ([receipt, {**receipt, "id": 100}], {}, {}, False),
+            ([{**receipt, "body": receipt["body"].replace("Run: 19", "Run: 99")}], {}, {}, False),
+            ([receipt], {"private": True}, {}, False),
+            ([receipt], {}, {"ROUTE_EXPIRES": "1700000000000"}, False),
+            ([receipt, {**receipt, "body": '<!-- pr-review-progress {"head":"abc","base":"main","baseSha":"def"} -->'}],
+             {}, {}, False),
+        ):
+            with self.subTest(records=record, options=options, overrides=overrides):
+                case = json.dumps({"worker": True, "comments": record, **options})
+                result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True,
+                                        env={**env, "CASE":case, **overrides})
+                self.assertEqual("error" not in json.loads(result.stdout)["outputs"], allowed, result.stdout)
+
+    def test_legacy_claim_and_rotation_are_exclusive_in_either_order(self):
+        script = HARNESS + GATE_STEPS["claim"]["with"]["script"] + """
+        })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
+        """
+        actor = {"login": "github-actions[bot]"}
+        calls, _ = self.run_route("sourcery", central=True)
+        rotation = [{"id": i, "user": actor, "body": body} for i, body in enumerate(calls[1:3], 20)]
+        for entry in ("", "manual", "copilot_fallback", "benchmark"):
+            for comments in ([], rotation):
+                env = dict(PATH=os.environ["PATH"], CASE=json.dumps({"comments":comments}),
+                           NUMBER="1", PR_NUMBER="1", CENTRAL_TRIGGER=entry)
+                res = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=True)
+                result = json.loads(res.stdout)
+                if comments:
+                    self.assertEqual(result, {"calls": [], "outputs": {}})
+                else:
+                    self.assertEqual(result["outputs"], {"allowed": "true"})
+                    claim = result["calls"][0]
+                    self.assertTrue(claim.startswith("<!-- mv2sa-legacy-custom:42:1:v1"))
+                    self.assertEqual(self.run_route("sourcery", central=True, comments=[{
+                        "id": 10, "user":actor, "body":claim,
+                    }])[0], [])
 
     def test_evidence_base_and_advisory(self):
         collect = runpy.run_path("scripts/review-evidence.py")["collect"]
@@ -274,7 +341,7 @@ class Rotation(unittest.TestCase):
         self.assertEqual(calls,[
             "reviewer:copilot",
             "<!-- mv2sa-assignment:42:1:v1:sourcery -->\nAssigned Copilot + sourcery (low). Assignment alone does not confirm coverage.",
-            f"<!-- mv2sa-dispatch:42:1:v1:sourcery:{revision} -->\nDispatch recorded. Check sourcery results separately for abc.",
+            f"<!-- mv2sa-dispatch:42:1:v1:sourcery:{revision} -->\nDispatch recorded. Check sourcery results separately for abc.\nBase: main at def\nRun: 19",
             "reviewer:sourcery","sourcery-review"
         ])
 
@@ -431,6 +498,11 @@ class Rotation(unittest.TestCase):
         self.assertIn("sourcery-review", self.run_route("sourcery", action="ready_for_review")[0])
         calls, _ = self.run_route("sourcery", central=True, fork=True, commandId=50)
         self.assertIn("sourcery-review", calls)
+        for case in ({"command": "/review abc old"}, {"edited": True}, {"wrongPr": True}, {"withdrawn": True}):
+            with self.subTest(request=case):
+                calls, out = self.run_route("sourcery", central=True, fork=True, commandId=50, **case)
+                self.assertNotIn("sourcery-review", calls)
+                self.assertIn("error", out)
 
     def test_rotation_rerequest_keeps_vendor_and_bounds_ambiguous_failures(self):
         calls, _ = self.run_route("sourcery", central=True)
@@ -447,12 +519,11 @@ class Rotation(unittest.TestCase):
             "sourcery", central=True, commandId=50, head="another", expectedHead="another",
             prior="sourcery", comments=replay,
         )[0])
-        for case in ({"holdTrigger": True, "commandId": 50, "head": "new", "expectedHead": "new"},
-                     {"commandId": 50, "command": "/review retry", "role": "admin"}):
-            calls, out = self.run_route("sourcery", central=True, prior="sourcery", comments=comments, **case)
-            self.assertNotIn("sourcery-review", calls)
-            self.assertTrue(calls[-1].startswith("<!-- mv2sa-rotation-blocked:"))
-            self.assertNotIn("models", out)
+        calls, out = self.run_route("sourcery", central=True, prior="sourcery", comments=comments,
+                                    holdTrigger=True, commandId=50, head="new", expectedHead="new")
+        self.assertNotIn("sourcery-review", calls)
+        self.assertTrue(calls[-1].startswith("<!-- mv2sa-rotation-blocked:"))
+        self.assertNotIn("models", out)
 
     def test_rotation_requires_verified_sender_capacity_and_scope(self):
         for case in (
@@ -473,10 +544,18 @@ class Rotation(unittest.TestCase):
                   "parameters": {"review_on_push": False, "review_draft_pull_requests": False}}
         required = {"type": "required_status_checks",
                     "parameters": {"required_status_checks": [{"context": "mv2sa/review-gate"}]}}
-        for rules in ([], [native, required], [{**native, "parameters": {"review_on_push": True}}]):
-            calls, out = self.run_route("sourcery", central=True, rules=rules)
-            self.assertEqual(len(calls), 1)
-            self.assertTrue(calls[0].startswith("<!-- mv2sa-rotation-blocked:"))
+        for overrides in (
+            {"rules": []}, {"rules": [native, required]}, {"classicChecks": ["mv2sa/review-gate"]},
+            {"rules": [{**native, "parameters": {"review_on_push": True}}]}, {"workflowTree": "2" * 40},
+        ):
+            calls, out = self.run_route("sourcery", central=True, **overrides)
+            self.assertEqual(calls, [])
+            self.assertNotIn("models", out)
+        for overrides in ({"incomplete": True}, {"becomesPrivate": True}, {"renamedFrom": ".github/workflows/ci.yml"},
+                          {"comments": [{"user": {"login": "github-actions[bot]"},
+                                         "body": "<!-- mv2sa-legacy-custom:42:1:v1 -->"}]}):
+            calls, out = self.run_route("sourcery", central=True, **overrides)
+            self.assertNotIn("sourcery-review", calls)
             self.assertNotIn("models", out)
 
     def test_model_gate(self):
@@ -503,10 +582,26 @@ class Rotation(unittest.TestCase):
             (root / ".review-context").mkdir()
             (root / ".review-context/focus.txt").touch()
             for cmd, body in {
-                "curl": "cat catalog",
-                "opencode": """test -n "$OPENROUTER_API_KEY"
+                "curl": """case "${@: -1}" in
+  */models) cat catalog ;;
+  */pulls/1) cat pr ;;
+  */issues/comments/50) cat request ;;
+  */repos/owner/repo) cat repository ;;
+  *) exit 1 ;;
+esac""",
+                "opencode": """if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+  test -z "${OPENROUTER_API_KEY+x}${AZURE_API_KEY+x}${OPENCODE_API_KEY+x}"
+  printf '%s\\n' openai >> invoked
+  cat response
+  exit 0
+fi
+test -n "$OPENROUTER_API_KEY"
 test -z "${OPENAI_API_KEY+x}${AZURE_API_KEY+x}${OPENCODE_API_KEY+x}"
-touch invoked
+printf '%s\\n' openrouter >> invoked
+if [[ -f denial ]]; then
+  cat denial
+  exit 1
+fi
 cat response"""
             }.items():
                 (root / cmd).write_text("#!/bin/bash\nset -eu\n"+body+"\n")
@@ -520,7 +615,20 @@ cat response"""
             env = dict(PATH=tmp+":/usr/bin:/bin", RUNNER_TEMP=tmp, ROTATE="true",
                        ACTIVE_MODELS="openrouter/"+alias, OPENROUTER_API_KEY="fake-router",
                        AZURE_API_KEY="fake-azure", OPENAI_API_KEY="fake-openai",
-                       OPENCODE_API_KEY="fake-code", REVIEW_HEAD_SHA=meta["head"], BASE_REF="main")
+                       OPENCODE_API_KEY="fake-code", REVIEW_HEAD_SHA=meta["head"], BASE_REF="main",
+                       BASE_SHA="b"*40, GITHUB_API_URL="https://api.github.com", ROUTE_REPO_ID="42",
+                       ROUTE_EXPIRES="4070908800000", REVIEW_REPOSITORY="owner/repo", PR_NUMBER="1",
+                       REQUEST_ID="50", REQUEST_BODY="/review full", REQUESTER="owner")
+            public = {"id": 42, "visibility": "public", "private": False, "archived": False,
+                      "fork": False, "default_branch": "main"}
+            pr = {"state": "open", "draft": False, "head": {"sha": env["REVIEW_HEAD_SHA"]},
+                  "base": {"sha": env["BASE_SHA"], "ref": "main", "repo": public},
+                  "labels": [{"name": label} for label in ("reviewer:custom", "reviewer:copilot")]}
+            request = {"user": {"login": "owner"}, "issue_url": "https://api.github.com/repos/owner/repo/issues/1",
+                       "body": f"/review {env['REVIEW_HEAD_SHA']} {env['BASE_SHA']} full\r\nextra",
+                       "created_at": "today", "updated_at": "today"}
+            for name, record in {"repository": public, "pr": pr, "request": request}.items():
+                (root / name).write_text(json.dumps(record))
             for pricing, ok in [({},False), (dict(prompt="0",completion="1"),False),
                                 (dict(prompt="0",completion="0",request="1"),False),
                                 (dict(prompt="0",completion="0"),True)]:
@@ -528,6 +636,33 @@ cat response"""
                 run = subprocess.run(["bash","-e","-c",script],env=env,cwd=root,capture_output=True)
                 self.assertEqual(run.returncode == 0, ok, run.stdout+run.stderr)
                 self.assertEqual((root / "invoked").exists(),ok)
+            (root / "invoked").unlink()
+            for name, old, new in (
+                ("repository", public, {**public, "visibility": "private", "private": True}),
+                ("repository", public, {**public, "id": 43}),
+                ("request", request, {**request, "updated_at": "later"}),
+                ("pr", pr, {**pr, "head": {"sha": "c"*40}}),
+            ):
+                with self.subTest(recheck=name, change=new):
+                    (root / name).write_text(json.dumps(new))
+                    run = subprocess.run(["bash","-e","-c",script],env=env,cwd=root,capture_output=True)
+                    self.assertNotEqual(run.returncode, 0, run.stdout+run.stderr)
+                    self.assertFalse((root / "invoked").exists())
+                    (root / name).write_text(json.dumps(old))
+            run = subprocess.run(["bash","-e","-c",script],env={**env,"ROUTE_EXPIRES":"1700000000000"},
+                                 cwd=root,capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertFalse((root / "invoked").exists())
+            denial = json.dumps({"type": "error", "error": {"type": "provider.quota", "status": 429}})
+            fallback_env = {**env, "ACTIVE_MODELS": env["ACTIVE_MODELS"] + ",openai/example"}
+            for previous_work in (False, True):
+                events = ([json.dumps({"type":"step_finish"})] if previous_work else []) + [denial]
+                (root / "denial").write_text("\n".join(events))
+                run = subprocess.run(["bash", "-e", "-c", script], env=fallback_env, cwd=root, capture_output=True)
+                self.assertEqual(run.returncode == 0, not previous_work, run.stdout + run.stderr)
+                self.assertEqual((root / "invoked").read_text().splitlines(),
+                                 ["openrouter"] if previous_work else ["openrouter", "openai"])
+                (root / "invoked").unlink()
 
     def run_fallback(self, **case):
         harness = r"""
@@ -750,12 +885,6 @@ cat response"""
             user=dict(login="copilot-pull-request-reviewer[bot]"),
             body="<!-- ccr-overview-v2 -->\n### Changes recommended",
         )
-        fallback_comment = dict(
-            user=dict(login="github-actions[bot]"),
-            body='<h3>Code Review Summary</h3>\n'
-                 '<!-- pr-review-provenance:v1 {"trigger":"copilot_fallback"} -->\n'
-                 '<!-- pr-review-advisory {"head":"abc","base":"main","baseSha":"def","verdict":"approved"} -->',
-        )
         for label, extra_env, pr_labels, reviews, comments, expected_skip in [
             ("approved_pr", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [{"name": "review:approved"}], [copilot_fail], [], "true"),
             ("copilot_succeeded_before_review", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail, copilot_ok], [], "true"),
@@ -765,8 +894,7 @@ cat response"""
             ("vendor_on_earlier_revision", dict(CENTRAL_TRIGGER="manual"), [], [
                 {"user": {"login": "heydeer[bot]"}, "commit_id": "old", "state": "COMMENTED"}], [], "true"),
             ("clean_fallback", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [], "false"),
-            ("ordinary_rotation_covered_by_fallback", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="false"), [], [], [fallback_comment], "true"),
-            ("explicit_rotation_retry_allowed", dict(ROTATE="true", COPILOT_FALLBACK="false", RETRY="true"), [], [], [fallback_comment], "false"),
+            ("local_manual_caller_blocked", {}, [{"name": "reviewer:sourcery"}], [], [], "true"),
         ]:
             with self.subTest(case=label):
                 harness = f"""
@@ -790,7 +918,7 @@ cat response"""
                 """
                 env = {
                     "PATH": os.environ["PATH"], "PR_NUMBER": "1", "ROTATE": "false", "COPILOT_FALLBACK": "false",
-                    "FALLBACK_EVENT": "", "RETRY": "false",
+                    "FALLBACK_EVENT": "",
                     "ROUTED_HEAD": "abc", "ROUTED_BASE_SHA": "def", "ROUTED_BASE_REF": "main",
                     "GITHUB_RUN_ATTEMPT": "1", "ENABLE_REVIEW_GATE": "true",
                     **extra_env,

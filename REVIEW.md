@@ -30,7 +30,7 @@ on the expected commit, independence from peer comments, cost and free plan.
 
 ## Manual pilot in `mv2sa/.github`
 
-`review-pilot.yml` accepts `/review` only from the individual account that owns
+`review-pilot.yml` accepts a revision-bound `/review` only from the account that owns
 `mv2sa/.github`. It passes no model secrets. For each hosted reviewer:
 
 1. Leave `REVIEW_PILOT_PR` unset. Before opening the PR, configure `REVIEW_POLICY`
@@ -38,13 +38,14 @@ on the expected commit, independence from peer comments, cost and free plan.
    and only the tested service covered and qualified for `github-actions[bot]`.
 2. Once `start` has passed, open a new low-risk PR targeting the default branch.
    Confirm native Copilot was requested and no secondary reviewer started.
-3. Set `REVIEW_PILOT_PR` to the decimal PR number. Post `/review` once.
+3. Set `REVIEW_PILOT_PR` to the decimal PR number. Post
+   `/review <full-head-sha> <full-base-sha>` once.
 4. Clear the PR variable and disable the policy after the run, including on
    failure. Verify the actual assessment and revision separately.
 
 If delivery is uncertain, preserve the receipt and inspect vendor activity.
-The pilot is dormant unless both of its variables are configured. It is
-disabled when the central rotation policy variable is present.
+The pilot is dormant unless both of its variables are configured. The central
+poller must be disabled and drained, with its rotation policy unset.
 
 ### Verify a hosted pilot run
 
@@ -76,11 +77,32 @@ in `mv2sa/.github`. It uses the existing central schedule and authenticated
 discovery, with no extra per-repository caller. The central reviewer on the
 protected default branch owns the cohort's initial assignment and `/review`
 requests. It scans ready PRs, including draft-to-ready, and pins the head, base
-SHA, and base branch it observed. The existing legacy reviewer still owns
-unassigned PRs outside the cohort. Do not install the [standalone
+SHA, and base branch it observed. Legacy dispatch claims ownership before using
+inference, under the same assignment lock as rotation. Existing legacy claims
+and rotation receipts survive policy changes. Do not install the [standalone
 caller](examples/review-rotation.yml), pilot or watcher alongside central
 rotation. Audit existing default-branch callers and their immutable pins before
-enrollment; disable and drain overlapping callers before cutover.
+enrollment; remove incompatible callers from the audited tree and drain
+overlapping jobs before cutover. Audit vendor settings and external callers too;
+the workflow tree covers only the repository's tracked Actions callers.
+
+### Protect central credentials before enrollment
+
+Create `central-review` in `mv2sa/.github` with a selected deployment **branch**
+rule for `main` only and no allowed tags. Keep `main` protected. Put
+`CENTRAL_REVIEW_APP_PRIVATE_KEY` and the central inference credentials in this
+environment. Use the same secret names. The protected central workflow is the
+only reusable caller allowed to request central credentials.
+
+While migrating an existing deployment, leave rotation unset. Verify a
+default-branch run can authenticate using the environment secrets, verify the
+branch restriction, and remove repository- and organization-scoped copies used
+by the central workflow after checking other consumers. Only then set the
+repository variable `CENTRAL_REVIEW_PROTECTED=true`. The old credential forwarding
+exists for the legacy lane during migration; it is off after this attestation.
+For rollback, leave credentials in the protected environment.
+
+### Admit an advisory cohort
 
 Use an explicitly approved public, non-retired repository with an **advisory**
 secondary review. Check live rules, effective branch protection, mandatory
@@ -91,6 +113,12 @@ technical review and separate current-revision human approval. While [#56](https
 is open, keep enrollment to approved low-risk canaries wherever that coverage
 cannot be preserved. The router checks effective Copilot and reviewer-check
 rules and holds sensitive changes rather than automatically sending them to a vendor.
+Capture the reviewed `.github/workflows` tree SHA from `GET /repos/{owner}/{repo}/contents/.github`
+at the default branch tip. Set `workflowTreeSha` to that SHA and `requiredChecks`
+to the exact effective classic and ruleset status-check contexts. A mismatch
+leaves previously unclaimed PRs on the legacy lane. Repeat the caller and gate
+audit before changing either value. Existing rotation assignments never fall back
+to legacy dispatch.
 
 The variable is an object keyed by lowercase repository name. This example is inert:
 
@@ -100,6 +128,8 @@ The variable is an object keyed by lowercase repository name. This example is in
     "enabled": false,
     "reviewMode": "advisory",
     "start": "2026-01-01T00:00:00Z",
+    "workflowTreeSha": "replace-with-audited-tree-sha",
+    "requiredChecks": ["Validate"],
     "qualified": {},
     "coveredUntil": {}
   }
@@ -157,20 +187,23 @@ guard does not authorize adding an account or a paid fallback.
   eligible same-repo maintainer PRs, central rotation reserves one secondary on
   its first ready observation. Native Copilot may have reviewed an earlier head
   if a push preceded discovery; do not credit a pair on those two revisions.
-  External contributors and forks need an authorized maintainer `/review`.
+  External contributors and forks need an authorized maintainer
+  `/review <full-head-sha> <full-base-sha>`. Central legacy review also requires
+  these SHAs for forks.
 * **Dispatch:** The bot keeps the `reviewer:copilot` and `reviewer:<secondary>`
   labels and exact PR-bound receipt markers. A pending receipt plus an
   interrupted run means the outcome is unknown. Only a reservation with no
   trigger receipt may resume automatically, and only on its original revision.
   Do not manually apply trigger labels or bypass the caller with vendor commands.
 * **Push and re-review:** Pushes do not trigger another review or a fallback in
-  rotation. Request `/review` after the intended revision is visible. The same
-  reviewer is retained through changes, failure, missing capacity, and rollback.
-  Explicit `/review retry` is limited to maintain/admin and a recorded failure of
-  the assigned custom reviewer on that revision. Investigate vendor failures or
-  silence before any exceptional retry. Jobs and requests are deduplicated; a
-  GitHub label or comment cannot atomically bind the vendor to a SHA, so check
-  the resulting vendor revision separately.
+  rotation. Comment `/review <full-head-sha> <full-base-sha>` on the intended
+  revision. Post a new comment to correct a request; the workflow ignores edits
+  and rechecks the request before dispatch. The same reviewer is retained through
+  changes, failure, missing capacity, and rollback. An accepted or uncertain
+  dispatch is never resent on the same comparison. For custom review, the worker
+  requires the receipt for its own run, and provider fallback is limited to an
+  explicit refusal before any model output or tool work. A GitHub label or comment
+  cannot atomically bind the vendor to a SHA; verify the reviewed revision separately.
 * **Completion and disposition:** Use the review actor, genuine assessment,
   reviewed SHA, run timeline and, where exposed, scope/provenance. Assignment
   without a receipt is assigned only. An acknowledged or running request is

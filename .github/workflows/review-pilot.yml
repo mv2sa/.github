@@ -16,9 +16,10 @@ jobs:
     if: >-
       github.repository == 'mv2sa/.github' &&
       vars.CENTRAL_REVIEW_ROTATION_POLICY == '' &&
+      (vars.CENTRAL_REVIEW_APP_CLIENT_ID == '' || vars.CENTRAL_REVIEW_ENABLED == 'false') &&
       github.event.issue.pull_request &&
       github.event.comment.user.id == github.event.repository.owner.id &&
-      github.event.comment.body == '/review' &&
+      startsWith(github.event.comment.body, '/review ') &&
       vars.REVIEW_PILOT_PR == format('{0}', github.event.issue.number)
     # GitHub runs issue_comment from the default branch. Resolve the router at
     # that same commit so this caller cannot retain retired adapters.

@@ -40,7 +40,10 @@ class CentralReviewTests(unittest.TestCase):
             if (data.activityError) throw Error('activity unavailable');
             return {data: data.activityByRef?.[ref] ?? []};
           },
-          paginate: async (fn, params) => fn(params),
+          paginate: async (fn, params) => typeof fn === 'function' ? fn(params) : data.rules ?? [
+            {type:'copilot_code_review',parameters:{review_on_push:false,review_draft_pull_requests:false}},
+            {type:'required_status_checks',parameters:{required_status_checks:[{context:'Validate'}]}},
+          ],
           rest: {
             apps: {
               listReposAccessibleToInstallation: async () => repos,
@@ -52,7 +55,8 @@ class CentralReviewTests(unittest.TestCase):
               listReviews: async ({ repo, pull_number }) => reviewsByPr[`${repo}#${pull_number}`] ?? [],
             },
             issues: {
-              listComments: async ({ repo, issue_number }) => commentsByPr[`${repo}#${issue_number}`] ?? [],
+              listComments: async ({ repo, issue_number }) => (commentsByPr[`${repo}#${issue_number}`] ?? [])
+                .map(comment => ({created_at:'2026-01-02',updated_at:'2026-01-02',...comment})),
               listEvents: async ({ repo, issue_number }) => eventsByPr[`${repo}#${issue_number}`] ?? [],
             },
             repos: {
@@ -60,8 +64,11 @@ class CentralReviewTests(unittest.TestCase):
                 if (!(username in perms)) throw Error('404');
                 return { data: { permission: perms[username], role_name: perms[username] } };
               },
-              getContent: async ({ repo }) => {
-                if (!(repo in intakeByRepo)) throw Error('404');
+              getBranch: async ({repo}) => ({data:{protected:true,commit:{sha:prsByRepo[repo][0].base.sha},
+                protection:{required_status_checks:{contexts:data.classicChecks ?? []}}}}),
+              getContent: async ({ repo, path }) => {
+                if (path === '.github') return {data:[{path:'.github/workflows',type:'dir',sha:data.workflowTree || '1'.repeat(40)}]};
+                if (!(repo in intakeByRepo)) throw Object.assign(Error('404'),{status:404});
                 return { data: { content: Buffer.from(intakeByRepo[repo], 'utf8').toString('base64') } };
               },
             },
@@ -70,6 +77,7 @@ class CentralReviewTests(unittest.TestCase):
         const core = {
           setOutput: (k, v) => { outputs[k] = v; },
           notice: (msg) => notices.push(msg),
+          warning: (msg) => notices.push(msg),
         };
         (async () => {
         """
@@ -95,6 +103,7 @@ class CentralReviewTests(unittest.TestCase):
             ASTRA_PROD_FILES=str(case.get("astraProdFiles", 10)),
             BENCHMARK_PCT=str(case.get("benchmarkPct", 0)),
             ROTATION_POLICIES=json.dumps(case.get("rotationPolicies", {})),
+            ROTATION_PROTECTED="false" if case.get("unprotected") else "true",
             INPUT_REPO=case.get("inputRepo", ""),
             INPUT_PR=str(case.get("inputPr", 0)),
             INPUT_COMMENT_BODY=case.get("inputCommentBody", "/review"),
@@ -252,7 +261,8 @@ class CentralReviewTests(unittest.TestCase):
     def test_rotation_owns_new_ready_pr_without_using_legacy_fallback(self):
         repo = {"id": 42, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
                 "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
-        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory"}
+        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory",
+                  "workflowTreeSha": "1" * 40, "requiredChecks": ["Validate"]}
         pr = self.make_pr(number=57)
         for native in ("absent", "requested", "completed", "quota"):
             with self.subTest(native=native):
@@ -289,10 +299,23 @@ class CentralReviewTests(unittest.TestCase):
                 )["outputs"]
                 self.assertEqual(outputs["has_targets"], "false")
 
+        latest = {"id": 10, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"}
+        for overrides in (
+            {"classicChecks": ["mv2sa/review-gate"]}, {"unprotected": True},
+            {"workflowTree": "2" * 40}, {"intakeByRepo": {"agent-toolkit": "on:\n  workflow_dispatch:\n"}},
+        ):
+            with self.subTest(admission=overrides):
+                outputs = self.run_scan(
+                    repos=[repo], prsByRepo={"agent-toolkit": [pr]}, rotationPolicies={"agent-toolkit": policy},
+                    commentsByPr={"agent-toolkit#57": [latest]}, **overrides,
+                )["outputs"]
+                self.assertEqual(json.loads(outputs["targets"])[0]["trigger"], "manual")
+
     def test_rotation_receipts_prevent_legacy_force_and_later_automatic_review(self):
         repo = {"id": 42, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
                 "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
-        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory"}
+        policy = {"enabled": True, "start": "2026-01-01T00:00:00Z", "reviewMode": "advisory",
+                  "workflowTreeSha": "1" * 40, "requiredChecks": ["Validate"]}
         pr = self.make_pr(labels=["reviewer:copilot", "reviewer:sourcery"])
         dispatch = {"id": 22, "user": {"login": "github-actions[bot]"},
                     "body": "<!-- mv2sa-dispatch:42:57:v1:sourcery:" + "a" * 64 + " -->\nDispatch recorded."}
@@ -306,13 +329,33 @@ class CentralReviewTests(unittest.TestCase):
         self.assertEqual(self.run_scan(
             **arguments, inputForce=True, inputRepo="agent-toolkit", inputPr=57, eventName="workflow_dispatch",
         )["outputs"]["has_targets"], "false")
-        fresh = {**old, "id": 23}
+        # A new command against a different base does not authorize this comparison.
+        bound = f"/review {pr['head']['sha']} {pr['base']['sha']}"
+        fresh = {**old, "id": 23, "body": bound.replace(pr["base"]["sha"], "c" * 40)}
         arguments["commentsByPr"]["agent-toolkit#57"].append(fresh)
+        self.assertEqual(self.run_scan(
+            **arguments, rotationPolicies={"agent-toolkit": policy},
+        )["outputs"]["has_targets"], "false")
+        fresh["body"] = bound
         [target] = json.loads(self.run_scan(
             **arguments, rotationPolicies={"agent-toolkit": policy},
         )["outputs"]["targets"])
         self.assertEqual(target["trigger"], "rotation")
         self.assertEqual(target["comment_id"], 23)
+
+    def test_existing_legacy_claim_is_not_moved_into_rotation(self):
+        pr = self.make_pr()
+        repo = {"id": 42, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
+                "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
+        policy = {"enabled": True, "start": "2025-12-31", "reviewMode": "advisory",
+                  "workflowTreeSha": "1" * 40, "requiredChecks": ["Validate"]}
+        comments = [{"id": 10, "user": {"login": "github-actions[bot]"},
+                     "body": "<!-- mv2sa-legacy-custom:42:57:v1 -->"},
+                    {"id": 11, "user": {"login": "mv2sa", "type": "User"}, "body": "/review"}]
+        out = self.run_scan(repos=[repo], prsByRepo={"agent-toolkit": [pr]},
+                            rotationPolicies={"agent-toolkit": policy},
+                            commentsByPr={"agent-toolkit#57": comments})["outputs"]
+        self.assertEqual(json.loads(out["targets"])[0]["trigger"], "manual")
 
     def test_discover_rotates_round1_and_delta_models_deterministically_per_pr(self):
         seen_routine_round1 = set()

@@ -17,7 +17,7 @@ jobs:
       (github.event_name == 'pull_request_target' && !github.event.pull_request.draft) ||
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
-        (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ')))
+        startsWith(github.event.comment.body, '/review '))
     uses: mv2sa/.github/.github/workflows/pr-review.yml@REPLACE_WITH_REVIEWED_COMMIT_SHA
     with:
       rotate: true
@@ -25,7 +25,8 @@ jobs:
       commenter: ${{ github.event.comment.user.login || github.actor }}
       comment-body: ${{ github.event.comment.body || '/review' }}
       # Preserve any stricter repository sensitive-path-regex and convergence-cap.
-      # Set enable-review-gate: false only where pr-intake.yml is absent.
+      # Hosted adapters require enable-review-gate: false. Use that only on an
+      # audited advisory repository without mandatory technical review.
     secrets:
       AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
       AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
