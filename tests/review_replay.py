@@ -100,6 +100,15 @@ class Replay:
             payload["before"] = before
         return payload
 
+    def set_draft(self, draft):
+        if self.pr["draft"] == draft:
+            raise AssertionError("Draft state must change before creating a new transition")
+        self.pr["draft"] = draft
+        action = "converted_to_draft" if draft else "ready_for_review"
+        # The timeline records the platform change once, even if its webhook is replayed.
+        self.state["timeline"].append(dict(self._stamp(), event=action, actor={"login": "mv2sa", "type": "User"}))
+        return self.event(action)
+
     def label(self, name, actor="mv2sa", *, remove=False):
         action = "unlabeled" if remove else "labeled"
         if (name in self.labels) != remove:

@@ -204,17 +204,15 @@ class ReviewReplayTests(unittest.TestCase):
         delayed_approval = replay.label("review:approved", actor="maintainer")
         self.effects(replay.intake(delayed_approval))
         self.gate(replay, "success")
-        replay.pr["draft"] = True
-        drafted = replay.event("converted_to_draft")
+        drafted = replay.set_draft(True)
         self.effects(replay.intake(drafted))
         self.gate(replay, "pending", "Draft PR")
         old_statuses = [s for s in replay.state["statuses"] if s["sha"] == HEAD]
         replay.pr["head"]["sha"] = NEXT_HEAD
         self.effects(replay.intake(replay.event("synchronize", before=HEAD)))
         self.assertNotIn("review:approved", replay.labels)
-        replay.pr["draft"] = False
         replay.pr["head"]["sha"] = "d" * 40
-        ready = replay.event("ready_for_review")
+        ready = replay.set_draft(False)
         latest = "e" * 40
         result = replay.intake(ready, change={"method": "pulls.get", "at": 2,
                                             "pr": {"head": {**replay.pr["head"], "sha": latest}}})
@@ -251,16 +249,14 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertIn("review:needed", replay.labels)
 
         # A newer ready transition can also arrive after the first live read.
-        replay.pr["draft"] = True
-        became_ready = replay.intake(replay.event("converted_to_draft"), change={
+        became_ready = replay.intake(replay.set_draft(True), change={
             "method": "pulls.get", "at": 2, "pr": {"draft": False},
         })
         self.assertEqual(self.effects(became_ready), [
             ["status", GATE, latest, "pending"], ["status", GATE, latest, "failure"],
         ])
         self.gate(replay, "failure", "review:needed")
-        replay.pr["draft"] = True
-        still_draft = replay.intake(replay.event("converted_to_draft"))
+        still_draft = replay.intake(replay.set_draft(True))
         self.assertIn(["label-", "review:needed"], self.effects(still_draft))
         self.gate(replay, "pending", "Draft PR")
 
@@ -379,7 +375,7 @@ class ReviewReplayTests(unittest.TestCase):
         policy = rotation_policy("sourcery")
         self.assertEqual(replay.scan(policy), [])
         self.assertEqual(self.effects(replay.route(policy)), [])
-        replay.pr["draft"] = False
+        replay.set_draft(False)
         replay.assessment(COPILOT)
         replay.comment("coderabbitai[bot]", READY_LABEL_SKIP)
         [target] = replay.scan(policy)
@@ -429,7 +425,7 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual([e[0] for e in self.effects(reserved)], ["comment"])
         self.assertEqual(replay.labels, set())
         self.assertEqual(replay.collect()["evidence"], [])
-        replay.pr["draft"] = False
+        replay.set_draft(False)
         legacy = replay.step("claim", env={"REVIEW_BOT_LOGIN": APP}, publisher=APP)
         self.assertEqual(self.effects(legacy), [])
         self.assertNotIn("allowed", legacy["outputs"])
@@ -641,6 +637,25 @@ class ReviewReplayTests(unittest.TestCase):
                 self.assertEqual(result["outputs"], {})
         self.assertEqual(replay.collect()["evidence"], [])
 
+    def test_draft_push_before_ready_is_eligible_for_first_ready_fallback(self):
+        replay = Replay(draft=True)
+        replay.advance(60)
+        replay.pr["head"]["sha"] = NEXT_HEAD
+        draft_push = [{"after": NEXT_HEAD, "timestamp": timestamp(replay.state["now"])}]
+        self.assertEqual(replay.scan(activity=draft_push), [])
+        ready = replay.set_draft(False)
+        self.assertEqual(replay.scan(activity=draft_push), [])  # New grace period at Ready.
+        self.effects(replay.intake(ready))
+        self.effects(replay.intake(ready))
+        replay.advance(1800)
+
+        targets = replay.scan(activity=draft_push)
+        self.assertEqual(len(targets), 1)
+        [target] = targets
+        self.assertEqual((target["trigger"], target["head_sha"]), ("copilot_fallback", NEXT_HEAD))
+        [transition] = [event for event in replay.state["timeline"] if event["event"] == "ready_for_review"]
+        self.assertEqual(transition["created_at"], "2026-01-02T00:01:01Z")
+
     def test_rotation_fences_central_watcher_and_manual_legacy_paths(self):
         replay = Replay()
         policy = rotation_policy("sourcery")
@@ -748,8 +763,7 @@ class ReviewReplayTests(unittest.TestCase):
         payload["current"].update(head_sha=HEAD, merge_base_sha=BASE, observed_base_sha=BASE)
         replay.pr["body"] = make_body(payload, short_sha=HEAD[:7])
         for draft, expected in ((True, "pending"), (False, "success")):
-            replay.pr["draft"] = draft
-            event = replay.event("opened" if draft else "ready_for_review")
+            event = replay.event("opened") if draft else replay.set_draft(False)
             resolved = replay.step("resolve", event=event, event_name="pull_request_target",
                                    env={"ENABLE_PROVENANCE_GATE": "true"})
             self.assertEqual(self.effects(resolved), [])

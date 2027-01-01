@@ -13,9 +13,9 @@ CI and needs no GitHub credentials, model access, or configured vendor accounts.
 
 1. Start a fresh `Replay` in `tests/test_review_replay.py`. Declare the initial
    PR state, synthetic head/base, file scope, permissions and any rotation
-   policy. Set the platform event and live state separately: a saved `event()`
-   may be delivered twice or after the PR changes. `advance()` moves the clock
-   without a sleep.
+   policy. `set_draft()` records the live state change and timeline entry once.
+   Save its payload (or capture one with `event()`) to deliver it twice or after
+   the PR changes. `advance()` moves the clock without a sleep.
 2. Feed a real step's outputs or writes to the next job. For example, pass a
    discovery target to `route()`, use its receipt in `pin_rotation()`, then pass
    the worker's output to the publisher. A published intake dispatch is a
