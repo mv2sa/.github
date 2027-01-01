@@ -606,17 +606,20 @@ def _normalize_caller_with(with_map: Any) -> dict[str, dict[str, Any]]:
             else:
                 normalized[raw_key] = {"kind": "complex"}
         elif isinstance(raw, str):
-            normalized[raw_key] = {
-                "kind": "literal",
-                "value": sanitize_detail(raw, max_len=512) or "",
-            }
+            has_control = any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            if (
+                len(raw) <= 512
+                and not has_control
+                and not TOKEN_LEAK_RE.search(raw)
+                and not PATH_LEAK_RE.search(raw)
+            ):
+                normalized[raw_key] = {"kind": "literal", "value": raw}
+            else:
+                normalized[raw_key] = {"kind": "redacted_literal"}
         elif isinstance(raw, (list, dict)):
             normalized[raw_key] = {"kind": "complex"}
         else:
-            normalized[raw_key] = {
-                "kind": "literal",
-                "value": sanitize_detail(str(raw), max_len=240) or "",
-            }
+            normalized[raw_key] = {"kind": "redacted_literal"}
     return normalized
 
 
@@ -681,64 +684,180 @@ def _normalize_caller_triggers(doc: dict[str, Any]) -> dict[str, list[str]]:
 
 MAX_OUTPUT_WALK_DEPTH = 32
 MAX_OUTPUT_WALK_NODES = 10_000
+_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
-def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> tuple[list[str] | None, bool]:
-    job_esc = re.escape(target_job_id)
-    base_outputs_re = re.compile(
-        rf"\bneeds(?:\.{job_esc}(?![A-Za-z0-9_-])|\[\s*'{job_esc}'\s*\])"
-        rf"(?:\.outputs(?![A-Za-z0-9_-])|\[\s*'outputs'\s*\])"
-        rf"(?:(?:\.([A-Za-z0-9_-]+))|(?:\[\s*'([A-Za-z0-9_-]+)'\s*\]))?",
-        re.IGNORECASE,
-    )
-    dynamic_job_re = re.compile(
-        r"\bneeds\[\s*(?!'[^']*'\s*\])[^\]]+\](?:\.outputs(?![A-Za-z0-9_-])|\[\s*'outputs'\s*\])",
-        re.IGNORECASE,
-    )
-    whole_job_re = re.compile(
-        rf"\bneeds(?:\.{job_esc}(?![A-Za-z0-9_-])|\[\s*'{job_esc}'\s*\])"
-        rf"(?!\s*(?:\.(?:outputs|result)(?![A-Za-z0-9_-])|\[\s*'(?:outputs|result)'\s*\]))",
-        re.IGNORECASE,
-    )
-    found: set[str] = set()
-    dynamic_or_whole = False
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _read_ident(text: str, pos: int) -> tuple[str | None, int]:
+    n = len(text)
+    start = pos
+    while pos < n and text[pos] in _IDENT_CHARS:
+        pos += 1
+    return (text[start:pos], pos) if pos > start else (None, start)
+
+
+def _read_member_access(text: str, pos: int) -> tuple[str, str | None, int]:
+    """Parse one member access (.ident, .*, ['literal'], or dynamic [...]).
+
+    Returns (kind, name, next_pos) where kind is 'static', 'wildcard', 'dynamic', or 'none'.
+    """
+    pos = _skip_ws(text, pos)
+    n = len(text)
+    if pos >= n:
+        return "none", None, pos
+    ch = text[pos]
+    if ch == ".":
+        pos = _skip_ws(text, pos + 1)
+        if pos < n and text[pos] == "*":
+            return "wildcard", None, pos + 1
+        ident, next_pos = _read_ident(text, pos)
+        if ident is not None:
+            return "static", ident, next_pos
+        return "dynamic", None, pos
+    if ch == "[":
+        inner = _skip_ws(text, pos + 1)
+        if inner < n and text[inner] == "'":
+            end_q = inner + 1
+            while end_q < n and text[end_q] != "'":
+                end_q += 1
+            if end_q < n:
+                after_q = _skip_ws(text, end_q + 1)
+                if after_q < n and text[after_q] == "]":
+                    literal = text[inner + 1 : end_q]
+                    return "static", literal, after_q + 1
+        return "dynamic", None, pos + 1
+    return "none", None, pos
+
+
+def _scan_output_refs_in_expr(expr: str, root_name: str, target_job_id: str, found: set[str]) -> bool:
+    """Linear O(N) scan of one GitHub Actions expression for root_name.<job>.outputs.<key>."""
+    low = expr.lower()
+    root_low = root_name.lower()
+    target_low = target_job_id.lower()
+    rlen = len(root_low)
+    n = len(expr)
+    idx = 0
+
+    while idx < n:
+        ch = expr[idx]
+        if ch == "'":
+            idx += 1
+            while idx < n:
+                if expr[idx] == "'":
+                    idx += 1
+                    if idx < n and expr[idx] == "'":
+                        idx += 1
+                        continue
+                    break
+                idx += 1
+            continue
+        if (
+            low.startswith(root_low, idx)
+            and (idx == 0 or (expr[idx - 1] not in _IDENT_CHARS and expr[idx - 1] != "."))
+            and (idx + rlen >= n or expr[idx + rlen] not in _IDENT_CHARS)
+        ):
+            idx += rlen
+            k1, job_name, p1 = _read_member_access(expr, idx)
+            if k1 in ("none", "wildcard", "dynamic"):
+                return True
+            assert job_name is not None
+            if job_name.lower() != target_low:
+                idx = p1
+                continue
+
+            k2, prop_name, p2 = _read_member_access(expr, p1)
+            if k2 in ("none", "wildcard", "dynamic"):
+                return True
+            assert prop_name is not None
+            prop_low = prop_name.lower()
+            if prop_low != "outputs":
+                idx = p2
+                continue
+
+            k3, out_name, p3 = _read_member_access(expr, p2)
+            if k3 != "static" or not out_name or not all(c in _IDENT_CHARS for c in out_name):
+                return True
+            found.add(out_name)
+            idx = p3
+            continue
+        idx += 1
+
+    return False
+
+
+def _scan_output_refs_in_string(
+    text: str, root_name: str, target_job_id: str, found: set[str], *, implicit_expr: bool = False
+) -> bool:
+    """Scan GitHub Actions expressions in a YAML string value."""
+    exprs = [m.group(0)[3:-2] for m in EXPR_RE.finditer(text)]
+    if exprs:
+        return any(_scan_output_refs_in_expr(e, root_name, target_job_id, found) for e in exprs)
+    if implicit_expr:
+        return _scan_output_refs_in_expr(text, root_name, target_job_id, found)
+    return False
+
+
+def _walk_strings_bounded(roots: list[Any], root_name: str, target_job_id: str, found: set[str]) -> tuple[bool, bool]:
+    """Walk YAML nodes iteratively. Returns (dynamic_or_whole, truncated)."""
     seen_containers: set[int] = set()
-    stack: list[tuple[Any, int]] = [
-        (other_job, 0) for other_id, other_job in jobs.items() if str(other_id) != target_job_id
-    ]
+    stack: list[tuple[Any, int, bool]] = [(r, 0, False) for r in roots]
     nodes_visited = 0
+    dynamic_or_whole = False
 
     while stack:
-        node, depth = stack.pop()
+        node, depth, implicit_expr = stack.pop()
         nodes_visited += 1
         if depth > MAX_OUTPUT_WALK_DEPTH or nodes_visited > MAX_OUTPUT_WALK_NODES:
-            return None, True
+            return False, True
         if isinstance(node, str):
-            if dynamic_job_re.search(node) or whole_job_re.search(node):
+            if _scan_output_refs_in_string(node, root_name, target_job_id, found, implicit_expr=implicit_expr):
                 dynamic_or_whole = True
-                continue
-            for match in base_outputs_re.finditer(node):
-                out_name = match.group(1) or match.group(2)
-                if out_name:
-                    found.add(out_name)
-                else:
-                    dynamic_or_whole = True
         elif isinstance(node, list):
             nid = id(node)
             if nid in seen_containers:
                 continue
             seen_containers.add(nid)
             for item in node:
-                stack.append((item, depth + 1))
+                stack.append((item, depth + 1, False))
         elif isinstance(node, dict):
             nid = id(node)
             if nid in seen_containers:
                 continue
             seen_containers.add(nid)
-            for val in node.values():
-                stack.append((val, depth + 1))
+            for k, val in node.items():
+                stack.append((val, depth + 1, isinstance(k, str) and k == "if"))
 
-    if dynamic_or_whole:
+    return dynamic_or_whole, False
+
+
+def _collect_referenced_outputs(
+    doc: dict[str, Any], jobs: dict[str, Any], target_job_id: str
+) -> tuple[list[str] | None, bool]:
+    found: set[str] = set()
+    other_jobs = [other_job for other_id, other_job in jobs.items() if str(other_id) != target_job_id]
+    dyn_jobs, trunc_jobs = _walk_strings_bounded(other_jobs, "needs", target_job_id, found)
+    if trunc_jobs:
+        return None, True
+
+    raw_on = doc["on"] if "on" in doc else doc.get(True)
+    wc_outputs = (
+        raw_on.get("workflow_call", {}).get("outputs")
+        if isinstance(raw_on, dict) and isinstance(raw_on.get("workflow_call"), dict)
+        else None
+    )
+    dyn_wc = False
+    if wc_outputs is not None:
+        dyn_wc, trunc_wc = _walk_strings_bounded([wc_outputs], "jobs", target_job_id, found)
+        if trunc_wc:
+            return None, True
+
+    if dyn_jobs or dyn_wc:
         return None, False
     return sorted(found), False
 
@@ -750,7 +869,7 @@ def _extract_caller_interface(
     job: dict[str, Any],
     triggers: dict[str, list[str]],
 ) -> tuple[dict[str, Any], bool]:
-    ref_outputs, truncated = _collect_referenced_outputs(jobs, job_id)
+    ref_outputs, truncated = _collect_referenced_outputs(doc, jobs, job_id)
     iface: dict[str, Any] = {
         "with": _normalize_caller_with(job.get("with")),
         "secrets": _normalize_caller_secrets(job.get("secrets")),

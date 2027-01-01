@@ -1296,6 +1296,7 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(ci_intake["with"]["pr-number"]["kind"], "expression")
         self.assertEqual(ci_intake["with"]["provenance-only"], {"kind": "literal", "value": True})
         self.assertEqual(ci_intake["with"]["soft-size-limit"], {"kind": "literal", "value": 4000})
+        self.assertEqual(ci_intake["with"]["allowed-media-prefixes"], {"kind": "redacted_literal"})
         self.assertNotIn("/home/user", str(ci_intake["with"]["allowed-media-prefixes"]))
         self.assertEqual(ci_intake["secrets"], {"mode": "explicit", "names": ["OPENAI_API_KEY"]})
         self.assertNotIn("secrets.OPENAI_API_KEY", json.dumps(ci_intake["secrets"]))
@@ -1376,6 +1377,45 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(rec["workflows"]["parse_errors"], [])
         self.assertIs(rec["workflows"]["complete"], True)
         self.assertTrue(any(u["reason"] == "yaml_complexity_limit" for u in rec["unknowns"]))
+
+    def test_verbatim_whitespace_literals_prose_non_false_positive_and_workflow_call_output_reexports(self):
+        snap = _sanitized_snapshot()
+        snap["repos"]["acme/wrapper-app"] = {
+            "meta": _make_repo_meta("wrapper-app"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True},
+            "actions_workflow_permissions": {"default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
+            "actions_workflows": [{"path": ".github/workflows/wrapper.yml", "state": "active"}],
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/wrapper.yml": (
+                    "name: Wrapper\n"
+                    "on:\n"
+                    "  workflow_call:\n"
+                    "    outputs:\n"
+                    "      exported:\n"
+                    "        description: Re-exports jobs result safely\n"
+                    "        value: ${{ jobs.intake.outputs.reexported }}\n"
+                    "jobs:\n"
+                    "  intake:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      spaced: 'a  b'\n"
+                    "  plain:\n"
+                    "    needs: intake\n"
+                    "    if: needs.intake.result == 'success' && 'needs work' != ''\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: echo 'this step needs review'\n"
+                )
+            },
+        }
+        res = inv.collect_inventory(inv.SnapshotClient(snap), owner="acme", repos=["acme/wrapper-app"])
+        ci = res["repositories"][0]["workflows"]["reusable_callers"][0]["caller_interface"]
+        self.assertEqual(ci["with"]["spaced"], {"kind": "literal", "value": "a  b"})
+        self.assertEqual(ci["referenced_outputs"], ["reexported"])
 
 
 if __name__ == "__main__":

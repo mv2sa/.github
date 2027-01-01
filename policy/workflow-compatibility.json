@@ -93,7 +93,7 @@
           "compatibility_of_older_revisions": "incompatible_missing_required",
           "categories": ["provenance"],
           "applies_when": {"inputs": {"enable-provenance-gate": true}},
-          "required_triggers": {"pull_request_target": ["synchronize", "closed"]},
+          "required_triggers": {"pull_request_target": ["closed", "opened", "reopened", "synchronize"]},
           "evidence": ["mv2sa/.github#23", "PROVENANCE.md"]
         },
         {
