@@ -21,12 +21,21 @@ def readable_repository(bucket, window, now, parse):
         return at is not None and at <= now and (key != "scanned_through" or at >= start)
 
     pulls, policy = bucket.get("pulls"), bucket.get("policy")
+    disputes = bucket.get("conflict_evidence", {})
     return ("scanned_through" in bucket and isinstance(pulls, dict) and all(map(pull_key, pulls))
             and isinstance(policy, list)
             and all(isinstance(row, dict) and isinstance(row.get("ref"), dict)
                     and isinstance(row["ref"].get("digest"), str) for row in policy)
             and all(isinstance(bucket.get(key, []), list) and all(map(pull_key, bucket.get(key, [])))
                     for key in ("pending_pulls", "unverified_history", "pending_conflicts"))
+            and isinstance(disputes, dict)
+            and all(pull_key(key) and isinstance(evidence, dict)
+                    and evidence.get("kind") in ("start", "merge")
+                    and parse(evidence.get("observed_at")) is not None
+                    and (evidence.get("reported_at") is None or parse(evidence["reported_at"]) is not None)
+                    and (evidence.get("event_id") is None
+                         or type(evidence["event_id"]) is int and evidence["event_id"] > 0)
+                    for key, evidence in disputes.items())
             and all(map(valid_timestamp, ("scanned_through", "last_success_at", "last_attempt_at")))
             and all(type(bucket.get(key, False)) is bool
                     for key in ("failed", "backfill_pending", "enrollment_history_missing")))
@@ -130,7 +139,8 @@ def _valid_history(entry, record, window, parse):
 def repository_integrity(repo, bucket, window, record_digest, validate_capture, parse):
     """Classify damage before the ledger is reused, repaired, or exported."""
     result = RepositoryIntegrity(unverified_history=set(bucket.get("unverified_history", [])),
-                                 pending_conflicts=set(bucket.get("pending_conflicts", [])))
+                                 pending_conflicts=set(bucket.get("pending_conflicts", []))
+                                 | bucket.get("conflict_evidence", {}).keys())
     for number, entry in bucket["pulls"].items():
         if not isinstance(entry, dict):
             result.corrupt[number] = "record_identity"
