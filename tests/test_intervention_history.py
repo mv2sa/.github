@@ -345,6 +345,123 @@ class InterventionHistoryTests(unittest.TestCase):
         )
         self.assertIn("telemetry_gap", {u["reason"] for u in stale_hist["uncertain_intervals"]})
 
+    def test_policy_coverage_is_order_independent_and_stops_before_detected_change(self) -> None:
+        repo = "mv2sa/example"
+
+        def instant(day):
+            return f"2027-01-{day:02d}T00:00:00Z"
+
+        def snapshot(day, model):
+            return {"timestamp_utc": instant(day), "repositories": {repo: {"copilot": False, "model": model}}}
+
+        healthy = snapshot(1, "a")
+        gap = {"timestamp_utc": instant(1), "repositories": {}, "discovery_unknowns": ["incomplete_listing"]}
+        runs = []
+        for tied in ([healthy, gap], [gap, healthy]):
+            doc = IH.build_intervention_history(
+                policy_snapshots=[*tied, snapshot(2, "a"), snapshot(3, "a"), snapshot(5, "unknown"),
+                                  snapshot(7, "b"), snapshot(8, "b")],
+                window_start_utc=instant(1), window_end_utc=instant(10),
+            )
+            IH.verify_history_manifest(doc)
+            self.assertEqual(doc["policy_coverage"], {repo: [
+                {"start_utc": instant(2), "end_utc": instant(3)},
+                {"start_utc": instant(7), "end_utc": instant(10)},
+            ]})
+            runs.append(doc["history_digest"])
+        self.assertEqual(runs[0], runs[1])
+
+    def test_closing_policy_observations_can_only_remove_coverage(self) -> None:
+        repo = "mv2sa/example"
+        start, last_seen, end, after_end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 4, 7, 8))
+
+        def snapshot(when, model):
+            return {"timestamp_utc": when, "repositories": {repo: {"copilot": False, "model": model}}}
+
+        for observed_at, model, expected_end in ((end, "a", end), (end, "b", last_seen), (after_end, "b", last_seen)):
+            with self.subTest(observed_at=observed_at, model=model):
+                result = IH.build_intervention_history(
+                    policy_snapshots=[snapshot(start, "a"), snapshot(last_seen, "a"), snapshot(observed_at, model)],
+                    window_start_utc=start, window_end_utc=end,
+                )
+                self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": start, "end_utc": expected_end}]})
+        after_window_only = IH.build_intervention_history(
+            policy_snapshots=[snapshot(end, "b"), snapshot(after_end, "b")], window_start_utc=start, window_end_utc=end,
+        )
+        self.assertEqual(after_window_only["policy_coverage"], {})
+        self.assertIn("missing_policy_snapshots", {gap["reason"] for gap in after_window_only["uncertain_intervals"]})
+
+    def test_exact_snapshot_replays_preserve_coverage_but_conflicts_do_not(self) -> None:
+        repo = "mv2sa/example"
+        start, repeat, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 8, 10))
+        known = {"copilot": False, "required_checks": {"contexts": [], "do_not_enforce_on_create": None}}
+        snapshot = {"timestamp_utc": start, "repositories": {repo: known}}
+        again = {"timestamp_utc": repeat, "repositories": {repo: known}}
+        for extra, expected_start in ((copy.deepcopy(snapshot), start), ({
+                "timestamp_utc": start, "repositories": {repo: {**known, "copilot": True}},
+        }, repeat)):
+            with self.subTest(extra=extra):
+                result = IH.build_intervention_history(
+                    policy_snapshots=[snapshot, extra, again], window_start_utc=start, window_end_utc=end,
+                )
+                self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": expected_start, "end_utc": end}]})
+
+    def test_reviewer_caller_inputs_and_null_pins_are_coverage_evidence(self) -> None:
+        repo = "mv2sa/example"
+        start, changed, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 3, 8))
+        caller = {"caller_file": ".github/workflows/central-pr-review.yml", "job": "review",
+                  "target_workflow": "pr-review.yml", "uses": "./.github/workflows/pr-review.yml",
+                  "ref_kind": "local", "ref": None}
+
+        def workflows(model):
+            return {"workflows": {"reusable_callers": [dict(caller, caller_interface={
+                "with": {"models": {"kind": "literal", "value": model}},
+            })]}}
+
+        def coverage(first, second):
+            snapshots = [{"timestamp_utc": when, "repositories": {repo: {"copilot": False, **pins}}}
+                         for when, pins in ((start, first), (changed, second))]
+            result = IH.build_intervention_history(policy_snapshots=snapshots, window_start_utc=start, window_end_utc=end)
+            return result["policy_coverage"]
+
+        full_coverage = {repo: [{"start_utc": start, "end_utc": end}]}
+        after_change = {repo: [{"start_utc": changed, "end_utc": end}]}
+        for observed, expected in (
+            (caller, {}),
+            (dict(caller, caller_interface={}), {}),
+            (dict(caller, caller_interface={"with": []}), {}),
+            (dict(caller, caller_interface={"with": None}), {}),
+            (dict(caller, caller_interface={"with": {}}), full_coverage),
+        ):
+            with self.subTest(observed=observed):
+                pins = {"workflows": {"reusable_callers": [observed]}}
+                self.assertEqual(coverage(pins, pins), expected)
+        for before, after, expected in (
+            (workflows("model-a"), workflows("model-a"), full_coverage),
+            (workflows("model-a"), workflows("model-b"), after_change),
+            (workflows(None), workflows("model-a"), after_change),
+            ({"workflow_pins": {"pr-review.yml": None}}, {"workflow_pins": {"pr-review.yml": None}}, {}),
+        ):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(coverage(before, after), expected)
+
+    def test_reviewer_pins_only_affect_the_reviewer_policy_interval(self) -> None:
+        repo = "mv2sa/example"
+        start, changed, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 3, 8))
+        for workflow, expected_start in (("pr-review.yml", changed), ("validate.yml", start)):
+            for form in ("workflow_pins", "workflows"):
+                with self.subTest(workflow=workflow, form=form):
+                    snapshots = []
+                    for when, sha in ((start, "a" * 40), (changed, "b" * 40)):
+                        pins = {workflow: sha} if form == "workflow_pins" else {"reusable_callers": [
+                            {"caller_file": ".github/workflows/ci.yml", "job": "review", "target_workflow": workflow,
+                             "uses": f"mv2sa/.github/.github/workflows/{workflow}@{sha}", "ref": sha,
+                             "caller_interface": {"with": {}}},
+                        ]}
+                        snapshots.append({"timestamp_utc": when, "repositories": {repo: {"copilot": False, form: pins}}})
+                    result = IH.build_intervention_history(policy_snapshots=snapshots, window_start_utc=start, window_end_utc=end)
+                    self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": expected_start, "end_utc": end}]})
+
     def test_validate_rejects_semantically_inconsistent_digested_manifests(self) -> None:
         fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
         base_hist = IH.build_intervention_history(
@@ -355,6 +472,15 @@ class InterventionHistoryTests(unittest.TestCase):
             window_start_utc=fixture["window_start_utc"],
             window_end_utc=fixture["window_end_utc"],
         )
+
+        for repos in (
+            {"mv2sa/example": {"copilot": "unknown"}, "MV2SA/EXAMPLE": {"copilot": False}},
+            [{"repo": "mv2sa/example", "copilot": "unknown"}, {"repo": "mv2sa/example", "copilot": False}],
+        ):
+            with self.assertRaises(IH.HistoryError):
+                IH.build_intervention_history(policy_snapshots=[{
+                    "timestamp_utc": fixture["window_start_utc"], "repositories": repos,
+                }])
 
         def _re_digest(doc: dict) -> dict:
             d = copy.deepcopy(doc)
@@ -380,6 +506,13 @@ class InterventionHistoryTests(unittest.TestCase):
         bad3["segments"][1]["start_utc"] = bad3["segments"][0]["start_utc"]
         with self.assertRaises(IH.HistoryError):
             IH.verify_history_manifest(_re_digest(bad3))
+
+        # A recomputed digest does not make overlapping policy coverage valid.
+        bad_coverage = copy.deepcopy(base_hist)
+        span = {key: bad_coverage["window"][key] for key in ("start_utc", "end_utc")}
+        bad_coverage["policy_coverage"] = {"mv2sa/example": [span, span]}
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad_coverage))
 
         # 4) Unknown triggering intervention_id
         bad4 = copy.deepcopy(base_hist)

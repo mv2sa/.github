@@ -25,7 +25,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
+from itertools import groupby, pairwise
 import hashlib
 import importlib.util
 import json
@@ -54,6 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
+POLICY_COVERAGE_VERSION = 6
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -90,7 +92,16 @@ OUTAGE_CATEGORIES = frozenset(
     }
 )
 UNCERTAIN_ROUTE_STATUSES = frozenset({"absent", "malformed", "unbound", "head_mismatch", "conflict", UNKNOWN})
-EXPECTED_UNKNOWN_REASONS = frozenset({"not_exposed_by_api"})
+EXPECTED_UNKNOWN_FIELDS = frozenset({
+    ("copilot", "account_allowance"),
+    ("workflows", "actions_permissions", "pull_request_target_event_policy"),
+})
+ROUTING_FIELDS = ("routing", "model", "effort", "prompt_digest", "severity_policy")
+MATERIAL_POLICY_FIELDS = {
+    "required_checks", "checks", "contexts", "strict_policy", "enabled", "protected", "mode", "effective_mode", "status",
+    "requires_review_gate", "requires_pr_provenance", "caller_interface", "with",
+}
+REVIEW_WORKFLOWS = {"pr-review.yml", "central-pr-review.yml"}
 
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,79}$")
 SAFE_DIGEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
@@ -240,26 +251,44 @@ def _sanitize_value(value: Any, path: str, *, depth: int = 0) -> Any:
     raise HistoryError(f"{path} has unsupported value type")
 
 
-def _contains_unknown(value: Any) -> bool:
-    """Recursively check whether a sanitized structure contains unexpected 'unknown' values or statuses."""
+def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
+    """Keep the inventory's expected omissions tied to their specific fields."""
     if value == UNKNOWN:
         return True
+    if value is None:
+        reviewer_pin = len(path) > 1 and path[0] in ("workflow_pins", "pins") and is_reviewer_workflow(path[1])
+        return (len(path) == 1 or path[0] in ("review_policy", "reviewer_inputs") or path[-1] in MATERIAL_POLICY_FIELDS
+                or reviewer_pin or any(component in ROUTING_FIELDS for component in path))
     if isinstance(value, list):
-        return any(_contains_unknown(item) for item in value)
+        return any(item is None or _contains_unknown(item, (*path, str(index))) for index, item in enumerate(value))
     if isinstance(value, dict):
-        if value.get("status") == UNKNOWN:
-            return value.get("reason") not in EXPECTED_UNKNOWN_REASONS
         if value.get("complete") is False:
             return True
-        return any(_contains_unknown(v) for v in value.values())
+        if value.get("status") == UNKNOWN:
+            return path not in EXPECTED_UNKNOWN_FIELDS or value != {"status": UNKNOWN, "reason": "not_exposed_by_api"}
+        if path[0] == "reviewer_inputs" and value.get("kind") in ("complex", "redacted_literal"):
+            return True
+        if len(path) == 3 and path[:2] == ("workflows", "reusable_callers") and is_reviewer_workflow(value.get("target_workflow")):
+            if value.get("job_disabled") is True:
+                return False
+            local = (value.get("ref_kind") == "local"
+                     and value.get("uses") == f"./.github/workflows/{value['target_workflow']}")
+            if value.get("ref") is None and not local:
+                return True
+            interface = value.get("caller_interface")
+            inputs = interface.get("with") if isinstance(interface, dict) else None
+            if not isinstance(inputs, dict) or _contains_unknown(inputs, ("reviewer_inputs",)):
+                return True
+        return any(_contains_unknown(item, (*path, key)) for key, item in value.items())
     return False
 
 
 def _has_unexpected_unknown_entries(entries: list[Any], path: str) -> bool:
     for idx, item in enumerate(entries):
         if isinstance(item, dict):
-            reason = item.get("reason")
-            if isinstance(reason, str) and reason in EXPECTED_UNKNOWN_REASONS:
+            field = item.get("field")
+            if (isinstance(field, str) and tuple(field.split(".")) in EXPECTED_UNKNOWN_FIELDS
+                    and item.get("reason") == "not_exposed_by_api"):
                 continue
             return True
         if isinstance(item, str):
@@ -308,6 +337,29 @@ def _extract_affected_repos(obj: dict[str, Any], path: str) -> list[str]:
     if "repo" in obj:
         return [_require_repo_or_wildcard(obj["repo"], f"{path}.repo")]
     return ["*"]
+
+
+def is_reviewer_workflow(name: Any) -> bool:
+    return isinstance(name, str) and name.rsplit("/", 1)[-1] in REVIEW_WORKFLOWS
+
+
+def reviewer_pins(pins: dict[str, Any]) -> dict[str, Any]:
+    """Project reviewer implementations and configured callers, not unrelated workflow drift."""
+    relevant = {}
+    for field in ("workflow_pins", "pins"):
+        mapping = pins.get(field)
+        if isinstance(mapping, dict):
+            relevant.update({f"{field}:{key}": value for key, value in mapping.items() if is_reviewer_workflow(key)})
+    inventory = pins.get("workflows")
+    callers = inventory.get("reusable_callers", []) if isinstance(inventory, dict) else []
+    if isinstance(callers, list):
+        keys = ("caller_file", "job", "target_workflow", "uses", "ref", "ref_kind", "caller_interface")
+        refs = [{key: row.get(key) for key in keys}
+                for row in callers if isinstance(row, dict) and row.get("job_disabled") is not True
+                and is_reviewer_workflow(row.get("target_workflow"))]
+        if refs:
+            relevant["reusable_callers"] = sorted(refs, key=lambda row: json.dumps(row, sort_keys=True))
+    return relevant
 
 
 def _parse_succeeded_model_str(spec: str) -> tuple[str, str, str]:
@@ -378,6 +430,8 @@ def _extract_policy_snapshot_repos(
 
     for slug, obj in pairs:
         low = slug.lower()
+        if low in repo_states:
+            raise HistoryError("Policy snapshot contains duplicate repository names")
         review_policy: dict[str, Any] = {}
         workflow_pins: dict[str, Any] = {}
         routing_cfg: dict[str, Any] = {}
@@ -397,14 +451,14 @@ def _extract_policy_snapshot_repos(
             if key in obj:
                 val = _sanitize_value(obj[key], f"policy_snapshots[{idx}].{key}")
                 review_policy[key] = val
-                if _contains_unknown(val):
+                if _contains_unknown(val, (key,)):
                     missing_fields.append(f"{slug}:{key}")
 
         for pin_key in ("workflow_pins", "pins", "workflows"):
             if pin_key in obj:
                 val = _sanitize_value(obj[pin_key], f"policy_snapshots[{idx}].{pin_key}")
                 workflow_pins[pin_key] = val
-                if _contains_unknown(val):
+                if _contains_unknown(val, (pin_key,)):
                     missing_fields.append(f"{slug}:{pin_key}")
 
         repo_unknowns = obj.get("unknowns")
@@ -414,9 +468,12 @@ def _extract_policy_snapshot_repos(
             if _has_unexpected_unknown_entries(repo_unknowns, f"policy_snapshots[{idx}].repositories.unknowns"):
                 missing_fields.append(f"{slug}:unknowns")
 
-        for r_key in ("routing", "model", "effort", "prompt_digest", "severity_policy"):
+        for r_key in ROUTING_FIELDS:
             if r_key in obj:
-                routing_cfg[r_key] = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
+                value = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
+                routing_cfg[r_key] = value
+                if _contains_unknown(value, (r_key,)):
+                    missing_fields.append(f"{slug}:{r_key}")
 
         cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"policy_snapshots[{idx}].affected_cohorts")
         if not cohorts and isinstance(obj.get("category"), str) and obj["category"]:
@@ -439,10 +496,10 @@ def _derive_policy_snapshot_interventions(
     max_gap_hours: int,
     window_start_dt: datetime | None = None,
     window_end_dt: datetime | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, dict[str, list[dict[str, str]]]]:
     """Diff chronological policy snapshots while retaining last-known per-repo state.
 
-    Returns (interventions, uncertain_intervals, in_window_snapshot_count).
+    Also returns the in-window snapshot count and bounded policy coverage.
     """
     parsed = [_extract_policy_snapshot_repos(s, i) for i, s in enumerate(snapshots)]
     parsed.sort(key=lambda item: item[0])
@@ -450,18 +507,48 @@ def _derive_policy_snapshot_interventions(
     interventions: list[dict[str, Any]] = []
     uncertain: list[dict[str, Any]] = []
     in_window_count = 0
+    policy_samples: dict[str, dict[datetime, str | None]] = {}
 
     prev_ts: datetime | None = None
     last_known_repos: dict[str, dict[str, Any]] = {}
-    last_seen_ts_by_repo: dict[str, datetime] = {}
 
     # Per-repository observation timestamps for true per-repo gap detection
     obs_ts_by_repo: dict[str, list[datetime]] = {}
     slug_by_low: dict[str, str] = {}
 
-    for ts, repo_states, missing_fields in parsed:
-        if window_start_dt is not None and window_end_dt is not None and window_start_dt <= ts < window_end_dt:
-            in_window_count += 1
+    for ts, snapshots_at_time in groupby(parsed, key=lambda row: row[0]):
+        # A timestamp supplies one observation. Missing discovery or conflicting
+        # repository records at that time cannot depend on input ordering.
+        repo_states = {}
+        missing_fields = set()
+        duplicates = set()
+        for _, observed_repos, missing in snapshots_at_time:
+            for slug, state in observed_repos.items():
+                previous = repo_states.get(slug)
+                if previous is None:
+                    repo_states[slug] = state
+                elif json.dumps(dict(previous, slug=slug), sort_keys=True) != json.dumps(dict(state, slug=slug), sort_keys=True):
+                    duplicates.add(slug)
+                elif state["slug"] < previous["slug"]:
+                    repo_states[slug] = state
+            missing_fields.update(missing)
+        for slug in duplicates:
+            del repo_states[slug]
+            missing_fields.add(f"{slug}:duplicate_policy_observation")
+
+        if window_start_dt is not None and window_end_dt is not None:
+            in_window_count += int(window_start_dt <= ts < window_end_dt)
+            missing_repos = {field.split(":", 1)[0].lower() for field in missing_fields}
+            disappeared = last_known_repos.keys() - repo_states.keys()
+            affected = repo_states.keys() | disappeared
+            for slug in affected - {"*"}:
+                state = repo_states.get(slug, {})
+                policy = {key: value for key, value in state.get("review_policy", {}).items() if key != "category"}
+                usable = bool(policy) and "*" not in missing_repos and slug not in missing_repos
+                policy_samples.setdefault(slug, {})[ts] = (
+                    json.dumps([policy, state["routing_cfg"], reviewer_pins(state["workflow_pins"])], sort_keys=True)
+                    if usable else None
+                )
 
         if missing_fields:
             uncertain.append(
@@ -541,7 +628,6 @@ def _derive_policy_snapshot_interventions(
         prev_ts = ts
         for low, state in repo_states.items():
             last_known_repos[low] = state
-            last_seen_ts_by_repo[low] = ts
             slug_by_low[low] = state["slug"]
             obs_ts_by_repo.setdefault(low, []).append(ts)
 
@@ -596,7 +682,29 @@ def _derive_policy_snapshot_interventions(
                 if (window_end_dt - last_pre).total_seconds() / 3600.0 > max_gap_hours:
                     _emit_gap(window_start_dt, window_end_dt, slug, "Full-window")
 
-    return interventions, uncertain, in_window_count
+    coverage: dict[str, list[dict[str, str]]] = {}
+    if window_start_dt is not None and window_end_dt is not None:
+        for repo, samples in sorted(policy_samples.items()):
+            points = sorted(samples)
+            known_points = [point for point in points if samples[point] is not None]
+            # A change is first observed at the new sample. The preceding
+            # trustworthy sample cannot prove coverage up to that observation.
+            uncertain_starts = {before for before, after in pairwise(known_points) if samples[before] != samples[after]}
+            spans: list[dict[str, str]] = []
+            for ts, next_ts in zip(points, points[1:] + [window_end_dt]):
+                low = max(ts, window_start_dt)
+                # Closing or later observations can bound earlier uncertainty,
+                # but cannot extend coverage or enter the observation window.
+                high = min(next_ts, ts + timedelta(hours=max_gap_hours), window_end_dt)
+                if samples[ts] is None or ts in uncertain_starts or high <= low:
+                    continue
+                if spans and spans[-1]["end_utc"] == _fmt_utc(low):
+                    spans[-1]["end_utc"] = _fmt_utc(high)
+                else:
+                    spans.append(dict(start_utc=_fmt_utc(low), end_utc=_fmt_utc(high)))
+            if spans:
+                coverage[repo] = spans
+    return interventions, uncertain, in_window_count, coverage
 
 
 def _diff_scoped_revisions(
@@ -1386,7 +1494,7 @@ def build_intervention_history(
         if end_dt <= start_dt:
             raise HistoryError("window_end_utc must be strictly after window_start_utc")
 
-    pol_interventions, pol_uncertain, in_window_snap_count = _derive_policy_snapshot_interventions(
+    pol_interventions, pol_uncertain, in_window_snap_count, policy_coverage = _derive_policy_snapshot_interventions(
         policy_snapshots or [],
         max_gap_hours=max_gap_hours,
         window_start_dt=start_dt,
@@ -1534,6 +1642,8 @@ def build_intervention_history(
             "toolkit_versions": len(toolkit_versions or []),
             "platform_evidence_records": len(platform_evidence or []),
         },
+        "policy_coverage_version": POLICY_COVERAGE_VERSION,
+        "policy_coverage": policy_coverage,
         "summary": {
             "total_interventions": len(interventions),
             "interventions_by_category": dict(sorted(cat_counts.items())),
@@ -1588,6 +1698,28 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
 
     summary = _require_dict(mapping.get("summary"), "history.summary")
     window = _require_dict(mapping.get("window"), "history.window")
+    if "policy_coverage_version" in mapping and (
+            not _is_int(mapping["policy_coverage_version"])
+            or not 2 <= mapping["policy_coverage_version"] <= POLICY_COVERAGE_VERSION
+            or "policy_coverage" not in mapping):
+        raise HistoryError("Unsupported policy coverage version")
+    coverage = _require_dict(mapping.get("policy_coverage", {}), "history.policy_coverage")
+    if coverage:
+        low = _parse_utc(window.get("start_utc"), "history.window.start_utc")
+        high = _parse_utc(window.get("end_utc"), "history.window.end_utc")
+        for repo, spans in coverage.items():
+            if _require_repo_or_wildcard(repo, "policy coverage repository") != repo.lower() or repo == "*":
+                raise HistoryError("Policy coverage requires canonical repository names")
+            if not isinstance(spans, list) or not spans:
+                raise HistoryError("Policy coverage requires non-empty intervals")
+            previous = low
+            for raw in spans:
+                span = _require_dict(raw, "policy coverage interval")
+                start = _parse_utc(span.get("start_utc"), "policy coverage start")
+                end = _parse_utc(span.get("end_utc"), "policy coverage end")
+                if not previous <= start < end <= high:
+                    raise HistoryError("Policy coverage intervals overlap or are outside the window")
+                previous = end
     for list_key in ("interventions", "operational_incidents", "uncertain_intervals", "segments"):
         if not isinstance(mapping.get(list_key), list):
             raise HistoryError(f"history.{list_key} must be a JSON array")
