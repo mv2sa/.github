@@ -36,6 +36,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             if not isinstance(actor, str) or not REVIEWER.fullmatch(actor) or has_privacy_leak(actor):
                 actor = "unknown"
             route = item.get("route") or {}
+            scope = scope_verified(item) if origin == "comment" else False
             rows.append({
                 "source": origin,
                 "id": _positive_id(item.get("id")), "actor": actor.lower(),
@@ -52,7 +53,8 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 "round": item.get("round") if type(item.get("round")) is int else None,
                 "mode": _choice(item.get("mode"), ("full", "delta", "base-sync")),
                 "attestation_digest": _attestation_digest(item),
-                "scope_verified": origin == "comment" and scope_verified(item),
+                "scope_verified": scope is True,
+                **({"scope_lookup_unavailable": True} if scope is None else {}),
                 "route": _project_route(route),
                 "model_cohort": (safe_text(_model_name(route.get("succeeded")), 100)
                                  if route.get("status") == "present" else "unknown"),
@@ -127,6 +129,13 @@ def retain_history(previous, fresh):
             retain(dict(row, missing_on_read=True, scope_verified=False))
         elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
             retain(dict(row, retained_conflict=True, scope_verified=False))
+        elif (len(old) == 1 and old == fresh_shapes and previous.get("source_complete") is True
+              and row.get("scope_verified") is True and row.get("attestation_digest")
+              and all(copy.get("scope_lookup_unavailable") is True and not copy.get("retained_conflict")
+                      and not copy.get("missing_on_read") for copy in fresh_copies)):
+            # The same unedited attestation and immutable revision still have their prior verified scope.
+            for copy in fresh_copies:
+                copy["scope_verified"] = True
     new_rows.sort(key=_row_order)
 
 
@@ -137,8 +146,13 @@ def _superseded(prior, fresh, shapes):
     current = fresh[0]
     if prior.get("submitted") is None or any(prior.get(key) != current.get(key) for key in ("actor", "submitted")):
         return False
-    if (prior["source"], current["source"]) in (("review", "dismissed"), ("comment", "invalid")):
+    transition = prior["source"], current["source"]
+    if transition == ("review", "dismissed"):
         return True
+    if transition == ("comment", "invalid"):
+        # A newly non-production classification must not erase a possibly production assessment.
+        return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True)
+                   for lane in ("advisory", "benchmark"))
     # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
             and current["source"] == "comment")
@@ -197,7 +211,8 @@ def _signatures(rows):
 
 def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
-                                                    if key not in ("scope_verified", "missing_on_read")}
+                                                    if key not in ("scope_verified", "scope_lookup_unavailable",
+                                                                   "missing_on_read")}
     return json.dumps(value, sort_keys=True)
 
 

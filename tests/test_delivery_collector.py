@@ -259,6 +259,45 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(rows[0]["scope_verified"], later_scope)
                 self.assertFalse(rows[0].get("retained_conflict"))
 
+    def test_invalid_reread_cannot_reclassify_an_existing_production_report(self):
+        reviewer = "spell-decomposer[bot]"
+        original = hosted_review(31, H1, READY, "approved")
+        started = self.observe(record(comments=[original], review_bot=reviewer))
+        for lane in ("advisory", "benchmark"):
+            with self.subTest(lane=lane):
+                replacement = hosted_review(31, H1, READY, "approved", benchmark=lane == "benchmark")
+                body = replacement["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1)
+                if lane == "advisory":
+                    body = body.replace("<!-- pr-review-meta ", "<!-- pr-review-advisory ")
+                at = NOW + timedelta(hours=1)
+                updated = self.observe(record(at=at, comments=[dict(replacement, body=body)], review_bot=reviewer),
+                                       previous=started, now=at)
+                rows = updated["record"]["collection_evidence"]["review_exchange"]["rows"]
+                production = C.REVIEW_EVIDENCE.production_rows(rows)
+                self.assertEqual({row["source"] for row in production}, {"comment", "invalid"})
+                self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in production))
+
+    def test_exact_verified_scope_survives_only_a_missing_comparison(self):
+        reviewer = "spell-decomposer[bot]"
+        original = hosted_review(31, H1, READY, "approved")
+        complete = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        started = self.observe(record(comments=[original], review_bot=reviewer, compare_review_scope=complete))
+        edited_claim = dict(original, body=original["body"].replace('"private-fixture-name.py"', '"other.py"'))
+        for claim, comparison, verified in (
+            (original, None, True),
+            (original, {"paths": ["private-fixture-name.py", "omitted.py"]}, False),
+            (edited_claim, None, False),
+        ):
+            with self.subTest(verified=verified, comparison_available=comparison is not None, same_claim=claim is original):
+                at = NOW + timedelta(hours=1)
+                reread = self.observe(record(at=at, comments=[claim], review_bot=reviewer,
+                                             compare_review_scope=Mock(return_value=comparison)),
+                                      previous=started, now=at)
+                rows = reread["record"]["collection_evidence"]["review_exchange"]["rows"]
+                production = C.REVIEW_EVIDENCE.production_rows(rows)
+                self.assertEqual(any(row["scope_verified"] for row in production), verified)
+                self.assertEqual(any(row.get("retained_conflict") is True for row in production), claim is not original)
+
     def test_native_review_and_workflow_failure_ids_are_distinct(self):
         native_failure = {"id": 50, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                           "state": "COMMENTED", "commit_id": H1, "submitted_at": READY,

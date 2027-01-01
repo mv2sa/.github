@@ -4458,7 +4458,9 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
             except (subprocess.SubprocessError, OSError, ValueError):
                 comparisons[revision] = None
         result = comparisons[revision]
-        return bool(result and result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
+        if result is None:
+            return None  # The lookup supplied no comparison, rather than a negative scope result.
+        return bool(result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
 
     _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
