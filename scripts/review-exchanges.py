@@ -24,6 +24,7 @@ BLOCKING_STATES = {
     "REQUEST_CHANGES",
 }
 COMMENT_STATES = {"COMMENTED", "COMMENT"}
+NON_CLEARING_APPROVALS = frozenset({"incomplete_review_coverage", "policy_only_review"})
 
 
 def _timestamp(value: Any) -> datetime | None:
@@ -771,15 +772,22 @@ def _analyze_pair(
     if not isinstance(final_head, str) or not final_head:
         final_head = None
 
+    final_candidates = [event for event in ordered if final_head and event.get("head") == final_head]
+    last_verified_decision = next((
+        event for event in reversed(final_candidates)
+        if event["scope_status"] == "verified" and event["decision"] in ("clean", "changes_requested")
+    ), None)
+    if last_verified_decision and last_verified_decision["decision"] == "changes_requested":
+        # Preserve a known blocker through a specifically non-clearing approval on the same head.
+        final_candidates = [event for event in final_candidates
+                            if event["unknown_reason"] not in NON_CLEARING_APPROVALS]
     final_rows = [
-        event for event in ordered
-        if final_head and event.get("head") == final_head
-        and event["decision"] in ("clean", "changes_requested", "unknown")
+        event for event in final_candidates
+        if event["decision"] in ("clean", "changes_requested", "unknown")
     ]
     final_unknown = [
-        event for event in ordered
-        if final_head and event.get("head") == final_head
-        and (event["scope_status"] != "verified" or event["decision"] == "unknown")
+        event for event in final_candidates
+        if event["scope_status"] != "verified" or event["decision"] == "unknown"
     ]
     latest_final_at = final_rows[-1]["_at"] if final_rows else None
     headless_unknown = any(

@@ -108,9 +108,19 @@ class ReviewExchanges(unittest.TestCase):
                 self.assertEqual(pair["final_coverage"], "unknown")
                 self.assertIn(reason, pair["evidence_gaps"])
 
-                blocker = dict(record["evidence"][0], state="needs-changes")
+                approval = record["evidence"][0]
+                blocker = dict(approval, id=2, submitted="2026-03-10T09:00:00Z", state="needs-changes")
                 record["evidence"] = [blocker]
                 self.assertEqual(analyze([record])["pairs"][0]["final_coverage"], "needs_changes")
+                record["evidence"] = [blocker, approval]
+                pair = analyze([record])["pairs"][0]
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertEqual(pair["final_coverage"], "needs_changes")
+
+                qualifying = dict(blocker, id=3, submitted="2026-03-10T11:00:00Z", state="approved")
+                qualifying.pop(next(iter(metadata)))
+                record["evidence"].append(qualifying)
+                self.assertEqual(analyze([record])["pairs"][0]["final_coverage"], "covered")
 
     def test_denominators_censoring_cost_and_cap_stay_explicit(self):
         summary = self.report["summary"]
