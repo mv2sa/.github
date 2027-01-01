@@ -1,8 +1,8 @@
 # Post-Merge Regression Linkage (`v1`)
 
-Offline, read-only 7/30/90-day post-merge regression linkage engine (**item 4.4**, `mv2sa/.github#46`).
+Read-only 7/30/90-day post-merge regression linkage engine (**item 4.4**, `mv2sa/.github#46`).
 
-`scripts/regression-linkage.py` consumes `scripts/delivery-baseline.py` `v1` records (or `scripts/delivery-collector.py --export-records` arrays), a sanitized post-merge repository follow-up snapshot, and an explicit UTC `--evaluated-at` timestamp. It inspects commit/PR/issue/deployment metadata strictly in memory and emits only structural references, confidence tiers, reason codes, and SHA-256 evidence digests (never raw descriptions, commit bodies, tokens, paths, or session IDs).
+`scripts/regression-linkage.py` consumes `scripts/delivery-baseline.py` `v1` records (or `scripts/delivery-collector.py --export-records` arrays), either an offline sanitized post-merge repository follow-up snapshot (`--snapshot`) or strictly read-only live GitHub REST API reads (`--live`), and an explicit UTC `--evaluated-at` timestamp. It inspects commit/PR/issue/deployment metadata strictly in memory and emits only structural references, confidence tiers, reason codes, and SHA-256 evidence digests (never raw descriptions, commit bodies, tokens, paths, or session IDs).
 
 ## Linked Signal Classes
 
@@ -24,6 +24,8 @@ Unrelated post-merge changes, neutral cross-references (`Part of #N`, `Builds on
 
 ## Usage
 
+Offline snapshot evaluation:
+
 ```sh
 python3 scripts/regression-linkage.py \
   --records baseline.jsonl \
@@ -32,4 +34,27 @@ python3 scripts/regression-linkage.py \
   --format markdown
 ```
 
-Live read-only GitHub collection (`--live`) and direct `scripts/observation-protocol.py` bridge integration are delivered in 4.4 Scope B.
+Read-only live GitHub collection with optional sanitized deployment incidents and direct export for `scripts/observation-protocol.py`:
+
+```sh
+python3 scripts/regression-linkage.py \
+  --records baseline.jsonl \
+  --live \
+  --incidents incidents.json \
+  --format observation-escapes > escapes.json
+
+# Pass the same evaluated_at timestamp recorded in escapes.json to observation-protocol.py:
+python3 scripts/observation-protocol.py report \
+  --protocol policy/observation-protocol.json \
+  --day-zero 2026-11-01T00:00:00Z \
+  --evaluated-at "$(jq -r .evaluated_at escapes.json)" \
+  --records prospective.jsonl \
+  --regressions escapes.json \
+  --format markdown
+```
+
+### Live Collection Guarantees (`--live`)
+
+- Executes strictly read-only `GET` requests through `gh api --method GET` against allowlisted repository REST endpoints (default-branch commits, pull requests + files, linked same-repo and cross-repo issue event timelines, target-SHA deployments + statuses, and target-SHA check runs).
+- Captures the wall-clock collection time before reading live GitHub state, rejects future `--evaluated-at` timestamps (`evaluated_at_in_future`), and propagates any API failure or `--max-pages` pagination truncation into `missing_sources` so incomplete windows never collapse to `0`.
+- `observation-protocol.py report --regressions` accepts either `regression-linkage.py` `v1` JSON/JSONL records or the `--format observation-escapes` envelope, verifies `evaluated_at` matches the report cutoff, rejects non-null counts on unmerged/immature/incomplete windows, and keeps probable/uncertain counts separated from confirmed `follow_up_escapes`.
