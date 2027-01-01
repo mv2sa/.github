@@ -326,7 +326,7 @@ def validate_provenance_context(
     """Validate the optional context extension without changing the v1 core digest."""
     errors = []
     if _context_has_privacy_leak(payload):
-        errors.append("context contains secret-like data, a local path, or a raw session/message ID")
+        return ["context contains secret-like data, a local path, or a raw session/message ID"]
     if not _context_exact_keys(payload, ("schema_version", "trust", "current", "revisions"), "context", errors):
         return errors
     if isinstance(payload["schema_version"], bool) or payload["schema_version"] != 1:
@@ -476,69 +476,294 @@ def body_provenance_context(
     return dict(status="present", digest=digest12(payload), payload=payload, errors=[])
 
 
-def hosted_workflow_revisions(statuses, head_sha, repo=None):
-    """Extract only bot-published reusable-workflow SHAs from provenance status URLs."""
-    if not isinstance(statuses, list) or not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
-        return []
-    if repo is not None and (
-        not isinstance(repo, str)
+def _workflow_status_target(status, head_sha, repo):
+    if (
+        not isinstance(status, dict)
+        or status.get("context") != PROVENANCE_CONTEXT
+        or not _is_trusted_status(status)
+        or not isinstance(head_sha, str)
+        or not SHA_RE.fullmatch(head_sha)
+        or not isinstance(repo, str)
         or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+", repo) is None
     ):
+        return None
+    status_sha = status.get("sha")
+    if not isinstance(status_sha, str) or status_sha.lower() != head_sha.lower():
+        return None
+    target_url = status.get("target_url")
+    if not isinstance(target_url, str):
+        return None
+    try:
+        parsed = urlsplit(target_url)
+        fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
+        port = parsed.port
+    except ValueError:
+        return None
+    parts = parsed.path.strip("/").split("/")
+    expected_repo = repo.split("/")
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != PROVENANCE_WORKFLOW_HOST
+        or port not in (None, 443)
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or len(parts) != 5
+        or [part.lower() for part in parts[:2]] != [part.lower() for part in expected_repo]
+        or parts[2:4] != ["actions", "runs"]
+        or re.fullmatch(r"[1-9][0-9]*", parts[4]) is None
+    ):
+        return None
+    shas = fragment.get(PROVENANCE_WORKFLOW_SHA_FRAGMENT) or []
+    if (
+        set(fragment) != {PROVENANCE_WORKFLOW_SHA_FRAGMENT}
+        or len(shas) != 1
+        or not SHA_RE.fullmatch(shas[0])
+    ):
+        return None
+    return int(parts[4]), shas[0]
+
+
+def bind_statuses_to_head(statuses, endpoint_sha, expected_head_sha=None):
+    """Bind status rows to their endpoint and expected PR head before joining them."""
+    endpoint_valid = isinstance(endpoint_sha, str) and SHA_RE.fullmatch(endpoint_sha) is not None
+    expected_valid = isinstance(expected_head_sha, str) and SHA_RE.fullmatch(expected_head_sha) is not None
+    if endpoint_sha is not None and (
+        not endpoint_valid
+        or not expected_valid
+        or endpoint_sha.lower() != expected_head_sha.lower()
+    ):
         return []
+    out = []
+    for status in statuses if isinstance(statuses, list) else []:
+        if not isinstance(status, dict):
+            continue
+        bound = dict(status)
+        row_sha = bound.get("sha")
+        if "sha" in bound and (
+            not isinstance(row_sha, str)
+            or (expected_valid and row_sha.lower() != expected_head_sha.lower())
+        ):
+            continue
+        if "sha" not in bound and endpoint_valid:
+            bound["sha"] = endpoint_sha
+        elif (
+            endpoint_valid
+            and (
+                not isinstance(bound.get("sha"), str)
+                or bound["sha"].lower() != endpoint_sha.lower()
+            )
+        ):
+            # A contradictory row is not evidence from the endpoint named by the snapshot.
+            continue
+        out.append(bound)
+    return out
+
+
+def hosted_workflow_run_ids(
+    statuses,
+    head_sha,
+    repo,
+    *,
+    number=None,
+    base_ref=None,
+    pr_created_at=None,
+    cutoff=None,
+):
+    """Return distinct PR/cutoff-bound run IDs referenced by trusted statuses."""
+    if not isinstance(statuses, list):
+        return []
+    if (
+        isinstance(number, bool)
+        or (number is not None and (not isinstance(number, int) or number < 1))
+        or (base_ref is not None and (not isinstance(base_ref, str) or not base_ref))
+        or (pr_created_at is not None and not _context_timestamp(pr_created_at))
+        or (cutoff is not None and not _context_timestamp(cutoff))
+    ):
+        return []
+    run_ids = {
+        candidate[0]
+        for status in statuses
+        if isinstance(status, dict)
+        and status.get("state") in ("pending", "success", "failure", "error")
+        and (
+            pr_created_at is None
+            or (
+                _context_timestamp(status.get("created_at"))
+                and status["created_at"] >= pr_created_at
+                and (cutoff is None or status["created_at"] <= cutoff)
+            )
+        )
+        and (
+            number is None
+            or _strip_gate_prefix(status.get("description"), number, base_ref) is not None
+        )
+        and (candidate := _workflow_status_target(status, head_sha, repo)) is not None
+    }
+    return sorted(run_ids, reverse=True)
+
+
+def _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, base_ref, status_at):
+    if (
+        not isinstance(run, dict)
+        or isinstance(run.get("id"), bool)
+        or run.get("id") != run_id
+        or isinstance(run.get("run_attempt"), bool)
+        or not isinstance(run.get("run_attempt"), int)
+        or run["run_attempt"] != 1
+    ):
+        return False
+    run_repo = ((run.get("repository") or {}).get("full_name")
+                if isinstance(run.get("repository"), dict) else None)
+    if not isinstance(run_repo, str) or run_repo.lower() != repo.lower():
+        return False
+    created_at, updated_at = run.get("created_at"), run.get("updated_at")
+    if not _context_timestamp(created_at) or not _context_timestamp(updated_at):
+        return False
+    if not (created_at <= status_at <= updated_at):
+        return False
+
+    referenced = run.get("referenced_workflows")
+    if not isinstance(referenced, list):
+        return False
+    matching = []
+    for item in referenced:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if isinstance(path, str) and path.startswith(PROVENANCE_WORKFLOW_NAME + "@"):
+            matching.append(item)
+    if len(matching) != 1:
+        return False
+    workflow = matching[0]
+    path_ref = workflow.get("path", "")[len(PROVENANCE_WORKFLOW_NAME) + 1:]
+    resolved_sha = workflow.get("sha")
+    if (
+        not path_ref
+        or any(ch in path_ref for ch in "\r\n")
+        or not isinstance(workflow.get("ref"), str)
+        or not workflow["ref"]
+        or not isinstance(resolved_sha, str)
+        or not SHA_RE.fullmatch(resolved_sha)
+        or resolved_sha.lower() != workflow_sha.lower()
+    ):
+        return False
+
+    # pull_requests is present for many PR-triggered runs. If GitHub supplies it,
+    # contradictory association data is a hard failure; workflow_dispatch may omit it.
+    pull_requests = run.get("pull_requests")
+    if "pull_requests" in run and not isinstance(pull_requests, list):
+        return False
+    if isinstance(pull_requests, list) and pull_requests:
+        matching_pr = []
+        for pr in pull_requests:
+            if not isinstance(pr, dict) or pr.get("number") != number:
+                continue
+            pr_head = ((pr.get("head") or {}).get("sha")
+                       if isinstance(pr.get("head"), dict) else None)
+            pr_base = ((pr.get("base") or {}).get("ref")
+                       if isinstance(pr.get("base"), dict) else None)
+            if (isinstance(pr_head, str) and pr_head.lower() == head_sha.lower()
+                    and pr_base == base_ref):
+                matching_pr.append(pr)
+        if len(matching_pr) != 1:
+            return False
+    return True
+
+
+def hosted_workflow_revisions(
+    statuses,
+    head_sha,
+    repo=None,
+    *,
+    run_metadata=None,
+    number=None,
+    base_ref=None,
+    pr_created_at=None,
+    cutoff=None,
+    endpoint_sha=None,
+):
+    """Extract reusable-workflow revisions only when status and Actions run evidence agree."""
+    if (
+        not isinstance(statuses, list)
+        or not isinstance(run_metadata, (dict, list))
+        or isinstance(number, bool)
+        or not isinstance(number, int)
+        or number < 1
+        or not isinstance(base_ref, str)
+        or not base_ref
+        or not _context_timestamp(pr_created_at)
+        or (
+            endpoint_sha is not None
+            and (
+                not isinstance(endpoint_sha, str)
+                or not SHA_RE.fullmatch(endpoint_sha)
+                or not isinstance(head_sha, str)
+                or endpoint_sha.lower() != head_sha.lower()
+            )
+        )
+        or (cutoff is not None and not _context_timestamp(cutoff))
+    ):
+        return []
+    metadata_by_id = {}
+    duplicate_run_ids = set()
+    if isinstance(run_metadata, dict):
+        run_rows = [
+            (int(key), value)
+            for key, value in run_metadata.items()
+            if isinstance(key, str) and key.isdecimal() and int(key) > 0
+        ]
+    else:
+        run_rows = [
+            (value["id"], value)
+            for value in run_metadata
+            if isinstance(value, dict)
+            and isinstance(value.get("id"), int)
+            and not isinstance(value.get("id"), bool)
+            and value["id"] > 0
+        ]
+    for run_id, run in run_rows:
+        if run_id in metadata_by_id:
+            duplicate_run_ids.add(run_id)
+        else:
+            metadata_by_id[run_id] = run
+    for run_id in duplicate_run_ids:
+        metadata_by_id.pop(run_id, None)
+
     out, seen = [], set()
     for status in statuses:
-        if not isinstance(status, dict) or status.get("context") != PROVENANCE_CONTEXT or not _is_trusted_status(status):
-            continue
-        if status.get("sha") != head_sha:
-            continue
-        target_url = status.get("target_url")
-        if not isinstance(target_url, str):
-            continue
-        try:
-            parsed = urlsplit(target_url)
-            fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
-            port = parsed.port
-        except ValueError:
-            continue
-        expected_path = (
-            rf"/{re.escape(repo)}/actions/runs/[1-9][0-9]*"
-            if repo is not None
-            else r"/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/actions/runs/[1-9][0-9]*"
-        )
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname != PROVENANCE_WORKFLOW_HOST
-            or port not in (None, 443)
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-            or re.fullmatch(expected_path, parsed.path) is None
-        ):
-            continue
-        shas = fragment.get(PROVENANCE_WORKFLOW_SHA_FRAGMENT) or []
-        if (
-            set(fragment) != {PROVENANCE_WORKFLOW_SHA_FRAGMENT}
-            or len(shas) != 1
-            or not SHA_RE.fullmatch(shas[0])
-        ):
+        if not isinstance(status, dict) or status.get("state") not in ("pending", "success", "failure", "error"):
             continue
         timestamp = status.get("created_at")
-        if not _context_timestamp(timestamp):
-            timestamp = None
-        state = status.get("state")
-        state = state if state in ("pending", "success", "failure", "error") else UNKNOWN
+        if (
+            not _context_timestamp(timestamp)
+            or timestamp < pr_created_at
+            or (cutoff is not None and timestamp > cutoff)
+            or _strip_gate_prefix(status.get("description"), number, base_ref) is None
+        ):
+            continue
+        candidate = _workflow_status_target(status, head_sha, repo)
+        if candidate is None:
+            continue
+        run_id, workflow_sha = candidate
+        run = metadata_by_id.get(run_id)
+        if not _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, base_ref, timestamp):
+            continue
         item = {
             "workflow": PROVENANCE_WORKFLOW_NAME,
-            "commit_sha": shas[0],
+            "commit_sha": workflow_sha,
             "timestamp_utc": timestamp,
-            "status": state,
+            "status": status["state"],
             "source": "github_actions_job_context",
+            "run_id": run_id,
+            "run_attempt": run["run_attempt"],
         }
-        key = (item["commit_sha"], item["timestamp_utc"], item["status"])
+        key = (item["commit_sha"].lower(), item["timestamp_utc"], item["status"], run_id)
         if key not in seen:
             seen.add(key)
             out.append(item)
-    return sorted(out, key=lambda item: (item["timestamp_utc"] or "", item["commit_sha"], item["status"]))
+    return sorted(out, key=lambda item: (item["timestamp_utc"], item["commit_sha"], item["status"], item["run_id"]))
 
 
 def body_provenance(body):
@@ -1055,6 +1280,7 @@ def collect(repo, number, review_bot=None):
             row["current"] = (row["base"] == base_ref and row["baseSha"] == base_sha
                               if row["base"] and row["baseSha"] and base_ref and base_sha else None)
     return dict(repo=repo, number=number, head=pr["head"]["sha"], baseRef=base_ref, baseSha=base_sha,
+                createdAt=pr.get("created_at"),
                 commits=pr.get("commits"),
                 labels=[l["name"] for l in pr["labels"] if l["name"].startswith("reviewer:")],
                 state=pr.get("state"), merged=bool(pr.get("merged_at")), mergedAt=pr.get("merged_at"),
@@ -1094,28 +1320,54 @@ def _gate_prefix_ok(description, number, base_ref):
 
 
 def _prov_prefix_ok(description, number, base_ref):
-    text = description or ""
-    if text.startswith(f"#{number} | "):
-        return True
-    if not base_ref:
-        return False
-    if text.startswith(f"#{number}@{base_ref} | "):
-        return True
-    # formatProvenanceStatusDescription truncates long base names with an ellipsis
-    m = re.match(rf"^#{number}@([^|]+) \| ", text)
-    return bool(m and m[1].endswith("…") and base_ref.startswith(m[1][:-1]))
+    return _strip_gate_prefix(description, number, base_ref) is not None
+
+
+def _prov_status_digest(status, number, base_ref):
+    if not isinstance(status, dict) or status.get("state") not in ("pending", "success"):
+        return None
+    tail = _strip_gate_prefix(status.get("description"), number, base_ref)
+    if tail is None:
+        return None
+    found = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
+    return found[1] if found else None
+
+
+def _prov_any_status_digest(status):
+    """Validate a peer's canonical pending witness without assuming our PR/base."""
+    if not isinstance(status, dict) or status.get("state") != "pending":
+        return None
+    description = status.get("description")
+    found = re.fullmatch(
+        r"#([1-9][0-9]*)@([^|\r\n]+) \| OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?",
+        description or "",
+    )
+    if not found:
+        return None
+    number, base_display, digest = int(found[1]), found[2], found[3]
+    if (
+        len(base_display) > 40
+        or any(char.isspace() for char in base_display)
+        or (
+            "…~" in base_display
+            and re.fullmatch(r".{1,26}…~[0-9a-f]{12}", base_display) is None
+        )
+    ):
+        return None
+    if "…~" not in base_display:
+        return _prov_status_digest(status, number, base_display)
+    return digest
 
 
 def _latest(items, key):
     return max(items, key=key) if items else None
 
 
-def _status_view(status):
+def _status_view(status, digest=None):
     if not status:
         return None
-    found = re.search(r"sha256:([0-9a-f]{12})", status.get("description") or "")
     return dict(state=status["state"], description=status.get("description"), at=status["created_at"],
-                digest=found[1] if found else None)
+                digest=digest)
 
 
 def _gate_status_at(statuses, number, base_ref, until=None):
@@ -1129,14 +1381,28 @@ def _gate_status_at(statuses, number, base_ref, until=None):
     return _status_view(_latest(items, lambda s: (s["created_at"], s.get("id") or 0)))
 
 
-def _prov_status_at(statuses, number, base_ref, until=None):
+def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
     """Distinguish effective SHA-wide provenance status from this PR's bound witness."""
+    if not isinstance(base_ref, str) or not base_ref or not _context_timestamp(pr_created_at):
+        return None
+    trusted_source = [
+        s for s in statuses
+        if isinstance(s, dict)
+        and s.get("context") == PROVENANCE_CONTEXT
+        and _is_trusted_status(s)
+    ]
+    # An unorderable trusted status could supersede a witness on the shared SHA.
+    if any(not _context_timestamp(s.get("created_at")) for s in trusted_source):
+        return None
+    lower_bound = pr_created_at
+    upper_bound = until
+    if upper_bound is not None and not _context_timestamp(upper_bound):
+        return None
     trusted = sorted(
         (
-            s for s in statuses
-            if s.get("context") == PROVENANCE_CONTEXT
-            and _is_trusted_status(s)
-            and (until is None or s["created_at"] <= until)
+            s for s in trusted_source
+            if s["created_at"] >= lower_bound
+            and (upper_bound is None or s["created_at"] <= upper_bound)
         ),
         key=lambda s: (s["created_at"], s.get("id") or 0),
     )
@@ -1148,20 +1414,24 @@ def _prov_status_at(statuses, number, base_ref, until=None):
         if _prov_prefix_ok(s.get("description"), number, base_ref):
             witness_idx = idx
     witness = trusted[witness_idx] if witness_idx is not None else None
-    eff_view = _status_view(effective)
-    wit_view = _status_view(witness)
+    eff_view = _status_view(effective, _prov_status_digest(effective, number, base_ref))
+    wit_view = _status_view(witness, _prov_status_digest(witness, number, base_ref))
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
             digest, finalized = wit_view["digest"], True
         elif witness["state"] == "pending" and wit_view["digest"]:
-            # Bind a pending peer witness strictly to the evaluation that finalized `effective`:
-            # matching target_url when present, and no intervening invalidation/failure/error/success.
+            # Bind the pending witness to the evaluation that finalized `effective`.
             eff_url, wit_url = effective.get("target_url"), witness.get("target_url")
-            same_run = (eff_url == wit_url) if (eff_url or wit_url) else True
             between = trusted[witness_idx + 1:-1]
+            same_run = bool(
+                eff_url
+                and wit_url
+                and eff_url == wit_url
+                and all(s.get("target_url") == eff_url for s in between)
+            )
             clean_chain = all(
-                s["state"] == "pending" and "OK v1 sha256:" in (s.get("description") or "")
+                _prov_any_status_digest(s) is not None
                 for s in between
             )
             if same_run and clean_chain:
@@ -1269,7 +1539,7 @@ def reconstruct(evidence, statuses, label_events):
 
     def view(until, effective_base_ref):
         gate = _gate_status_at(statuses, number, effective_base_ref, until)
-        prov = _prov_status_at(statuses, number, effective_base_ref, until)
+        prov = _prov_status_at(statuses, number, effective_base_ref, until, evidence.get("createdAt"))
         scoped, unresolved_final = active_rows(until)
         final = [r for r in scoped if r["head"] == head]
         return dict(

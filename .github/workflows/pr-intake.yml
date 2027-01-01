@@ -2190,10 +2190,13 @@ jobs:
               if (context.trust !== "author_claimed") errors.push('context.trust must be "author_claimed"');
               provValidateContextSnapshot(context.current, "context.current", errors);
               const currentHead = context.current?.head_sha;
-              if (coreCurrent?.head_sha && currentHead !== coreCurrent.head_sha) {
+              const coreHeadValid =
+                typeof coreCurrent?.head_sha === "string" && PROV_SHA_RE.test(coreCurrent.head_sha);
+              if (!coreHeadValid || currentHead !== coreCurrent.head_sha) {
                 errors.push("context.current.head_sha does not match pr-provenance:v1 current.head_sha");
               }
-              if (coreCurrent?.recorded_at && context.current?.recorded_at !== coreCurrent.recorded_at) {
+              const coreRecordedAtValid = provIsValidIsoUtc(coreCurrent?.recorded_at);
+              if (!coreRecordedAtValid || context.current?.recorded_at !== coreCurrent.recorded_at) {
                 errors.push("context.current.recorded_at does not match pr-provenance:v1 current.recorded_at");
               }
               const priorBySha = new Map(
@@ -2711,11 +2714,15 @@ jobs:
                     const contextPrivacyErrors = provScanDecodedPrivacy(context, { context: true }).map(
                       error => error.replace("pr-provenance:v1", "pr-provenance-context:v1"),
                     );
-                    if (contextPrivacyErrors.length > 0) errors.push(...contextPrivacyErrors);
-                    provValidateContext(context, cur, payload.revisions, errors);
-                    if (errors.length === 0) contextDigest = provDigest12(context);
-                  } catch (err) {
-                    errors.push(`invalid JSON in pr-provenance-context:v1: ${err.message}`);
+                    if (contextPrivacyErrors.length > 0) {
+                      errors.push("pr-provenance-context:v1 payload contains sensitive local data");
+                      context = null;
+                    } else {
+                      provValidateContext(context, cur, payload.revisions, errors);
+                      if (errors.length === 0) contextDigest = provDigest12(context);
+                    }
+                  } catch (_) {
+                    errors.push("invalid JSON in pr-provenance-context:v1");
                     context = null;
                   }
                 }
@@ -2790,13 +2797,18 @@ jobs:
             // even for 128-character base branch names.
             const formatProvenanceStatusDescription = ({ prNumber, baseRef, digest = null, summary = "" }) => {
               const rawBase = String(baseRef || "");
+              const displayBase = maxLength => {
+                if (rawBase.length <= maxLength) return rawBase;
+                const baseHash = crypto.createHash("sha256").update(rawBase).digest("hex").slice(0, 12);
+                const suffix = `…~${baseHash}`;
+                return `${rawBase.slice(0, Math.max(0, maxLength - suffix.length))}${suffix}`;
+              };
               if (digest) {
                 const witness = `OK v1 sha256:${digest}`;
                 const idPrefix = `#${prNumber}@`;
                 const sep = " | ";
                 const maxBaseLen = Math.min(40, Math.max(8, 140 - idPrefix.length - sep.length - witness.length));
-                const baseDisplay = rawBase.length > maxBaseLen ? `${rawBase.slice(0, maxBaseLen - 1)}…` : rawBase;
-                const mandatory = `${idPrefix}${baseDisplay}${sep}${witness}`;
+                const mandatory = `${idPrefix}${displayBase(maxBaseLen)}${sep}${witness}`;
                 if (!summary) return mandatory.slice(0, 140);
                 const remaining = 140 - mandatory.length - sep.length;
                 if (remaining <= 0) return mandatory.slice(0, 140);
@@ -2804,7 +2816,7 @@ jobs:
                   summary.length > remaining ? `${summary.slice(0, Math.max(1, remaining - 1))}…` : summary;
                 return `${mandatory}${sep}${trimmedSummary}`;
               }
-              const baseDisplay = rawBase.length > 40 ? `${rawBase.slice(0, 39)}…` : rawBase;
+              const baseDisplay = displayBase(40);
               const prefix = baseDisplay ? `#${prNumber}@${baseDisplay} | ` : `#${prNumber} | `;
               const maxBody = Math.max(0, 140 - prefix.length);
               return `${prefix}${String(summary || "").slice(0, maxBody)}`;

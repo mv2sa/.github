@@ -560,6 +560,145 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
         self.assertEqual(len(deduped["follow_up"]["cross_references"]), len(baseline["follow_up"]["cross_references"]))
         self.assertEqual(deduped["timing"]["timeline_partition"], baseline["timing"]["timeline_partition"])
 
+    def test_hosted_workflow_revision_requires_run_proof_and_endpoint_sha_binding(self):
+        workflow_sha = "f" * 40
+        run_id = 9901
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["statuses_head_sha"] = H2
+        snap["statuses"].append({
+            "id": 7990,
+            "context": "mv2sa/pr-provenance",
+            "state": "success",
+            "created_at": "2026-01-01T10:31:00Z",
+            "description": "#42@main | OK v1 sha256:0123456789ab",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": (
+                "https://github.com/MV2SA/Example/actions/runs/"
+                f"{run_id}#mv2sa-workflow-sha={workflow_sha}"
+            ),
+        })
+        snap["workflow_run_metadata"] = [{
+            "id": run_id,
+            "run_attempt": 1,
+            "repository": {"full_name": "MV2SA/Example"},
+            "created_at": "2026-01-01T10:30:00Z",
+            "updated_at": "2026-01-01T10:40:00Z",
+            "referenced_workflows": [{
+                "path": f"mv2sa/.github/.github/workflows/pr-intake.yml@{workflow_sha}",
+                "ref": "refs/heads/main",
+                "sha": workflow_sha,
+            }],
+        }]
+        record = db.build_from_snapshot(snap)
+        evidence = record["verification"]["hosted_workflow_revision_evidence"]
+        self.assertEqual(evidence["status"], "present")
+        self.assertEqual(evidence["revisions"][0]["commit_sha"], workflow_sha)
+        self.assertEqual(evidence["revisions"][0]["run_id"], run_id)
+
+        missing_endpoint_binding = dict(snap)
+        missing_endpoint_binding.pop("statuses_head_sha")
+        self.assertEqual(
+            db.build_from_snapshot(missing_endpoint_binding)["verification"][
+                "hosted_workflow_revision_evidence"
+            ]["status"],
+            "unknown",
+        )
+
+        contradictory_row = dict(snap)
+        contradictory_row["statuses"] = [
+            {**status, "sha": H1}
+            if status.get("id") == 7990 else status
+            for status in snap["statuses"]
+        ]
+        self.assertEqual(
+            db.build_from_snapshot(contradictory_row)["verification"][
+                "hosted_workflow_revision_evidence"
+            ]["status"],
+            "unknown",
+        )
+
+        mismatched_run = dict(snap)
+        mismatched_run["workflow_run_metadata"] = [
+            {**snap["workflow_run_metadata"][0], "repository": {"full_name": "mv2sa/elsewhere"}}
+        ]
+        self.assertEqual(
+            db.build_from_snapshot(mismatched_run)["verification"][
+                "hosted_workflow_revision_evidence"
+            ]["status"],
+            "unknown",
+        )
+
+        changed_after_cutoff = json.loads(json.dumps(snap))
+        changed_after_cutoff["timeline_events"].append({
+            "id": 8801,
+            "event": "base_ref_changed",
+            "created_at": "2026-01-01T11:01:00Z",
+        })
+        self.assertEqual(
+            db.build_from_snapshot(changed_after_cutoff)["verification"][
+                "hosted_workflow_revision_evidence"
+            ]["status"],
+            "unknown",
+        )
+
+    def test_status_endpoint_must_match_pr_head_before_any_status_join(self):
+        snap = _full_snapshot(with_agent_spans=True)
+        snap["statuses_head_sha"] = H1
+        snap["statuses"].extend([
+            {
+                "id": 7991,
+                "sha": H1,
+                "context": "Validate",
+                "state": "success",
+                "created_at": "2026-01-01T10:30:00Z",
+                "description": "old head success",
+                "creator": {"login": "github-actions[bot]"},
+            },
+            {
+                "id": 7992,
+                "sha": H2,
+                "context": "Validate",
+                "state": "failure",
+                "created_at": "2026-01-01T10:31:00Z",
+                "description": "current head failure",
+                "creator": {"login": "github-actions[bot]"},
+            },
+        ])
+        record = db.build_from_snapshot(snap)
+        self.assertEqual(record["merge"]["gate_status_at_merge"], "unknown")
+        self.assertEqual(record["merge"]["provenance_status_at_merge"], "unknown")
+        self.assertFalse(
+            any(ref["source"] == "commit_status" for ref in record["verification"]["refs"])
+        )
+        self.assertTrue(
+            any(
+                item["field"] == "commit_statuses" and item["reason"] == "endpoint_head_mismatch"
+                for item in record["missing_data"]
+            ),
+            record["missing_data"],
+        )
+
+    def test_legacy_v1_digest_replay_remains_idempotent_and_real_divergence_conflicts(self):
+        fresh = db.build_from_snapshot(_full_snapshot(with_agent_spans=True))
+        legacy = json.loads(json.dumps(fresh))
+        for key in ("context_status", "context_digest", "context_witness_status", "context"):
+            legacy["authorship"].pop(key, None)
+        legacy["verification"].pop("hosted_workflow_revision_evidence", None)
+        legacy["record_digest"] = db.record_digest(legacy)
+        self.assertEqual(legacy["record_digest"], db.record_digest(legacy))
+        self.assertEqual(legacy["record_digest"], fresh["record_digest"])
+
+        replay = db.merge_records([legacy], [fresh])
+        self.assertEqual(replay["stats"]["unchanged"], 1)
+        self.assertEqual(replay["stats"]["conflicts"], 0)
+        self.assertEqual(db.record_digest(replay["records"][0]), legacy["record_digest"])
+
+        divergent = json.loads(json.dumps(fresh))
+        divergent["pr"]["additions"] += 1
+        divergent["source_watermark"] = list(legacy["source_watermark"])
+        conflict = db.merge_records([legacy], [divergent])
+        self.assertEqual(conflict["stats"]["conflicts"], 1)
+
     def test_cross_record_ledger_merge_idempotency_monotonicity_and_conflicts(self):
         # 1. Open PR snapshot at H1.
         open_snap = _full_snapshot(with_agent_spans=True)

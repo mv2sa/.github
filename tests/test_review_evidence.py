@@ -47,7 +47,8 @@ def native(rid, head, state="APPROVED", at=BEFORE, body="", login="copilot-pull-
 
 def run_collect(comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE, inline_comments=()):
     pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
-              merged_at=MERGED, merge_commit_sha="c" * 40, user=dict(type="User"), body="")
+              created_at="2026-01-01T00:00:00Z", merged_at=MERGED,
+              merge_commit_sha="c" * 40, user=dict(type="User"), body="")
     pr.update(pr_extra or {})
     with patch("subprocess.check_output", side_effect=[
         json.dumps(pr),
@@ -657,6 +658,111 @@ class MergeReconstruction(unittest.TestCase):
 
 
 class BlockerRegressions(unittest.TestCase):
+    def test_provenance_digest_requires_canonical_witness_after_pr_and_base_prefix(self):
+        invalid_descriptions = [
+            "#7@main | Advisory would fail: sha256:abcdef012345",
+            "#8@main | OK v1 sha256:abcdef012345",
+            "#7 | OK v1 sha256:abcdef012345",
+            "#7@main… | OK v1 sha256:abcdef012345",
+            "#7@main | failure text OK v1 sha256:abcdef012345",
+        ]
+        for description in invalid_descriptions:
+            with self.subTest(description=description):
+                view = MOD["_prov_status_at"](
+                    [status(MOD["PROVENANCE_CONTEXT"], "success", BEFORE, description=description)],
+                    7,
+                    "main",
+                    pr_created_at="2026-01-01T00:00:00Z",
+                )
+                self.assertIsNone(view["digest"])
+
+        valid = MOD["_prov_status_at"](
+            [
+                status(
+                    MOD["PROVENANCE_CONTEXT"],
+                    "success",
+                    BEFORE,
+                    description="#7@main | OK v1 sha256:abcdef012345 | ai_assisted/auto_collected",
+                )
+            ],
+            7,
+            "main",
+            pr_created_at="2026-01-01T00:00:00Z",
+        )
+        self.assertEqual(valid["digest"], "abcdef012345")
+
+    def test_provenance_witness_is_bounded_to_pr_lifetime_and_cutoff(self):
+        own = status(
+            MOD["PROVENANCE_CONTEXT"],
+            "success",
+            "2026-01-01T13:00:00Z",
+            description="#7@main | OK v1 sha256:abcdef012345",
+        )
+        peer_after = status(
+            MOD["PROVENANCE_CONTEXT"],
+            "success",
+            "2026-01-03T01:00:00Z",
+            number=8,
+            description="#8@main | OK v1 sha256:abcdef012345",
+        )
+        bounded = MOD["_prov_status_at"](
+            [own, peer_after],
+            7,
+            "main",
+            until="2026-01-03T00:00:00Z",
+            pr_created_at="2026-01-01T12:00:00Z",
+        )
+        self.assertEqual(bounded["digest"], "abcdef012345")
+
+        before_pr = dict(own, created_at="2026-01-01T11:59:59Z")
+        self.assertIsNone(
+            MOD["_prov_status_at"](
+                [before_pr],
+                7,
+                "main",
+                pr_created_at="2026-01-01T12:00:00Z",
+            )
+        )
+        malformed_time = dict(own, created_at="yesterday")
+        self.assertIsNone(
+            MOD["_prov_status_at"](
+                [malformed_time],
+                7,
+                "main",
+                pr_created_at="2026-01-01T12:00:00Z",
+            )
+        )
+
+    def test_hashed_base_status_prefix_is_exactly_bound_to_full_base_ref(self):
+        import hashlib
+
+        base_ref = "release/" + "x" * 120
+        base_hash = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:12]
+        prefix = f"#{7}@{base_ref[:15]}…~{base_hash} | "
+        valid = status(
+            MOD["PROVENANCE_CONTEXT"],
+            "success",
+            BEFORE,
+            description=prefix + "OK v1 sha256:abcdef012345",
+        )
+        view = MOD["_prov_status_at"](
+            [valid],
+            7,
+            base_ref,
+            pr_created_at="2026-01-01T00:00:00Z",
+        )
+        self.assertEqual(view["digest"], "abcdef012345")
+        wrong_hash = dict(valid, description=prefix.replace(base_hash, "0" * 12)
+                          + "OK v1 sha256:abcdef012345")
+        self.assertIsNone(
+            MOD["_prov_status_at"](
+                [wrong_hash],
+                7,
+                base_ref,
+                pr_created_at="2026-01-01T00:00:00Z",
+            )["digest"]
+        )
+
     def test_blocker1_wrong_publisher_and_prefixless_statuses_are_ignored(self):
         ev = run_collect([comment(1, meta(), prov())])
         statuses = [
@@ -706,6 +812,56 @@ class BlockerRegressions(unittest.TestCase):
                    text="Exempt: automated bot PR", sid=2),
         ]
         self.assertEqual(reconstruct(ev, exempt_other, [])["exemptions"], [])
+
+    def test_blocker1_three_pr_shared_head_peer_witness_chain_finalizes_on_same_run(self):
+        ev = run_collect([comment(1, meta(), prov())])
+        statuses = [
+            status(
+                MOD["PROVENANCE_CONTEXT"],
+                "pending",
+                "2026-01-01T08:00:00Z",
+                number=7,
+                text="OK v1 sha256:111111111111",
+                sid=1,
+            ),
+            status(
+                MOD["PROVENANCE_CONTEXT"],
+                "pending",
+                "2026-01-01T08:01:00Z",
+                number=8,
+                text="OK v1 sha256:222222222222",
+                sid=2,
+            ),
+            status(
+                MOD["PROVENANCE_CONTEXT"],
+                "pending",
+                "2026-01-01T08:02:00Z",
+                number=9,
+                base="release",
+                text="OK v1 sha256:333333333333",
+                sid=3,
+            ),
+            status(
+                MOD["PROVENANCE_CONTEXT"],
+                "success",
+                "2026-01-01T08:03:00Z",
+                number=9,
+                base="release",
+                text="OK v1 sha256:333333333333",
+                sid=4,
+            ),
+        ]
+        result = reconstruct(ev, statuses, [])["atMerge"]["provenance"]
+        self.assertEqual(result["digest"], "111111111111")
+        self.assertTrue(result["witnessFinalized"])
+
+        different_run = [dict(row) for row in statuses]
+        different_run[2]["target_url"] = "https://github.com/mv2sa/example/actions/runs/2"
+        self.assertIsNone(reconstruct(ev, different_run, [])["atMerge"]["provenance"]["digest"])
+
+        malformed_peer = [dict(row) for row in statuses]
+        malformed_peer[1]["description"] = "#8@main | advisory OK v1 sha256:222222222222"
+        self.assertIsNone(reconstruct(ev, malformed_peer, [])["atMerge"]["provenance"]["digest"])
 
     def test_blocker2_post_merge_dismissal_restores_merge_time_approval(self):
         ev = run_collect([], reviews=[native(10, H2, state="DISMISSED", at="2026-01-01T08:00:00Z")])
