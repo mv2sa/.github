@@ -215,11 +215,18 @@ def _record_gaps(entry, bucket, base, validate_capture):
     return sorted(gaps)
 
 
-def repository_integrity(bucket, record_digest):
+def repository_integrity(bucket, record_digest, validate_capture):
     """Return currently corrupt records and historical damage that still cannot be certified."""
     corrupt = {number for number, entry in bucket["pulls"].items()
                if record_digest(entry["record"]) != entry["record"].get("record_digest")}
-    return corrupt, corrupt | set(bucket.get("unverified_history", []))
+    bad_captures = {}
+    for number, entry in bucket["pulls"].items():
+        metadata, captures = entry["follow_up"], entry.get("captures", {})
+        invalid = {key for key in metadata.keys() | captures.keys()
+                   if (key in captures or metadata[key].get("captured_at")) and not validate_capture(entry, key)}
+        if invalid:
+            bad_captures[number] = invalid
+    return corrupt, bad_captures, corrupt | bad_captures.keys() | set(bucket.get("unverified_history", []))
 
 
 def _verified_refs(record, entry, outcome, cutoff, parse):
@@ -331,6 +338,8 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             defects["stale_collector"] = True
         if bucket.get("failed"):
             defects["collection_failed"] = True
+        if bucket.get("enrollment_history_missing"):
+            defects["repository_history_not_verified"] = True
         observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, base, parse)
         if source is None:
             defects["independent_enumeration_failed"] = True
@@ -354,7 +363,7 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             # A record frozen before a later label/scope change need not match current metadata.
             unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
-        corrupt, unverified_history = repository_integrity(bucket, base.record_digest)
+        corrupt, _, unverified_history = repository_integrity(bucket, base.record_digest, validate_capture)
         for number, entry in bucket["pulls"].items():
             gaps = _record_gaps(entry, bucket, base, validate_capture)
             if number in unverified_history and number not in corrupt:

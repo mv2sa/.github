@@ -108,4 +108,5 @@ Sample risk and expected unknowns are reported without failing the run.
 `--export-health` emits checkpoint reports for private inspection. The report data shares the
 ledger's existing expiry. Every collector run checks retained digests, even after the final
 checkpoint. The export includes unresolved integrity failures found between checkpoints.
+A recreated repository ledger or a later PR read cannot certify missing historical evidence.
 No additional scheduler, storage, or review dispatch is required.

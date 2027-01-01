@@ -911,6 +911,69 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(affected["scanned_through"], mark)
         self.assertEqual(healthy["scanned_through"], C.fmt_ts(now))
 
+    def test_missing_repository_history_cannot_be_exported_or_healthy_after_recreation(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        state = C.new_state(self.window, [REPO])
+        now = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=2)
+        state["repositories"][REPO]["scanned_through"] = C.fmt_ts(now - timedelta(days=1))
+        state["health"] = {"window_close": {"status": "complete"}}
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            args = ["--day-zero", START, "--state-dir", str(path)]
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                    patch.object(C, "updated_pulls", return_value={}), \
+                    patch.object(C.HEALTH, "collect_independent", side_effect=AssertionError("not due")), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                clock.now.return_value = now
+                self.assertEqual(C.main(args + ["--export-records"]), 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn("state_enrollment_history_not_verified", errors.getvalue())
+                self.assertEqual(C.main(args), 2)
+                self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_enrollment_history"], 1)
+                output.seek(0)
+                output.truncate(0)
+                self.assertEqual(C.main(args + ["--export-health"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["current_repository_history_blockers"], [other])
+            with C.locked_directory(path) as fd:
+                persisted = C.read_state(fd)
+        self.assertTrue(persisted["repositories"][other]["enrollment_history_missing"])
+        self.assertIsNone(persisted["repositories"][other]["scanned_through"])
+        self.assertEqual(persisted["health"], state["health"])
+
+    def test_corrupted_follow_up_remains_blocked_and_is_not_replaced_by_a_new_capture(self):
+        state = C.new_state(self.window, [REPO])
+        now = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=2)
+        merged = record(at=now, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(merged, now=now)
+        self.assertTrue(C.valid_capture(entry, "7"))
+        entry["captures"]["7"]["pr"]["additions"] = 999
+        original = entry["follow_up"]["7"]
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        bucket["scanned_through"] = self.window["lifecycle_until"]
+        state["health"] = {"window_close": {"status": "complete"}}
+        counts, health = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), now, lambda *_: merged,
+            lambda *_: {"1": {}}, lambda _: None, backfill=True,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        collected = bucket["pulls"]["1"]
+        self.assertEqual(counts["repositories_with_unverified_history"], 1)
+        self.assertTrue(bucket["failed"])
+        self.assertIsNone(health)
+        self.assertEqual(collected["follow_up"]["7"], original)
+        self.assertEqual(collected["captures"]["7"]["pr"]["additions"], 999)
+        self.assertTrue(C.valid_capture(collected, "30"))
+        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture)
+        self.assertEqual(damaged, {"1"})
+
 
 if __name__ == "__main__":
     unittest.main()
