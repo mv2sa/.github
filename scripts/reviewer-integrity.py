@@ -1902,22 +1902,34 @@ def analyze(snapshot):
             for report in final_reports + final_execution_only_reports
             if _timestamp(report.get("submitted")) is not None
         ]
+        incomplete_times = [
+            _timestamp(report.get("submitted"))
+            for report in final_incomplete_reports
+            if _timestamp(report.get("submitted")) is not None
+        ]
+        status_report_times = completion_times + incomplete_times
+        incomplete_is_newest = bool(final_incomplete_reports) and (
+            not completion_times
+            or bool(incomplete_times) and max(incomplete_times) > max(completion_times)
+        )
         running_is_latest = running and (
             not failure_times
             or not start_times
             or max(start_times) >= max(failure_times)
+        ) and (
+            not status_report_times
+            or not start_times
+            or max(start_times) >= max(status_report_times)
         )
         failure_is_newest = bool(failure_times) and (
             not start_times or max(failure_times) > max(start_times)
         ) and (
-            not final_reports and not final_execution_only_reports
-            or bool(completion_times) and max(failure_times) > max(completion_times)
+            not status_report_times or max(failure_times) > max(status_report_times)
         )
         start_is_newest = bool(start_times) and (
             not failure_times or max(start_times) >= max(failure_times)
         ) and (
-            not final_reports and not final_execution_only_reports
-            or bool(completion_times) and max(start_times) > max(completion_times)
+            not status_report_times or max(start_times) > max(status_report_times)
         )
         latest_failure_times = [
             (_timestamp(failure.get("at")), failure)
@@ -1942,12 +1954,16 @@ def analyze(snapshot):
         newest_failure_status = (
             "quota" if latest_failure_categories == {"quota"} else "failed"
         )
-        if (final_reports or final_execution_only_reports) and failure_is_newest:
+        if (
+            final_reports or final_execution_only_reports or final_incomplete_reports
+        ) and failure_is_newest:
             final_status = newest_failure_status
-        elif final_reports and start_is_newest:
+        elif (
+            final_reports or final_execution_only_reports or final_incomplete_reports
+        ) and start_is_newest:
             final_status = "started"
-        elif final_execution_only_reports and start_is_newest:
-            final_status = "started"
+        elif final_incomplete_reports and incomplete_is_newest:
+            final_status = "incomplete"
         elif final_reports:
             final_status = "completed"
         elif final_execution_only_reports:

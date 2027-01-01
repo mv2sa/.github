@@ -2299,6 +2299,108 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertEqual(custom["final"]["reviewIds"], [5])
         self.assertEqual(custom["final"]["incompleteBlockerReviewIds"], [3])
 
+    def test_final_incomplete_status_is_ordered_against_later_execution_events(self):
+        report_at = "2026-12-31T12:00:00Z"
+        later = "2026-12-31T12:01:00Z"
+
+        failed_after = CoverageAndCorrectionJoins().snapshot()
+        failed_after["reviewBot"] = "reviewerbot[bot]"
+        failed_after["evidence"]["evidence"][2].update(
+            state="incomplete", coverage="INCOMPLETE", submitted=report_at
+        )
+        failed_after["failures"] = [{
+            "id": 721,
+            "source": "workflow_attempt",
+            "reviewer": "custom",
+            "actor": "reviewerbot[bot]",
+            "head": "h2",
+            "baseSha": "base",
+            "baseRef": "main",
+            "category": "quota",
+            "at": later,
+        }]
+        failed_result = analyze(failed_after)
+        custom = next(item for item in failed_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "quota")
+
+        now = datetime.now(timezone.utc)
+        start_after = now.isoformat().replace("+00:00", "Z")
+        report_before_start = (now - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+        retry_after = CoverageAndCorrectionJoins().snapshot()
+        retry_after["reviewBot"] = "reviewerbot[bot]"
+        retry_after.update(head=H2, baseSha=BASE)
+        retry_after["evidence"].update(head=H2, baseSha=BASE)
+        retry_after["evidence"]["evidence"][2].update(
+            head=H2, baseSha=BASE,
+            state="incomplete", coverage="INCOMPLETE", submitted=report_before_start
+        )
+        retry_after["comments"] = [{
+            "id": 722,
+            "created_at": start_after,
+            "updated_at": start_after,
+            "user": {"login": "reviewerbot[bot]"},
+            "body": (
+                "Starting review.\n<!-- pr-review-progress "
+                + json.dumps({
+                    "head": H2,
+                    "base": "main",
+                    "baseSha": BASE,
+                    "startedAt": start_after,
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }]
+        retry_result = analyze(retry_after)
+        custom = next(item for item in retry_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "started")
+
+        incomplete_after = CoverageAndCorrectionJoins().snapshot()
+        incomplete_after["reviewBot"] = "reviewerbot[bot]"
+        incomplete_after.update(head=H2, baseSha=BASE)
+        incomplete_after["evidence"].update(head=H2, baseSha=BASE)
+        start_before_report = (datetime.now(timezone.utc) - timedelta(seconds=30))
+        start_before_report = start_before_report.isoformat().replace("+00:00", "Z")
+        report_after_start = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        incomplete_after["evidence"]["evidence"][2].update(
+            head=H2, baseSha=BASE,
+            state="incomplete", coverage="INCOMPLETE", submitted=report_after_start
+        )
+        incomplete_after["comments"] = [{
+            "id": 723,
+            "created_at": start_before_report,
+            "updated_at": start_before_report,
+            "user": {"login": "reviewerbot[bot]"},
+            "body": (
+                "Starting review.\n<!-- pr-review-progress "
+                + json.dumps({
+                    "head": H2,
+                    "base": "main",
+                    "baseSha": BASE,
+                    "startedAt": start_before_report,
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }]
+        incomplete_result = analyze(incomplete_after)
+        custom = next(item for item in incomplete_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "incomplete")
+
+        incomplete_after_completion = CoverageAndCorrectionJoins().snapshot()
+        completed_report = incomplete_after_completion["evidence"]["evidence"][2]
+        completed_report["submitted"] = report_at
+        incomplete_after_completion["evidence"]["evidence"].append(
+            dict(
+                completed_report,
+                id=724,
+                state="incomplete",
+                coverage="INCOMPLETE",
+                submitted=later,
+            )
+        )
+        completed_result = analyze(incomplete_after_completion)
+        custom = next(item for item in completed_result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["status"], "incomplete")
+
     def test_size_limited_scope_attestation_is_explicitly_unknown(self):
         result, _ = self.collect(2, report_scope_status="unknown_size_limit")
         custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")

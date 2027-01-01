@@ -1070,6 +1070,24 @@ def collect_review_evidence_from_payloads(
         ))
 
     for comment in comments:
+        body = comment.get("body")
+        if not isinstance(body, str):
+            body = ""
+        edited_at = _comment_edited_at(comment)
+        publisher = (comment.get("user") or {}).get("login")
+        if (
+            publisher in trusted_bots
+            and edited_at
+            and REV._recognizable_review_report(body)
+        ):
+            invalid.append(dict(
+                id=comment.get("id"),
+                actor="custom",
+                submitted=comment.get("created_at"),
+                editedAt=edited_at,
+                reason="edited_publisher_comment",
+            ))
+            continue
         status, marker_kind, meta, body = _parse_trusted_review_comment_meta(comment, trusted_bots)
         if status == "none":
             continue

@@ -562,6 +562,94 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
                 if edited_at > MERGED:
                     self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
 
+    def test_post_merge_verdict_edit_cannot_credit_the_report_at_creation_time(self):
+        edited = _custom_review_comment(
+            5003,
+            head=H2,
+            verdict="needs-changes",
+            round_num=2,
+            created_at="2026-01-01T18:00:00Z",
+        )
+        edited_at = "2026-01-03T00:00:00Z"
+        edited["updated_at"] = edited_at
+        edited["last_edited_at"] = edited_at
+        edited["body"] = edited["body"].replace(
+            '"verdict": "needs-changes"',
+            '"verdict": "approved"',
+        )
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[edited],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(
+            evidence["invalid"][0],
+            {
+                "id": 5003,
+                "actor": "custom",
+                "submitted": "2026-01-01T18:00:00Z",
+                "editedAt": edited_at,
+                "reason": "edited_publisher_comment",
+            },
+        )
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_edited_lookalike_from_untrusted_publisher_is_not_a_review_blocker(self):
+        lookalike = _custom_review_comment(
+            5004,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T18:00:00Z",
+            user="untrusted[bot]",
+        )
+        lookalike["updated_at"] = "2026-01-03T00:00:00Z"
+        lookalike["last_edited_at"] = lookalike["updated_at"]
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[lookalike],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(evidence["invalid"], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
     def test_post_merge_invalid_review_is_not_rewritten_into_merge_time_state(self):
         post_merge = {
             "id": 5003,
