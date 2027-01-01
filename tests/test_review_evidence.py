@@ -212,6 +212,35 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(blocked_without_finding["findingCoverage"][0]["status"], "invalid")
         self.assertEqual(blocked_without_finding["findingCoverage"][0]["invalid_count"], 1)
 
+    def test_mixed_findings_markers_are_invalid_but_payload_text_is_not_a_marker(self):
+        row = comment(81, meta(verdict="approved"), None)
+        valid = "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->"
+        malformed = "<!-- pr-review-findings:v1 [] -->"
+        row["body"] = row["body"].replace(
+            "<!-- pr-review-meta ",
+            valid + "\n" + malformed + "\n<!-- pr-review-meta ",
+        )
+        mixed = run_collect([row])
+        self.assertEqual(mixed["findingCoverage"][0]["status"], "invalid")
+        self.assertEqual(mixed["findingCoverage"][0]["invalid_count"], 2)
+
+        row = comment(82, meta(verdict="approved"), None)
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P2",
+            category="security",
+            title="Literal <!-- pr-review-findings:v1 text",
+            evidence="A non-blocking observation.",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        row["body"] = row["body"].replace("<!-- pr-review-meta ", marker + "\n<!-- pr-review-meta ")
+        embedded = run_collect([row])
+        self.assertEqual(embedded["findingCoverage"][0]["status"], "present")
+        self.assertEqual(len(embedded["findings"]), 1)
+
     def test_invalid_finding_path_is_diagnostic_not_emitted(self):
         row = comment(9, meta(), prov())
         marker = "<!-- pr-review-findings:v1 " + json.dumps(
@@ -298,13 +327,11 @@ class RouteEvidence(unittest.TestCase):
             created_at=BEFORE,
             path="src/parser.py",
             side="RIGHT",
-            original_side="RIGHT",
             start_line=14,
             start_side="RIGHT",
             line=15,
             original_line=9,
             original_start_line=8,
-            original_start_side="RIGHT",
             body="**BLOCKER · P1 High** — Parser regression.",
         )
         result = run_collect([], reviews=[review], inline_comments=[inline])
@@ -312,7 +339,7 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(result["findings"][0]["start_line"], 8)
         self.assertEqual(result["findings"][0]["line"], 9)
 
-        inline["original_side"] = "LEFT"
+        inline["side"] = "LEFT"
         rejected = run_collect([], reviews=[review], inline_comments=[inline])
         self.assertEqual(rejected["findings"], [])
 

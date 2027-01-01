@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 from html import escape
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -44,7 +46,7 @@ ACTOR_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,100}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 EVENT_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$")
-REF_RE = re.compile(r"^[A-Za-z0-9_./@+-]{1,255}$")
+REF_RE = re.compile(r"^[^\x00-\x20\x7f~^:?*\\\[]+$")
 FINDING_ID_RE = re.compile(r"^(?:comment:[1-9][0-9]{0,19}(?::[0-9]{1,3})?|review-comment:[1-9][0-9]{0,19}|review:[1-9][0-9]{0,19})$")
 FAILURE_CATEGORIES = {
     "unknown",
@@ -129,7 +131,32 @@ def _safe_verdict(value: Any) -> str | None:
 
 
 def _safe_ref(value: Any) -> str | None:
-    return value if isinstance(value, str) and REF_RE.fullmatch(value) is not None else None
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 255
+        or REF_RE.fullmatch(value) is None
+        or not _git_valid_ref(value)
+    ):
+        return None
+    return value
+
+
+@lru_cache(maxsize=1024)
+def _git_valid_ref(value: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "check-ref-format", f"refs/heads/{value}"],
+            cwd=Path(__file__).resolve().parent.parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
 
 def _safe_count(value: Any) -> int | None:
@@ -153,12 +180,39 @@ def _earlier(target: dict[str, Any], finding: dict[str, Any]) -> bool:
     target_round, finding_round = target["round"], finding["round"]
     target_time = _timestamp_instant(target["submitted"])
     finding_time = _timestamp_instant(finding["submitted"])
-    if target_round is not None and finding_round is not None:
+    target_base_ref = _scope(target)[0]
+    finding_base_ref = _scope(finding)[0]
+    same_base_ref = target_base_ref is not None and target_base_ref == finding_base_ref
+    if same_base_ref and target_round is not None and finding_round is not None:
         if target_round != finding_round:
             return target_round < finding_round and (
                 not target_time or not finding_time or target_time < finding_time
             )
     return bool(target_time and finding_time and target_time < finding_time)
+
+
+def _finding_coverage_key(finding: dict[str, Any]) -> str:
+    if finding["source"] == "comment":
+        return f"comment:{finding['source_id']}"
+    return f"review-comment:{finding['source_id']}"
+
+
+def _coverage_eligible(finding: dict[str, Any], coverage: dict[str, dict[str, Any]]) -> bool:
+    row = coverage.get(_finding_coverage_key(finding))
+    if row is None or row.get("invalid_count") != 0:
+        return False
+    if any(
+        row.get(field) != finding.get(field)
+        for field in ("reviewer", "head", "round", "mode", "submitted")
+    ):
+        return False
+    if finding["source"] == "comment":
+        return (
+            row.get("status") == "present"
+            and isinstance(row.get("finding_count"), int)
+            and row["finding_count"] > finding["index"]
+        )
+    return row.get("status") == "inline_only" and row.get("finding_count") == 1
 
 
 def _valid_path(value: Any) -> bool:
@@ -256,7 +310,10 @@ def _event_ref(finding: dict[str, Any]) -> dict[str, Any]:
 
 
 def _location(finding: dict[str, Any]) -> tuple[str, int | None, int]:
-    return finding["path"], finding.get("start_line"), finding["line"]
+    start_line = finding.get("start_line")
+    if start_line is None or start_line == finding["line"]:
+        start_line = finding["line"]
+    return finding["path"], start_line, finding["line"]
 
 
 def _overlaps(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -483,6 +540,8 @@ def _relation_result(
     coverage: dict[str, dict[str, Any]],
     findings: list[dict[str, Any]],
 ) -> tuple[str, str, str]:
+    if not _coverage_eligible(finding, coverage):
+        return "unknown", "unknown", "The finding's source coverage is missing, invalid, or inconsistent."
     claim = finding.get("relationship_claim")
     if claim is None:
         if finding["round"] == 1:
@@ -498,6 +557,8 @@ def _relation_result(
         return "unknown", "unknown", "The referenced finding is absent, excluded, or conflicting."
     if target["repo"] != finding["repo"] or target["number"] != finding["number"]:
         return "unknown", "unknown", "The referenced finding is not from this PR."
+    if not _coverage_eligible(target, coverage):
+        return "unknown", "unknown", "The referenced finding's source coverage is missing, invalid, or inconsistent."
     if claim != "contradictory_advice" and target["reviewer"] != finding["reviewer"]:
         return "unknown", "unknown", "The referenced finding is not from this PR and reviewer."
     if not _earlier(target, finding):
@@ -689,6 +750,8 @@ def _public_coverage(
     if status == "present" and invalid_count != 0:
         malformed = True
     if status == "missing" and (finding_count != 0 or invalid_count != 0):
+        malformed = True
+    if status == "invalid" and invalid_count == 0:
         malformed = True
     if malformed:
         status = "invalid"
@@ -926,7 +989,6 @@ def _reconcile_coverage(
         row["finding_id"]: row
         for row in rows
         if isinstance(row.get("finding_id"), str)
-        and row["finding_id"].startswith("comment:")
     }
     return rows, by_event
 
@@ -1084,14 +1146,16 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     exact_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for finding in findings:
+        pr_key = (finding["repo"], finding["number"])
+        if not _coverage_eligible(finding, coverage_by_event.get(pr_key, {})):
+            continue
+        location = _location(finding)
         key = (
             finding["repo"],
             finding["number"],
             finding["reviewer"],
             finding["head"],
-            finding["path"],
-            finding["start_line"],
-            finding["line"],
+            *location,
             finding["severity"],
             finding["category"],
             finding["evidence_digest"],
@@ -1106,6 +1170,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
             key=lambda row: (
                 row["round"] or 0,
                 _timestamp_instant(row["submitted"]) or datetime.min.replace(tzinfo=timezone.utc),
+                row["index"],
                 row["finding_id"],
             )
         )
@@ -1136,6 +1201,11 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
         name: sum(row["status"] == name for row in coverage_rows)
         for name in ("present", "missing", "invalid", "excluded", "inline_only", "unknown")
     }
+    coverage_prs = {(row["repo"], row["number"]) for row in coverage_rows}
+    prs_without_coverage = [
+        f"{repo}#{number}"
+        for repo, number in sorted(set(unique_records) - coverage_prs)
+    ]
     coverage_incomplete = bool(
         coverage_counts["missing"]
         or coverage_counts["invalid"]
@@ -1143,6 +1213,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
         or coverage_counts["unknown"]
         or any(row["invalid_count"] for row in coverage_rows)
         or invalid_findings
+        or prs_without_coverage
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1163,6 +1234,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
         "coverage": {
             "status": "incomplete" if coverage_incomplete else "complete" if coverage_rows else "unknown",
             "marker_events": len(coverage_rows),
+            "prs_without_coverage": prs_without_coverage,
             "by_status": coverage_counts,
             "limitations": [
                 "Reviewer-attributed relationship labels are not independent ground truth.",

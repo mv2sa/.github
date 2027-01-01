@@ -20,7 +20,7 @@ UNABLE = re.compile(r"^Copilot was unable to review this pull request\b", re.I)
 INLINE_WRAPPER = re.compile(
     r"^Spell Decomposer attached \d+ inline blocker annotation\(s\) for HEAD `[0-9a-f]{7,40}`\.?$"
 )
-FINDINGS_MARKER = re.compile(r"<!-- pr-review-findings:v1 (\{[^\n]*\}) -->")
+FINDINGS_MARKER_PREFIX = "pr-review-findings:v1"
 FINDING_CATEGORIES = {
     "correctness",
     "security",
@@ -253,6 +253,29 @@ def _finding_digest(item):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _finding_marker_payloads(body):
+    if body is None:
+        return []
+    if not isinstance(body, str):
+        return [None]
+    payloads, cursor = [], 0
+    while True:
+        start = body.find("<!--", cursor)
+        if start < 0:
+            break
+        end = body.find("-->", start + 4)
+        content = body[start + 4:] if end < 0 else body[start + 4:end]
+        declaration = content.lstrip()
+        if declaration.startswith(FINDINGS_MARKER_PREFIX):
+            suffix = declaration[len(FINDINGS_MARKER_PREFIX):]
+            if not suffix or suffix[0].isspace() or suffix[0] in "{[":
+                payloads.append(suffix.strip() if end >= 0 else None)
+        if end < 0:
+            break
+        cursor = end + 3
+    return payloads
+
+
 def _finding_path(value):
     if not isinstance(value, str) or not value or len(value) > 512 or any(ord(ch) < 32 for ch in value):
         return False
@@ -266,7 +289,7 @@ def _finding_integer(value):
 
 def _finding_marker(body, comment_id, meta):
     """Extract structured finding fields without retaining review text."""
-    matches = FINDINGS_MARKER.findall(body or "")
+    matches = _finding_marker_payloads(body)
     if not matches:
         return dict(status="missing", findings=[], invalid_count=0)
     if len(matches) != 1:
@@ -415,10 +438,10 @@ def _native_inline_finding(comment, review_rows):
     coordinates = []
     for prefix in ("", "original_"):
         line = comment.get(f"{prefix}line")
-        side = comment.get(f"{prefix}side")
         head = comment.get(f"{prefix}commit_id")
         start_line = comment.get(f"{prefix}start_line")
-        start_side = comment.get(f"{prefix}start_side")
+        side = comment.get("side")
+        start_side = comment.get("start_side")
         if (
             not _finding_integer(line)
             or side != "RIGHT"

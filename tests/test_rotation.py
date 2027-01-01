@@ -224,7 +224,10 @@ class Rotation(unittest.TestCase):
 
     def test_prior_review_findings_get_stable_references_and_reject_bad_paths(self):
         state = next(s["run"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "state")
-        snippet = state[state.index("def prior_findings(item):"):state.index("# Serialize prior reviews")]
+        snippet = state[
+            state.index("def review_finding_marker_payloads(body):"):
+            state.index("# Serialize prior reviews")
+        ]
         scope = {"hashlib": hashlib, "json": json, "re": re}
         exec(snippet, scope)
         payload = {
@@ -255,6 +258,18 @@ class Rotation(unittest.TestCase):
         ).hexdigest())
         self.assertNotIn("title", findings[0])
         self.assertNotIn("evidence", findings[0])
+        embedded_payload = dict(payload)
+        embedded_payload["findings"] = [dict(payload["findings"][0])]
+        embedded_payload["findings"][0]["title"] = "Literal <!-- pr-review-findings:v1 text"
+        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(embedded_payload) + " -->"
+        self.assertEqual(len(scope["prior_findings"](item)), 1)
+
+        item["body"] += "\n<!-- pr-review-findings:v1 [] -->"
+        self.assertEqual(scope["prior_findings"](item), [])
+
+        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->\n<!-- pr-review-findings:v1"
+        self.assertEqual(scope["prior_findings"](item), [])
+
         payload["findings"][0]["path"] = "../outside"
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
         self.assertEqual(scope["prior_findings"](item), [])

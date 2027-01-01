@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MOD = runpy.run_path(str(ROOT / "scripts" / "review-findings.py"))
 analyze, load_records = MOD["analyze"], MOD["_load_records"]
 safe_timestamp, earlier = MOD["_safe_timestamp"], MOD["_earlier"]
+safe_ref = MOD["_safe_ref"]
 
 FIXTURE = ROOT / "tests" / "fixtures" / "review-findings" / "multi-round.json"
 EXPECTED = ROOT / "tests" / "fixtures" / "review-findings" / "multi-round.expected.json"
@@ -164,6 +165,33 @@ class ReviewFindings(unittest.TestCase):
         self.assertEqual(row["status"], "invalid")
         self.assertEqual(regression["relationship"], "unknown")
 
+    def test_relationships_and_duplicate_clusters_require_eligible_source_coverage(self):
+        for invalid_event, expected_finding in ((100, "comment:101:0"), (101, "comment:101:0")):
+            with self.subTest(invalid_event=invalid_event):
+                fixture = load_records(FIXTURE)[0]
+                row = next(
+                    row for row in fixture["findingCoverage"]
+                    if row["finding_id"] == f"comment:{invalid_event}"
+                )
+                row["status"] = "invalid"
+                row["invalid_count"] = 1
+                report = analyze([fixture])
+                finding = next(
+                    row for row in report["findings"]
+                    if row["finding_id"] == expected_finding
+                )
+                self.assertEqual(finding["relationship"], "unknown")
+                self.assertEqual(finding["relationship_status"], "unknown")
+                self.assertTrue(report["incomplete"])
+                if invalid_event == 101:
+                    self.assertFalse(
+                        any(
+                            member["finding_id"].startswith("comment:101:")
+                            for cluster in report["duplicate_clusters"]
+                            for member in cluster["members"]
+                        )
+                    )
+
     def test_unknown_revision_cannot_form_a_finding_or_duplicate_cluster(self):
         fixture = load_records(FIXTURE)[0]
         for event_id in (100, 101):
@@ -220,6 +248,79 @@ class ReviewFindings(unittest.TestCase):
             {"source": "comment", "source_id": 101, "index": 0, "round": 2, "submitted": earlier_utc},
         ))
         self.assertIsNone(safe_timestamp("2026-03-01T09:00:00"))
+
+    def test_round_counters_are_not_compared_across_base_refs(self):
+        target = {
+            "source": "comment",
+            "source_id": 100,
+            "index": 0,
+            "round": 4,
+            "submitted": "2026-03-01T10:00:00Z",
+            "scope": {"base_ref": "main", "base_sha": "b" * 40},
+        }
+        finding = {
+            "source": "comment",
+            "source_id": 105,
+            "index": 0,
+            "round": 1,
+            "submitted": "2026-03-05T10:00:00Z",
+            "scope": {"base_ref": "release", "base_sha": "c" * 40},
+        }
+        self.assertTrue(earlier(target, finding))
+
+        fixture = load_records(FIXTURE)[0]
+        source_finding = next(row for row in fixture["findings"] if row["finding_id"] == "comment:105:0")
+        source_event = next(
+            row for row in fixture["evidence"]
+            if row["source"] == "comment" and row["id"] == 105
+        )
+        source_coverage = next(
+            row for row in fixture["findingCoverage"]
+            if row["finding_id"] == "comment:105"
+        )
+        source_finding["round"] = source_event["round"] = source_coverage["round"] = 1
+        report = analyze([fixture])
+        finding = next(row for row in report["findings"] if row["finding_id"] == "comment:105:0")
+        self.assertEqual(finding["relationship"], "scope_change")
+
+    def test_git_compatible_base_refs_are_accepted(self):
+        self.assertEqual(safe_ref("release=v2"), "release=v2")
+        self.assertIsNone(safe_ref("release..v2"))
+
+        fixture = load_records(FIXTURE)[0]
+        for finding in fixture["findings"]:
+            if finding["source"] == "comment":
+                finding["base_ref"] = "release=v2"
+        for event in fixture["evidence"]:
+            if event.get("source") == "comment" and event.get("base"):
+                event["base"] = "release=v2"
+        report = analyze([fixture])
+        self.assertEqual(len(report["findings"]), len(fixture["findings"]))
+
+    def test_equivalent_single_line_ranges_share_a_duplicate_cluster(self):
+        fixture = load_records(FIXTURE)[0]
+        source = next(row for row in fixture["findings"] if row["finding_id"] == "comment:101:0")
+        equivalent = dict(source)
+        equivalent.update(
+            finding_id="comment:101:3",
+            index=3,
+            start_line=source["line"],
+            relationship=None,
+            related_finding=None,
+        )
+        fixture["findings"].append(equivalent)
+        coverage = next(row for row in fixture["findingCoverage"] if row["finding_id"] == "comment:101")
+        coverage["finding_count"] = 4
+
+        report = analyze([fixture])
+        cluster = next(
+            cluster for cluster in report["duplicate_clusters"]
+            if any(member["finding_id"] == "comment:101:3" for member in cluster["members"])
+        )
+        self.assertEqual(
+            [member["finding_id"] for member in cluster["members"]],
+            ["comment:101:0", "comment:101:2", "comment:101:3"],
+        )
 
     def test_regression_rejects_unknown_or_changed_intervening_scope(self):
         for change in ("head", "scope"):
@@ -343,6 +444,19 @@ class ReviewFindings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Multiple snapshots"):
             analyze([record, changed])
 
+    def test_pr_without_any_coverage_row_makes_pooled_report_incomplete(self):
+        empty = {
+            "repo": "mv2sa/empty",
+            "number": 82,
+            "evidence": [],
+            "findings": [],
+            "findingCoverage": [],
+        }
+        report = analyze([load_records(FIXTURE)[0], empty])
+        self.assertEqual(report["coverage"]["status"], "incomplete")
+        self.assertEqual(report["coverage"]["prs_without_coverage"], ["mv2sa/empty#82"])
+        self.assertTrue(report["incomplete"])
+
     def test_input_must_resolve_inside_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             outside = Path(tmp) / "outside.json"
@@ -351,30 +465,40 @@ class ReviewFindings(unittest.TestCase):
                 load_records(outside)
 
     def test_cli_json_and_markdown_keep_review_text_out(self):
-        command = [
-            sys.executable,
-            str(ROOT / "scripts" / "review-findings.py"),
-            str(FIXTURE.relative_to(ROOT)),
-        ]
-        json_result = subprocess.run(
-            command,
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=True,
+        secret = "synthetic review prose must not leak"
+        fixture = load_records(FIXTURE)[0]
+        fixture["findings"][0].update(
+            title=secret,
+            evidence=secret,
+            suggestion=secret,
         )
-        self.assertNotIn("Reject malformed", json_result.stdout)
-        self.assertEqual(json.loads(json_result.stdout)["record_kind"], "review_finding_report")
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            path = Path(tmp) / "synthetic-review.json"
+            path.write_text(json.dumps(fixture), encoding="utf-8")
+            command = [
+                sys.executable,
+                str(ROOT / "scripts" / "review-findings.py"),
+                str(path.relative_to(ROOT)),
+            ]
+            json_result = subprocess.run(
+                command,
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertNotIn(secret, json_result.stdout)
+            self.assertEqual(json.loads(json_result.stdout)["record_kind"], "review_finding_report")
 
-        markdown_result = subprocess.run(
-            command + ["--format", "markdown"],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertNotIn("Reject malformed", markdown_result.stdout)
-        self.assertIn("Evidence digest", markdown_result.stdout)
+            markdown_result = subprocess.run(
+                command + ["--format", "markdown"],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertNotIn(secret, markdown_result.stdout)
+            self.assertIn("Evidence digest", markdown_result.stdout)
 
 
 if __name__ == "__main__":

@@ -165,11 +165,15 @@ class ReviewPresentationTests(unittest.TestCase):
 
     def test_invalid_or_duplicate_finding_markers_fail_closed(self):
         malformed = "<!-- pr-review-findings:v1 {broken} -->"
+        valid = "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->"
         duplicate = "\n".join([
-            "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->",
-            "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->",
+            valid,
+            valid,
         ])
-        for body in (malformed, duplicate):
+        mixed_non_object = valid + "\n<!-- pr-review-findings:v1 [] -->"
+        mixed_malformed = valid + "\n<!-- pr-review-findings:v1 not-json -->"
+        unterminated_extra = valid + "\n<!-- pr-review-findings:v1"
+        for body in (malformed, duplicate, mixed_non_object, mixed_malformed, unterminated_extra):
             with self.subTest(body=body):
                 out = run_js(
                     "extractInlineAnnotations(payload.body)",
@@ -182,6 +186,24 @@ class ReviewPresentationTests(unittest.TestCase):
             {"schema_version": True, "status": "present", "findings": []},
         )
         self.assertEqual(out, {"status": "invalid", "findings": []})
+
+    def test_marker_like_text_inside_finding_json_is_not_an_extra_declaration(self):
+        finding = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P2",
+            "category": "correctness",
+            "title": "Literal <!-- pr-review-findings:v1 text",
+            "evidence": "A non-blocking observation.",
+        }
+        marker = {"schema_version": 1, "status": "present", "findings": [finding]}
+        body = "<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
+        out = run_js(
+            "extractInlineAnnotations(payload.body, 'approved')",
+            {"body": body},
+        )
+        self.assertEqual(out["findingStatus"], "present")
+        self.assertEqual(out["reviewFindings"], [finding])
 
     def test_structured_finding_presence_must_match_review_verdict(self):
         blocker = {
@@ -229,7 +251,7 @@ class ReviewPresentationTests(unittest.TestCase):
         finding = {
             "path": "src/app.ts",
             "line": 42,
-            "severity": "P1",
+            "severity": "P2",
             "category": "correctness",
             "title": "A" * 240,
             "evidence": "E" * 2000,

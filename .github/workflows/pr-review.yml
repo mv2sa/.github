@@ -1902,9 +1902,33 @@ jobs:
               u = rc.get("user") or {}
               resolve_commenter_perm(u.get("login", ""), rc.get("author_association") or "", u.get("type") or "User")
 
+          def review_finding_marker_payloads(body):
+              if not isinstance(body, str):
+                  return []
+              payloads = []
+              cursor = 0
+              while True:
+                  start = body.find("<!--", cursor)
+                  if start < 0:
+                      break
+                  end = body.find("-->", start + 4)
+                  content = body[start + 4:] if end < 0 else body[start + 4:end]
+                  declaration = content.lstrip()
+                  prefix = "pr-review-findings:v1"
+                  if declaration.startswith(prefix):
+                      suffix = declaration[len(prefix):]
+                      if not suffix or suffix[0].isspace() or suffix[0] in "{[":
+                          payloads.append(suffix.strip() if end >= 0 else None)
+                  if end < 0:
+                      break
+                  cursor = end + 3
+              return payloads
+
           def prior_findings(item):
-              matches = re.findall(r"<!-- pr-review-findings:v1 (\{[^\n]*\}) -->", item.get("body") or "")
+              matches = review_finding_marker_payloads(item.get("body") or "")
               if len(matches) != 1:
+                  return []
+              if matches[0] is None:
                   return []
               try:
                   payload = json.loads(matches[0])
@@ -2670,6 +2694,26 @@ jobs:
               "incomplete_fix", "missed_original", "sibling_instance",
               "regression", "contradictory_advice", "scope_change", "unknown",
             ]);
+            const findReviewFindingMarkers = (source) => {
+              const markers = [];
+              let cursor = 0;
+              while (cursor < source.length) {
+                const start = source.indexOf("<!--", cursor);
+                if (start < 0) break;
+                const end = source.indexOf("-->", start + 4);
+                const content = (end < 0 ? source.slice(start + 4) : source.slice(start + 4, end)).trimStart();
+                const prefix = "pr-review-findings:v1";
+                if (content.startsWith(prefix)) {
+                  const suffix = content.slice(prefix.length);
+                  if (!suffix || /^\s/.test(suffix) || suffix.startsWith("{") || suffix.startsWith("[")) {
+                    markers.push({ payload: end < 0 ? null : suffix.trim() });
+                  }
+                }
+                if (end < 0) break;
+                cursor = end + 3;
+              }
+              return markers;
+            };
             const normalizeReviewFindings = (payload, verdict = null) => {
               if (!payload || typeof payload !== "object" || payload.schema_version !== 1) {
                 return { status: "invalid", findings: [] };
@@ -2741,8 +2785,24 @@ jobs:
               const collected = [];
               const source = String(markdown || "");
               let findingStatus = "missing";
-              let findingMarkers = 0;
               let reviewFindings = [];
+              const findingMarkers = findReviewFindingMarkers(source);
+              if (findingMarkers.length === 1) {
+                try {
+                  const declaration = findingMarkers[0];
+                  if (declaration.payload === null) throw new Error("Unterminated findings marker.");
+                  const parsed = normalizeReviewFindings(JSON.parse(declaration.payload), verdict);
+                  findingStatus = parsed.status;
+                  reviewFindings = parsed.findings;
+                } catch {
+                  findingStatus = "invalid";
+                  reviewFindings = [];
+                }
+              } else if (findingMarkers.length > 1) {
+                findingStatus = "invalid";
+              } else if (/<!--\s*pr-review-findings:v1/.test(source)) {
+                findingStatus = "invalid";
+              }
               const cleaned = source
                 .replace(/^[ \t]*<!-- pr-review-inline (\[[^\n]*\]) -->[ \t]*$/gm, (_m, jsonText) => {
                   try {
@@ -2753,28 +2813,11 @@ jobs:
                   }
                   return "";
                 })
-                .replace(/^[ \t]*<!-- pr-review-findings:v1 (\{[^\n]*\}) -->[ \t]*$/gm, (_m, jsonText) => {
-                  findingMarkers += 1;
-                  try {
-                    const parsed = normalizeReviewFindings(JSON.parse(jsonText), verdict);
-                    findingStatus = parsed.status;
-                    reviewFindings = parsed.findings;
-                  } catch {
-                    findingStatus = "invalid";
-                    reviewFindings = [];
-                  }
-                  return "";
-                })
+                .replace(/^[ \t]*<!-- pr-review-findings:v1[^\n]*-->[ \t]*$/gm, "")
                 .replace(/<!-- pr-review-inline[\s\S]*?-->/g, "")
                 .replace(/<!-- pr-review-findings:v1[\s\S]*?-->/g, "")
                 .replace(/\n{3,}/g, "\n\n")
                 .trimEnd();
-              if (findingMarkers > 1) {
-                findingStatus = "invalid";
-                reviewFindings = [];
-              } else if (findingMarkers === 0 && /<!-- pr-review-findings:v1/.test(source)) {
-                findingStatus = "invalid";
-              }
               return { body: cleaned, inlineAnnotations: collected, findingStatus, reviewFindings };
             };
 
