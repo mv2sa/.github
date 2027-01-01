@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 
 
-def readable_repository(bucket, parse):
+def readable_repository(bucket, window, now, parse):
     """Check containers and keys before scans mutate a repository or exports inspect it."""
     def pull_key(value):
         return (isinstance(value, str) and 1 <= len(value) <= 10
@@ -12,6 +12,14 @@ def readable_repository(bucket, parse):
 
     if not isinstance(bucket, dict):
         return False
+    start = parse(window["start"])
+
+    def valid_timestamp(key):
+        if bucket.get(key) is None:
+            return True
+        at = parse(bucket[key])
+        return at is not None and at <= now and (key != "scanned_through" or at >= start)
+
     pulls, policy = bucket.get("pulls"), bucket.get("policy")
     return ("scanned_through" in bucket and isinstance(pulls, dict) and all(map(pull_key, pulls))
             and isinstance(policy, list)
@@ -19,8 +27,7 @@ def readable_repository(bucket, parse):
                     and isinstance(row["ref"].get("digest"), str) for row in policy)
             and all(isinstance(bucket.get(key, []), list) and all(map(pull_key, bucket.get(key, [])))
                     for key in ("pending_pulls", "unverified_history"))
-            and all(bucket.get(key) is None or parse(bucket[key]) is not None
-                    for key in ("scanned_through", "last_success_at", "last_attempt_at"))
+            and all(map(valid_timestamp, ("scanned_through", "last_success_at", "last_attempt_at")))
             and all(type(bucket.get(key, False)) is bool
                     for key in ("failed", "backfill_pending", "enrollment_history_missing")))
 
@@ -44,6 +51,7 @@ class RepositoryIntegrity:
     unverified_history: set = field(default_factory=set)
     recovery: dict = field(default_factory=dict)
     conflicting: set = field(default_factory=set)
+    capture_starts: dict = field(default_factory=dict)
 
 
 def frozen_start(record):
@@ -148,9 +156,8 @@ def repository_integrity(repo, bucket, window, record_digest, validate_capture, 
                    or not _belongs_to_window(captures[key], window)}
         if invalid:
             result.bad_captures[number] = invalid
-        verified = ([current] if current is not None else []) + [
-            captures[key] for key in sorted(captures.keys() - invalid)
-        ]
+        verified_captures = [captures[key] for key in sorted(captures.keys() - invalid)]
+        verified = ([current] if current is not None else []) + verified_captures
         if not verified:
             # Confirm an unresolved obligation with a fresh read rather than trusting its date.
             if pending:
@@ -163,6 +170,8 @@ def repository_integrity(repo, bucket, window, record_digest, validate_capture, 
             result.corrupt[number] = "conflicting_history"
             result.conflicting.add(number)
             continue
+        if verified_captures:
+            result.capture_starts[number] = frozen_start(verified_captures[0])
         if current is not None and anchor is not current and number not in result.corrupt:
             # A pre-merge snapshot cannot supersede an established merge.
             result.corrupt[number] = "record_observation"
