@@ -278,7 +278,11 @@ def _mask_inline_code(text):
     run_by_start = {start: (end, length) for start, end, length in runs}
     next_run, last_by_length = {}, {}
     for start, _end, length in reversed(runs):
-        next_run[start] = last_by_length.get(length)
+        if _backtick_is_escaped(text, start):
+            if length > 1:
+                next_run[start + 1] = last_by_length.get(length - 1)
+        else:
+            next_run[start] = last_by_length.get(length)
         last_by_length[length] = start
 
     masked = list(text)
@@ -295,9 +299,13 @@ def _mask_inline_code(text):
             continue
         run_end, _run_length = run_by_start[cursor]
         if _backtick_is_escaped(text, cursor):
-            cursor = run_end
-            continue
-        closing = next_run[cursor]
+            if _run_length > 1:
+                cursor += 1
+                _run_length -= 1
+            else:
+                cursor = run_end
+                continue
+        closing = next_run.get(cursor)
         if closing is None:
             cursor = run_end
             continue

@@ -375,7 +375,7 @@ class RouteEvidence(unittest.TestCase):
                     line=42,
                     severity="P2",
                     category="security",
-                    title="Check `value`.",
+                    title="Check value.",
                     evidence="The check needs clarification.",
                 )
                 marker = "<!-- pr-review-findings:v1 " + json.dumps(
@@ -390,6 +390,30 @@ class RouteEvidence(unittest.TestCase):
                 result = run_collect([row])
                 self.assertEqual(result["findingCoverage"][0]["status"], "present")
                 self.assertEqual(len(result["findings"]), 1)
+
+    def test_escaped_run_remainder_masks_marker_inside_inline_code(self):
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P2",
+            category="security",
+            title="Marker inside code span",
+            evidence="This structured text is inside inline code.",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        for index, ticks in enumerate(("``", "```"), start=95):
+            with self.subTest(ticks=ticks):
+                row = comment(index, meta(verdict="approved"), None)
+                opening = "Example " + "\\" + ticks + " before marker.\n"
+                closing = "`" * (len(ticks) - 1) + " tail\n"
+                row["body"] = row["body"].replace(
+                    "<!-- pr-review-meta ", opening + marker + closing + "<!-- pr-review-meta "
+                )
+                result = run_collect([row])
+                self.assertEqual(result["findingCoverage"][0]["status"], "missing")
+                self.assertEqual(result["findings"], [])
 
     def test_unpaired_surrogate_in_finding_text_is_invalid_not_fatal(self):
         row = comment(89, meta(verdict="needs-changes"), None)

@@ -1957,7 +1957,11 @@ jobs:
               next_run = {}
               last_by_length = {}
               for start, _end, length in reversed(runs):
-                  next_run[start] = last_by_length.get(length)
+                  if escaped_backtick(start):
+                      if length > 1:
+                          next_run[start + 1] = last_by_length.get(length - 1)
+                  else:
+                      next_run[start] = last_by_length.get(length)
                   last_by_length[length] = start
               masked = list(body)
               cursor = 0
@@ -1973,9 +1977,13 @@ jobs:
                       continue
                   run_end, _run_length = run_by_start[cursor]
                   if escaped_backtick(cursor):
-                      cursor = run_end
-                      continue
-                  closing = next_run[cursor]
+                      if _run_length > 1:
+                          cursor += 1
+                          _run_length -= 1
+                      else:
+                          cursor = run_end
+                          continue
+                  closing = next_run.get(cursor)
                   if closing is None:
                       cursor = run_end
                       continue
@@ -2838,7 +2846,11 @@ jobs:
               const nextRun = new Map();
               const lastByLength = new Map();
               for (const [start, _end, length] of [...runs].reverse()) {
-                nextRun.set(start, lastByLength.get(length) ?? null);
+                if (escapedBacktick(fenced, start)) {
+                  if (length > 1) nextRun.set(start + 1, lastByLength.get(length - 1) ?? null);
+                } else {
+                  nextRun.set(start, lastByLength.get(length) ?? null);
+                }
                 lastByLength.set(length, start);
               }
               const masked = fenced.split("");
@@ -2856,8 +2868,12 @@ jobs:
                 }
                 const [runEnd] = runByStart.get(cursor);
                 if (escapedBacktick(fenced, cursor)) {
-                  cursor = runEnd;
-                  continue;
+                  const [, runLength] = runByStart.get(cursor);
+                  if (runLength > 1) cursor += 1;
+                  else {
+                    cursor = runEnd;
+                    continue;
+                  }
                 }
                 const closing = nextRun.get(cursor);
                 if (closing === null) {

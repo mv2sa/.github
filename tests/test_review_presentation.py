@@ -242,7 +242,7 @@ class ReviewPresentationTests(unittest.TestCase):
             "line": 42,
             "severity": "P2",
             "category": "correctness",
-            "title": "Check `value`.",
+            "title": "Check value.",
             "evidence": "The check needs clarification.",
         }
         marker = {
@@ -294,7 +294,7 @@ class ReviewPresentationTests(unittest.TestCase):
             "line": 42,
             "severity": "P2",
             "category": "correctness",
-            "title": "Check `value`.",
+            "title": "Check value.",
             "evidence": "The check needs clarification.",
         }
         marker = {
@@ -315,6 +315,37 @@ class ReviewPresentationTests(unittest.TestCase):
                 )
                 self.assertEqual(out["findingStatus"], "present")
                 self.assertEqual(out["reviewFindings"], [finding])
+
+    def test_escaped_run_remainder_masks_marker_inside_inline_code(self):
+        finding = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P2",
+            "category": "correctness",
+            "title": "Marker inside code span",
+            "evidence": "This structured text is inside inline code.",
+        }
+        marker = {
+            "schema_version": 1,
+            "status": "present",
+            "findings": [finding],
+        }
+        for ticks in ("``", "```"):
+            with self.subTest(ticks=ticks):
+                opening = "Example " + "\\" + ticks + " before marker.\n"
+                closing = "`" * (len(ticks) - 1) + " tail\n"
+                body = (
+                    "<h3>Code Review Summary</h3>\n"
+                    + opening
+                    + "<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->\n"
+                    + closing
+                )
+                out = run_js(
+                    "extractInlineAnnotations(payload.body, 'approved')",
+                    {"body": body},
+                )
+                self.assertEqual(out["findingStatus"], "missing")
+                self.assertEqual(out["reviewFindings"], [])
 
     def test_unpaired_surrogate_in_finding_text_is_invalid(self):
         finding = {
