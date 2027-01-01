@@ -1,0 +1,304 @@
+"""Independent, read-only checks for the prospective delivery collector."""
+
+from collections import Counter
+from datetime import timedelta
+import json
+import subprocess
+
+
+HEARTBEAT_LIMIT = timedelta(hours=12)
+QUERY = """
+query CollectionHealth($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
+    pullRequests(first: 50, after: $after, states: [OPEN, CLOSED, MERGED], orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number createdAt closedAt mergedAt isDraft baseRefName changedFiles additions deletions
+        author { __typename }
+        labels(first: 100) { nodes { name } pageInfo { hasNextPage } }
+        draftHistory: timelineItems(first: 1, itemTypes: [READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT]) {
+          nodes { __typename ... on ReadyForReviewEvent { createdAt } ... on ConvertToDraftEvent { createdAt } }
+        }
+        baseHistory: timelineItems(first: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) {
+          nodes { ... on BaseRefChangedEvent { createdAt } }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+class EnumerationError(RuntimeError):
+    """An incomplete GitHub enumeration, never a proof of zero eligible starts."""
+
+
+def github_page(repo, cursor):
+    owner, name = repo.split("/")
+    argv = ["gh", "api", "graphql", "--hostname", "github.com", "-f", f"query={QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}"]
+    if cursor is not None:
+        argv.extend(("-f", f"after={cursor}"))
+    try:
+        response = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
+        document = json.loads(response.stdout)
+        repository = document["data"]["repository"]
+        if document.get("errors") or not isinstance(repository, dict):
+            raise EnumerationError("independent_enumeration_unavailable")
+        return repository
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise EnumerationError("independent_enumeration_unavailable") from exc
+
+
+def independent_start(pr, default_branch, protocol, start, cutoff, inclusive, obs, parse):
+    created = parse(pr["createdAt"])
+    if created is None or type(pr["isDraft"]) is not bool:
+        raise EnumerationError("invalid_independent_pull")
+    terminal = parse(pr["mergedAt"] or pr["closedAt"])
+    if (terminal and terminal < start) or created > cutoff or (created == cutoff and not inclusive):
+        return "outside_window", None
+    transitions = pr["draftHistory"]["nodes"]
+    if not isinstance(transitions, list) or any(not isinstance(row, dict) for row in transitions):
+        raise EnumerationError("invalid_independent_draft_history")
+    first = transitions[0] if transitions else None
+    if first is not None and first["__typename"] == "ReadyForReviewEvent":
+        ready = parse(first["createdAt"])
+        if ready is None or ready < created:
+            return "unknown_start", None
+    elif first or not pr["isDraft"]:
+        ready = created
+    else:
+        ready = None
+
+    eligibility = protocol["eligible_starts"]
+    assigned = created if protocol["window"]["eligible_start_timestamp_rule"] == "created_at_utc" else ready
+    if assigned is None or (eligibility["require_non_draft_start_in_window"] and ready is None):
+        return "draft_never_ready", None
+    if assigned < start or assigned > cutoff or (assigned == cutoff and not inclusive):
+        return "outside_window", None
+    retargeted = pr["baseHistory"]["nodes"]
+    base_unknown = not default_branch or bool(retargeted)
+    labels = pr["labels"]
+    if type(labels["pageInfo"]["hasNextPage"]) is not bool:
+        raise EnumerationError("invalid_independent_labels")
+    author = (pr["author"] or {}).get("__typename", "unknown").lower()
+    record = {
+        "labels": [entry["name"] for entry in labels["nodes"]],
+        "pilot_or_synthetic": False, "author_type": "human" if author == "user" else author,
+        "start_ambiguous": False, "draft_never_ready": ready is None,
+        "non_draft_at": obs._fmt_utc_ts(ready) if ready else None, "eligible_start_at": obs._fmt_utc_ts(assigned),
+        "is_default_base": None if base_unknown else pr["baseRefName"] == default_branch,
+        "changed_files": pr["changedFiles"], "total_lines": pr["additions"] + pr["deletions"],
+    }
+    exclusion = obs.start_exclusion(record, eligibility, set(protocol["exclusions"]["excluded_labels"]),
+                                    cutoff=cutoff, inclusive=inclusive)
+    if exclusion:
+        return exclusion, None
+    if (eligibility["require_default_base_branch"] and base_unknown) or labels["pageInfo"]["hasNextPage"]:
+        return "unknown_eligibility", None
+    return "eligible", obs._fmt_utc_ts(assigned)
+
+
+def enumerate_repository(repo, protocol, start, cutoff, inclusive, obs, parse, get_page=github_page):
+    """Walk creation-ordered GraphQL pages, independent of REST update watermarks."""
+    cursor = None
+    cursors = set()
+    seen = set()
+    result = {"starts": {}, "unknown": set()}
+    try:
+        while True:
+            data = get_page(repo, cursor)
+            branch = (data["defaultBranchRef"] or {}).get("name")
+            connection = data["pullRequests"]
+            page = connection["pageInfo"]
+            if not isinstance(connection["nodes"], list) or type(page["hasNextPage"]) is not bool:
+                raise EnumerationError("invalid_independent_pagination")
+            if cutoff < start:
+                return result
+            for row in connection["nodes"]:
+                number = row["number"]
+                if type(number) is not int or number <= 0 or number in seen:
+                    raise EnumerationError("invalid_independent_pull")
+                seen.add(number)
+                outcome, at = independent_start(row, branch, protocol, start, cutoff, inclusive, obs, parse)
+                if at:
+                    result["starts"][str(number)] = at
+                elif outcome in {"unknown_eligibility", "unknown_start"}:
+                    result["unknown"].add(str(number))
+            if not page["hasNextPage"]:
+                return result
+            after = page["endCursor"]
+            if not isinstance(after, str) or not after or after in cursors or not connection["nodes"]:
+                raise EnumerationError("invalid_independent_pagination")
+            cursors.add(after)
+            cursor = after
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise EnumerationError("invalid_independent_payload") from exc
+
+
+def due_checkpoint(state, now, parse, fmt):
+    start, end = parse(state["window"]["start"]), parse(state["window"]["end"])
+    history = state.get("health", {})
+    if now < start:
+        previous = history.get("preflight", {})
+        if previous.get("status") == "complete":
+            return None
+        return {"checkpoint": "preflight", "due_at": previous.get("due_at", fmt(now)), "missed_checkpoints": []}
+    schedule = [("day_zero", start)]
+    schedule.extend((f"week_{day // 7}", start + timedelta(days=day)) for day in (7, 14, 21, 28))
+    schedule.append(("window_close", end))
+    due = {name: fmt(at) for name, at in schedule if at <= now}
+    if not due:
+        return None
+    name = next(reversed(due))
+    previous = history.get(name, {})
+    if previous.get("status") == "complete":
+        return None
+    missed = [key for key in due if key != name and key not in history]
+    if history.get("preflight", {}).get("status") != "complete":
+        missed.insert(0, "preflight")
+    return {"checkpoint": name, "due_at": due[name], "missed_checkpoints": missed}
+
+
+def collect_independent(state, protocol, now, obs, parse, enumerate_repo=enumerate_repository):
+    start, end = parse(state["window"]["start"]), parse(state["window"]["end"])
+    results = {}
+    for repo in protocol["enrolled_repositories"]["repositories"]:
+        try:
+            results[repo] = enumerate_repo(repo, protocol, start, min(now, end), now < end, obs, parse)
+        except EnumerationError:
+            results[repo] = None
+    return results
+
+
+def heartbeat_gaps(state, now, parse):
+    start = parse(state["window"]["start"])
+    if now < start + HEARTBEAT_LIMIT:
+        return []
+    gaps = []
+    for repo, bucket in state["repositories"].items():
+        last = parse(bucket.get("last_success_at"))
+        if last is None or now - last > HEARTBEAT_LIMIT:
+            gaps.append(repo)
+    return gaps
+
+
+def _observed_starts(pulls, protocol, cutoff, inclusive, obs, parse, corrupt):
+    observed = {}
+    for number, entry in pulls.items():
+        if number in corrupt:
+            continue
+        at = parse(entry.get("start_at"))
+        if (entry["eligibility"] in {"eligible", "observed_non_primary"} and at is not None
+                and (at < cutoff or (inclusive and at == cutoff))):
+            norm = obs._normalize_record(entry["record"], protocol, 0)
+            if not obs.readiness_exclusion(norm, protocol["eligible_starts"], cutoff, inclusive=inclusive):
+                observed[number] = entry["start_at"]
+    return observed
+
+
+def _record_gaps(entry, bucket, *, record_failure, bad_capture):
+    gaps = set()
+    if record_failure:
+        gaps.add(record_failure)
+    else:
+        record = entry["record"]
+        authorship = record["authorship"]
+        if authorship.get("witness_digest") and authorship.get("body_digest") != authorship["witness_digest"]:
+            gaps.add("provenance_digest")
+        ref = record["policy"].get("ref")
+        if ref and not any(snapshot.get("ref", {}).get("digest") == ref["digest"] for snapshot in bucket["policy"]):
+            gaps.add("policy_snapshot")
+    if bad_capture:
+        gaps.add("follow_up_capture")
+    return sorted(gaps)
+
+
+def _confirmed_exclusion(entry, at, window, parse):
+    if entry is None or entry["eligibility"] not in {
+        "bot_authored", "non_default_base", "pilot_or_synthetic", "trivial_zero_diff",
+    }:
+        return False
+    record = entry["record"]
+    frozen = record["collection_evidence"].get("start", {})
+    return (frozen.get("eligibility") == entry["eligibility"]
+            and frozen.get("protocol_digest") == window["protocol_digest"]
+            and frozen.get("window_start") == window["start"]
+            and parse(frozen.get("at")) == parse(at))
+
+
+def reconcile(state, protocol, independent, now, obs, base, ledger, validate_capture, parse, fmt):
+    end = parse(state["window"]["end"])
+    cutoff, inclusive = min(now, end), now < end
+    blockers = {}
+    unknown = Counter()
+    repair = {}
+    independent_total = 0
+    enrolled = protocol["enrolled_repositories"]["repositories"]
+    stale = set(heartbeat_gaps(state, now, parse))
+    for repo, config in enrolled.items():
+        primary = config["primary_exchange_cohort"] or not protocol["eligible_starts"]["require_primary_exchange_cohort"]
+        bucket = state["repositories"].get(repo)
+        source = independent.get(repo)
+        defects = {}
+        if bucket is None:
+            blockers[repo] = {"collector_missing": True}
+            continue
+        if repo in stale:
+            defects["stale_collector"] = True
+        if bucket.get("failed"):
+            defects["collection_failed"] = True
+        if bucket.get("enrollment_history_missing"):
+            defects["repository_history_not_verified"] = True
+        integrity = ledger.repository_integrity(repo, bucket, state["window"], base.record_digest, validate_capture, parse)
+        corrupt, bad_captures, unverified_history = integrity.corrupt, integrity.bad_captures, integrity.unverified_history
+        observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, corrupt)
+        if source is None:
+            defects["independent_enumeration_failed"] = True
+        else:
+            frozen_conflicts = {number for number, at in source["starts"].items()
+                                 if number not in corrupt
+                                 and _confirmed_exclusion(bucket["pulls"].get(number), at, state["window"], parse)}
+            unknown["frozen_eligibility_conflicts"] += len(frozen_conflicts)
+            known = {number: at for number, at in source["starts"].items() if number not in frozen_conflicts}
+            if primary:
+                independent_total += len(known)
+            unknown["independent_eligibility"] += len(source["unknown"])
+            missing = set(known) - set(observed)
+            if missing:
+                defects["missing_starts"] = sorted(missing, key=int)
+                repair[repo] = missing
+            mismatches = {number for number in known.keys() & observed.keys()
+                          if parse(known[number]) != parse(observed[number])}
+            if mismatches:
+                defects["start_time_discrepancies"] = sorted(mismatches, key=int)
+                repair.setdefault(repo, set()).update(mismatches)
+            # A record frozen before a later label/scope change need not match current metadata.
+            unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
+        digests = {}
+        for number, entry in bucket["pulls"].items():
+            gaps = _record_gaps(entry, bucket, record_failure=corrupt.get(number), bad_capture=number in bad_captures)
+            if number in integrity.bad_deadlines:
+                gaps.append("follow_up_deadline")
+            if number in unverified_history and number not in corrupt:
+                gaps.append("unverified_history_after_digest_failure")
+            if gaps:
+                digests[number] = gaps
+        for number in unverified_history - set(bucket["pulls"]):
+            digests[number] = ["unverified_history_after_digest_failure"]
+        if digests:
+            defects["digest_discrepancies"] = digests
+        if defects:
+            blockers[repo] = defects
+
+    return {
+        "status": "blocked" if blockers else "complete",
+        "evaluated_at": fmt(now),
+        "reported_cutoff": fmt(cutoff),
+        "blockers": blockers,
+        "expected_unknowns": dict(unknown),
+        "independent_primary_starts": independent_total,
+        "independent_total_is_lower_bound": bool(unknown["frozen_eligibility_conflicts"]) or
+        any(source is None or source["unknown"] for source in independent.values()),
+    }, repair
