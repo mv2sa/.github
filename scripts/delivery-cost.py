@@ -1,0 +1,3045 @@
+#!/usr/bin/env python3
+"""Versioned delivery cost accounting with strict private-billing isolation (item 4.3).
+
+Accounts for author, specialist, hosted review, retries, CI, and (Scope B)
+amortized benchmark costs while keeping four accounting planes strictly separate:
+  1. actual_incremental_spend (marginal billed USD or verified $0)
+  2. equivalent_api_estimate  (token/runner rate-card estimate, never an invoice)
+  3. subscription_usage       (non-incremental plan/quota usage in native units)
+  4. unknown_components       (explicit structured gaps; never coerced to 0)
+
+Privacy contract ("Keep private billing data private"):
+  - Private inputs (--billing-config, --local-ledger, --ci-billing) must be
+    regular files owned by the current UID with mode 0600 (no group/other bits)
+    and no symlinks.
+  - Full private records are written ONLY via --private-output (atomic 0600 file
+    inside a 0700 directory owned by the current UID).
+  - Stdout defaults strictly to --public-safe mode, which redacts private billing
+    rates, invoices, exact local USD/tokens, private CI billable minutes,
+    subscription plan details, local paths, session IDs, and secrets, and
+    verifies fail-closed before output.
+
+Strictly offline and read-only: makes no GitHub API or provider calls and never
+reads user home directories implicitly.
+"""
+
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from typing import Any
+
+
+SCHEMA_VERSION = 1
+RECORD_KIND = "delivery_cost"
+UNKNOWN = "unknown"
+MAX_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB fail-closed read limit
+MAX_MONEY_DECIMAL = Decimal("1000000000000")  # 1e12 USD overflow guard
+MAX_COUNT_VALUE = 10**12
+SIX_DP = Decimal("0.000001")
+ONE_MILLION = Decimal("1000000")
+
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/@+#\[\]-]{1,128}$")
+PR_REF_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
+
+# Linear-time privacy leak scanner (no overlapping backtracking quantifiers).
+PRIVACY_LEAK_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}|"
+    r"\bAKIA[0-9A-Z]{16}\b|"
+    r"(?:^|[^A-Za-z0-9])(?:/home/|/Users/|/var/tmp/|/tmp/|[A-Za-z]:\\)|"
+    r"\b(?:ses|msg)_[A-Za-z0-9]{8,}\b|"
+    r"(?i:\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{12,})|"
+    r"(?i:\b(?:api[_-]?key|secret|password|passwd|auth[_-]?token)\s*[:=]\s*\S+))"
+)
+
+ALLOWED_BILLING_MODES = frozenset({"api_payg", "subscription", "zero_cost", "unknown"})
+ALLOWED_CI_PLAN_MODES = frozenset({"public_free", "subscription", "api_payg", "self_hosted", "unknown"})
+ALLOWED_RUNNER_OS = frozenset({"linux", "windows", "macos", "self_hosted", "unknown"})
+ALLOWED_RUNNER_TIERS = frozenset({"standard", "larger", "self_hosted", "unknown"})
+ALLOWED_OUTCOMES = frozenset({"succeeded", "failed", "skipped"})
+GITHUB_ACTIONS_APPS = frozenset({"github-actions", "github-actions[bot]"})
+
+AUTHOR_ROLES = frozenset({
+    "primary_author",
+    "fix_round",
+    "test_author",
+    "docs_author",
+    "human_manual",
+    "other",
+})
+SPECIALIST_ROLES = frozenset({
+    "architect_escalation",
+    "recon_explorer",
+    "visual_artist",
+    "code_reviewer",
+    "security_reviewer",
+    "code",
+    "security",
+    "reviewer",
+})
+TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
+PRIVATE_ACTUAL_SOURCES = frozenset({
+    "local_ledger_exact",
+    "invoice_override",
+    "private_billing_config",
+    "private_ci_billing",
+    "hosted_usage_private",
+})
+PRIVATE_ESTIMATE_SOURCES = frozenset({
+    "local_ledger_exact_tokens",
+    "private_pricing_config",
+    "private_ci_billing",
+    "hosted_usage_private",
+})
+
+
+class CostError(RuntimeError):
+    """Machine-readable fail-closed error safe to emit without leaking private data."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+# ---------------------------------------------------------------------------
+# Safe parsing, validation, and Decimal arithmetic
+# ---------------------------------------------------------------------------
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _to_nonneg_decimal(val: Any, field: str, *, max_val: Decimal = MAX_MONEY_DECIMAL) -> Decimal:
+    if isinstance(val, bool) or not isinstance(val, (int, float, Decimal)):
+        raise CostError("invalid_numeric_field", f"{field} must be a non-negative finite number")
+    if isinstance(val, float) and not math.isfinite(val):
+        raise CostError("invalid_numeric_field", f"{field} must be finite")
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val))
+    except InvalidOperation as exc:
+        raise CostError("invalid_numeric_field", f"{field} could not be parsed as Decimal") from exc
+    if not dec.is_finite() or dec < 0 or dec > max_val:
+        raise CostError("invalid_numeric_field", f"{field} out of valid non-negative bounds")
+    return dec
+
+
+def _to_nonneg_int(val: Any, field: str, *, max_val: int = MAX_COUNT_VALUE) -> int:
+    if not _is_int(val) or val < 0 or val > max_val:
+        raise CostError("invalid_integer_field", f"{field} must be a non-negative integer")
+    return val
+
+
+def _dec_to_float(val: Decimal | None) -> float | None:
+    if val is None:
+        return None
+    return float(val.quantize(SIX_DP, rounding=ROUND_HALF_UP))
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            return None
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _fmt_ts(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    dt_utc = dt.astimezone(timezone.utc)
+    if dt_utc.microsecond:
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def has_privacy_leak(text: Any) -> bool:
+    return isinstance(text, str) and bool(PRIVACY_LEAK_RE.search(text))
+
+
+def validate_repo_slug(repo: Any) -> str:
+    if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+        raise CostError("invalid_repo_slug", "Repository slug must match owner/repo")
+    return repo
+
+
+def _safe_token(value: Any, default: str = UNKNOWN) -> str:
+    if isinstance(value, str):
+        s = value.strip()
+        if s and SAFE_TOKEN_RE.fullmatch(s) and not has_privacy_leak(s):
+            return s
+    return default
+
+
+def _parse_model_token(token: Any) -> tuple[str, str, str]:
+    """Parse 'provider/model#effort' or ModelRef dict into (provider, model, effort)."""
+    if isinstance(token, dict):
+        prov = _safe_token(token.get("provider"), UNKNOWN)
+        model = _safe_token(token.get("model"), UNKNOWN)
+        effort = _safe_token(token.get("effort"), UNKNOWN)
+        return prov, model, effort
+    if not isinstance(token, str) or not token.strip():
+        return UNKNOWN, UNKNOWN, UNKNOWN
+    s = token.strip()
+    if has_privacy_leak(s) or not SAFE_TOKEN_RE.fullmatch(s):
+        return UNKNOWN, UNKNOWN, UNKNOWN
+    effort = UNKNOWN
+    if "#" in s:
+        s, eff_raw = s.split("#", 1)
+        effort = _safe_token(eff_raw, UNKNOWN)
+    if "/" in s:
+        prov_raw, model_raw = s.split("/", 1)
+        return _safe_token(prov_raw, UNKNOWN), _safe_token(model_raw, UNKNOWN), effort
+    return UNKNOWN, _safe_token(s, UNKNOWN), effort
+
+
+def _model_identity_key(token: Any) -> tuple[str, str] | None:
+    """Return canonical (provider, model) pair for billing/rate comparison, or None if unknown."""
+    prov, model, _eff = _parse_model_token(token)
+    if model == UNKNOWN:
+        return None
+    return (prov, model)
+
+
+def _canonical_digest12(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_pr_key(repo: str, number: int) -> str:
+    return f"{validate_repo_slug(repo).lower()}#{_to_nonneg_int(number, 'pr_number')}"
+
+
+def _parse_pr_key(key: Any) -> str | None:
+    if not isinstance(key, str):
+        return None
+    m = PR_REF_RE.fullmatch(key.strip())
+    if not m:
+        return None
+    return f"{m.group(1).lower()}#{int(m.group(2))}"
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed file I/O & 0600 private-file enforcement
+# ---------------------------------------------------------------------------
+
+def _open_parent_dir_nofollow(path: Path, *, require_private: bool) -> int:
+    parent = path.parent
+    try:
+        dir_fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise CostError("directory_open_failed", "Parent directory unavailable or symlinked") from exc
+    try:
+        info = os.fstat(dir_fd)
+        if require_private and (info.st_uid != os.getuid() or (info.st_mode & 0o077)):
+            raise CostError("directory_not_private", "Private directory must be owned by user with mode 0700")
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
+        raise
+
+
+def _read_regular_text(path: Path, *, require_private: bool, max_bytes: int = MAX_INPUT_BYTES) -> str:
+    if not path.name or path.name in (".", ".."):
+        raise CostError("invalid_input_path", "Input path must name a regular file")
+    dir_fd = _open_parent_dir_nofollow(path, require_private=False)
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError as exc:
+            raise CostError("input_file_unavailable", "Input file missing, unreadable, or symlinked") from exc
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise CostError("input_not_regular_file", "Input must be a regular file")
+            if require_private:
+                if info.st_uid != os.getuid() or (info.st_mode & 0o077):
+                    raise CostError("private_file_permissions_unsafe", "Private input file must be owned by user with mode 0600")
+            if info.st_size > max_bytes:
+                raise CostError("input_file_too_large", "Input file exceeds size limit")
+            raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise CostError("input_file_too_large", "Input file exceeds byte limit")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise CostError("invalid_utf8", "Input file is not valid UTF-8") from exc
+    finally:
+        os.close(dir_fd)
+
+
+def read_json_or_jsonl(path: Path, *, require_private: bool = False) -> Any:
+    text = _read_regular_text(path, require_private=require_private)
+    stripped = text.strip()
+    if not stripped:
+        raise CostError("empty_input_file", "Input file is empty")
+    try:
+        return json.loads(stripped)
+    except (json.JSONDecodeError, RecursionError):
+        pass
+    rows: list[Any] = []
+    for idx, line in enumerate(stripped.splitlines(), start=1):
+        line_s = line.strip()
+        if not line_s:
+            continue
+        try:
+            rows.append(json.loads(line_s))
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise CostError("invalid_json", f"Malformed JSONL at line {idx}") from exc
+    if not rows:
+        raise CostError("empty_input_file", "Input file contains no JSON records")
+    return rows
+
+
+def write_private_json(path: Path, payload: Any) -> None:
+    """Atomically write JSON with mode 0600 inside a verified 0700 directory owned by user."""
+    if not path.name or path.name in (".", ".."):
+        raise CostError("invalid_output_path", "Private output path must name a file")
+    dir_fd = _open_parent_dir_nofollow(path, require_private=True)
+    tmp_name = f".delivery-cost-{os.getpid()}-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.tmp"
+    try:
+        try:
+            existing = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+                raise CostError("unsafe_output_target", "Refusing to overwrite symlink or non-regular file")
+        except FileNotFoundError:
+            pass
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        try:
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise CostError("private_output_write_failed", "Unable to create private output file") from exc
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                json.dump(payload, fh, indent=2, sort_keys=True, ensure_ascii=False)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except OSError as exc:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise CostError("private_output_write_failed", "Failed writing private output file") from exc
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
+# Pricing rate card & billing config validation
+# ---------------------------------------------------------------------------
+
+def normalize_pricing_table(raw: Any, *, source_kind: str = "public") -> dict[str, Any]:
+    """Normalize a benchmark-compatible pricing.json rate card (USD per 1,000,000 tokens)."""
+    if raw is None:
+        return {"models": {}, "digest": None, "source_kind": source_kind}
+    if not isinstance(raw, dict):
+        raise CostError("invalid_pricing_config", "Pricing config must be a JSON object")
+    unit = raw.get("unit")
+    if unit is not None and unit != "USD per 1,000,000 tokens":
+        raise CostError("unsupported_pricing_unit", "Pricing unit must be 'USD per 1,000,000 tokens'")
+    models_raw = raw.get("models")
+    if not isinstance(models_raw, dict):
+        raise CostError("invalid_pricing_config", "Pricing config requires a 'models' object")
+
+    models: dict[str, dict[str, Decimal]] = {}
+    canonical_for_digest: dict[str, dict[str, str]] = {}
+    for model_key, rates in models_raw.items():
+        if not isinstance(model_key, str) or not model_key.strip() or not SAFE_TOKEN_RE.fullmatch(model_key.strip()):
+            raise CostError("invalid_pricing_config", "Invalid model key in pricing config")
+        if not isinstance(rates, dict):
+            raise CostError("invalid_pricing_config", f"Rates for {model_key} must be an object")
+        mk = model_key.strip()
+        parsed_rates: dict[str, Decimal] = {}
+        for tf in ("input", "cache_read", "cache_write", "output"):
+            if tf not in rates:
+                raise CostError("invalid_pricing_config", f"Missing rate {tf} for {mk}")
+            parsed_rates[tf] = _to_nonneg_decimal(rates[tf], f"pricing.models.{mk}.{tf}")
+        if "reasoning" in rates and rates["reasoning"] is not None:
+            parsed_rates["reasoning"] = _to_nonneg_decimal(rates["reasoning"], f"pricing.models.{mk}.reasoning")
+        else:
+            parsed_rates["reasoning"] = parsed_rates["output"]
+        models[mk] = parsed_rates
+        canonical_for_digest[mk] = {k: str(v) for k, v in sorted(parsed_rates.items())}
+
+    digest = f"sha256:{_canonical_digest12({'unit': 'USD per 1,000,000 tokens', 'models': canonical_for_digest})}"
+    return {"models": models, "digest": digest, "source_kind": source_kind}
+
+
+def _lookup_model_rates(pricing: dict[str, Any], provider: str, model: str) -> dict[str, Decimal] | None:
+    models = pricing.get("models") or {}
+    if provider != UNKNOWN and model != UNKNOWN:
+        full_key = f"{provider}/{model}"
+        if full_key in models:
+            return models[full_key]
+    if model != UNKNOWN and model in models:
+        return models[model]
+    return None
+
+
+def normalize_billing_config(raw: Any) -> dict[str, Any]:
+    """Validate private 0600 billing config (provider modes, CI rates, optional private pricing & overrides)."""
+    if raw is None:
+        return {
+            "providers": {},
+            "models": {},
+            "vendors": {},
+            "ci": {
+                "default_runner_os": UNKNOWN,
+                "default_runner_tier": UNKNOWN,
+                "public_standard_runners_free": False,
+                "private_repo_plan_mode": UNKNOWN,
+                "subscription_included_zero_marginal": False,
+                "rates_per_minute": {},
+            },
+            "hosted_usage": {},
+            "invoice_overrides": {},
+            "private_pricing": None,
+        }
+    if not isinstance(raw, dict):
+        raise CostError("invalid_billing_config", "Billing config must be a JSON object")
+
+    def _parse_mode_map(section: Any, label: str) -> dict[str, dict[str, Any]]:
+        if section is None:
+            return {}
+        if not isinstance(section, dict):
+            raise CostError("invalid_billing_config", f"{label} must be an object")
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in section.items():
+            if not isinstance(k, str) or not SAFE_TOKEN_RE.fullmatch(k.strip()):
+                raise CostError("invalid_billing_config", f"Invalid key in {label}")
+            if isinstance(v, str):
+                mode = v.strip()
+                entry: dict[str, Any] = {"billing_mode": mode}
+            elif isinstance(v, dict):
+                mode = str(v.get("billing_mode") or UNKNOWN).strip()
+                entry = dict(v)
+                entry["billing_mode"] = mode
+            else:
+                raise CostError("invalid_billing_config", f"Invalid entry in {label}.{k}")
+            if mode not in ALLOWED_BILLING_MODES:
+                raise CostError("invalid_billing_config", f"Unsupported billing_mode in {label}.{k}")
+            sub_zero = entry.get("subscription_included_zero_marginal", False)
+            if not isinstance(sub_zero, bool):
+                raise CostError("invalid_billing_config", f"subscription_included_zero_marginal must be bool in {label}.{k}")
+            plan_label = entry.get("plan_label")
+            if plan_label is not None and not isinstance(plan_label, str):
+                raise CostError("invalid_billing_config", f"plan_label must be string in {label}.{k}")
+            out[k.strip().lower()] = {
+                "billing_mode": mode,
+                "subscription_included_zero_marginal": sub_zero,
+                "plan_label": plan_label,
+            }
+        return out
+
+    ci_raw = raw.get("ci") or {}
+    if not isinstance(ci_raw, dict):
+        raise CostError("invalid_billing_config", "ci section must be an object")
+    default_os = str(ci_raw.get("default_runner_os") or UNKNOWN).strip().lower()
+    if default_os not in ALLOWED_RUNNER_OS:
+        raise CostError("invalid_billing_config", "Invalid ci.default_runner_os")
+    default_tier = str(ci_raw.get("default_runner_tier") or UNKNOWN).strip().lower()
+    if default_tier not in ALLOWED_RUNNER_TIERS:
+        raise CostError("invalid_billing_config", "Invalid ci.default_runner_tier")
+    pub_free = ci_raw.get("public_standard_runners_free", False)
+    if not isinstance(pub_free, bool):
+        raise CostError("invalid_billing_config", "ci.public_standard_runners_free must be boolean")
+    ci_sub_zero = ci_raw.get("subscription_included_zero_marginal", False)
+    if not isinstance(ci_sub_zero, bool):
+        raise CostError("invalid_billing_config", "ci.subscription_included_zero_marginal must be boolean")
+    priv_mode = str(ci_raw.get("private_repo_plan_mode") or UNKNOWN).strip().lower()
+    if priv_mode not in ALLOWED_CI_PLAN_MODES:
+        raise CostError("invalid_billing_config", "Invalid ci.private_repo_plan_mode")
+    rates_pm: dict[str, Decimal] = {}
+    for os_key, rate_val in (ci_raw.get("rates_per_minute") or {}).items():
+        os_norm = str(os_key).strip().lower()
+        if os_norm not in ALLOWED_RUNNER_OS or os_norm == UNKNOWN:
+            raise CostError("invalid_billing_config", f"Invalid ci.rates_per_minute key {os_key}")
+        rates_pm[os_norm] = _to_nonneg_decimal(rate_val, f"ci.rates_per_minute.{os_norm}")
+
+    hosted_usage: dict[str, list[dict[str, Any]]] = {}
+    raw_hu = raw.get("hosted_usage")
+    if raw_hu is not None:
+        if not isinstance(raw_hu, dict):
+            raise CostError("invalid_billing_config", "hosted_usage must be an object keyed by repo#number")
+        for pr_k, items in raw_hu.items():
+            norm_k = _parse_pr_key(pr_k)
+            if norm_k is None or not isinstance(items, list):
+                raise CostError("invalid_billing_config", "hosted_usage requires valid repo#number -> list")
+            validated_items: list[dict[str, Any]] = []
+            for h_idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise CostError("invalid_billing_config", f"hosted_usage.{norm_k}[{h_idx}] must be an object")
+                outcome = str(item.get("outcome") or "succeeded").strip().lower()
+                if outcome not in ALLOWED_OUTCOMES:
+                    raise CostError("invalid_billing_config", f"hosted_usage.{norm_k}[{h_idx}].outcome invalid")
+                if item.get("attempt_index") is not None and not _is_int(item.get("attempt_index")):
+                    raise CostError("invalid_billing_config", f"hosted_usage.{norm_k}[{h_idx}].attempt_index must be int")
+                validated_items.append(dict(item, outcome=outcome))
+            hosted_usage[norm_k] = validated_items
+
+    invoice_overrides: dict[str, dict[str, Decimal]] = {}
+    raw_inv = raw.get("invoice_overrides")
+    if raw_inv is not None:
+        if not isinstance(raw_inv, dict):
+            raise CostError("invalid_billing_config", "invoice_overrides must be an object keyed by repo#number")
+        for pr_k, cat_map in raw_inv.items():
+            norm_k = _parse_pr_key(pr_k)
+            if norm_k is None or not isinstance(cat_map, dict):
+                raise CostError("invalid_billing_config", "invoice_overrides requires valid repo#number -> object")
+            parsed_cats: dict[str, Decimal] = {}
+            for cat_name, usd_val in cat_map.items():
+                if cat_name not in ("author", "specialist", "hosted_review", "retries", "ci"):
+                    raise CostError("invalid_billing_config", f"Unsupported category in invoice_overrides: {cat_name}")
+                parsed_cats[cat_name] = _to_nonneg_decimal(usd_val, f"invoice_overrides.{norm_k}.{cat_name}")
+            invoice_overrides[norm_k] = parsed_cats
+
+    private_pricing = None
+    if raw.get("pricing") is not None:
+        private_pricing = normalize_pricing_table(raw["pricing"], source_kind="private")
+
+    return {
+        "providers": _parse_mode_map(raw.get("providers"), "providers"),
+        "models": _parse_mode_map(raw.get("models"), "models"),
+        "vendors": _parse_mode_map(raw.get("vendors"), "vendors"),
+        "ci": {
+            "default_runner_os": default_os,
+            "default_runner_tier": default_tier,
+            "public_standard_runners_free": pub_free,
+            "private_repo_plan_mode": priv_mode,
+            "subscription_included_zero_marginal": ci_sub_zero,
+            "rates_per_minute": rates_pm,
+        },
+        "hosted_usage": hosted_usage,
+        "invoice_overrides": invoice_overrides,
+        "private_pricing": private_pricing,
+    }
+
+
+def _resolve_billing_mode(
+    billing_cfg: dict[str, Any],
+    *,
+    provider: str = UNKNOWN,
+    model: str = UNKNOWN,
+    vendor: str | None = None,
+) -> dict[str, Any]:
+    if vendor:
+        v = billing_cfg["vendors"].get(vendor.lower())
+        if v:
+            return v
+    if provider != UNKNOWN and model != UNKNOWN:
+        m_full = billing_cfg["models"].get(f"{provider}/{model}".lower())
+        if m_full:
+            return m_full
+    if model != UNKNOWN:
+        m_bare = billing_cfg["models"].get(model.lower())
+        if m_bare:
+            return m_bare
+    if provider != UNKNOWN:
+        p = billing_cfg["providers"].get(provider.lower())
+        if p:
+            return p
+    return {"billing_mode": UNKNOWN, "subscription_included_zero_marginal": False, "plan_label": None}
+
+
+# ---------------------------------------------------------------------------
+# Token validation & rate-card pricing helpers
+# ---------------------------------------------------------------------------
+
+def _validate_tokens(raw: Any, *, coarse_1k: bool, field: str) -> tuple[dict[str, int] | None, str | None]:
+    """Return (tokens_dict, missing_reason). Never coerces missing/null token counts to 0."""
+    if raw is None:
+        return None, "token_counts_unavailable"
+    if not isinstance(raw, dict):
+        raise CostError("invalid_tokens", f"{field} must be an object")
+    if coarse_1k and raw.get("granularity") != "1k":
+        raise CostError("invalid_tokens", f"{field}.granularity must be '1k'")
+    out: dict[str, int] = {}
+    for tf in TOKEN_FIELDS:
+        if tf not in raw or raw[tf] is None:
+            return None, f"token_field_missing_or_null:{tf}"
+        iv = _to_nonneg_int(raw[tf], f"{field}.{tf}")
+        if coarse_1k and (iv % 1000 != 0):
+            raise CostError("invalid_tokens", f"{field}.{tf} must be a multiple of 1000")
+        out[tf] = iv
+    return out, None
+
+
+def _price_tokens(
+    tokens: dict[str, int],
+    rates: dict[str, Decimal],
+    *,
+    coarse_1k: bool,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (point_usd, low_usd, high_usd) in exact Decimal USD.
+
+    For coarse 1k tokens, bounds contain the full preimage across both standard
+    nearest-1k rounding and round_coarse_1k (0 -> [0, 499], 1000 -> [1, 1499],
+    k*1000 -> [k*1000 - 500, k*1000 + 499]).
+    """
+    point = Decimal("0")
+    low = Decimal("0")
+    high = Decimal("0")
+    for tf in TOKEN_FIELDS:
+        cnt = tokens[tf]
+        rate = rates[tf]
+        point += (Decimal(cnt) * rate) / ONE_MILLION
+        if coarse_1k:
+            if cnt == 0:
+                lo_cnt, hi_cnt = 0, 499
+            elif cnt == 1000:
+                lo_cnt, hi_cnt = 1, 1499
+            else:
+                lo_cnt, hi_cnt = cnt - 500, cnt + 499
+            low += (Decimal(lo_cnt) * rate) / ONE_MILLION
+            high += (Decimal(hi_cnt) * rate) / ONE_MILLION
+        else:
+            low += (Decimal(cnt) * rate) / ONE_MILLION
+            high += (Decimal(cnt) * rate) / ONE_MILLION
+    return point, low, high
+
+
+def _add_token_dicts(dst: dict[str, int], src: dict[str, int]) -> None:
+    for tf in TOKEN_FIELDS:
+        dst[tf] = dst.get(tf, 0) + int(src.get(tf, 0))
+
+
+# ---------------------------------------------------------------------------
+# Category accumulator (enforces 4 strictly separated accounting planes)
+# ---------------------------------------------------------------------------
+
+class CategoryAccumulator:
+    def __init__(self, category: str) -> None:
+        self.category = category
+        self.applicable = False
+        self.actual_usd: Decimal | None = None
+        self.actual_known_count = 0
+        self.actual_unknown_count = 0
+        self.actual_verified_zero = True
+        self.actual_sources: set[str] = set()
+
+        self.est_usd: Decimal | None = None
+        self.est_low: Decimal | None = None
+        self.est_high: Decimal | None = None
+        self.est_known_count = 0
+        self.est_unknown_count = 0
+        self.est_bases: set[str] = set()
+        self.est_sources: set[str] = set()
+        self.pricing_digests: set[str] = set()
+
+        self.sub_observed = False
+        self.sub_unknown = False
+        self.sub_modes: set[str] = set()
+        self.sub_requests = 0
+        self.sub_tokens: dict[str, int] = {tf: 0 for tf in TOKEN_FIELDS}
+        self.sub_has_tokens = False
+        self.sub_tokens_private = False
+        self.sub_runner_minutes = Decimal("0")
+        self.sub_minutes_private = False
+        self.sub_providers: set[str] = set()
+        self.sub_plan_labels: set[str] = set()
+
+        self.unknown_components: list[dict[str, Any]] = []
+        self._seen_unknown: set[tuple[str, str, str | None]] = set()
+        self.counts: dict[str, Any] = {}
+        self.notes: list[str] = []
+
+    def mark_applicable(self) -> None:
+        self.applicable = True
+
+    def add_actual(self, usd: Decimal, source: str) -> None:
+        self.applicable = True
+        self.actual_usd = usd if self.actual_usd is None else (self.actual_usd + usd)
+        self.actual_known_count += 1
+        if usd > 0:
+            self.actual_verified_zero = False
+        self.actual_sources.add(source)
+
+    def add_actual_unknown(self, component: str, reason: str, detail: str | None = None) -> None:
+        self.applicable = True
+        self.actual_unknown_count += 1
+        self.actual_verified_zero = False
+        self.add_unknown(component, reason, detail)
+
+    def add_estimate(
+        self,
+        point: Decimal,
+        low: Decimal,
+        high: Decimal,
+        *,
+        basis: str,
+        source: str,
+        pricing_digest: str | None = None,
+    ) -> None:
+        self.applicable = True
+        self.est_usd = point if self.est_usd is None else (self.est_usd + point)
+        self.est_low = low if self.est_low is None else (self.est_low + low)
+        self.est_high = high if self.est_high is None else (self.est_high + high)
+        self.est_known_count += 1
+        self.est_bases.add(basis)
+        self.est_sources.add(source)
+        if pricing_digest:
+            self.pricing_digests.add(pricing_digest)
+
+    def add_estimate_unknown(self, component: str, reason: str, detail: str | None = None) -> None:
+        self.applicable = True
+        self.est_unknown_count += 1
+        self.add_unknown(component, reason, detail)
+
+    def add_subscription(
+        self,
+        *,
+        mode: str = "subscription",
+        provider: str | None = None,
+        requests: int = 0,
+        tokens: dict[str, int] | None = None,
+        tokens_private: bool = False,
+        runner_minutes: Decimal = Decimal("0"),
+        minutes_private: bool = False,
+        plan_label: str | None = None,
+    ) -> None:
+        self.applicable = True
+        self.sub_observed = True
+        self.sub_modes.add(mode)
+        if provider and provider != UNKNOWN:
+            self.sub_providers.add(_safe_token(provider))
+        self.sub_requests += requests
+        if tokens is not None:
+            _add_token_dicts(self.sub_tokens, tokens)
+            self.sub_has_tokens = True
+            if tokens_private:
+                self.sub_tokens_private = True
+        self.sub_runner_minutes += runner_minutes
+        if minutes_private:
+            self.sub_minutes_private = True
+        if plan_label:
+            self.sub_plan_labels.add(plan_label)
+
+    def mark_subscription_unknown(self) -> None:
+        self.applicable = True
+        self.sub_unknown = True
+
+    def add_unknown(self, component: str, reason: str, detail: str | None = None) -> None:
+        safe_comp = _safe_token(component, "unknown_component")
+        safe_reason = _safe_token(reason, UNKNOWN)
+        safe_detail = None if (detail is None or has_privacy_leak(detail)) else detail
+        key = (safe_comp, safe_reason, safe_detail)
+        if key not in self._seen_unknown:
+            self._seen_unknown.add(key)
+            self.unknown_components.append({
+                "component": safe_comp,
+                "reason": safe_reason,
+                "detail": safe_detail,
+            })
+
+    def finalize(self) -> dict[str, Any]:
+        if not self.applicable:
+            return {
+                "status": "not_applicable",
+                "actual_incremental_spend": {
+                    "status": "not_applicable",
+                    "usd": 0.0,
+                    "verified_zero": True,
+                    "sources": [],
+                },
+                "equivalent_api_estimate": {
+                    "status": "not_applicable",
+                    "usd": 0.0,
+                    "usd_low": 0.0,
+                    "usd_high": 0.0,
+                    "basis": None,
+                    "sources": [],
+                    "pricing_digests": [],
+                },
+                "subscription_usage": {
+                    "status": "none",
+                    "billing_modes": [],
+                    "requests": 0,
+                    "tokens": None,
+                    "tokens_private": False,
+                    "runner_minutes": 0.0,
+                    "minutes_private": False,
+                    "providers": [],
+                    "plan_labels": [],
+                },
+                "unknown_components": [],
+                "counts": self.counts,
+                "notes": self.notes,
+            }
+
+        if self.actual_known_count > 0 and self.actual_unknown_count == 0:
+            actual_status = "known"
+        elif self.actual_known_count > 0:
+            actual_status = "partial"
+        else:
+            actual_status = UNKNOWN
+
+        if self.est_known_count > 0 and self.est_unknown_count == 0:
+            est_status = "known"
+        elif self.est_known_count > 0:
+            est_status = "partial"
+        else:
+            est_status = UNKNOWN
+
+        if self.sub_observed:
+            sub_status = "observed"
+        elif self.sub_unknown:
+            sub_status = UNKNOWN
+        else:
+            sub_status = "none"
+
+        est_basis: str | None
+        if not self.est_bases:
+            est_basis = None
+        elif len(self.est_bases) == 1:
+            est_basis = next(iter(self.est_bases))
+        else:
+            est_basis = "mixed"
+
+        has_any_known = (actual_status == "known" or est_status == "known" or self.sub_observed)
+        has_any_unknown = (
+            bool(self.unknown_components)
+            or actual_status in (UNKNOWN, "partial")
+            or est_status in (UNKNOWN, "partial")
+        )
+        if not has_any_unknown and has_any_known:
+            cat_status = "known"
+        elif has_any_known or self.actual_known_count > 0 or self.est_known_count > 0:
+            cat_status = "partial"
+        else:
+            cat_status = UNKNOWN
+
+        return {
+            "status": cat_status,
+            "actual_incremental_spend": {
+                "status": actual_status,
+                "usd": _dec_to_float(self.actual_usd) if self.actual_known_count > 0 else None,
+                "verified_zero": bool(
+                    actual_status == "known"
+                    and self.actual_usd is not None
+                    and self.actual_usd == Decimal("0")
+                    and self.actual_verified_zero
+                ),
+                "sources": sorted(self.actual_sources),
+            },
+            "equivalent_api_estimate": {
+                "status": est_status,
+                "usd": _dec_to_float(self.est_usd) if self.est_known_count > 0 else None,
+                "usd_low": _dec_to_float(self.est_low) if self.est_known_count > 0 else None,
+                "usd_high": _dec_to_float(self.est_high) if self.est_known_count > 0 else None,
+                "basis": est_basis,
+                "sources": sorted(self.est_sources),
+                "pricing_digests": sorted(self.pricing_digests),
+            },
+            "subscription_usage": {
+                "status": sub_status,
+                "billing_modes": sorted(self.sub_modes),
+                "requests": self.sub_requests,
+                "tokens": dict(self.sub_tokens) if self.sub_has_tokens else None,
+                "tokens_private": self.sub_tokens_private,
+                "runner_minutes": float(self.sub_runner_minutes.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+                "minutes_private": self.sub_minutes_private,
+                "providers": sorted(self.sub_providers),
+                "plan_labels": sorted(self.sub_plan_labels),
+            },
+            "unknown_components": self.unknown_components,
+            "counts": self.counts,
+            "notes": self.notes,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Unified actual-spend & subscription precedence (single source of truth)
+# ---------------------------------------------------------------------------
+
+def _apply_actual_and_subscription(
+    acc: CategoryAccumulator,
+    *,
+    component: str,
+    mode_info: dict[str, Any],
+    provider: str,
+    tokens: dict[str, int] | None,
+    tokens_private: bool,
+    actual_cost_usd: Decimal | None,
+    actual_source: str,
+    requests: int,
+) -> None:
+    """Apply consistent actual-spend and subscription precedence across all branches.
+
+    Precedence:
+      1. Positive reported actual_cost_usd > 0 is ALWAYS retained (even on zero_cost/subscription).
+      2. zero_cost mode with no positive charge -> verified $0.
+      3. subscription mode -> record subscription_usage; verified $0 only when
+         subscription_included_zero_marginal is explicitly True.
+      4. api_payg mode -> explicit 0.0 from API billing source is known $0; None stays unknown.
+      5. unknown mode -> unconfigured 0.0 NEVER certifies verified $0.
+    """
+    mode = mode_info["billing_mode"]
+    has_positive_charge = actual_cost_usd is not None and actual_cost_usd > 0
+
+    if mode == "subscription":
+        acc.add_subscription(
+            mode="subscription",
+            provider=provider,
+            requests=requests,
+            tokens=tokens,
+            tokens_private=tokens_private,
+            plan_label=mode_info.get("plan_label"),
+        )
+        if has_positive_charge:
+            acc.add_actual(actual_cost_usd, actual_source)
+        elif mode_info.get("subscription_included_zero_marginal"):
+            acc.add_actual(Decimal("0"), "private_billing_config")
+        else:
+            acc.add_actual_unknown(component, "subscription_marginal_spend_unseparated")
+        return
+
+    if has_positive_charge:
+        acc.add_actual(actual_cost_usd, actual_source)
+        if mode == UNKNOWN:
+            acc.mark_subscription_unknown()
+        return
+
+    if mode == "zero_cost":
+        acc.add_actual(Decimal("0"), "verified_zero_cost_route")
+    elif mode == "api_payg":
+        if actual_cost_usd is not None and actual_cost_usd == 0:
+            acc.add_actual(Decimal("0"), actual_source)
+        else:
+            acc.add_actual_unknown(component, "api_payg_invoice_not_provided")
+    else:
+        if actual_cost_usd is not None and actual_cost_usd == 0:
+            acc.add_actual_unknown(component, "provider_billing_mode_unknown_zero_unverified")
+        else:
+            acc.add_actual_unknown(component, "provider_billing_mode_unknown")
+        acc.mark_subscription_unknown()
+
+
+def _resolve_rates_with_source(
+    provider: str,
+    model: str,
+    public_pricing: dict[str, Any],
+    billing_cfg: dict[str, Any],
+) -> tuple[dict[str, Decimal] | None, str | None, str | None]:
+    rates = _lookup_model_rates(public_pricing, provider, model)
+    if rates is not None:
+        return rates, "public_pricing", public_pricing.get("digest")
+    priv = billing_cfg.get("private_pricing")
+    if isinstance(priv, dict):
+        rates = _lookup_model_rates(priv, provider, model)
+        if rates is not None:
+            return rates, "private_pricing_config", priv.get("digest")
+    return None, None, None
+
+
+def _apply_model_usage_to_acc(
+    acc: CategoryAccumulator,
+    *,
+    component: str,
+    provider: str,
+    model: str,
+    tokens: dict[str, int] | None,
+    token_missing_reason: str | None,
+    coarse_1k: bool,
+    tokens_private: bool,
+    actual_cost_usd: Decimal | None,
+    actual_source: str,
+    requests: int,
+    billing_cfg: dict[str, Any],
+    public_pricing: dict[str, Any],
+    mode_override: dict[str, Any] | None = None,
+) -> None:
+    mode_info = mode_override if mode_override is not None else _resolve_billing_mode(billing_cfg, provider=provider, model=model)
+    _apply_actual_and_subscription(
+        acc,
+        component=component,
+        mode_info=mode_info,
+        provider=provider,
+        tokens=tokens,
+        tokens_private=tokens_private,
+        actual_cost_usd=actual_cost_usd,
+        actual_source=actual_source,
+        requests=requests,
+    )
+
+    if tokens is not None:
+        rates, rate_src, digest = _resolve_rates_with_source(provider, model, public_pricing, billing_cfg)
+        if rates is not None and rate_src is not None:
+            pt, lo, hi = _price_tokens(tokens, rates, coarse_1k=coarse_1k)
+            est_source = (
+                "local_ledger_exact_tokens"
+                if tokens_private
+                else ("private_pricing_config" if rate_src == "private_pricing_config" else "public_coarse_tokens")
+            )
+            acc.add_estimate(
+                pt,
+                lo,
+                hi,
+                basis="coarse_1k_tokens" if coarse_1k else "exact_tokens",
+                source=est_source,
+                pricing_digest=digest,
+            )
+        else:
+            acc.add_estimate_unknown(component, "model_pricing_rate_missing", f"{provider}/{model}")
+    else:
+        acc.add_estimate_unknown(component, token_missing_reason or "token_counts_unavailable")
+
+
+# ---------------------------------------------------------------------------
+# Input indexing & deduplication helpers
+# ---------------------------------------------------------------------------
+
+def index_local_ledger(rows: Any) -> dict[str, list[dict[str, Any]]]:
+    """Index private 0600 pr-provenance.jsonl ledger rows by normalized 'owner/repo#number'."""
+    if rows is None:
+        return {}
+    items = rows if isinstance(rows, list) else [rows]
+    by_pr: dict[str, dict[str, dict[str, Any]]] = {}
+    for idx, row in enumerate(items):
+        if not isinstance(row, dict):
+            raise CostError("invalid_local_ledger", f"Ledger entry {idx} must be a JSON object")
+        pr_key = _parse_pr_key(row.get("pr_ref"))
+        if pr_key is None and isinstance(row.get("repo"), str) and _is_int(row.get("pr_number")):
+            pr_key = _normalize_pr_key(row["repo"], row["pr_number"])
+        if pr_key is None:
+            continue
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        cur = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+        head = cur.get("head_sha") or row.get("head_sha")
+        dedupe_key = str(head).lower() if isinstance(head, str) and SHA_RE.fullmatch(head.lower()) else f"hash:{_canonical_digest12(row)}"
+        # Latest valid write for a given (pr_key, head_sha) supersedes stale refreshes.
+        by_pr.setdefault(pr_key, {})[dedupe_key] = row
+    return {k: list(v.values()) for k, v in by_pr.items()}
+
+
+def index_review_evidence(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    items = raw if isinstance(raw, list) else [raw]
+    out: dict[str, dict[str, Any]] = {}
+    for idx, row in enumerate(items):
+        if not isinstance(row, dict):
+            raise CostError("invalid_review_evidence", f"Review evidence entry {idx} must be an object")
+        repo = row.get("repo")
+        num = row.get("number")
+        if isinstance(repo, str) and _is_int(num) and num >= 1:
+            out[_normalize_pr_key(repo, num)] = row
+    return out
+
+
+def index_provenance_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        if raw.get("schema_version") == 1 and isinstance(raw.get("current"), dict):
+            raise CostError("invalid_provenance_map", "Provenance input must be keyed by 'owner/repo#number'")
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            pk = _parse_pr_key(k)
+            if pk is None or not isinstance(v, dict):
+                raise CostError("invalid_provenance_map", "Provenance map requires valid 'owner/repo#number' keys")
+            out[pk] = v
+        return out
+    raise CostError("invalid_provenance_map", "Provenance input must be a JSON object keyed by 'owner/repo#number'")
+
+
+def index_ci_billing(raw: Any) -> dict[str, dict[int, dict[str, Any]]]:
+    """Index private CI billing rows by pr_key -> check_run_id -> metadata."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CostError("invalid_ci_billing", "CI billing input must be a JSON object")
+    out: dict[str, dict[int, dict[str, Any]]] = {}
+    for pr_k, entries in raw.items():
+        norm_k = _parse_pr_key(pr_k)
+        if norm_k is None or not isinstance(entries, list):
+            raise CostError("invalid_ci_billing", "CI billing requires 'owner/repo#number' -> list")
+        by_id: dict[int, dict[str, Any]] = {}
+        for idx, item in enumerate(entries):
+            if not isinstance(item, dict) or not _is_int(item.get("check_run_id")):
+                raise CostError("invalid_ci_billing", f"CI billing entry {idx} requires integer check_run_id")
+            by_id[int(item["check_run_id"])] = item
+        out[norm_k] = by_id
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Revision-scoped local accounting (author, specialist, local retries)
+# ---------------------------------------------------------------------------
+
+def _validate_provenance_payload(prov: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Validate pr-provenance:v1 shape and unique head_shas; fail closed on invalid payloads."""
+    if not isinstance(prov, dict) or prov.get("schema_version") != 1:
+        raise CostError("invalid_provenance_payload", "Provenance payload requires schema_version 1")
+    cur = prov.get("current")
+    if not isinstance(cur, dict):
+        raise CostError("invalid_provenance_payload", "Provenance payload requires current object")
+    cur_head = cur.get("head_sha")
+    if not isinstance(cur_head, str) or not SHA_RE.fullmatch(cur_head.lower()):
+        raise CostError("invalid_provenance_payload", "Provenance current.head_sha must be a 40-hex SHA")
+    raw_revs = prov.get("revisions", [])
+    if raw_revs is None:
+        raw_revs = []
+    if not isinstance(raw_revs, list):
+        raise CostError("invalid_provenance_payload", "Provenance revisions must be a list")
+
+    seen_heads = {cur_head.lower()}
+    valid_revs: list[dict[str, Any]] = []
+    for idx, rev in enumerate(raw_revs):
+        if not isinstance(rev, dict):
+            raise CostError("invalid_provenance_payload", f"Provenance revisions[{idx}] must be an object")
+        rhead = rev.get("head_sha")
+        if not isinstance(rhead, str) or not SHA_RE.fullmatch(rhead.lower()):
+            raise CostError("invalid_provenance_payload", f"Provenance revisions[{idx}].head_sha invalid")
+        rhead_l = rhead.lower()
+        if rhead_l in seen_heads:
+            raise CostError("duplicate_provenance_revision_head", f"Duplicate revision head in provenance: {rhead_l[:7]}")
+        seen_heads.add(rhead_l)
+        valid_revs.append(rev)
+    return cur, valid_revs
+
+
+def _extract_current_revision_contributors(
+    cur: dict[str, Any],
+) -> tuple[set[tuple[str, str]], set[str], set[str], int, int, bool]:
+    """Return (all_model_keys, author_roles, specialist_roles, failed_attempts, skipped_attempts, has_unknown_model)."""
+    all_models: set[tuple[str, str]] = set()
+    author_roles: set[str] = set()
+    spec_roles: set[str] = set()
+    failed = 0
+    skipped = 0
+    has_unknown_model = False
+
+    for entry in (cur.get("development") or []):
+        if not isinstance(entry, dict):
+            continue
+        role = _safe_token(entry.get("role"))
+        actor_type = str(entry.get("actor_type") or UNKNOWN)
+        is_human_only = (actor_type == "human" and role == "human_manual")
+        if role in SPECIALIST_ROLES:
+            spec_roles.add(role)
+        elif not is_human_only:
+            author_roles.add(role)
+
+        entry_had_model = False
+        for att in (entry.get("attempts") or []):
+            if not isinstance(att, dict):
+                continue
+            outc = str(att.get("outcome") or "").lower()
+            if outc == "skipped":
+                skipped += 1
+                continue
+            if outc == "failed":
+                failed += 1
+            mk = _model_identity_key(att)
+            if mk is not None:
+                all_models.add(mk)
+                entry_had_model = True
+            elif not is_human_only:
+                has_unknown_model = True
+        for s in (entry.get("succeeded") or []):
+            mk = _model_identity_key(s)
+            if mk is not None:
+                all_models.add(mk)
+                entry_had_model = True
+            elif not is_human_only:
+                has_unknown_model = True
+        if not is_human_only and not entry_had_model:
+            has_unknown_model = True
+
+    ir = cur.get("internal_review") if isinstance(cur.get("internal_review"), dict) else {}
+    ir_mode = str(ir.get("mode") or UNKNOWN)
+    for p_entry in (ir.get("passes") or []):
+        if not isinstance(p_entry, dict):
+            continue
+        indep = str(p_entry.get("independence") or "")
+        is_human_pass = indep == "independent_human_local"
+        is_spec_pass = indep not in ("self_same_session", "independent_human_local", "")
+        if is_spec_pass:
+            spec_roles.add("internal_review")
+        pass_had_model = False
+        for att in (p_entry.get("attempts") or []):
+            if not isinstance(att, dict):
+                continue
+            outc = str(att.get("outcome") or "").lower()
+            if outc == "skipped":
+                skipped += 1
+                continue
+            if outc == "failed":
+                failed += 1
+            mk = _model_identity_key(att)
+            if mk is not None:
+                all_models.add(mk)
+                pass_had_model = True
+            elif not is_human_pass:
+                has_unknown_model = True
+        psuc = p_entry.get("succeeded")
+        if isinstance(psuc, dict):
+            mk = _model_identity_key(psuc)
+            if mk is not None:
+                all_models.add(mk)
+                pass_had_model = True
+            elif not is_human_pass:
+                has_unknown_model = True
+        elif isinstance(psuc, list):
+            for s in psuc:
+                mk = _model_identity_key(s)
+                if mk is not None:
+                    all_models.add(mk)
+                    pass_had_model = True
+                elif not is_human_pass:
+                    has_unknown_model = True
+        if is_spec_pass and not pass_had_model:
+            has_unknown_model = True
+    if ir_mode in ("independent_subagent", "independent_fresh_session", "mixed"):
+        spec_roles.add("internal_review")
+        if not (ir.get("passes") or []):
+            has_unknown_model = True
+
+    return all_models, author_roles, spec_roles, failed, skipped, has_unknown_model
+
+
+def _extract_prior_revision_contributors(
+    rev: dict[str, Any],
+) -> tuple[set[tuple[str, str]], set[str], set[str], bool]:
+    """Extract all contributing model keys, roles, and unknown-model flag from a prior revision."""
+    all_models: set[tuple[str, str]] = set()
+    author_roles: set[str] = set()
+    spec_roles: set[str] = set()
+    has_unknown_model = False
+    for dm in (rev.get("dev_succeeded") or []):
+        if not isinstance(dm, dict):
+            continue
+        role = _safe_token(dm.get("role"), "primary_author")
+        if role in SPECIALIST_ROLES:
+            spec_roles.add(role)
+        else:
+            author_roles.add(role)
+        mk = _model_identity_key(dm)
+        if mk is not None:
+            all_models.add(mk)
+        elif role != "human_manual":
+            has_unknown_model = True
+    rmode = str(rev.get("internal_review_mode") or UNKNOWN)
+    if rmode in ("independent_subagent", "independent_fresh_session", "mixed"):
+        spec_roles.add("internal_review")
+        if not (rev.get("internal_review_succeeded") or []):
+            has_unknown_model = True
+    for irm in (rev.get("internal_review_succeeded") or []):
+        if not isinstance(irm, dict):
+            continue
+        if irm.get("independence") not in ("self_same_session", "independent_human_local", None):
+            spec_roles.add("internal_review")
+        mk = _model_identity_key(irm)
+        if mk is not None:
+            all_models.add(mk)
+        elif irm.get("independence") != "independent_human_local":
+            has_unknown_model = True
+    return all_models, author_roles, spec_roles, has_unknown_model
+
+
+def _aggregate_billing_mode(
+    all_models: set[tuple[str, str]],
+    billing_cfg: dict[str, Any],
+    *,
+    has_unknown_model: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Resolve a shared billing mode ONLY if all contributing models are known and agree."""
+    if not all_models or has_unknown_model:
+        return {"billing_mode": UNKNOWN, "subscription_included_zero_marginal": False, "plan_label": None}, UNKNOWN
+    resolved = [_resolve_billing_mode(billing_cfg, provider=p, model=m) for p, m in sorted(all_models)]
+    modes = {r["billing_mode"] for r in resolved}
+    if len(modes) != 1:
+        return {"billing_mode": UNKNOWN, "subscription_included_zero_marginal": False, "plan_label": None}, UNKNOWN
+    sole_mode = next(iter(modes))
+    providers = {p for p, _m in all_models if p != UNKNOWN}
+    sole_prov = next(iter(providers)) if len(providers) == 1 else UNKNOWN
+    if sole_mode == "subscription":
+        all_zero_marg = all(r.get("subscription_included_zero_marginal") for r in resolved)
+        plan_labels = {r.get("plan_label") for r in resolved if r.get("plan_label")}
+        return {
+            "billing_mode": "subscription",
+            "subscription_included_zero_marginal": all_zero_marg,
+            "plan_label": next(iter(plan_labels)) if len(plan_labels) == 1 else None,
+        }, sole_prov
+    return {"billing_mode": sole_mode, "subscription_included_zero_marginal": False, "plan_label": None}, sole_prov
+
+
+def _account_author_specialist_and_local_retries(
+    baseline: dict[str, Any],
+    ledger_rows: list[dict[str, Any]],
+    prov_payload: dict[str, Any] | None,
+    billing_cfg: dict[str, Any],
+    public_pricing: dict[str, Any],
+    author_acc: CategoryAccumulator,
+    specialist_acc: CategoryAccumulator,
+    retries_acc: CategoryAccumulator,
+) -> dict[str, Any]:
+    """Reconcile local telemetry per head_sha (granular > aggregate > public > uncovered)."""
+    auth = baseline.get("authorship") or {}
+    auth_mode = str(auth.get("authorship_mode") or UNKNOWN)
+    witness_status = str(auth.get("witness_status") or UNKNOWN)
+    dev_entries = auth.get("development") if isinstance(auth.get("development"), list) else []
+    ir = auth.get("internal_review") if isinstance(auth.get("internal_review"), dict) else {}
+    pr_head_raw = (baseline.get("pr") or {}).get("head_sha")
+    pr_head = pr_head_raw.lower() if isinstance(pr_head_raw, str) and SHA_RE.fullmatch(pr_head_raw.lower()) else None
+
+    baseline_current_failed = 0
+    author_models: set[str] = set()
+    specialist_models: set[str] = set()
+    author_roles_seen: set[str] = set()
+    specialist_roles_seen: set[str] = set()
+    baseline_current_model_keys: set[tuple[str, str]] = set()
+
+    for entry in dev_entries:
+        if not isinstance(entry, dict):
+            continue
+        role = _safe_token(entry.get("role"))
+        actor_type = str(entry.get("actor_type") or UNKNOWN)
+        failed = int(entry.get("failed_attempts") or 0) if _is_int(entry.get("failed_attempts")) else 0
+        baseline_current_failed += max(0, failed)
+        models = [m for m in (entry.get("succeeded_models") or []) if isinstance(m, str)]
+        for m in models:
+            mk = _model_identity_key(m)
+            if mk is not None:
+                baseline_current_model_keys.add(mk)
+        if role in SPECIALIST_ROLES:
+            specialist_roles_seen.add(role)
+            specialist_models.update(models)
+        elif actor_type != "human" or role != "human_manual":
+            author_roles_seen.add(role)
+            author_models.update(models)
+
+    ir_mode = str(ir.get("mode") or UNKNOWN)
+    ir_pass_count = int(ir.get("pass_count") or 0) if _is_int(ir.get("pass_count")) else 0
+    ir_models = [m for m in (ir.get("succeeded_models") or []) if isinstance(m, str)]
+    if ir_mode in ("independent_subagent", "independent_fresh_session", "mixed") or (
+        ir_pass_count > 0 and ir_mode not in ("none", "self_review", "independent_human_local")
+    ):
+        specialist_roles_seen.add("internal_review")
+        specialist_models.update(ir_models)
+        for m in ir_models:
+            mk = _model_identity_key(m)
+            if mk is not None:
+                baseline_current_model_keys.add(mk)
+
+    if witness_status == "mismatch":
+        author_acc.add_unknown("authorship_provenance", "provenance_witness_digest_mismatch")
+    if str(auth.get("telemetry_status") or UNKNOWN) in ("partial", "missing"):
+        author_acc.mark_applicable()
+        author_acc.add_unknown("authorship_telemetry", f"telemetry_{auth.get('telemetry_status')}")
+
+    # Validate public provenance payload if supplied (reject entire mismatched payload before indexing revisions).
+    prov_by_head: dict[str, tuple[str, dict[str, Any]]] = {}
+    prov_head_mismatched = False
+    if prov_payload is not None:
+        cur_p, rev_list = _validate_provenance_payload(prov_payload)
+        cur_p_head = cur_p["head_sha"].lower()
+        if pr_head is not None and cur_p_head != pr_head:
+            prov_head_mismatched = True
+            author_acc.mark_applicable()
+            author_acc.add_actual_unknown("provenance_payload", "provenance_head_mismatch")
+            author_acc.add_estimate_unknown("provenance_payload", "provenance_head_mismatch")
+        else:
+            prov_by_head[cur_p_head] = ("current", cur_p)
+            for rev in rev_list:
+                prov_by_head[rev["head_sha"].lower()] = ("prior", rev)
+
+    # Index private ledger rows by head_sha (preserving any non-SHA rows under synthetic keys).
+    ledger_by_head: dict[str, dict[str, Any]] = {}
+    unheaded_ledger: list[dict[str, Any]] = []
+    for row in ledger_rows:
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        cur = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+        h = cur.get("head_sha") or row.get("head_sha")
+        if isinstance(h, str) and SHA_RE.fullmatch(h.lower()):
+            ledger_by_head[h.lower()] = row
+        else:
+            unheaded_ledger.append(row)
+
+    # Collect ordered universe of known PR revision heads.
+    ordered_heads: list[str] = []
+    seen_ordered: set[str] = set()
+
+    def _add_head(sha: Any) -> None:
+        if isinstance(sha, str) and SHA_RE.fullmatch(sha.lower()):
+            sl = sha.lower()
+            if sl not in seen_ordered:
+                seen_ordered.add(sl)
+                ordered_heads.append(sl)
+
+    for rev in (baseline.get("revisions") or []):
+        if isinstance(rev, dict):
+            _add_head(rev.get("head_sha"))
+    for h in ledger_by_head:
+        _add_head(h)
+    for h in prov_by_head:
+        _add_head(h)
+    if pr_head is not None:
+        _add_head(pr_head)
+
+    # Manual-only PR with zero AI activity and zero ledger/provenance telemetry.
+    if (
+        auth_mode == "manual_only"
+        and not author_models
+        and not specialist_models
+        and not ledger_rows
+        and not prov_by_head
+        and not prov_head_mismatched
+    ):
+        author_acc.counts = {"roles": [], "models": [], "revisions_with_telemetry": 0, "manual_only": True}
+        specialist_acc.counts = {"roles": [], "models": [], "internal_review_passes": 0, "revisions_with_telemetry": 0}
+        return {
+            "local_failed_attempts": 0,
+            "local_skipped_attempts": 0,
+            "author_unseparated_actual_roles": set(),
+        }
+
+    total_local_failed = 0
+    total_local_skipped = 0
+    current_head_failed_recorded = 0
+    author_revs_with_tel = 0
+    spec_revs_with_tel = 0
+    author_unseparated_actual_roles: set[str] = set()
+    any_unseparated_specialist = False
+    any_unseparated_retries = False
+    any_head_had_granular_spec = False
+    any_head_had_granular_retry = False
+
+    baseline_has_unknown_model = False
+    for entry in dev_entries:
+        if not isinstance(entry, dict):
+            continue
+        role = _safe_token(entry.get("role"))
+        actor_type = str(entry.get("actor_type") or UNKNOWN)
+        if not (actor_type == "human" and role == "human_manual"):
+            models_e = [m for m in (entry.get("succeeded_models") or []) if isinstance(m, str)]
+            if not models_e or any(_model_identity_key(m) is None for m in models_e):
+                baseline_has_unknown_model = True
+    if ir_mode in ("independent_subagent", "independent_fresh_session", "mixed") and (
+        not ir_models or any(_model_identity_key(m) is None for m in ir_models)
+    ):
+        baseline_has_unknown_model = True
+
+    def _merge_head_contributors(
+        lrow: dict[str, Any] | None,
+        p_entry: tuple[str, dict[str, Any]] | None,
+        is_current: bool,
+    ) -> tuple[set[tuple[str, str]], set[str], set[str], int, int, bool]:
+        """Union all contributing models, roles, failure counts, and unknown flags across same-head sources."""
+        models: set[tuple[str, str]] = set()
+        a_roles: set[str] = set()
+        s_roles: set[str] = set()
+        failed_c = 0
+        skipped_c = 0
+        unk_model = False
+
+        if lrow is not None:
+            payload = lrow.get("payload") if isinstance(lrow.get("payload"), dict) else {}
+            cur = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+            if cur:
+                lm, la, ls, lf, lsk, lunk = _extract_current_revision_contributors(cur)
+                models |= lm
+                a_roles |= la
+                s_roles |= ls
+                failed_c = max(failed_c, lf)
+                skipped_c = max(skipped_c, lsk)
+                unk_model = unk_model or lunk
+
+        if p_entry is not None:
+            p_kind, p_obj = p_entry
+            if p_kind == "current":
+                pm, pa, ps, pf, psk, punk = _extract_current_revision_contributors(p_obj)
+                models |= pm
+                a_roles |= pa
+                s_roles |= ps
+                failed_c = max(failed_c, pf)
+                skipped_c = max(skipped_c, psk)
+                unk_model = unk_model or punk
+            else:
+                pm, pa, ps, punk = _extract_prior_revision_contributors(p_obj)
+                models |= pm
+                a_roles |= pa
+                s_roles |= ps
+                unk_model = unk_model or punk
+
+        if is_current:
+            if baseline_current_failed > failed_c:
+                # Baseline reports failed attempts not explained by detailed attempts[] in ledger/provenance.
+                unk_model = True
+            models |= baseline_current_model_keys
+            a_roles |= author_roles_seen
+            s_roles |= specialist_roles_seen
+            failed_c = max(failed_c, baseline_current_failed)
+            unk_model = unk_model or baseline_has_unknown_model
+
+        return models, a_roles, s_roles, failed_c, skipped_c, unk_model
+
+    def _process_granular(
+        head_tag: str,
+        g_rows: list[dict[str, Any]],
+        is_current: bool,
+        expected_author_roles: set[str],
+        expected_spec_roles: set[str],
+        expected_failed: int,
+    ) -> None:
+        nonlocal total_local_failed, total_local_skipped, current_head_failed_recorded
+        nonlocal author_revs_with_tel, spec_revs_with_tel, any_head_had_granular_spec, any_head_had_granular_retry
+        head_author_roles_covered: set[str] = set()
+        head_spec_roles_covered: set[str] = set()
+        head_failed = 0
+        for g_idx, gr in enumerate(g_rows):
+            if not isinstance(gr, dict):
+                raise CostError("invalid_local_ledger", f"role_metrics[{g_idx}] must be an object")
+            role = _safe_token(gr.get("role"))
+            outcome = str(gr.get("outcome") or "succeeded").strip().lower()
+            if outcome not in ALLOWED_OUTCOMES:
+                raise CostError("invalid_role_outcome", f"Unsupported role_metrics outcome: {outcome}")
+            if outcome == "skipped":
+                total_local_skipped += 1
+                continue
+            prov, model, _eff = _parse_model_token(
+                gr.get("model_ref") or {"provider": gr.get("provider"), "model": gr.get("model"), "effort": gr.get("effort")}
+            )
+            tokens, tok_miss = _validate_tokens(gr.get("tokens"), coarse_1k=False, field=f"role_metrics[{g_idx}].tokens")
+            act_usd = (
+                _to_nonneg_decimal(gr["actual_cost_usd"], f"role_metrics[{g_idx}].actual_cost_usd")
+                if gr.get("actual_cost_usd") is not None
+                else None
+            )
+            reqs = _to_nonneg_int(gr.get("requests", 1), f"role_metrics[{g_idx}].requests")
+            if outcome == "failed":
+                head_failed += max(1, reqs)
+                any_head_had_granular_retry = True
+                target_acc, comp_prefix = retries_acc, "local_retry"
+            elif role in SPECIALIST_ROLES or gr.get("category") == "specialist":
+                head_spec_roles_covered.add(role)
+                if role in ("code_reviewer", "security_reviewer", "code", "security", "reviewer"):
+                    head_spec_roles_covered.add("internal_review")
+                any_head_had_granular_spec = True
+                specialist_roles_seen.add(role)
+                if prov != UNKNOWN and model != UNKNOWN:
+                    specialist_models.add(f"{prov}/{model}")
+                target_acc, comp_prefix = specialist_acc, "specialist"
+            else:
+                head_author_roles_covered.add(role)
+                author_roles_seen.add(role)
+                if prov != UNKNOWN and model != UNKNOWN:
+                    author_models.add(f"{prov}/{model}")
+                target_acc, comp_prefix = author_acc, "author"
+            _apply_model_usage_to_acc(
+                target_acc,
+                component=f"{comp_prefix}:{head_tag}:{role}:{g_idx}",
+                provider=prov,
+                model=model,
+                tokens=tokens,
+                token_missing_reason=tok_miss,
+                coarse_1k=False,
+                tokens_private=True,
+                actual_cost_usd=act_usd,
+                actual_source="local_ledger_exact",
+                requests=reqs,
+                billing_cfg=billing_cfg,
+                public_pricing=public_pricing,
+            )
+        if head_author_roles_covered:
+            author_revs_with_tel += 1
+        if head_spec_roles_covered:
+            spec_revs_with_tel += 1
+        total_local_failed += head_failed
+        if is_current:
+            current_head_failed_recorded += head_failed
+
+        # Reconcile expected author, specialist, and retry coverage independently on EVERY head.
+        missing_author = expected_author_roles - head_author_roles_covered
+        if missing_author:
+            author_acc.add_actual_unknown(f"author:{head_tag}", "granular_ledger_omits_author_role", ",".join(sorted(missing_author)))
+            author_acc.add_estimate_unknown(f"author:{head_tag}", "granular_ledger_omits_author_role", ",".join(sorted(missing_author)))
+        missing_spec = expected_spec_roles - head_spec_roles_covered
+        if missing_spec:
+            specialist_roles_seen.update(missing_spec)
+            for mrole in sorted(missing_spec):
+                specialist_acc.add_actual_unknown(f"specialist:{head_tag}:{mrole}", "granular_ledger_omits_specialist_role")
+                specialist_acc.add_estimate_unknown(f"specialist:{head_tag}:{mrole}", "granular_ledger_omits_specialist_role")
+        if expected_failed > head_failed:
+            retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
+            retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
+
+    def _process_aggregate(
+        head_tag: str,
+        *,
+        tokens: dict[str, int] | None,
+        tok_miss: str | None,
+        coarse_1k: bool,
+        tokens_private: bool,
+        actual_cost_usd: Decimal | None,
+        actual_source: str,
+        all_models: set[tuple[str, str]],
+        has_unknown_model: bool,
+        spec_roles: set[str],
+        rev_failed: int,
+        rev_skipped: int,
+        is_current: bool,
+    ) -> None:
+        nonlocal total_local_failed, total_local_skipped, current_head_failed_recorded
+        nonlocal author_revs_with_tel, any_unseparated_specialist, any_unseparated_retries
+        specialist_roles_seen.update(spec_roles)
+        total_local_failed += rev_failed
+        total_local_skipped += rev_skipped
+        if is_current:
+            current_head_failed_recorded += rev_failed
+        mixed_roles = bool(spec_roles or rev_failed > 0 or (is_current and baseline_current_failed > 0))
+        if tokens is not None or actual_cost_usd is not None:
+            author_revs_with_tel += 1
+            shared_mode, shared_prov = _aggregate_billing_mode(all_models, billing_cfg, has_unknown_model=has_unknown_model)
+            if len(all_models) == 1 and not has_unknown_model:
+                prov, model = next(iter(all_models))
+                _apply_model_usage_to_acc(
+                    author_acc,
+                    component=f"author_rev:{head_tag}",
+                    provider=prov,
+                    model=model,
+                    tokens=tokens,
+                    token_missing_reason=tok_miss,
+                    coarse_1k=coarse_1k,
+                    tokens_private=tokens_private,
+                    actual_cost_usd=actual_cost_usd,
+                    actual_source=actual_source,
+                    requests=1,
+                    billing_cfg=billing_cfg,
+                    public_pricing=public_pricing,
+                    mode_override=shared_mode,
+                )
+            else:
+                _apply_actual_and_subscription(
+                    author_acc,
+                    component=f"author_rev:{head_tag}",
+                    mode_info=shared_mode,
+                    provider=shared_prov,
+                    tokens=tokens,
+                    tokens_private=tokens_private,
+                    actual_cost_usd=actual_cost_usd,
+                    actual_source=actual_source,
+                    requests=1,
+                )
+                reason = (
+                    "unresolved_model_contributor"
+                    if has_unknown_model
+                    else ("multi_model_unseparated_tokens" if len(all_models) > 1 else "model_identity_unknown")
+                )
+                author_acc.add_estimate_unknown(f"author_rev:{head_tag}", reason)
+            if mixed_roles:
+                if spec_roles:
+                    any_unseparated_specialist = True
+                    if actual_cost_usd is not None and actual_cost_usd > 0:
+                        author_unseparated_actual_roles.add("specialist")
+                if rev_failed > 0 or (is_current and baseline_current_failed > 0):
+                    any_unseparated_retries = True
+                    if actual_cost_usd is not None and actual_cost_usd > 0:
+                        author_unseparated_actual_roles.add("retries")
+                author_acc.add_unknown(
+                    f"author_rev:{head_tag}",
+                    "includes_unseparated_specialist_or_retry_usage",
+                    ",".join(sorted(spec_roles)) if spec_roles else "local_retries",
+                )
+                note = "PR-level aggregate totals include unseparated specialist or local retry usage; not double-counted in specialist/retries."
+                if note not in author_acc.notes:
+                    author_acc.notes.append(note)
+        else:
+            author_acc.add_actual_unknown(f"author_rev:{head_tag}", tok_miss or "revision_telemetry_missing")
+            author_acc.add_estimate_unknown(f"author_rev:{head_tag}", tok_miss or "revision_telemetry_missing")
+
+    # Reconcile every known revision head cleanly (granular > aggregate > public > uncovered).
+    if ordered_heads:
+        for head in ordered_heads:
+            is_current = (head == pr_head)
+            head_tag = head[:7]
+            lrow = ledger_by_head.get(head)
+            p_entry = prov_by_head.get(head)
+
+            if lrow is not None:
+                c_models, c_auth_roles, c_spec_roles, c_fail, c_skip, c_unk = _merge_head_contributors(lrow, p_entry, is_current)
+                author_roles_seen.update(c_auth_roles)
+                lm = lrow.get("local_metrics") if isinstance(lrow.get("local_metrics"), dict) else {}
+                rm = lm.get("role_metrics") or lrow.get("role_metrics")
+                if isinstance(rm, list) and rm:
+                    _process_granular(head_tag, rm, is_current, c_auth_roles, c_spec_roles, c_fail)
+                    continue
+                # Select actual spend and token telemetry independently: fall back to same-head coarse tokens when exact missing.
+                exact_tokens, tok_miss = _validate_tokens(
+                    lm.get("exact_tokens"), coarse_1k=False, field=f"ledger[{head_tag}].exact_tokens"
+                )
+                use_tokens = exact_tokens
+                use_coarse = False
+                use_private_tok = True
+                if use_tokens is None and p_entry is not None:
+                    ct_fb, ct_miss = _validate_tokens(
+                        p_entry[1].get("coarse_tokens"), coarse_1k=True, field=f"provenance[{head_tag}].coarse_tokens"
+                    )
+                    if ct_fb is not None:
+                        use_tokens = ct_fb
+                        tok_miss = None
+                        use_coarse = True
+                        use_private_tok = False
+                    elif tok_miss is None:
+                        tok_miss = ct_miss
+                exact_cost = (
+                    _to_nonneg_decimal(lm["exact_cost_usd"], f"ledger[{head_tag}].exact_cost_usd")
+                    if lm.get("exact_cost_usd") is not None
+                    else None
+                )
+                _process_aggregate(
+                    head_tag,
+                    tokens=use_tokens,
+                    tok_miss=tok_miss,
+                    coarse_1k=use_coarse,
+                    tokens_private=use_private_tok,
+                    actual_cost_usd=exact_cost,
+                    actual_source="local_ledger_exact",
+                    all_models=c_models,
+                    has_unknown_model=c_unk,
+                    spec_roles=c_spec_roles,
+                    rev_failed=c_fail,
+                    rev_skipped=c_skip,
+                    is_current=is_current,
+                )
+            elif p_entry is not None:
+                c_models, c_auth_roles, c_spec_roles, c_fail, c_skip, c_unk = _merge_head_contributors(None, p_entry, is_current)
+                author_roles_seen.update(c_auth_roles)
+                ct, tok_miss = _validate_tokens(
+                    p_entry[1].get("coarse_tokens"), coarse_1k=True, field=f"provenance[{head_tag}].coarse_tokens"
+                )
+                _process_aggregate(
+                    head_tag,
+                    tokens=ct,
+                    tok_miss=tok_miss,
+                    coarse_1k=True,
+                    tokens_private=False,
+                    actual_cost_usd=None,
+                    actual_source="none",
+                    all_models=c_models,
+                    has_unknown_model=c_unk,
+                    spec_roles=c_spec_roles,
+                    rev_failed=c_fail,
+                    rev_skipped=c_skip,
+                    is_current=is_current,
+                )
+            else:
+                # Uncovered revision head: keep explicitly unknown instead of silently omitting!
+                reason = (
+                    "provenance_absent_or_invalid"
+                    if (is_current and auth.get("status") != "present")
+                    else "revision_telemetry_not_supplied"
+                )
+                author_acc.add_actual_unknown(f"author_rev:{head_tag}", reason)
+                author_acc.add_estimate_unknown(f"author_rev:{head_tag}", reason)
+                if is_current:
+                    for m_tok in sorted(author_models):
+                        p, m, _e = _parse_model_token(m_tok)
+                        mi = _resolve_billing_mode(billing_cfg, provider=p, model=m)
+                        if mi["billing_mode"] == "subscription":
+                            author_acc.add_subscription(mode="subscription", provider=p, requests=1, plan_label=mi.get("plan_label"))
+    else:
+        # No revision heads available at all: fall back to baseline authorship summary.
+        if author_roles_seen or author_models or auth.get("status") != "present":
+            reason = "provenance_absent_or_invalid" if auth.get("status") != "present" else "local_token_telemetry_not_supplied"
+            author_acc.add_actual_unknown("author_development", reason)
+            author_acc.add_estimate_unknown("author_development", reason)
+
+    # Also process any unheaded ledger rows (e.g., manual entries without head_sha).
+    for u_idx, lrow in enumerate(unheaded_ledger):
+        lm = lrow.get("local_metrics") if isinstance(lrow.get("local_metrics"), dict) else {}
+        rm = lm.get("role_metrics") or lrow.get("role_metrics")
+        if isinstance(rm, list) and rm:
+            _process_granular(f"unheaded_{u_idx}", rm, False, set(), set(), 0)
+        else:
+            exact_tokens, tok_miss = _validate_tokens(lm.get("exact_tokens"), coarse_1k=False, field=f"ledger_u[{u_idx}].exact_tokens")
+            exact_cost = (
+                _to_nonneg_decimal(lm["exact_cost_usd"], f"ledger_u[{u_idx}].exact_cost_usd")
+                if lm.get("exact_cost_usd") is not None
+                else None
+            )
+            _process_aggregate(
+                f"unheaded_{u_idx}",
+                tokens=exact_tokens,
+                tok_miss=tok_miss,
+                coarse_1k=False,
+                tokens_private=True,
+                actual_cost_usd=exact_cost,
+                actual_source="local_ledger_exact",
+                all_models=set(baseline_current_model_keys),
+                has_unknown_model=baseline_has_unknown_model,
+                spec_roles=set(specialist_roles_seen),
+                rev_failed=0,
+                rev_skipped=0,
+                is_current=False,
+            )
+
+    # Reconcile baseline current-head failed attempts without collapsing prior-revision failures.
+    if baseline_current_failed > current_head_failed_recorded:
+        total_local_failed += (baseline_current_failed - current_head_failed_recorded)
+
+    # Propagate uncovered or unseparated specialist & local retry activity.
+    if specialist_roles_seen:
+        if any_unseparated_specialist:
+            specialist_acc.mark_applicable()
+            specialist_acc.add_actual_unknown("specialist_sessions", "unseparated_from_pr_aggregate")
+            specialist_acc.add_estimate_unknown("specialist_sessions", "unseparated_from_pr_aggregate")
+        elif not any_head_had_granular_spec:
+            specialist_acc.mark_applicable()
+            specialist_acc.add_actual_unknown("specialist_sessions", "specialist_token_telemetry_not_supplied")
+            specialist_acc.add_estimate_unknown("specialist_sessions", "specialist_token_telemetry_not_supplied")
+            for m_tok in sorted(specialist_models):
+                p, m, _e = _parse_model_token(m_tok)
+                mi = _resolve_billing_mode(billing_cfg, provider=p, model=m)
+                if mi["billing_mode"] == "subscription":
+                    specialist_acc.add_subscription(mode="subscription", provider=p, requests=1, plan_label=mi.get("plan_label"))
+
+    if total_local_failed > 0:
+        if any_unseparated_retries:
+            retries_acc.mark_applicable()
+            retries_acc.add_actual_unknown("local_failed_attempts", "unseparated_from_pr_aggregate")
+            retries_acc.add_estimate_unknown("local_failed_attempts", "unseparated_from_pr_aggregate")
+        elif not any_head_had_granular_retry:
+            retries_acc.mark_applicable()
+            retries_acc.add_actual_unknown("local_failed_attempts", "local_retry_token_telemetry_not_supplied")
+            retries_acc.add_estimate_unknown("local_failed_attempts", "local_retry_token_telemetry_not_supplied")
+
+    author_acc.counts = {
+        "roles": sorted(author_roles_seen),
+        "models": sorted(author_models),
+        "revisions_with_telemetry": author_revs_with_tel,
+        "revisions_observed": len(ordered_heads),
+    }
+    specialist_acc.counts = {
+        "roles": sorted(specialist_roles_seen),
+        "models": sorted(specialist_models),
+        "internal_review_passes": ir_pass_count if "internal_review" in specialist_roles_seen else 0,
+        "revisions_with_telemetry": spec_revs_with_tel,
+    }
+    return {
+        "local_failed_attempts": total_local_failed,
+        "local_skipped_attempts": total_local_skipped,
+        "author_unseparated_actual_roles": author_unseparated_actual_roles,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Hosted review & retry accounting (with delivery cutoff & dismissed reviews)
+# ---------------------------------------------------------------------------
+
+def _delivery_cutoff_dt(baseline: dict[str, Any]) -> datetime | None:
+    pr = baseline.get("pr") or {}
+    if pr.get("merged"):
+        return _parse_ts(pr.get("merged_at"))
+    if str(pr.get("state") or "").lower() == "closed":
+        return _parse_ts(pr.get("closed_at"))
+    return None
+
+
+def _account_hosted_reviews_and_retries(
+    baseline: dict[str, Any],
+    review_ev: dict[str, Any] | None,
+    hosted_usage_items: list[dict[str, Any]],
+    billing_cfg: dict[str, Any],
+    public_pricing: dict[str, Any],
+    hosted_acc: CategoryAccumulator,
+    retries_acc: CategoryAccumulator,
+) -> dict[str, int]:
+    """Account succeeded/dismissed hosted reviews separately from failed retry attempts within cutoff."""
+    rev_sec = baseline.get("review_evidence") or {}
+    entries = rev_sec.get("entries") if isinstance(rev_sec.get("entries"), list) else []
+    failures = rev_sec.get("failures") if isinstance(rev_sec.get("failures"), list) else []
+    dismissed_refs = rev_sec.get("dismissed_refs") if isinstance(rev_sec.get("dismissed_refs"), list) else []
+    cutoff_dt = _delivery_cutoff_dt(baseline)
+
+    route_by_ref: dict[tuple[Any, Any], dict[str, Any]] = {}
+    if isinstance(review_ev, dict):
+        for r in (review_ev.get("evidence") or []):
+            if isinstance(r, dict):
+                route_by_ref[(r.get("source"), r.get("id"))] = r.get("route") or {}
+
+    # Separate hosted_usage strictly by validated outcome (skipped ignored, failed never overwrites succeeded).
+    usage_succeeded: dict[tuple[str, Any], dict[str, Any]] = {}
+    usage_failed_indexed: dict[tuple[str, Any, int], dict[str, Any]] = {}
+    usage_failed_unindexed: dict[tuple[str, Any], list[dict[str, Any]]] = {}
+    for hu in hosted_usage_items:
+        outcome = str(hu.get("outcome") or "succeeded").lower()
+        if outcome == "skipped":
+            continue
+        src = str(hu.get("source") or "comment")
+        rid = hu.get("id")
+        if outcome == "failed":
+            aidx = hu.get("attempt_index")
+            if _is_int(aidx):
+                usage_failed_indexed[(src, rid, int(aidx))] = hu
+            else:
+                usage_failed_unindexed.setdefault((src, rid), []).append(hu)
+        else:
+            usage_succeeded[(src, rid)] = hu
+
+    standard_reviews = 0
+    benchmark_reviews = 0
+    dismissed_reviews = 0
+    post_cutoff_excluded = 0
+    hosted_failed_attempts = 0
+    hosted_skipped_attempts = 0
+    seen_review_ids: set[tuple[str, Any]] = set()
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sub_dt = _parse_ts(entry.get("submitted"))
+        if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
+            post_cutoff_excluded += 1
+            continue
+
+        src = str(entry.get("source") or UNKNOWN)
+        rid = entry.get("id")
+        seen_review_ids.add((src, rid))
+        actor = str(entry.get("actor") or UNKNOWN)
+        if entry.get("benchmark") is True:
+            benchmark_reviews += 1
+        else:
+            standard_reviews += 1
+
+        hu = usage_succeeded.get((src, rid))
+        hu_tokens, hu_tok_miss = (
+            _validate_tokens(hu.get("tokens"), coarse_1k=False, field="hosted_usage.tokens")
+            if hu
+            else (None, "token_counts_unavailable")
+        )
+        hu_usd = (
+            _to_nonneg_decimal(hu["actual_cost_usd"], "hosted_usage.actual_cost_usd")
+            if (hu and hu.get("actual_cost_usd") is not None)
+            else None
+        )
+
+        if actor == "custom":
+            route = route_by_ref.get((src, rid))
+            prov_status = str(entry.get("provenance_status") or UNKNOWN)
+            route_ok = (prov_status == "present") and (route is None or route.get("status") == "present")
+            if route_ok and entry.get("succeeded_model"):
+                prov, model, _eff = _parse_model_token(entry["succeeded_model"])
+            else:
+                # Never trust declared_model when provenance is missing/invalid/conflict!
+                prov, model = UNKNOWN, UNKNOWN
+                if not route_ok:
+                    hosted_acc.add_unknown(f"hosted_review:{src}:{rid}", f"hosted_provenance_{_safe_token(prov_status)}")
+
+            _apply_model_usage_to_acc(
+                hosted_acc,
+                component=f"hosted_review:{src}:{rid}",
+                provider=prov,
+                model=model,
+                tokens=hu_tokens,
+                token_missing_reason=hu_tok_miss,
+                coarse_1k=False,
+                tokens_private=bool(hu_tokens is not None),
+                actual_cost_usd=hu_usd,
+                actual_source="hosted_usage_private",
+                requests=1,
+                billing_cfg=billing_cfg,
+                public_pricing=public_pricing,
+            )
+
+            # Require matching verified provenance (route_ok) before trusting route.attempts for pricing/zero-cost.
+            attempts = (
+                route.get("attempts")
+                if (route_ok and isinstance(route, dict) and isinstance(route.get("attempts"), list) and route.get("attempts"))
+                else None
+            )
+            baseline_f_cnt = int(entry.get("failed_attempts") or 0) if _is_int(entry.get("failed_attempts")) else 0
+            consumed_indexed: set[tuple[str, Any, int]] = set()
+            if attempts is not None:
+                route_failed = 0
+                for a_idx, att in enumerate(attempts):
+                    if not isinstance(att, dict):
+                        continue
+                    outcome = str(att.get("outcome") or "").lower()
+                    if outcome == "skipped":
+                        hosted_skipped_attempts += 1
+                        continue
+                    if outcome != "failed":
+                        continue
+                    route_failed += 1
+                    hosted_failed_attempts += 1
+                    ap, am, _ae = _parse_model_token(att)
+                    rhu = usage_failed_indexed.get((src, rid, a_idx))
+                    if rhu is not None:
+                        consumed_indexed.add((src, rid, a_idx))
+                    elif usage_failed_unindexed.get((src, rid)):
+                        rhu = usage_failed_unindexed[(src, rid)].pop(0)
+                    rtok, rtok_miss = (
+                        _validate_tokens(rhu.get("tokens"), coarse_1k=False, field="hosted_usage.retry.tokens")
+                        if rhu
+                        else (None, "token_counts_unavailable")
+                    )
+                    rusd = (
+                        _to_nonneg_decimal(rhu["actual_cost_usd"], "hosted_usage.retry.actual_cost_usd")
+                        if (rhu and rhu.get("actual_cost_usd") is not None)
+                        else None
+                    )
+                    _apply_model_usage_to_acc(
+                        retries_acc,
+                        component=f"hosted_retry:{src}:{rid}:{a_idx}",
+                        provider=ap,
+                        model=am,
+                        tokens=rtok,
+                        token_missing_reason=rtok_miss,
+                        coarse_1k=False,
+                        tokens_private=bool(rtok is not None),
+                        actual_cost_usd=rusd,
+                        actual_source="hosted_usage_private",
+                        requests=1,
+                        billing_cfg=billing_cfg,
+                        public_pricing=public_pricing,
+                    )
+                # Reconcile any leftover unmatched failed hosted_usage rows for this review (never silently drop charges!).
+                leftover_rows = [
+                    rhu for (fs, fid, ai), rhu in sorted(usage_failed_indexed.items())
+                    if fs == src and fid == rid and (fs, fid, ai) not in consumed_indexed
+                ] + list(usage_failed_unindexed.pop((src, rid), []))
+                for l_idx, rhu in enumerate(leftover_rows):
+                    rtok, rtok_miss = _validate_tokens(rhu.get("tokens"), coarse_1k=False, field="hosted_usage.retry.tokens")
+                    rusd = (
+                        _to_nonneg_decimal(rhu["actual_cost_usd"], "hosted_usage.retry.actual_cost_usd")
+                        if rhu.get("actual_cost_usd") is not None
+                        else None
+                    )
+                    _apply_model_usage_to_acc(
+                        retries_acc,
+                        component=f"hosted_retry_unmatched:{src}:{rid}:{l_idx}",
+                        provider=UNKNOWN,
+                        model=UNKNOWN,
+                        tokens=rtok,
+                        token_missing_reason=rtok_miss,
+                        coarse_1k=False,
+                        tokens_private=bool(rtok is not None),
+                        actual_cost_usd=rusd,
+                        actual_source="hosted_usage_private",
+                        requests=1,
+                        billing_cfg=billing_cfg,
+                        public_pricing=public_pricing,
+                    )
+                    retries_acc.add_unknown(f"hosted_retry_unmatched:{src}:{rid}:{l_idx}", "hosted_retry_usage_unmatched_in_route")
+                total_covered_f = route_failed + len(leftover_rows)
+                if baseline_f_cnt > total_covered_f:
+                    extra = baseline_f_cnt - total_covered_f
+                    hosted_failed_attempts += extra + len(leftover_rows)
+                    retries_acc.add_actual_unknown(f"hosted_retry:{src}:{rid}", "hosted_retry_count_exceeds_route")
+                    retries_acc.add_estimate_unknown(f"hosted_retry:{src}:{rid}", "hosted_retry_count_exceeds_route")
+                else:
+                    hosted_failed_attempts += len(leftover_rows)
+            else:
+                # Consume any supplied indexed or unindexed failed hosted_usage rows even without verified route_by_ref.
+                matched_failed_rows = [
+                    rhu for (fs, fid, _ai), rhu in sorted(usage_failed_indexed.items())
+                    if fs == src and fid == rid
+                ] + list(usage_failed_unindexed.pop((src, rid), []))
+                effective_f_cnt = max(baseline_f_cnt, len(matched_failed_rows))
+                hosted_failed_attempts += effective_f_cnt
+                for f_idx, rhu in enumerate(matched_failed_rows):
+                    # When provenance is unverified/conflicting, never trust unverified model identity for zero_cost!
+                    ap, am = (UNKNOWN, UNKNOWN) if not route_ok else _parse_model_token(rhu.get("model_ref") or rhu)[:2]
+                    rtok, rtok_miss = _validate_tokens(rhu.get("tokens"), coarse_1k=False, field="hosted_usage.retry.tokens")
+                    rusd = (
+                        _to_nonneg_decimal(rhu["actual_cost_usd"], "hosted_usage.retry.actual_cost_usd")
+                        if rhu.get("actual_cost_usd") is not None
+                        else None
+                    )
+                    _apply_model_usage_to_acc(
+                        retries_acc,
+                        component=f"hosted_retry:{src}:{rid}:{f_idx}",
+                        provider=ap,
+                        model=am,
+                        tokens=rtok,
+                        token_missing_reason=rtok_miss,
+                        coarse_1k=False,
+                        tokens_private=bool(rtok is not None),
+                        actual_cost_usd=rusd,
+                        actual_source="hosted_usage_private",
+                        requests=1,
+                        billing_cfg=billing_cfg,
+                        public_pricing=public_pricing,
+                    )
+                if effective_f_cnt > len(matched_failed_rows):
+                    retries_acc.add_actual_unknown(f"hosted_retry:{src}:{rid}", "hosted_retry_attempt_details_unavailable")
+                    retries_acc.add_estimate_unknown(f"hosted_retry:{src}:{rid}", "hosted_retry_tokens_unavailable")
+        else:
+            # External vendor bot (Copilot, CodeRabbit, etc.): use unified actual-spend precedence.
+            v_info = _resolve_billing_mode(billing_cfg, vendor=actor)
+            _apply_actual_and_subscription(
+                hosted_acc,
+                component=f"vendor_review:{_safe_token(actor)}:{rid}",
+                mode_info=v_info,
+                provider=actor,
+                tokens=None,
+                tokens_private=False,
+                actual_cost_usd=hu_usd,
+                actual_source="hosted_usage_private",
+                requests=1,
+            )
+            hosted_acc.add_estimate_unknown(f"vendor_review:{_safe_token(actor)}:{rid}", "vendor_tokens_not_exposed")
+
+    # Reconcile pre-cutoff dismissed bot reviews (billed/consumed review work omitted from active entries).
+    for dref in dismissed_refs:
+        if not isinstance(dref, dict):
+            continue
+        sub_dt = _parse_ts(dref.get("submitted"))
+        if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
+            post_cutoff_excluded += 1
+            continue
+        did = dref.get("id")
+        if ("review", did) in seen_review_ids:
+            continue
+        seen_review_ids.add(("review", did))
+        dismissed_reviews += 1
+        actor = str(dref.get("actor") or UNKNOWN)
+        hu = usage_succeeded.get(("review", did))
+        hu_usd = (
+            _to_nonneg_decimal(hu["actual_cost_usd"], "hosted_usage.dismissed.actual_cost_usd")
+            if (hu and hu.get("actual_cost_usd") is not None)
+            else None
+        )
+        v_info = _resolve_billing_mode(billing_cfg, vendor=actor)
+        _apply_actual_and_subscription(
+            hosted_acc,
+            component=f"dismissed_review:{_safe_token(actor)}:{did}",
+            mode_info=v_info,
+            provider=actor,
+            tokens=None,
+            tokens_private=False,
+            actual_cost_usd=hu_usd,
+            actual_source="hosted_usage_private",
+            requests=1,
+        )
+        hosted_acc.add_estimate_unknown(f"dismissed_review:{_safe_token(actor)}:{did}", "vendor_tokens_not_exposed")
+
+    # Failure stubs (e.g., Copilot unable_to_review) within delivery cutoff -> retries category.
+    for fail in failures:
+        if not isinstance(fail, dict):
+            continue
+        sub_dt = _parse_ts(fail.get("submitted"))
+        if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
+            post_cutoff_excluded += 1
+            continue
+        hosted_failed_attempts += 1
+        actor = str(fail.get("actor") or UNKNOWN)
+        fid = fail.get("id")
+        f_rows = usage_failed_unindexed.get(("review", fid)) or usage_failed_unindexed.get((actor, fid)) or []
+        fhu = f_rows[0] if f_rows else usage_failed_indexed.get(("review", fid, 0))
+        f_usd = (
+            _to_nonneg_decimal(fhu["actual_cost_usd"], "hosted_usage.failure.actual_cost_usd")
+            if (fhu and fhu.get("actual_cost_usd") is not None)
+            else None
+        )
+        v_info = _resolve_billing_mode(billing_cfg, vendor=actor)
+        _apply_actual_and_subscription(
+            retries_acc,
+            component=f"hosted_failure:{_safe_token(actor)}:{fid}",
+            mode_info=v_info,
+            provider=actor,
+            tokens=None,
+            tokens_private=False,
+            actual_cost_usd=f_usd,
+            actual_source="hosted_usage_private",
+            requests=1,
+        )
+        retries_acc.add_estimate_unknown(f"hosted_failure:{_safe_token(actor)}:{fid}", "vendor_tokens_not_exposed")
+
+    hosted_acc.counts = {
+        "total_reviews": standard_reviews + benchmark_reviews + dismissed_reviews,
+        "standard_reviews": standard_reviews,
+        "benchmark_reviews": benchmark_reviews,
+        "dismissed_reviews": dismissed_reviews,
+        "failure_stubs": len(failures),
+        "post_cutoff_excluded_reviews": post_cutoff_excluded,
+    }
+    return {
+        "hosted_failed_attempts": hosted_failed_attempts,
+        "hosted_skipped_attempts": hosted_skipped_attempts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CI & CI-rerun accounting (strictly disjoint, Actions-scoped defaults)
+# ---------------------------------------------------------------------------
+
+def _account_ci_and_ci_retries(
+    baseline: dict[str, Any],
+    ci_billing_map: dict[int, dict[str, Any]],
+    billing_cfg: dict[str, Any],
+    ci_acc: CategoryAccumulator,
+    retries_acc: CategoryAccumulator,
+) -> dict[str, int]:
+    """Account effective CI runs separately from same-SHA reruns without fabricating actual spend."""
+    repo_sec = baseline.get("repository") or {}
+    pr_sec = baseline.get("pr") or {}
+    verif = baseline.get("verification") or {}
+    refs = verif.get("refs") if isinstance(verif.get("refs"), list) else []
+    cutoff_dt = _delivery_cutoff_dt(baseline)
+    has_terminal_cutoff = bool(pr_sec.get("merged")) or str(pr_sec.get("state") or "").lower() == "closed"
+    repo_private = repo_sec.get("private")
+
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    post_merge_excluded = 0
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.get("source") != "check_run" or ref.get("category") != "ci":
+            continue
+        s_check = _parse_ts(ref.get("started_at"))
+        if (has_terminal_cutoff and ref.get("at_merge") is False) or (
+            cutoff_dt is not None and s_check is not None and s_check > cutoff_dt
+        ):
+            post_merge_excluded += 1
+            continue
+        key = (
+            str(ref.get("head_sha") or ""),
+            str(ref.get("name") or ""),
+            str(ref.get("app") or ""),
+        )
+        groups.setdefault(key, []).append(ref)
+
+    effective_runs = 0
+    rerun_attempts = 0
+    clock_skew_runs = 0
+    external_ci_runs = 0
+    total_wall_seconds = Decimal("0")
+    total_billable_minutes = 0
+    used_private_ci_minutes = False
+
+    def _run_sort_key(r: dict[str, Any]) -> tuple[str, str, int]:
+        return (
+            str(r.get("started_at") or ""),
+            str(r.get("completed_at") or ""),
+            int(r["id"]) if _is_int(r.get("id")) else 0,
+        )
+
+    ci_cfg = billing_cfg["ci"]
+
+    def _charge_run(run: dict[str, Any], target_acc: CategoryAccumulator, label: str) -> None:
+        nonlocal clock_skew_runs, external_ci_runs, total_wall_seconds, total_billable_minutes, used_private_ci_minutes
+        cid = run.get("id")
+        meta = ci_billing_map.get(int(cid)) if _is_int(cid) else None
+        app_slug = str(run.get("app") or "").strip().lower()
+        is_actions = app_slug in GITHUB_ACTIONS_APPS
+        s_dt = _parse_ts(run.get("started_at"))
+        e_dt = _parse_ts(run.get("completed_at"))
+        conclusion = str(run.get("conclusion") or "").lower()
+
+        # Parse authoritative explicit billing charges BEFORE skipped or clock-skew checks.
+        explicit_usd = (
+            _to_nonneg_decimal(meta["actual_usd"], f"ci_billing[{cid}].actual_usd")
+            if (meta and meta.get("actual_usd") is not None)
+            else None
+        )
+
+        if conclusion == "skipped":
+            if explicit_usd is not None and explicit_usd > 0:
+                target_acc.add_actual(explicit_usd, "private_ci_billing")
+                target_acc.add_estimate_unknown(label, "skipped_check_run_with_explicit_charge")
+            else:
+                target_acc.add_actual(Decimal("0"), "skipped_check_run")
+                target_acc.add_estimate(Decimal("0"), Decimal("0"), Decimal("0"), basis="ci_runner_rate", source="skipped_check_run")
+            return
+
+        if not is_actions:
+            external_ci_runs += 1
+
+        billable_min: int | None = None
+        minutes_from_private = False
+        if meta and meta.get("billable_minutes") is not None:
+            billable_min = _to_nonneg_int(meta["billable_minutes"], f"ci_billing[{cid}].billable_minutes")
+            minutes_from_private = True
+            used_private_ci_minutes = True
+        elif s_dt is not None and e_dt is not None:
+            if e_dt < s_dt:
+                clock_skew_runs += 1
+                if explicit_usd is not None and explicit_usd > 0:
+                    target_acc.add_actual(explicit_usd, "private_ci_billing")
+                else:
+                    target_acc.add_actual_unknown(label, "ci_clock_skew_negative_duration")
+                target_acc.add_estimate_unknown(label, "ci_clock_skew_negative_duration")
+                return
+            delta_sec = Decimal(str((e_dt - s_dt).total_seconds()))
+            total_wall_seconds += delta_sec
+            billable_min = math.ceil(float(delta_sec) / 60.0) if delta_sec > 0 else 0
+
+        if billable_min is not None:
+            total_billable_minutes += billable_min
+
+        # GitHub Actions defaults apply ONLY to verified GitHub Actions check runs!
+        runner_os = str((meta or {}).get("runner_os") or (ci_cfg["default_runner_os"] if is_actions else UNKNOWN)).strip().lower()
+        runner_tier = str((meta or {}).get("runner_tier") or (ci_cfg["default_runner_tier"] if is_actions else UNKNOWN)).strip().lower()
+        explicit_mode = str((meta or {}).get("billing_mode") or UNKNOWN).strip().lower()
+
+        eff_mode = explicit_mode
+        if eff_mode == UNKNOWN and is_actions:
+            if repo_private is False and runner_tier == "standard" and ci_cfg["public_standard_runners_free"]:
+                eff_mode = "public_free"
+            elif repo_private is True and ci_cfg["private_repo_plan_mode"] != UNKNOWN:
+                eff_mode = ci_cfg["private_repo_plan_mode"]
+
+        # 1. Actual incremental spend & subscription usage (never fabricate actual USD from rate estimates!)
+        if explicit_usd is not None and explicit_usd > 0:
+            target_acc.add_actual(explicit_usd, "private_ci_billing")
+            if eff_mode == "subscription" and billable_min is not None:
+                target_acc.add_subscription(
+                    mode="subscription",
+                    provider=app_slug or "github-actions",
+                    requests=1,
+                    runner_minutes=Decimal(billable_min),
+                    minutes_private=minutes_from_private,
+                )
+        elif eff_mode == "public_free" and is_actions:
+            target_acc.add_actual(Decimal("0"), "public_actions_runner")
+        elif eff_mode == "subscription":
+            if billable_min is not None:
+                target_acc.add_subscription(
+                    mode="subscription",
+                    provider=app_slug or "github-actions",
+                    requests=1,
+                    runner_minutes=Decimal(billable_min),
+                    minutes_private=minutes_from_private,
+                )
+            else:
+                target_acc.mark_subscription_unknown()
+            sub_zero = bool(
+                (meta and meta.get("subscription_included_zero_marginal") is True)
+                or (is_actions and ci_cfg["subscription_included_zero_marginal"])
+            )
+            if explicit_usd is not None and explicit_usd == 0:
+                target_acc.add_actual(Decimal("0"), "private_ci_billing")
+            elif sub_zero:
+                target_acc.add_actual(Decimal("0"), "private_billing_config")
+            else:
+                target_acc.add_actual_unknown(label, "ci_subscription_marginal_unverified")
+        elif eff_mode == "api_payg":
+            if explicit_usd is not None:
+                target_acc.add_actual(explicit_usd, "private_ci_billing")
+            else:
+                # Wall-clock rate estimates belong in equivalent_api_estimate, never actual_incremental_spend!
+                target_acc.add_actual_unknown(label, "ci_payg_billed_amount_not_provided")
+        else:
+            if not is_actions and meta is None:
+                reason = "external_ci_app_billing_unknown"
+            elif billable_min is None:
+                reason = "ci_duration_unavailable"
+            else:
+                reason = "ci_runner_tier_or_plan_unknown"
+            target_acc.add_actual_unknown(label, reason)
+            target_acc.mark_subscription_unknown()
+
+        # 2. Equivalent API / runner rate estimate
+        rate = ci_cfg["rates_per_minute"].get(runner_os) if (is_actions or meta is not None) else None
+        if billable_min is not None and rate is not None:
+            est = Decimal(billable_min) * rate
+            est_src = "private_ci_billing" if meta is not None else "private_pricing_config"
+            target_acc.add_estimate(est, est, est, basis="ci_runner_rate", source=est_src)
+        else:
+            if not is_actions and meta is None:
+                reason = "external_ci_app_rate_unknown"
+            elif billable_min is None:
+                reason = "ci_duration_unavailable"
+            else:
+                reason = "ci_runner_os_or_rate_unknown"
+            target_acc.add_estimate_unknown(label, reason)
+
+    for (_sha, _name, _app), runs in sorted(groups.items()):
+        ordered = sorted(runs, key=_run_sort_key)
+        for earlier in ordered[:-1]:
+            rerun_attempts += 1
+            _charge_run(earlier, retries_acc, f"ci_rerun:{earlier.get('id')}")
+        final_run = ordered[-1]
+        effective_runs += 1
+        _charge_run(final_run, ci_acc, f"ci_run:{final_run.get('id')}")
+
+    ci_acc.counts = {
+        "effective_ci_runs": effective_runs,
+        "external_ci_runs": external_ci_runs,
+        "post_merge_excluded_runs": post_merge_excluded,
+        "clock_skew_runs": clock_skew_runs,
+        "total_wall_seconds": float(total_wall_seconds.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
+        "total_billable_minutes": total_billable_minutes,
+        "billable_minutes_private": used_private_ci_minutes,
+        "repo_private": repo_private if isinstance(repo_private, bool) else UNKNOWN,
+    }
+    return {"ci_rerun_attempts": rerun_attempts}
+
+
+# ---------------------------------------------------------------------------
+# Totals aggregation, missing_data propagation & record assembly
+# ---------------------------------------------------------------------------
+
+def _aggregate_totals(categories: dict[str, dict[str, Any]], *, active_keys: tuple[str, ...]) -> dict[str, Any]:
+    actual_usd = Decimal("0")
+    actual_known = 0
+    actual_unknown = 0
+    actual_verified_zero = True
+    actual_sources: set[str] = set()
+
+    est_usd = Decimal("0")
+    est_low = Decimal("0")
+    est_high = Decimal("0")
+    est_known = 0
+    est_unknown = 0
+    est_bases: set[str] = set()
+    est_sources: set[str] = set()
+    pricing_digests: set[str] = set()
+
+    sub_observed = False
+    sub_unknown = False
+    sub_modes: set[str] = set()
+    sub_requests = 0
+    sub_tokens: dict[str, int] = {tf: 0 for tf in TOKEN_FIELDS}
+    sub_has_tokens = False
+    sub_tokens_private = False
+    sub_runner_minutes = Decimal("0")
+    sub_minutes_private = False
+    sub_providers: set[str] = set()
+    sub_plan_labels: set[str] = set()
+
+    unknown_costs: list[dict[str, Any]] = []
+    deferred_categories: list[str] = []
+
+    for key, cat in categories.items():
+        if key not in active_keys:
+            if str(cat.get("status") or "").startswith("deferred"):
+                deferred_categories.append(key)
+            continue
+        if cat.get("status") == "not_applicable":
+            continue
+
+        act = cat["actual_incremental_spend"]
+        if act["status"] == "known" and act["usd"] is not None:
+            v = Decimal(str(act["usd"]))
+            actual_usd += v
+            actual_known += 1
+            if not act.get("verified_zero") or v > 0:
+                actual_verified_zero = False
+            actual_sources.update(act.get("sources") or [])
+        elif act["status"] == "partial" and act["usd"] is not None:
+            actual_usd += Decimal(str(act["usd"]))
+            actual_known += 1
+            actual_unknown += 1
+            actual_verified_zero = False
+            actual_sources.update(act.get("sources") or [])
+        else:
+            actual_unknown += 1
+            actual_verified_zero = False
+
+        est = cat["equivalent_api_estimate"]
+        if est["status"] == "known" and est["usd"] is not None:
+            est_usd += Decimal(str(est["usd"]))
+            est_low += Decimal(str(est["usd_low"]))
+            est_high += Decimal(str(est["usd_high"]))
+            est_known += 1
+            if est.get("basis"):
+                est_bases.add(est["basis"])
+            est_sources.update(est.get("sources") or [])
+            pricing_digests.update(est.get("pricing_digests") or [])
+        elif est["status"] == "partial" and est["usd"] is not None:
+            est_usd += Decimal(str(est["usd"]))
+            est_low += Decimal(str(est["usd_low"]))
+            est_high += Decimal(str(est["usd_high"]))
+            est_known += 1
+            est_unknown += 1
+            if est.get("basis"):
+                est_bases.add(est["basis"])
+            est_sources.update(est.get("sources") or [])
+            pricing_digests.update(est.get("pricing_digests") or [])
+        else:
+            est_unknown += 1
+
+        sub = cat["subscription_usage"]
+        if sub["status"] == "observed":
+            sub_observed = True
+            sub_modes.update(sub.get("billing_modes") or [])
+            sub_requests += int(sub.get("requests") or 0)
+            if isinstance(sub.get("tokens"), dict):
+                _add_token_dicts(sub_tokens, sub["tokens"])
+                sub_has_tokens = True
+                if sub.get("tokens_private"):
+                    sub_tokens_private = True
+            sub_runner_minutes += Decimal(str(sub.get("runner_minutes") or 0))
+            if sub.get("minutes_private"):
+                sub_minutes_private = True
+            sub_providers.update(sub.get("providers") or [])
+            sub_plan_labels.update(sub.get("plan_labels") or [])
+        elif sub["status"] == UNKNOWN:
+            sub_unknown = True
+
+        for uc in (cat.get("unknown_components") or []):
+            unknown_costs.append({
+                "category": key,
+                "component": uc["component"],
+                "reason": uc["reason"],
+                "detail": uc.get("detail"),
+            })
+
+    if actual_known == 0 and actual_unknown == 0:
+        actual_status = "not_applicable"
+        actual_out_usd: float | None = 0.0
+    elif actual_known > 0 and actual_unknown == 0:
+        actual_status = "known"
+        actual_out_usd = _dec_to_float(actual_usd)
+    elif actual_known > 0:
+        actual_status = "partial"
+        actual_out_usd = _dec_to_float(actual_usd)
+    else:
+        actual_status = UNKNOWN
+        actual_out_usd = None
+
+    if est_known == 0 and est_unknown == 0:
+        est_status = "not_applicable"
+        est_out_usd: float | None = 0.0
+        est_out_lo: float | None = 0.0
+        est_out_hi: float | None = 0.0
+    elif est_known > 0 and est_unknown == 0:
+        est_status = "known"
+        est_out_usd = _dec_to_float(est_usd)
+        est_out_lo = _dec_to_float(est_low)
+        est_out_hi = _dec_to_float(est_high)
+    elif est_known > 0:
+        est_status = "partial"
+        est_out_usd = _dec_to_float(est_usd)
+        est_out_lo = _dec_to_float(est_low)
+        est_out_hi = _dec_to_float(est_high)
+    else:
+        est_status = UNKNOWN
+        est_out_usd = None
+        est_out_lo = None
+        est_out_hi = None
+
+    sub_status = "observed" if sub_observed else (UNKNOWN if sub_unknown else "none")
+    est_basis = None if not est_bases else (next(iter(est_bases)) if len(est_bases) == 1 else "mixed")
+    overall_complete = (
+        actual_status in ("known", "not_applicable")
+        and est_status in ("known", "not_applicable")
+        and not unknown_costs
+        and not deferred_categories
+    )
+
+    return {
+        "status": "known" if overall_complete else ("partial" if (actual_known > 0 or est_known > 0 or sub_observed) else UNKNOWN),
+        "scope_a_categories_complete": (
+            actual_status in ("known", "not_applicable")
+            and est_status in ("known", "not_applicable")
+            and not unknown_costs
+        ),
+        "deferred_categories": sorted(deferred_categories),
+        "actual_incremental_spend": {
+            "status": actual_status,
+            "usd": actual_out_usd,
+            "verified_zero": bool(actual_status in ("known", "not_applicable") and actual_out_usd == 0.0 and actual_verified_zero),
+            "sources": sorted(actual_sources),
+        },
+        "equivalent_api_estimate": {
+            "status": est_status,
+            "usd": est_out_usd,
+            "usd_low": est_out_lo,
+            "usd_high": est_out_hi,
+            "basis": est_basis,
+            "sources": sorted(est_sources),
+            "pricing_digests": sorted(pricing_digests),
+        },
+        "subscription_usage": {
+            "status": sub_status,
+            "billing_modes": sorted(sub_modes),
+            "requests": sub_requests,
+            "tokens": dict(sub_tokens) if sub_has_tokens else None,
+            "tokens_private": sub_tokens_private,
+            "runner_minutes": float(sub_runner_minutes.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "minutes_private": sub_minutes_private,
+            "providers": sorted(sub_providers),
+            "plan_labels": sorted(sub_plan_labels),
+        },
+        "unknown_costs": unknown_costs,
+    }
+
+
+def _apply_invoice_override(acc: CategoryAccumulator, usd: Decimal) -> None:
+    """Replace actual_incremental_spend plane with an explicit private invoice amount."""
+    acc.applicable = True
+    acc.actual_usd = usd
+    acc.actual_known_count = 1
+    acc.actual_unknown_count = 0
+    acc.actual_verified_zero = (usd == Decimal("0"))
+    acc.actual_sources = {"invoice_override"}
+    acc.unknown_components = [
+        u for u in acc.unknown_components
+        if u["reason"] not in (
+            "api_payg_invoice_not_provided",
+            "provider_billing_mode_unknown",
+            "provider_billing_mode_unknown_zero_unverified",
+            "vendor_billing_mode_unknown",
+            "subscription_marginal_spend_unseparated",
+            "ci_runner_tier_or_plan_unknown",
+            "ci_subscription_marginal_unverified",
+            "ci_payg_billed_amount_not_provided",
+            "external_ci_app_billing_unknown",
+        )
+    ]
+    acc._seen_unknown = {(u["component"], u["reason"], u["detail"]) for u in acc.unknown_components}
+
+
+def _propagate_baseline_missing_data(
+    baseline: dict[str, Any],
+    author_acc: CategoryAccumulator,
+    hosted_acc: CategoryAccumulator,
+    ci_acc: CategoryAccumulator,
+    retries_acc: CategoryAccumulator,
+) -> None:
+    """Propagate real delivery-baseline.py missing_data fields so gaps never look complete."""
+    for gap in (baseline.get("missing_data") or []):
+        if not isinstance(gap, dict):
+            continue
+        sec = str(gap.get("section") or "")
+        fld = str(gap.get("field") or "")
+        rsn = _safe_token(gap.get("reason"), "unavailable")
+        if sec == "review_evidence" and (
+            fld in ("reviews", "comments", "central_reviewer", "at_merge_reconstruction")
+            or fld.startswith("client:")
+            or fld.startswith("comment:")
+        ):
+            hosted_acc.add_actual_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            hosted_acc.add_estimate_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            retries_acc.add_actual_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            retries_acc.add_estimate_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+        elif sec == "verification" and (
+            fld in ("check_runs", "prior_check_runs")
+            or fld.startswith("check_runs:")
+        ):
+            ci_acc.add_actual_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            ci_acc.add_estimate_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            retries_acc.add_actual_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            retries_acc.add_estimate_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+        elif sec == "revisions" and fld == "commits":
+            author_acc.add_actual_unknown("revisions_commits", f"baseline_missing_{rsn}")
+            author_acc.add_estimate_unknown("revisions_commits", f"baseline_missing_{rsn}")
+
+
+def record_digest(record: dict[str, Any]) -> str:
+    stable = {k: v for k, v in record.items() if k not in ("computed_at", "record_digest")}
+    return _canonical_digest12(stable)
+
+
+def build_cost_record(
+    baseline: dict[str, Any],
+    *,
+    public_pricing: dict[str, Any] | None = None,
+    billing_config: dict[str, Any] | None = None,
+    ledger_rows: list[dict[str, Any]] | None = None,
+    provenance_payload: dict[str, Any] | None = None,
+    review_evidence: dict[str, Any] | None = None,
+    ci_billing_map: dict[int, dict[str, Any]] | None = None,
+    computed_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a versioned private delivery_cost v1 record from a delivery_baseline v1 record."""
+    if not isinstance(baseline, dict):
+        raise CostError("invalid_baseline_record", "Baseline record must be a JSON object")
+    if baseline.get("schema_version") != 1 or baseline.get("record_kind") != "delivery_baseline":
+        raise CostError("unsupported_baseline_schema", "Expected delivery_baseline schema_version 1")
+
+    repo_sec = baseline.get("repository") or {}
+    pr_sec = baseline.get("pr") or {}
+    repo = validate_repo_slug(repo_sec.get("repo"))
+    number = _to_nonneg_int(pr_sec.get("number"), "pr.number")
+    if number < 1:
+        raise CostError("invalid_pr_number", "pr.number must be >= 1")
+    pr_key = _normalize_pr_key(repo, number)
+
+    pub_pricing = public_pricing if public_pricing is not None else normalize_pricing_table(None)
+    bcfg = billing_config if billing_config is not None else normalize_billing_config(None)
+
+    author_acc = CategoryAccumulator("author")
+    specialist_acc = CategoryAccumulator("specialist")
+    hosted_acc = CategoryAccumulator("hosted_review")
+    retries_acc = CategoryAccumulator("retries")
+    ci_acc = CategoryAccumulator("ci")
+
+    local_res = _account_author_specialist_and_local_retries(
+        baseline,
+        ledger_rows or [],
+        provenance_payload,
+        bcfg,
+        pub_pricing,
+        author_acc,
+        specialist_acc,
+        retries_acc,
+    )
+    hosted_counts = _account_hosted_reviews_and_retries(
+        baseline,
+        review_evidence,
+        bcfg["hosted_usage"].get(pr_key) or [],
+        bcfg,
+        pub_pricing,
+        hosted_acc,
+        retries_acc,
+    )
+    ci_counts = _account_ci_and_ci_retries(
+        baseline,
+        ci_billing_map or {},
+        bcfg,
+        ci_acc,
+        retries_acc,
+    )
+    retries_acc.counts = {
+        "local_failed_attempts": local_res["local_failed_attempts"],
+        "local_skipped_attempts": local_res["local_skipped_attempts"],
+        "hosted_failed_attempts": hosted_counts["hosted_failed_attempts"],
+        "hosted_skipped_attempts": hosted_counts["hosted_skipped_attempts"],
+        "ci_rerun_attempts": ci_counts["ci_rerun_attempts"],
+        "total_retry_events": (
+            local_res["local_failed_attempts"]
+            + hosted_counts["hosted_failed_attempts"]
+            + ci_counts["ci_rerun_attempts"]
+        ),
+    }
+
+    _propagate_baseline_missing_data(baseline, author_acc, hosted_acc, ci_acc, retries_acc)
+
+    # Reconcile explicit private invoice overrides without double-counting unseparated aggregates.
+    overrides = bcfg["invoice_overrides"].get(pr_key) or {}
+    unsep_roles: set[str] = local_res["author_unseparated_actual_roles"]
+    if unsep_roles:
+        overlapping = unsep_roles & set(overrides.keys())
+        if overlapping and "author" not in overrides:
+            raise CostError(
+                "overlapping_invoice_override",
+                "Cannot override specialist/retries actual spend while author holds unseparated PR aggregate spend without also overriding author with a disjoint amount.",
+            )
+        if "author" in overrides and not (unsep_roles <= set(overrides.keys())):
+            raise CostError(
+                "overlapping_invoice_override",
+                "Overriding author actual spend alone would erase unseparated aggregate evidence for specialist/retries; supply disjoint overrides for all included roles.",
+            )
+
+    acc_map = {
+        "author": author_acc,
+        "specialist": specialist_acc,
+        "hosted_review": hosted_acc,
+        "retries": retries_acc,
+        "ci": ci_acc,
+    }
+    for cat_name, inv_usd in overrides.items():
+        _apply_invoice_override(acc_map[cat_name], inv_usd)
+
+    categories = {
+        "author": author_acc.finalize(),
+        "specialist": specialist_acc.finalize(),
+        "hosted_review": hosted_acc.finalize(),
+        "retries": retries_acc.finalize(),
+        "ci": ci_acc.finalize(),
+        "amortized_benchmark": {
+            "status": "deferred_4_3_b",
+            "deferred_item": "4.3_scope_b",
+            "note": "Amortized benchmark cost attribution is implemented in 4.3 Scope B.",
+        },
+    }
+
+    active_keys = ("author", "specialist", "hosted_review", "retries", "ci")
+    totals = _aggregate_totals(categories, active_keys=active_keys)
+
+    now_iso = _fmt_ts(_parse_ts(computed_at) or datetime.now(timezone.utc))
+    record: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": RECORD_KIND,
+        "record_id": f"cost:v1:{pr_key}",
+        "baseline_record_id": baseline.get("record_id") or f"delivery:v1:{pr_key}",
+        "baseline_record_digest": baseline.get("record_digest"),
+        "privacy_mode": "private",
+        "computed_at": now_iso,
+        "repository": {
+            "repo": repo,
+            "private": repo_sec.get("private") if isinstance(repo_sec.get("private"), bool) else UNKNOWN,
+        },
+        "pr": {
+            "number": number,
+            "state": _safe_token(pr_sec.get("state")),
+            "head_sha": pr_sec.get("head_sha") if isinstance(pr_sec.get("head_sha"), str) and SHA_RE.fullmatch(pr_sec["head_sha"]) else None,
+            "merged": bool(pr_sec.get("merged")),
+            "merged_at": pr_sec.get("merged_at"),
+        },
+        "categories": categories,
+        "totals": totals,
+        "incomplete": bool(
+            totals["unknown_costs"]
+            or totals["actual_incremental_spend"]["status"] in (UNKNOWN, "partial")
+            or totals["equivalent_api_estimate"]["status"] in (UNKNOWN, "partial")
+            or bool(totals["deferred_categories"])
+        ),
+    }
+    record["record_digest"] = record_digest(record)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed public-safe redaction barrier
+# ---------------------------------------------------------------------------
+
+def _redact_plane_dict(obj: dict[str, Any]) -> None:
+    act = obj.get("actual_incremental_spend")
+    if isinstance(act, dict):
+        sources = set(act.get("sources") or [])
+        has_private = bool(sources & PRIVATE_ACTUAL_SOURCES)
+        if has_private:
+            act["spend_observed"] = act.get("usd") is not None
+            act["usd"] = None
+            act["verified_zero"] = False
+            act["redacted_private_billing"] = True
+            act["sources"] = sorted((sources - PRIVATE_ACTUAL_SOURCES) | {"redacted_private_source"})
+        else:
+            act["redacted_private_billing"] = False
+
+    est = obj.get("equivalent_api_estimate")
+    if isinstance(est, dict):
+        sources = set(est.get("sources") or [])
+        has_private = bool(sources & PRIVATE_ESTIMATE_SOURCES)
+        if has_private:
+            est["estimate_observed"] = est.get("usd") is not None
+            est["usd"] = None
+            est["usd_low"] = None
+            est["usd_high"] = None
+            est["redacted_private_billing"] = True
+            est["pricing_digests"] = []
+            est["sources"] = sorted((sources - PRIVATE_ESTIMATE_SOURCES) | {"redacted_private_source"})
+        else:
+            est["redacted_private_billing"] = False
+
+    sub = obj.get("subscription_usage")
+    if isinstance(sub, dict):
+        if sub.get("plan_labels"):
+            sub["plan_labels"] = []
+            sub["plan_labels_redacted"] = True
+        else:
+            sub["plan_labels_redacted"] = False
+        if sub.get("tokens_private"):
+            sub["tokens"] = None
+            sub["tokens_redacted"] = True
+        else:
+            sub["tokens_redacted"] = False
+        if sub.get("minutes_private"):
+            sub["runner_minutes"] = None
+            sub["minutes_redacted"] = True
+        else:
+            sub["minutes_redacted"] = False
+        sub.pop("tokens_private", None)
+        sub.pop("minutes_private", None)
+
+    counts = obj.get("counts")
+    if isinstance(counts, dict) and counts.get("billable_minutes_private"):
+        counts["total_billable_minutes"] = None
+        counts["billable_minutes_redacted"] = True
+        counts.pop("billable_minutes_private", None)
+    elif isinstance(counts, dict) and "billable_minutes_private" in counts:
+        counts["billable_minutes_redacted"] = False
+        counts.pop("billable_minutes_private", None)
+
+
+def _assert_no_privacy_leak(value: Any, path: str = "root") -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if has_privacy_leak(k):
+                raise CostError("privacy_leak_blocked", f"Blocked sensitive key at {path}")
+            _assert_no_privacy_leak(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_no_privacy_leak(item, f"{path}[{idx}]")
+    elif isinstance(value, str):
+        if has_privacy_leak(value):
+            raise CostError("privacy_leak_blocked", f"Blocked sensitive string at {path}")
+
+
+def to_public_safe(record: dict[str, Any]) -> dict[str, Any]:
+    """Strip all private billing data, exact private tokens/USD/minutes, and plan labels; fail closed."""
+    pub = deepcopy(record)
+    pub["privacy_mode"] = "public_safe"
+    for cat in (pub.get("categories") or {}).values():
+        if isinstance(cat, dict) and "actual_incremental_spend" in cat:
+            _redact_plane_dict(cat)
+    if isinstance(pub.get("totals"), dict):
+        _redact_plane_dict(pub["totals"])
+    _assert_no_privacy_leak(pub)
+    pub["record_digest"] = record_digest(pub)
+    return pub
+
+
+# ---------------------------------------------------------------------------
+# Markdown formatting & CLI
+# ---------------------------------------------------------------------------
+
+def _fmt_usd(val: float | None, *, redacted: bool = False) -> str:
+    if redacted:
+        return "`redacted (private)`"
+    if val is None:
+        return "`unknown`"
+    return f"`${val:.4f}`"
+
+
+def format_markdown(records: list[dict[str, Any]]) -> str:
+    lines = [
+        "# Delivery Cost Accounting (`v1`)",
+        "",
+        "| PR | Privacy | Status | Actual USD | Equiv. API Estimate | Subscription Usage | Unknown Components |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for rec in records:
+        pr_label = f"`{rec['repository']['repo']}#{rec['pr']['number']}`"
+        tot = rec["totals"]
+        act = tot["actual_incremental_spend"]
+        est = tot["equivalent_api_estimate"]
+        sub = tot["subscription_usage"]
+        if sub["status"] == "observed":
+            mins = "redacted" if sub.get("minutes_redacted") else f"{sub['runner_minutes']:.1f}m"
+            sub_str = f"`{sub['requests']} req / {mins}`"
+        else:
+            sub_str = f"`{sub['status']}`"
+        lines.append(
+            f"| {pr_label} | `{rec['privacy_mode']}` | `{tot['status']}` "
+            f"| {_fmt_usd(act.get('usd'), redacted=bool(act.get('redacted_private_billing')))} (`{act['status']}`) "
+            f"| {_fmt_usd(est.get('usd'), redacted=bool(est.get('redacted_private_billing')))} (`{est['status']}`) "
+            f"| {sub_str} | `{len(tot.get('unknown_costs') or [])}` |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _load_baseline_records(path: Path) -> list[dict[str, Any]]:
+    raw = read_json_or_jsonl(path, require_private=False)
+    items = raw if isinstance(raw, list) else [raw]
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise CostError("invalid_baseline_record", f"Record {idx} must be a JSON object")
+        repo = validate_repo_slug((item.get("repository") or {}).get("repo"))
+        num = _to_nonneg_int((item.get("pr") or {}).get("number"), f"records[{idx}].pr.number")
+        pk = _normalize_pr_key(repo, num)
+        if pk in seen_ids:
+            raise CostError("duplicate_baseline_record", f"Duplicate PR record in input: {pk}")
+        seen_ids.add(pk)
+        out.append(item)
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Compute versioned delivery cost records (4.3) with strict private-billing isolation."
+    )
+    p.add_argument("--records", required=True, help="Path to delivery-baseline.py v1 JSON or JSONL records.")
+    p.add_argument("--pricing", help="Optional public token rate card JSON (compatible with pricing.json).")
+    p.add_argument("--provenance", help="Optional public pr-provenance:v1 map JSON keyed by owner/repo#number.")
+    p.add_argument("--review-evidence", help="Optional review-evidence.py JSON/JSONL records for full retry routes.")
+    p.add_argument("--billing-config", help="Optional private 0600 billing config JSON.")
+    p.add_argument("--local-ledger", help="Optional private 0600 pr-provenance.jsonl ledger.")
+    p.add_argument("--ci-billing", help="Optional private 0600 CI runner billing JSON.")
+    p.add_argument("--private-output", help="Optional atomic 0600 output path inside a 0700 directory for full private records.")
+    p.add_argument("--computed-at", help="Optional explicit UTC ISO-8601 timestamp for deterministic output.")
+    p.add_argument("--format", choices=("json", "jsonl", "markdown"), default="json", help="Stdout format (always public-safe).")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        baselines = _load_baseline_records(Path(args.records))
+        pub_pricing = (
+            normalize_pricing_table(read_json_or_jsonl(Path(args.pricing), require_private=False), source_kind="public")
+            if args.pricing
+            else normalize_pricing_table(None)
+        )
+        bcfg = (
+            normalize_billing_config(read_json_or_jsonl(Path(args.billing_config), require_private=True))
+            if args.billing_config
+            else normalize_billing_config(None)
+        )
+        ledger_idx = (
+            index_local_ledger(read_json_or_jsonl(Path(args.local_ledger), require_private=True))
+            if args.local_ledger
+            else {}
+        )
+        prov_idx = (
+            index_provenance_map(read_json_or_jsonl(Path(args.provenance), require_private=False))
+            if args.provenance
+            else {}
+        )
+        rev_idx = (
+            index_review_evidence(read_json_or_jsonl(Path(args.review_evidence), require_private=False))
+            if args.review_evidence
+            else {}
+        )
+        ci_idx = (
+            index_ci_billing(read_json_or_jsonl(Path(args.ci_billing), require_private=True))
+            if args.ci_billing
+            else {}
+        )
+
+        private_records: list[dict[str, Any]] = []
+        public_records: list[dict[str, Any]] = []
+        for base in baselines:
+            pr_key = _normalize_pr_key(base["repository"]["repo"], base["pr"]["number"])
+            priv = build_cost_record(
+                base,
+                public_pricing=pub_pricing,
+                billing_config=bcfg,
+                ledger_rows=ledger_idx.get(pr_key),
+                provenance_payload=prov_idx.get(pr_key),
+                review_evidence=rev_idx.get(pr_key),
+                ci_billing_map=ci_idx.get(pr_key),
+                computed_at=args.computed_at,
+            )
+            _assert_no_privacy_leak(priv)
+            private_records.append(priv)
+            public_records.append(to_public_safe(priv))
+
+        if args.private_output:
+            out_payload: Any = private_records[0] if len(private_records) == 1 else private_records
+            write_private_json(Path(args.private_output), out_payload)
+
+        if args.format == "markdown":
+            sys.stdout.write(format_markdown(public_records))
+        elif args.format == "jsonl":
+            for rec in public_records:
+                sys.stdout.write(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+        else:
+            payload: Any = public_records[0] if len(public_records) == 1 else public_records
+            sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+        return 0
+    except (CostError, RecursionError, OSError) as err:
+        code = err.code if isinstance(err, CostError) else type(err).__name__.lower()
+        sys.stderr.write(f"delivery-cost error: {code}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

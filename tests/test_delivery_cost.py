@@ -1,0 +1,1318 @@
+"""Focused offline regression and security tests for scripts/delivery-cost.py (item 4.3 Scope A)."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_PATH = ROOT / "scripts" / "delivery-cost.py"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("delivery_cost", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dc = _load_module()
+
+H1 = "1" * 40
+H2 = "2" * 40
+BASE = "b" * 40
+
+PUBLIC_PRICING_RAW = {
+    "unit": "USD per 1,000,000 tokens",
+    "models": {
+        "gpt-6.3-astra": {"input": 8.0, "cache_read": 0.4, "cache_write": 8.0, "output": 40.0},
+        "gpt-6.2-sol": {"input": 2.0, "cache_read": 0.1, "cache_write": 2.0, "output": 10.0},
+        "gpt-6-luna": {"input": 0.1, "cache_read": 0.01, "cache_write": 0.1, "output": 0.5},
+        "openrouter/z-ai-free": {"input": 0.0, "cache_read": 0.0, "cache_write": 0.0, "output": 0.0},
+    },
+}
+
+
+def _baseline_fixture(
+    *,
+    repo: str = "mv2sa/example",
+    number: int = 42,
+    private: bool = False,
+    merged: bool = True,
+    authorship_mode: str = "ai_assisted",
+    dev_entries: list[dict] | None = None,
+    internal_review: dict | None = None,
+    review_entries: list[dict] | None = None,
+    review_failures: list[dict] | None = None,
+    check_refs: list[dict] | None = None,
+    missing_data: list[dict] | None = None,
+    witness_status: str = "verified",
+    telemetry_status: str = "auto_collected",
+) -> dict:
+    return {
+        "schema_version": 1,
+        "record_kind": "delivery_baseline",
+        "record_id": f"delivery:v1:{repo.lower()}#{number}",
+        "record_digest": "abcdef123456",
+        "repository": {"repo": repo, "default_branch": "main", "private": private},
+        "pr": {
+            "number": number,
+            "state": "merged" if merged else "open",
+            "head_sha": H2,
+            "base_ref": "main",
+            "base_sha": BASE,
+            "merged": merged,
+            "merged_at": "2026-01-01T11:00:00Z" if merged else None,
+        },
+        "authorship": {
+            "status": "present",
+            "witness_status": witness_status,
+            "authorship_mode": authorship_mode,
+            "telemetry_status": telemetry_status,
+            "development": dev_entries
+            if dev_entries is not None
+            else [
+                {
+                    "role": "primary_author",
+                    "actor_type": "ai",
+                    "succeeded_models": ["openai/gpt-6.3-astra#high"],
+                    "attempts_count": 1,
+                    "failed_attempts": 0,
+                }
+            ],
+            "internal_review": internal_review
+            if internal_review is not None
+            else {
+                "mode": "none",
+                "strategy": "none",
+                "pass_count": 0,
+                "succeeded_models": [],
+            },
+            "coarse_tokens_present": True,
+        },
+        "review_evidence": {
+            "entries": review_entries if review_entries is not None else [],
+            "failures": review_failures if review_failures is not None else [],
+        },
+        "verification": {
+            "refs": check_refs if check_refs is not None else [],
+        },
+        "missing_data": missing_data if missing_data is not None else [],
+    }
+
+
+def _write_file(path: Path, data: object, *, mode: int = 0o600, jsonl: bool = False) -> Path:
+    if jsonl and isinstance(data, list):
+        text = "\n".join(json.dumps(x) for x in data) + "\n"
+    else:
+        text = json.dumps(data, indent=2) + "\n"
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+class DeliveryCostAccountingTests(unittest.TestCase):
+    def test_granular_role_metrics_separates_all_four_planes_without_double_counting(self):
+        base = _baseline_fixture(
+            dev_entries=[
+                {
+                    "role": "primary_author",
+                    "actor_type": "ai",
+                    "succeeded_models": ["openai/gpt-6.3-astra#high"],
+                    "attempts_count": 2,
+                    "failed_attempts": 1,
+                },
+                {
+                    "role": "architect_escalation",
+                    "actor_type": "ai",
+                    "succeeded_models": ["github-copilot/gpt-6.2-sol#high"],
+                    "attempts_count": 1,
+                    "failed_attempts": 0,
+                },
+            ],
+            internal_review={
+                "mode": "independent_subagent",
+                "strategy": "single_pass_code",
+                "pass_count": 1,
+                "succeeded_models": ["github-copilot/gpt-6-luna#medium"],
+            },
+        )
+        billing = dc.normalize_billing_config({
+            "providers": {
+                "openai": {"billing_mode": "api_payg"},
+                "github-copilot": {
+                    "billing_mode": "subscription",
+                    "subscription_included_zero_marginal": True,
+                    "plan_label": "Copilot Pro Private $19",
+                },
+            },
+        })
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        ledger_rows = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "role_metrics": [
+                        {
+                            "role": "primary_author",
+                            "provider": "openai",
+                            "model": "gpt-6.3-astra",
+                            "outcome": "succeeded",
+                            "tokens": {"input": 100000, "cache_read": 0, "cache_write": 0, "output": 10000, "reasoning": 0},
+                            "actual_cost_usd": 1.2,
+                            "requests": 3,
+                        },
+                        {
+                            "role": "primary_author",
+                            "provider": "openai",
+                            "model": "gpt-6.3-astra",
+                            "outcome": "failed",
+                            "tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0},
+                            "actual_cost_usd": 0.08,
+                            "requests": 1,
+                        },
+                        {
+                            "role": "architect_escalation",
+                            "provider": "github-copilot",
+                            "model": "gpt-6.2-sol",
+                            "outcome": "succeeded",
+                            "tokens": {"input": 50000, "cache_read": 0, "cache_write": 0, "output": 5000, "reasoning": 0},
+                            "actual_cost_usd": 0.0,
+                            "requests": 1,
+                        },
+                        {
+                            "role": "code_reviewer",
+                            "provider": "github-copilot",
+                            "model": "gpt-6-luna",
+                            "outcome": "succeeded",
+                            "tokens": {"input": 20000, "cache_read": 0, "cache_write": 0, "output": 2000, "reasoning": 0},
+                            "actual_cost_usd": 0.0,
+                            "requests": 1,
+                        },
+                    ]
+                },
+            }
+        ]
+        rec = dc.build_cost_record(
+            base,
+            public_pricing=pricing,
+            billing_config=billing,
+            ledger_rows=ledger_rows,
+            computed_at="2026-01-01T12:00:00Z",
+        )
+        # Author: 100k*8/1M + 10k*40/1M = 0.8 + 0.4 = 1.20 USD
+        self.assertEqual(rec["categories"]["author"]["actual_incremental_spend"]["usd"], 1.2)
+        self.assertEqual(rec["categories"]["author"]["equivalent_api_estimate"]["usd"], 1.2)
+        self.assertEqual(rec["categories"]["author"]["equivalent_api_estimate"]["basis"], "exact_tokens")
+        # Retries: 10k*8/1M = 0.08 USD (disjoint from author!)
+        self.assertEqual(rec["categories"]["retries"]["actual_incremental_spend"]["usd"], 0.08)
+        self.assertEqual(rec["categories"]["retries"]["equivalent_api_estimate"]["usd"], 0.08)
+        # Specialist: subscription ($0.0 marginal, 2 requests) + equiv API estimate:
+        # sol: 50k*2/1M + 5k*10/1M = 0.15; luna: 20k*0.1/1M + 2k*0.5/1M = 0.003 => 0.153
+        spec = rec["categories"]["specialist"]
+        self.assertEqual(spec["actual_incremental_spend"]["usd"], 0.0)
+        self.assertTrue(spec["actual_incremental_spend"]["verified_zero"])
+        self.assertEqual(spec["equivalent_api_estimate"]["usd"], 0.153)
+        self.assertEqual(spec["subscription_usage"]["status"], "observed")
+        self.assertEqual(spec["subscription_usage"]["requests"], 2)
+        self.assertEqual(spec["subscription_usage"]["plan_labels"], ["Copilot Pro Private $19"])
+        # Totals sum disjoint categories cleanly: actual = 1.2 + 0.08 + 0.0 = 1.28; est = 1.2 + 0.08 + 0.153 = 1.433
+        self.assertEqual(rec["totals"]["actual_incremental_spend"]["usd"], 1.28)
+        self.assertEqual(rec["totals"]["equivalent_api_estimate"]["usd"], 1.433)
+        self.assertTrue(rec["totals"]["scope_a_categories_complete"])
+        self.assertEqual(rec["totals"]["deferred_categories"], ["amortized_benchmark"])
+        self.assertTrue(rec["incomplete"])  # deferred Scope B remains explicit
+
+    def test_pr_aggregate_ledger_dedupes_same_head_and_avoids_double_counting_specialist(self):
+        base = _baseline_fixture(
+            dev_entries=[
+                {
+                    "role": "primary_author",
+                    "actor_type": "ai",
+                    "succeeded_models": ["openai/gpt-6.2-sol#high"],
+                    "attempts_count": 1,
+                    "failed_attempts": 0,
+                }
+            ],
+            internal_review={
+                "mode": "independent_subagent",
+                "strategy": "single_pass_code",
+                "pass_count": 1,
+                "succeeded_models": ["openai/gpt-6-luna#medium"],
+            },
+        )
+        raw_ledger = [
+            # H1 initial write
+            {
+                "pr_ref": "mv2sa/example#42",
+                "payload": {"current": {"head_sha": H1, "development": []}},
+                "local_metrics": {
+                    "exact_tokens": {"input": 100000, "cache_read": 0, "cache_write": 0, "output": 10000, "reasoning": 0},
+                    "exact_cost_usd": 0.3,
+                },
+            },
+            # H2 stale write (should be superseded by refreshed H2 write below, never double-counted)
+            {
+                "pr_ref": "mv2sa/example#42",
+                "payload": {"current": {"head_sha": H2, "development": []}},
+                "local_metrics": {
+                    "exact_tokens": {"input": 50000, "cache_read": 0, "cache_write": 0, "output": 5000, "reasoning": 0},
+                    "exact_cost_usd": 0.15,
+                },
+            },
+            # H2 refreshed write
+            {
+                "pr_ref": "mv2sa/example#42",
+                "payload": {"current": {"head_sha": H2, "development": []}},
+                "local_metrics": {
+                    "exact_tokens": {"input": 100000, "cache_read": 0, "cache_write": 0, "output": 10000, "reasoning": 0},
+                    "exact_cost_usd": 0.3,
+                },
+            },
+        ]
+        idx = dc.index_local_ledger(raw_ledger)
+        self.assertEqual(len(idx["mv2sa/example#42"]), 2)
+        billing = dc.normalize_billing_config({"providers": {"openai": {"billing_mode": "api_payg"}}})
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        rec = dc.build_cost_record(base, public_pricing=pricing, billing_config=billing, ledger_rows=idx["mv2sa/example#42"])
+        # Exact total across H1 + refreshed H2 = 0.60 USD (NOT 0.75 from stale H2, NOT 1.20 from specialist double-count)
+        self.assertEqual(rec["categories"]["author"]["actual_incremental_spend"]["usd"], 0.6)
+        self.assertIsNone(rec["categories"]["specialist"]["actual_incremental_spend"]["usd"])
+        self.assertEqual(rec["categories"]["specialist"]["status"], "unknown")
+        self.assertTrue(
+            any(u["reason"] == "unseparated_from_pr_aggregate" for u in rec["categories"]["specialist"]["unknown_components"])
+        )
+        self.assertEqual(rec["totals"]["actual_incremental_spend"]["usd"], 0.6)
+        self.assertEqual(rec["totals"]["actual_incremental_spend"]["status"], "partial")
+
+    def test_public_coarse_1k_tokens_compute_uncertainty_bounds_and_remain_public_safe(self):
+        base = _baseline_fixture(
+            dev_entries=[
+                {
+                    "role": "primary_author",
+                    "actor_type": "ai",
+                    "succeeded_models": ["openai/gpt-6.3-astra#high"],
+                    "attempts_count": 1,
+                    "failed_attempts": 0,
+                }
+            ]
+        )
+        prov_payload = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [
+                    {
+                        "role": "primary_author",
+                        "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra", "effort": "high"}],
+                        "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "effort": "high", "outcome": "succeeded"}],
+                    }
+                ],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": {
+                    "granularity": "1k",
+                    "input": 10000,
+                    "cache_read": 0,
+                    "cache_write": 0,
+                    "output": 2000,
+                    "reasoning": 1000,
+                },
+            },
+            "revisions": [],
+        }
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        rec = dc.build_cost_record(base, public_pricing=pricing, provenance_payload=prov_payload)
+        est = rec["categories"]["author"]["equivalent_api_estimate"]
+        # Point: 10k*8/1M + 2k*40/1M + 1k*40/1M = 0.08 + 0.08 + 0.04 = 0.20
+        self.assertEqual(est["basis"], "coarse_1k_tokens")
+        self.assertEqual(est["usd"], 0.2)
+        self.assertLess(est["usd_low"], est["usd"])
+        self.assertGreater(est["usd_high"], est["usd"])
+        # Actual spend stays unknown because no invoice was provided.
+        self.assertIsNone(rec["categories"]["author"]["actual_incremental_spend"]["usd"])
+        # Public-safe projection preserves purely public coarse estimate!
+        pub = dc.to_public_safe(rec)
+        self.assertFalse(pub["categories"]["author"]["equivalent_api_estimate"]["redacted_private_billing"])
+        self.assertEqual(pub["categories"]["author"]["equivalent_api_estimate"]["usd"], 0.2)
+
+        # Invalid non-1k-multiple coarse tokens fail closed.
+        bad_prov = json.loads(json.dumps(prov_payload))
+        bad_prov["current"]["coarse_tokens"]["input"] = 1234
+        with self.assertRaises(dc.CostError) as ctx:
+            dc.build_cost_record(base, public_pricing=pricing, provenance_payload=bad_prov)
+        self.assertEqual(ctx.exception.code, "invalid_tokens")
+
+    def test_unconfigured_zero_cost_is_not_verified_zero_and_subscription_overage_wins(self):
+        # 1. Unknown billing mode + exact_cost_usd == 0.0 must stay unknown, NOT verified $0!
+        base = _baseline_fixture()
+        ledger = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "exact_tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0},
+                    "exact_cost_usd": 0.0,
+                },
+            }
+        ]
+        rec_unk = dc.build_cost_record(base, ledger_rows=ledger)
+        self.assertIsNone(rec_unk["categories"]["author"]["actual_incremental_spend"]["usd"])
+        self.assertFalse(rec_unk["categories"]["author"]["actual_incremental_spend"]["verified_zero"])
+        self.assertTrue(
+            any(
+                u["reason"] == "provider_billing_mode_unknown_zero_unverified"
+                for u in rec_unk["categories"]["author"]["unknown_components"]
+            )
+        )
+
+        # 2. Subscription with subscription_included_zero_marginal=True BUT positive overage (>0) keeps overage!
+        billing = dc.normalize_billing_config({
+            "providers": {
+                "openai": {
+                    "billing_mode": "subscription",
+                    "subscription_included_zero_marginal": True,
+                    "plan_label": "Pro Plan",
+                }
+            }
+        })
+        ledger_over = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "exact_tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0},
+                    "exact_cost_usd": 0.42,
+                },
+            }
+        ]
+        rec_over = dc.build_cost_record(base, billing_config=billing, ledger_rows=ledger_over)
+        self.assertEqual(rec_over["categories"]["author"]["actual_incremental_spend"]["usd"], 0.42)
+        self.assertFalse(rec_over["categories"]["author"]["actual_incremental_spend"]["verified_zero"])
+
+    def test_hosted_reviews_separate_succeeded_failed_skipped_and_vendors(self):
+        base = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            review_entries=[
+                {
+                    "source": "review",
+                    "id": 9001,
+                    "actor": "copilot-pull-request-reviewer[bot]",
+                    "head": H2,
+                    "state": "APPROVED",
+                    "benchmark": False,
+                },
+                {
+                    "source": "comment",
+                    "id": 5001,
+                    "actor": "custom",
+                    "head": H2,
+                    "state": "approved",
+                    "benchmark": False,
+                    "provenance_status": "present",
+                    "succeeded_model": "openrouter/z-ai-free#medium",
+                    "failed_attempts": 1,
+                },
+                {
+                    "source": "comment",
+                    "id": 5002,
+                    "actor": "custom",
+                    "head": H2,
+                    "state": "approved",
+                    "benchmark": True,
+                    "provenance_status": "present",
+                    "succeeded_model": "azure/gpt-6.2-sol#xhigh",
+                    "failed_attempts": 0,
+                },
+            ],
+            review_failures=[
+                {
+                    "actor": "copilot-pull-request-reviewer[bot]",
+                    "head": H1,
+                    "id": 9000,
+                    "kind": "unable_to_review",
+                }
+            ],
+        )
+        review_ev = {
+            "repo": "mv2sa/example",
+            "number": 42,
+            "evidence": [
+                {
+                    "source": "comment",
+                    "id": 5001,
+                    "route": {
+                        "status": "present",
+                        "attempts": [
+                            {"provider": "openai", "model": "gpt-6.3-astra", "effort": "medium", "outcome": "skipped"},
+                            {"provider": "azure", "model": "gpt-6.2-sol", "effort": "xhigh", "outcome": "failed"},
+                            {"provider": "openrouter", "model": "z-ai-free", "effort": "medium", "outcome": "succeeded"},
+                        ],
+                    },
+                }
+            ],
+        }
+        billing = dc.normalize_billing_config({
+            "providers": {
+                "azure": {"billing_mode": "api_payg"},
+            },
+            "models": {
+                "openrouter/z-ai-free": {"billing_mode": "zero_cost"},
+            },
+            "vendors": {
+                "copilot-pull-request-reviewer[bot]": {
+                    "billing_mode": "subscription",
+                    "subscription_included_zero_marginal": True,
+                    "plan_label": "GitHub Copilot",
+                }
+            },
+            "hosted_usage": {
+                "mv2sa/example#42": [
+                    {
+                        "source": "comment",
+                        "id": 5001,
+                        "outcome": "failed",
+                        "attempt_index": 1,
+                        "tokens": {"input": 5000, "cache_read": 0, "cache_write": 0, "output": 500, "reasoning": 0},
+                        "actual_cost_usd": 0.015,
+                    },
+                    {
+                        "source": "comment",
+                        "id": 5002,
+                        "outcome": "succeeded",
+                        "tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                        "actual_cost_usd": 0.03,
+                    },
+                ]
+            },
+        })
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        rec = dc.build_cost_record(base, public_pricing=pricing, billing_config=billing, review_evidence=review_ev)
+
+        hosted = rec["categories"]["hosted_review"]
+        retries = rec["categories"]["retries"]
+        self.assertEqual(hosted["counts"]["total_reviews"], 3)
+        self.assertEqual(hosted["counts"]["standard_reviews"], 2)
+        self.assertEqual(hosted["counts"]["benchmark_reviews"], 1)
+        # Succeeded actual spend: Copilot ($0) + OpenRouter free ($0) + Azure benchmark ($0.03) = $0.03
+        self.assertEqual(hosted["actual_incremental_spend"]["usd"], 0.03)
+        # Retries: 1 failed Azure fallback ($0.015) + 1 Copilot stub ($0) = $0.015; skipped attempt NOT counted as retry!
+        self.assertEqual(retries["counts"]["hosted_failed_attempts"], 2)
+        self.assertEqual(retries["counts"]["hosted_skipped_attempts"], 1)
+        self.assertEqual(retries["actual_incremental_spend"]["usd"], 0.015)
+        self.assertEqual(retries["equivalent_api_estimate"]["usd"], 0.015)
+        # Copilot tokens remain unknown (never invented).
+        self.assertTrue(any(u["reason"] == "vendor_tokens_not_exposed" for u in hosted["unknown_components"]))
+
+    def test_ci_separates_reruns_post_merge_clock_skew_and_missing_baseline_sources(self):
+        # 1. Public repo with rerun, skipped run, post-merge run, and clock-skew run.
+        base = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            private=False,
+            check_refs=[
+                # Earlier failed attempt on (H2, Validate) -> retries! (70s -> 2 billable min)
+                {
+                    "source": "check_run",
+                    "id": 101,
+                    "head_sha": H2,
+                    "name": "Validate",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "failure",
+                    "started_at": "2026-01-01T10:00:00Z",
+                    "completed_at": "2026-01-01T10:01:10Z",
+                    "at_merge": True,
+                },
+                # Final passing attempt on (H2, Validate) -> ci! (65s -> 2 billable min)
+                {
+                    "source": "check_run",
+                    "id": 102,
+                    "head_sha": H2,
+                    "name": "Validate",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T10:05:00Z",
+                    "completed_at": "2026-01-01T10:06:05Z",
+                    "at_merge": True,
+                },
+                # Post-merge run -> excluded completely!
+                {
+                    "source": "check_run",
+                    "id": 103,
+                    "head_sha": H2,
+                    "name": "Deploy",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T11:05:00Z",
+                    "completed_at": "2026-01-01T11:15:00Z",
+                    "at_merge": False,
+                },
+                # Skipped run -> $0
+                {
+                    "source": "check_run",
+                    "id": 104,
+                    "head_sha": H2,
+                    "name": "Optional",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "skipped",
+                    "started_at": "2026-01-01T10:05:00Z",
+                    "completed_at": "2026-01-01T10:05:00Z",
+                    "at_merge": True,
+                },
+                # Clock skew run -> unknown (never negative!)
+                {
+                    "source": "check_run",
+                    "id": 105,
+                    "head_sha": H2,
+                    "name": "Skewed",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T10:10:00Z",
+                    "completed_at": "2026-01-01T10:09:00Z",
+                    "at_merge": True,
+                },
+            ],
+        )
+        billing = dc.normalize_billing_config({
+            "ci": {
+                "default_runner_os": "linux",
+                "default_runner_tier": "standard",
+                "public_standard_runners_free": True,
+                "rates_per_minute": {"linux": 0.008},
+            }
+        })
+        rec = dc.build_cost_record(base, billing_config=billing)
+        ci = rec["categories"]["ci"]
+        retries = rec["categories"]["retries"]
+        self.assertEqual(ci["counts"]["effective_ci_runs"], 3)
+        self.assertEqual(ci["counts"]["post_merge_excluded_runs"], 1)
+        self.assertEqual(ci["counts"]["clock_skew_runs"], 1)
+        self.assertEqual(retries["counts"]["ci_rerun_attempts"], 1)
+        # Retries: 2 billable min * 0.008 = 0.016 equiv API estimate, $0.0 public actual
+        self.assertEqual(retries["actual_incremental_spend"]["usd"], 0.0)
+        self.assertEqual(retries["equivalent_api_estimate"]["usd"], 0.016)
+        # CI: 2 billable min * 0.008 = 0.016 (partial because of skewed run!)
+        self.assertEqual(ci["equivalent_api_estimate"]["usd"], 0.016)
+        self.assertEqual(ci["equivalent_api_estimate"]["status"], "partial")
+        self.assertTrue(any(u["reason"] == "ci_clock_skew_negative_duration" for u in ci["unknown_components"]))
+
+        # 2. Missing baseline check_runs / reviews must NEVER report $0 / not_applicable!
+        base_missing = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            check_refs=[],
+            review_entries=[],
+            missing_data=[
+                {"section": "verification", "field": "check_runs", "reason": "api_error"},
+                {"section": "review_evidence", "field": "reviews", "reason": "unavailable"},
+            ],
+        )
+        rec_miss = dc.build_cost_record(base_missing)
+        self.assertEqual(rec_miss["categories"]["ci"]["status"], "unknown")
+        self.assertIsNone(rec_miss["categories"]["ci"]["actual_incremental_spend"]["usd"])
+        self.assertEqual(rec_miss["categories"]["hosted_review"]["status"], "unknown")
+        self.assertIsNone(rec_miss["categories"]["hosted_review"]["actual_incremental_spend"]["usd"])
+
+    def test_invoice_overrides_resolve_actual_spend_while_preserving_estimate_separation(self):
+        base = _baseline_fixture()
+        billing = dc.normalize_billing_config({
+            "invoice_overrides": {
+                "mv2sa/example#42": {"author": 2.75},
+            }
+        })
+        rec = dc.build_cost_record(base, billing_config=billing)
+        self.assertEqual(rec["categories"]["author"]["actual_incremental_spend"]["usd"], 2.75)
+        self.assertEqual(rec["categories"]["author"]["actual_incremental_spend"]["status"], "known")
+        self.assertEqual(rec["categories"]["author"]["equivalent_api_estimate"]["status"], "unknown")
+        # Public-safe mode MUST redact invoice overrides!
+        pub = dc.to_public_safe(rec)
+        self.assertIsNone(pub["categories"]["author"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(pub["categories"]["author"]["actual_incremental_spend"]["redacted_private_billing"])
+        self.assertTrue(pub["categories"]["author"]["actual_incremental_spend"]["spend_observed"])
+
+
+class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
+    def test_cli_enforces_0600_inputs_0700_private_output_and_public_safe_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            priv_dir = root / "private"
+            priv_dir.mkdir(mode=0o700)
+            os.chmod(priv_dir, 0o700)
+
+            open_dir = root / "open_dir"
+            open_dir.mkdir(mode=0o755)
+            os.chmod(open_dir, 0o755)
+
+            base_path = _write_file(root / "baseline.json", _baseline_fixture(), mode=0o644)
+            pricing_path = _write_file(root / "pricing.json", PUBLIC_PRICING_RAW, mode=0o644)
+            billing_path = _write_file(
+                priv_dir / "billing.json",
+                {
+                    "providers": {
+                        "openai": {
+                            "billing_mode": "api_payg",
+                            "plan_label": "Private Billing Tier X",
+                        }
+                    }
+                },
+                mode=0o600,
+            )
+            ledger_path = _write_file(
+                priv_dir / "pr-provenance.jsonl",
+                [
+                    {
+                        "pr_ref": "mv2sa/example#42",
+                        "head_sha": H2,
+                        "local_metrics": {
+                            "exact_tokens": {
+                                "input": 50000,
+                                "cache_read": 0,
+                                "cache_write": 0,
+                                "output": 5000,
+                                "reasoning": 0,
+                            },
+                            "exact_cost_usd": 0.6,
+                        },
+                    }
+                ],
+                mode=0o600,
+                jsonl=True,
+            )
+
+            # 1. Non-0600 billing config must fail closed with exit 2 and empty stdout.
+            bad_billing = _write_file(root / "world-readable-billing.json", {"providers": {}}, mode=0o644)
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dc.main(["--records", str(base_path), "--billing-config", str(bad_billing)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("private_file_permissions_unsafe", err_buf.getvalue())
+
+            # 2. Symlink private input must fail closed.
+            sym_ledger = priv_dir / "sym-ledger.jsonl"
+            sym_ledger.symlink_to(ledger_path)
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dc.main(["--records", str(base_path), "--local-ledger", str(sym_ledger)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("input_file_unavailable", err_buf.getvalue())
+
+            # 3. --private-output inside 0755 directory must fail closed.
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dc.main([
+                    "--records", str(base_path),
+                    "--private-output", str(open_dir / "cost.json"),
+                ])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("directory_not_private", err_buf.getvalue())
+
+            # 4. Valid run writes 0600 private JSON and emits ONLY public-safe redacted JSON to stdout!
+            priv_out = priv_dir / "cost-private.json"
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dc.main([
+                    "--records", str(base_path),
+                    "--pricing", str(pricing_path),
+                    "--billing-config", str(billing_path),
+                    "--local-ledger", str(ledger_path),
+                    "--private-output", str(priv_out),
+                    "--computed-at", "2026-01-01T12:00:00Z",
+                    "--format", "json",
+                ])
+            self.assertEqual(rc, 0, err_buf.getvalue())
+            # Verify 0600 permissions on private output file and full numeric values inside it.
+            self.assertEqual(stat.S_IMODE(os.stat(priv_out).st_mode), 0o600)
+            priv_doc = json.loads(priv_out.read_text(encoding="utf-8"))
+            self.assertEqual(priv_doc["privacy_mode"], "private")
+            self.assertEqual(priv_doc["categories"]["author"]["actual_incremental_spend"]["usd"], 0.6)
+            self.assertEqual(priv_doc["categories"]["author"]["equivalent_api_estimate"]["usd"], 0.6)
+
+            # Verify stdout is strictly public_safe and contains NO private USD!
+            pub_text = out_buf.getvalue()
+            pub_doc = json.loads(pub_text)
+            self.assertEqual(pub_doc["privacy_mode"], "public_safe")
+            self.assertIsNone(pub_doc["categories"]["author"]["actual_incremental_spend"]["usd"])
+            self.assertTrue(pub_doc["categories"]["author"]["actual_incremental_spend"]["redacted_private_billing"])
+            self.assertIsNone(pub_doc["categories"]["author"]["equivalent_api_estimate"]["usd"])
+            self.assertTrue(pub_doc["categories"]["author"]["equivalent_api_estimate"]["redacted_private_billing"])
+            self.assertIsNone(pub_doc["totals"]["actual_incremental_spend"]["usd"])
+            self.assertNotIn("Private Billing Tier X", pub_text)
+            self.assertNotIn("0.6", pub_text)
+
+            # 5. Markdown and JSONL stdout formats work cleanly in public-safe mode.
+            out_md = io.StringIO()
+            with contextlib.redirect_stdout(out_md):
+                rc_md = dc.main([
+                    "--records", str(base_path),
+                    "--billing-config", str(billing_path),
+                    "--local-ledger", str(ledger_path),
+                    "--format", "markdown",
+                ])
+            self.assertEqual(rc_md, 0)
+            self.assertIn("`redacted (private)`", out_md.getvalue())
+            self.assertIn("`mv2sa/example#42`", out_md.getvalue())
+
+    def test_malformed_numbers_secrets_and_duplicates_fail_closed(self):
+        # 1. Boolean in numeric rate field fails closed.
+        with self.assertRaises(dc.CostError) as ctx_bool:
+            dc.normalize_pricing_table({
+                "unit": "USD per 1,000,000 tokens",
+                "models": {"m": {"input": True, "cache_read": 0, "cache_write": 0, "output": 1}},
+            })
+        self.assertEqual(ctx_bool.exception.code, "invalid_numeric_field")
+
+        # 2. NaN / Inf / negative / overflow fail closed.
+        for bad_val in (float("nan"), float("inf"), -1.0, 1e15):
+            with self.assertRaises(dc.CostError):
+                dc._to_nonneg_decimal(bad_val, "test")
+
+        # 3. Secret or local path leak inside record triggers privacy_leak_blocked.
+        base = _baseline_fixture()
+        rec = dc.build_cost_record(base)
+        rec["categories"]["author"]["notes"].append("leaked /home/alice/secret.key")
+        with self.assertRaises(dc.CostError) as ctx_leak:
+            dc.to_public_safe(rec)
+        self.assertEqual(ctx_leak.exception.code, "privacy_leak_blocked")
+
+        # 4. Duplicate PR records in --records fail closed with exit 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            dup_path = _write_file(
+                Path(tmp) / "dup.jsonl",
+                [_baseline_fixture(number=7), _baseline_fixture(number=7)],
+                mode=0o644,
+                jsonl=True,
+            )
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = dc.main(["--records", str(dup_path)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertIn("duplicate_baseline_record", err_buf.getvalue())
+
+    def test_review_findings_regression_suite(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+
+        # 1. Missing/null token field must NEVER become 0; coarse 0 bucket carries [0, 499] upper bound.
+        tok_miss, reason = dc._validate_tokens(
+            {"input": 1000, "cache_read": 0, "cache_write": 0, "output": None, "reasoning": 0},
+            coarse_1k=False,
+            field="t",
+        )
+        self.assertIsNone(tok_miss)
+        self.assertEqual(reason, "token_field_missing_or_null:output")
+        pt, lo, hi = dc._price_tokens(
+            {"input": 0, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+            pricing["models"]["gpt-6.3-astra"],
+            coarse_1k=True,
+        )
+        self.assertGreater(hi, pt)
+        # 1000 output tokens under round_coarse_1k can come from 1 actual token -> lo < 500-token cost!
+        self.assertLess(lo, dc.Decimal("0.001"))
+
+        # 2. Per-head reconciliation: granular H2 does NOT suppress aggregate H1 or uncovered H3!
+        H3 = "3" * 40
+        base_multi = _baseline_fixture()
+        base_multi["pr"]["head_sha"] = H2
+        base_multi["revisions"] = [{"head_sha": H1}, {"head_sha": H2}, {"head_sha": H3}]
+        billing = dc.normalize_billing_config({"providers": {"openai": {"billing_mode": "api_payg"}}})
+        ledger_mixed = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H1,
+                "payload": {
+                    "current": {
+                        "head_sha": H1,
+                        "development": [
+                            {
+                                "role": "primary_author",
+                                "succeeded": [{"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}],
+                                "attempts": [{"provider": "openai", "model": "gpt-6.2-sol", "outcome": "succeeded"}],
+                            }
+                        ],
+                    }
+                },
+                "local_metrics": {
+                    "exact_tokens": {"input": 50000, "cache_read": 0, "cache_write": 0, "output": 5000, "reasoning": 0},
+                    "exact_cost_usd": 0.15,
+                },
+            },
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "role_metrics": [
+                        {
+                            "role": "primary_author",
+                            "provider": "openai",
+                            "model": "gpt-6.3-astra",
+                            "outcome": "skipped",
+                            "tokens": {"input": 999999, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0},
+                            "actual_cost_usd": 99.0,
+                            "requests": 1,
+                        },
+                        {
+                            "role": "primary_author",
+                            "provider": "openai",
+                            "model": "gpt-6.3-astra",
+                            "outcome": "succeeded",
+                            "tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                            "actual_cost_usd": 0.12,
+                            "requests": 1,
+                        },
+                        {
+                            "role": "primary_author",
+                            "provider": "openai",
+                            "model": "gpt-6.3-astra",
+                            "outcome": "failed",
+                            "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0},
+                            "actual_cost_usd": 0.01,
+                            "requests": 2,
+                        },
+                    ]
+                },
+            },
+        ]
+        rec_m = dc.build_cost_record(base_multi, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_mixed)
+        # H1 (0.15) + H2 (0.12) = 0.27; skipped row ($99) excluded; H3 uncovered -> partial!
+        self.assertEqual(rec_m["categories"]["author"]["actual_incremental_spend"]["usd"], 0.27)
+        self.assertEqual(rec_m["categories"]["author"]["actual_incremental_spend"]["status"], "partial")
+        self.assertEqual(rec_m["categories"]["retries"]["counts"]["local_failed_attempts"], 2)
+        self.assertEqual(rec_m["categories"]["retries"]["counts"]["local_skipped_attempts"], 1)
+
+        # 3. Mixed-model aggregate (author free + specialist paid) must NOT be priced as free or author-only;
+        #    prior-revision specialist roles must propagate!
+        base_mm = _baseline_fixture(
+            dev_entries=[
+                {
+                    "role": "primary_author",
+                    "actor_type": "ai",
+                    "succeeded_models": ["openrouter/z-ai-free#medium"],
+                    "attempts_count": 1,
+                    "failed_attempts": 0,
+                }
+            ],
+            internal_review={"mode": "none", "strategy": "none", "pass_count": 0, "succeeded_models": []},
+        )
+        prov_mm = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [
+                    {
+                        "role": "primary_author",
+                        "succeeded": [{"provider": "openrouter", "model": "z-ai-free", "effort": "medium"}],
+                        "attempts": [
+                            {"provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed"},
+                            {"provider": "openrouter", "model": "z-ai-free", "outcome": "succeeded"},
+                        ],
+                    }
+                ],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": {"granularity": "1k", "input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+            },
+            "revisions": [
+                {
+                    "head_sha": H1,
+                    "dev_succeeded": [{"role": "primary_author", "provider": "openrouter", "model": "z-ai-free"}],
+                    "internal_review_mode": "independent_subagent",
+                    "internal_review_succeeded": [
+                        {"independence": "independent_subagent", "provider": "openai", "model": "gpt-6.2-sol"}
+                    ],
+                    "coarse_tokens": {"granularity": "1k", "input": 5000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                }
+            ],
+        }
+        billing_mm = dc.normalize_billing_config({
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+        })
+        rec_mm = dc.build_cost_record(base_mm, public_pricing=pricing, billing_config=billing_mm, provenance_payload=prov_mm)
+        self.assertIsNone(rec_mm["categories"]["author"]["actual_incremental_spend"]["usd"])
+        self.assertIsNone(rec_mm["categories"]["author"]["equivalent_api_estimate"]["usd"])
+        # Historical specialist from H1 propagated even though H2 baseline has internal_review.mode == "none"!
+        self.assertIn("internal_review", rec_mm["categories"]["specialist"]["counts"]["roles"])
+        self.assertEqual(rec_mm["categories"]["specialist"]["status"], "unknown")
+
+        # 4. Provenance head mismatch must NOT price mismatched payload; duplicate heads fail closed.
+        prov_mismatch = json.loads(json.dumps(prov_mm))
+        prov_mismatch["current"]["head_sha"] = H3
+        rec_mis = dc.build_cost_record(base_mm, public_pricing=pricing, billing_config=billing_mm, provenance_payload=prov_mismatch)
+        self.assertTrue(any(u["reason"] == "provenance_head_mismatch" for u in rec_mis["categories"]["author"]["unknown_components"]))
+        self.assertIsNone(rec_mis["categories"]["author"]["equivalent_api_estimate"]["usd"])
+
+        prov_dup = json.loads(json.dumps(prov_mm))
+        prov_dup["revisions"][0]["head_sha"] = H2
+        with self.assertRaises(dc.CostError) as ctx_dup:
+            dc.build_cost_record(base_mm, provenance_payload=prov_dup)
+        self.assertEqual(ctx_dup.exception.code, "duplicate_provenance_revision_head")
+
+        # 5. Hosted: positive charge on zero_cost kept; disputed conflict provenance ignores declared_model;
+        #    post-merge review excluded; pre-merge dismissed_refs accounted; failed hosted_usage reconciled without full routes.
+        base_host = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            review_entries=[
+                {
+                    "source": "comment",
+                    "id": 7001,
+                    "actor": "custom",
+                    "head": H2,
+                    "submitted": "2026-01-01T10:30:00Z",
+                    "state": "approved",
+                    "provenance_status": "conflict",
+                    "succeeded_model": None,
+                    "declared_model": "openrouter/z-ai-free#medium",
+                    "failed_attempts": 1,
+                },
+                {
+                    "source": "comment",
+                    "id": 7002,
+                    "actor": "custom",
+                    "head": H2,
+                    "submitted": "2026-01-01T12:00:00Z",  # post-merge (> 11:00) -> excluded!
+                    "state": "approved",
+                    "provenance_status": "present",
+                    "succeeded_model": "openai/gpt-6.3-astra#high",
+                    "failed_attempts": 0,
+                },
+            ],
+            review_failures=[
+                {"actor": "copilot-pull-request-reviewer[bot]", "head": H2, "id": 8001, "submitted": "2026-01-01T10:20:00Z", "kind": "unable_to_review"}
+            ],
+        )
+        base_host["review_evidence"]["dismissed_refs"] = [
+            {"id": 8002, "actor": "copilot-pull-request-reviewer[bot]", "head": H1, "submitted": "2026-01-01T10:10:00Z"}
+        ]
+        billing_host = dc.normalize_billing_config({
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "hosted_usage": {
+                "mv2sa/example#42": [
+                    {"source": "comment", "id": 7001, "outcome": "skipped", "actual_cost_usd": 50.0},
+                    {"source": "comment", "id": 7001, "outcome": "failed", "attempt_index": 0, "actual_cost_usd": 0.05},
+                    {"source": "review", "id": 8001, "outcome": "failed", "actual_cost_usd": 0.02},
+                ]
+            },
+        })
+        rec_h = dc.build_cost_record(base_host, public_pricing=pricing, billing_config=billing_host)
+        self.assertEqual(rec_h["categories"]["hosted_review"]["counts"]["post_cutoff_excluded_reviews"], 1)
+        self.assertEqual(rec_h["categories"]["hosted_review"]["counts"]["dismissed_reviews"], 1)
+        # Disputed conflict review must NOT inherit zero_cost from declared_model!
+        self.assertIsNone(rec_h["categories"]["hosted_review"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(
+            any(u["reason"] == "hosted_provenance_conflict" for u in rec_h["categories"]["hosted_review"]["unknown_components"])
+        )
+        # Retries consumed BOTH failed hosted_usage rows (0.05 + 0.02 = 0.07) even without full review_evidence routes!
+        self.assertEqual(rec_h["categories"]["retries"]["actual_incremental_spend"]["usd"], 0.07)
+
+        # 6. External CI app must NOT inherit GitHub Actions public_free; api_payg wall-clock stays estimate-only.
+        base_ci = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            private=False,
+            check_refs=[
+                {
+                    "source": "check_run",
+                    "id": 901,
+                    "head_sha": H2,
+                    "name": "SonarCloud Code Analysis",
+                    "app": "sonarqubecloud",
+                    "category": "ci",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T10:00:00Z",
+                    "completed_at": "2026-01-01T10:02:00Z",
+                    "at_merge": True,
+                }
+            ],
+        )
+        billing_ci = dc.normalize_billing_config({
+            "ci": {
+                "default_runner_os": "linux",
+                "default_runner_tier": "standard",
+                "public_standard_runners_free": True,
+                "private_repo_plan_mode": "api_payg",
+                "rates_per_minute": {"linux": 0.008},
+            }
+        })
+        rec_ext = dc.build_cost_record(base_ci, billing_config=billing_ci)
+        self.assertIsNone(rec_ext["categories"]["ci"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(any(u["reason"] == "external_ci_app_billing_unknown" for u in rec_ext["categories"]["ci"]["unknown_components"]))
+
+        base_priv_ci = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            private=True,
+            check_refs=[
+                {
+                    "source": "check_run",
+                    "id": 902,
+                    "head_sha": H2,
+                    "name": "Validate",
+                    "app": "github-actions",
+                    "category": "ci",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T10:00:00Z",
+                    "completed_at": "2026-01-01T10:02:00Z",
+                    "at_merge": True,
+                }
+            ],
+        )
+        rec_priv_ci = dc.build_cost_record(base_priv_ci, billing_config=billing_ci)
+        # Estimate is 2 * 0.008 = 0.016, while actual spend remains unknown without billed actual_usd!
+        self.assertEqual(rec_priv_ci["categories"]["ci"]["equivalent_api_estimate"]["usd"], 0.016)
+        self.assertIsNone(rec_priv_ci["categories"]["ci"]["actual_incremental_spend"]["usd"])
+
+        # 7. Real baseline missing_data fields (prior_check_runs, client:*, comment:*) propagate cleanly.
+        base_real_gaps = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            missing_data=[
+                {"section": "verification", "field": "prior_check_runs", "reason": "truncated"},
+                {"section": "review_evidence", "field": "client:custom", "reason": "telemetry_unavailable"},
+                {"section": "review_evidence", "field": "comment:999", "reason": "malformed_review_meta"},
+            ],
+        )
+        rec_gaps = dc.build_cost_record(base_real_gaps)
+        self.assertEqual(rec_gaps["categories"]["ci"]["status"], "unknown")
+        self.assertEqual(rec_gaps["categories"]["hosted_review"]["status"], "unknown")
+        self.assertTrue(any(u["component"] == "ci_source:prior_check_runs" for u in rec_gaps["categories"]["ci"]["unknown_components"]))
+        self.assertTrue(any(u["component"] == "review_source:client:custom" for u in rec_gaps["categories"]["hosted_review"]["unknown_components"]))
+
+        # 8. Overlapping invoice override on unseparated PR aggregate fails closed rather than double-counting.
+        base_ov = _baseline_fixture(
+            internal_review={"mode": "independent_subagent", "strategy": "single_pass_code", "pass_count": 1, "succeeded_models": ["openai/gpt-6-luna"]}
+        )
+        ledger_ov = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "exact_tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                    "exact_cost_usd": 1.0,
+                },
+            }
+        ]
+        billing_ov_bad = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "invoice_overrides": {"mv2sa/example#42": {"specialist": 0.25}},
+        })
+        with self.assertRaises(dc.CostError) as ctx_ov:
+            dc.build_cost_record(base_ov, billing_config=billing_ov_bad, ledger_rows=ledger_ov)
+        self.assertEqual(ctx_ov.exception.code, "overlapping_invoice_override")
+
+        # Disjoint overrides for BOTH author and specialist succeed cleanly.
+        billing_ov_ok = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "invoice_overrides": {"mv2sa/example#42": {"author": 0.75, "specialist": 0.25}},
+        })
+        rec_ov_ok = dc.build_cost_record(base_ov, billing_config=billing_ov_ok, ledger_rows=ledger_ov)
+        self.assertEqual(rec_ov_ok["totals"]["actual_incremental_spend"]["usd"], 1.0)
+
+        # 9. Real delivery-baseline.py producer integration: missing prior_check_runs & private ci_billing redaction.
+        db_spec = importlib.util.spec_from_file_location("delivery_baseline_int", ROOT / "scripts" / "delivery-baseline.py")
+        assert db_spec is not None and db_spec.loader is not None
+        db_mod = importlib.util.module_from_spec(db_spec)
+        sys.modules[db_spec.name] = db_mod
+        db_spec.loader.exec_module(db_mod)
+        real_base = db_mod.build_delivery_record(
+            "mv2sa/example",
+            42,
+            pr={
+                "number": 42,
+                "state": "closed",
+                "draft": False,
+                "created_at": "2026-01-01T10:00:00Z",
+                "updated_at": "2026-01-01T11:00:00Z",
+                "merged_at": "2026-01-01T11:00:00Z",
+                "closed_at": "2026-01-01T11:00:00Z",
+                "merge_commit_sha": "c" * 40,
+                "head": {"sha": H2},
+                "base": {"ref": "main", "sha": BASE},
+                "user": {"login": "mv2sa", "type": "User"},
+                "body": "Simple PR.",
+                "labels": [],
+            },
+            repo_meta={"full_name": "mv2sa/example", "default_branch": "main", "private": True, "visibility": "private"},
+            reviews=[],
+            comments=[],
+            statuses=[],
+            commits=[{"sha": H1, "commit": {"committer": {"date": "2026-01-01T10:05:00Z"}}}, {"sha": H2, "commit": {"committer": {"date": "2026-01-01T10:30:00Z"}}}],
+            check_runs=[
+                {
+                    "id": 3001,
+                    "head_sha": H2,
+                    "name": "Validate",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "started_at": "2026-01-01T10:31:00Z",
+                    "completed_at": "2026-01-01T10:33:00Z",
+                    "app": {"slug": "github-actions"},
+                }
+            ],
+            checked_revisions={H2},  # H1 omitted -> delivery-baseline emits verification.prior_check_runs gap!
+        )
+        self.assertTrue(any(m["field"] == "prior_check_runs" for m in real_base["missing_data"]))
+        rec_real = dc.build_cost_record(
+            real_base,
+            billing_config=billing_ci,
+            ci_billing_map={3001: {"check_run_id": 3001, "runner_os": "linux", "billable_minutes": 4, "billing_mode": "subscription", "actual_usd": 0.0}},
+        )
+        self.assertEqual(rec_real["categories"]["ci"]["counts"]["total_billable_minutes"], 4)
+        self.assertEqual(rec_real["categories"]["ci"]["status"], "partial")
+        self.assertTrue(any(u["component"] == "ci_source:prior_check_runs" for u in rec_real["categories"]["ci"]["unknown_components"]))
+        # Private ci_billing billable minutes MUST be redacted in public_safe output!
+        pub_real = dc.to_public_safe(rec_real)
+        self.assertIsNone(pub_real["categories"]["ci"]["counts"]["total_billable_minutes"])
+        self.assertTrue(pub_real["categories"]["ci"]["counts"]["billable_minutes_redacted"])
+        self.assertIsNone(pub_real["categories"]["ci"]["subscription_usage"]["runner_minutes"])
+        self.assertTrue(pub_real["categories"]["ci"]["subscription_usage"]["minutes_redacted"])
+
+    def test_pass2_edge_cases_mismatch_granular_omission_fallback_and_closed_ci(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "ci": {"default_runner_os": "linux", "default_runner_tier": "standard", "public_standard_runners_free": True, "rates_per_minute": {"linux": 0.008}},
+        })
+        H3 = "3" * 40
+
+        # 1. Head-mismatched provenance with a priceable single-model prior revision must reject the ENTIRE payload!
+        base = _baseline_fixture()
+        prov_bad = {
+            "schema_version": 1,
+            "current": {"head_sha": H3, "development": [], "internal_review": {"mode": "none", "passes": []}, "coarse_tokens": None},
+            "revisions": [
+                {
+                    "head_sha": H1,
+                    "dev_succeeded": [{"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra"}],
+                    "internal_review_mode": "none",
+                    "internal_review_succeeded": [],
+                    "coarse_tokens": {"granularity": "1k", "input": 10000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                }
+            ],
+        }
+        rec_mis = dc.build_cost_record(base, public_pricing=pricing, billing_config=billing, provenance_payload=prov_bad)
+        self.assertIsNone(rec_mis["categories"]["author"]["equivalent_api_estimate"]["usd"])
+        self.assertTrue(any(u["reason"] == "provenance_head_mismatch" for u in rec_mis["categories"]["author"]["unknown_components"]))
+
+        # 2. Granular ledger containing ONLY skipped/specialist rows must mark omitted author role unknown, NEVER $0/complete!
+        base_g = _baseline_fixture(
+            dev_entries=[
+                {"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.3-astra"], "attempts_count": 1, "failed_attempts": 0},
+                {"role": "architect_escalation", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.2-sol"], "attempts_count": 1, "failed_attempts": 0},
+                {"role": "recon_explorer", "actor_type": "ai", "succeeded_models": ["openai/gpt-6-luna"], "attempts_count": 1, "failed_attempts": 0},
+            ]
+        )
+        ledger_g = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {
+                "role_metrics": [
+                    {"role": "architect_escalation", "provider": "openai", "model": "gpt-6.2-sol", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.003}
+                ]
+            },
+        }]
+        rec_g = dc.build_cost_record(base_g, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_g)
+        self.assertEqual(rec_g["categories"]["author"]["status"], "unknown")
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_author_role" for u in rec_g["categories"]["author"]["unknown_components"]))
+        # recon_explorer omitted even though architect_escalation was covered!
+        self.assertTrue(any("recon_explorer" in u["component"] for u in rec_g["categories"]["specialist"]["unknown_components"]))
+        self.assertFalse(rec_g["totals"]["scope_a_categories_complete"])
+
+        # 3. Author-only ledger payload MUST still merge baseline paid specialist & fall back to same-head coarse_tokens when exact_tokens is null!
+        base_fb = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openrouter/z-ai-free"], "attempts_count": 1, "failed_attempts": 0}],
+            internal_review={"mode": "independent_subagent", "strategy": "single_pass_code", "pass_count": 1, "succeeded_models": ["openai/gpt-6.3-astra"]},
+        )
+        ledger_author_only = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "payload": {"current": {"head_sha": H2, "development": [{"role": "primary_author", "succeeded": [{"provider": "openrouter", "model": "z-ai-free"}]}]}},
+            "local_metrics": {"exact_tokens": None, "exact_cost_usd": 0.0},
+        }]
+        rec_ao = dc.build_cost_record(base_fb, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_author_only)
+        # Because baseline recorded paid specialist openai/gpt-6.3-astra, mixed aggregate must NOT certify verified $0!
+        self.assertIsNone(rec_ao["categories"]["author"]["actual_incremental_spend"]["usd"])
+
+        # Single-model ledger with exact_cost_usd only + same-head public coarse_tokens -> BOTH actual & coarse estimate!
+        base_solo = _baseline_fixture()
+        ledger_cost_only = [{"pr_ref": "mv2sa/example#42", "head_sha": H2, "local_metrics": {"exact_tokens": None, "exact_cost_usd": 0.25}}]
+        prov_solo = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}], "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": {"granularity": "1k", "input": 10000, "cache_read": 0, "cache_write": 0, "output": 2000, "reasoning": 0},
+            },
+            "revisions": [],
+        }
+        rec_fb = dc.build_cost_record(base_solo, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_cost_only, provenance_payload=prov_solo)
+        self.assertEqual(rec_fb["categories"]["author"]["actual_incremental_spend"]["usd"], 0.25)
+        self.assertEqual(rec_fb["categories"]["author"]["equivalent_api_estimate"]["usd"], 0.16)
+        self.assertEqual(rec_fb["categories"]["author"]["equivalent_api_estimate"]["basis"], "coarse_1k_tokens")
+
+        # 4. Conflicting baseline provenance blocks route.attempts zero_cost; unmatched failed hosted_usage preserved!
+        base_conf = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            review_entries=[{
+                "source": "comment", "id": 6001, "actor": "custom", "head": H2, "submitted": "2026-01-01T10:30:00Z",
+                "state": "approved", "provenance_status": "conflict", "succeeded_model": None, "failed_attempts": 1,
+            }],
+        )
+        rev_ev_present = {"repo": "mv2sa/example", "number": 42, "evidence": [{"source": "comment", "id": 6001, "route": {"status": "present", "attempts": [{"provider": "openrouter", "model": "z-ai-free", "outcome": "failed"}]}}]}
+        rec_cf = dc.build_cost_record(base_conf, billing_config=billing, review_evidence=rev_ev_present)
+        self.assertIsNone(rec_cf["categories"]["retries"]["actual_incremental_spend"]["usd"])
+
+        # 5. Closed-unmerged PR excludes post-close CI runs AND preserves explicit actual_usd on skipped/clock-skew runs!
+        base_closed = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            merged=False,
+            check_refs=[
+                {"source": "check_run", "id": 401, "head_sha": H2, "name": "Validate", "app": "github-actions", "category": "ci",
+                 "conclusion": "skipped", "started_at": "2026-01-01T10:00:00Z", "completed_at": "2026-01-01T10:00:00Z", "at_merge": True},
+                {"source": "check_run", "id": 402, "head_sha": H2, "name": "Skew", "app": "github-actions", "category": "ci",
+                 "conclusion": "success", "started_at": "2026-01-01T10:10:00Z", "completed_at": "2026-01-01T10:09:00Z", "at_merge": True},
+                {"source": "check_run", "id": 403, "head_sha": H2, "name": "Validate", "app": "github-actions", "category": "ci",
+                 "conclusion": "success", "started_at": "2026-01-01T12:00:00Z", "completed_at": "2026-01-01T12:05:00Z", "at_merge": False},
+            ],
+        )
+        base_closed["pr"]["state"] = "closed"
+        base_closed["pr"]["closed_at"] = "2026-01-01T11:00:00Z"
+        rec_cl = dc.build_cost_record(
+            base_closed,
+            billing_config=billing,
+            ci_billing_map={
+                401: {"check_run_id": 401, "actual_usd": 0.05},
+                402: {"check_run_id": 402, "actual_usd": 0.07},
+            },
+        )
+        self.assertEqual(rec_cl["categories"]["ci"]["counts"]["post_merge_excluded_runs"], 1)
+        self.assertEqual(rec_cl["categories"]["retries"]["counts"]["ci_rerun_attempts"], 0)
+        self.assertEqual(rec_cl["categories"]["ci"]["actual_incremental_spend"]["usd"], 0.12)
+
+
+if __name__ == "__main__":
+    unittest.main()
