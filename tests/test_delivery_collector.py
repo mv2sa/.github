@@ -974,6 +974,29 @@ class CollectorTests(unittest.TestCase):
         _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture)
         self.assertEqual(damaged, {"1"})
 
+    def test_replacing_corrupt_current_record_keeps_verified_earlier_milestones(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(first, now=week)
+        before = json.loads(json.dumps(entry["captures"]["7"]))
+        metadata = dict(entry["follow_up"]["7"])
+        entry["record"]["pr"]["additions"] = 999
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        recovered = bucket["pulls"]["1"]
+        self.assertEqual(recovered["captures"]["7"], before)
+        self.assertEqual(recovered["follow_up"]["7"], metadata)
+        self.assertTrue(C.valid_capture(recovered, "7"))
+        self.assertTrue(C.valid_capture(recovered, "30"))
+        self.assertEqual(recovered["follow_up"]["30"]["captured_at"], C.fmt_ts(month))
+        self.assertTrue(bucket["failed"])
+        self.assertEqual(bucket["unverified_history"], ["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

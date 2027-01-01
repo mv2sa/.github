@@ -494,8 +494,12 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             observation = save_observation(prior, record, window, protocol, excluded, observed,
                                            policy_available=policy_available)
             if observation is not None:
-                # A later API read cannot recreate evidence from an earlier milestone.
-                for key in bad_captures.get(number, ()):
+                # A later read cannot recreate a milestone. Captures have their own digest
+                # and can survive even if the latest record that holds them is corrupt.
+                retained = set(bad_captures.get(number, ()))
+                if corrupt:
+                    retained.update(original.get("captures", {}))
+                for key in retained:
                     observation["follow_up"].pop(key, None)
                     observation["captures"].pop(key, None)
                     if key in original["follow_up"]:
