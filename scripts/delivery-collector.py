@@ -32,6 +32,7 @@ OBS = sibling("observation-protocol")
 INV = sibling("inventory-rules")
 LEDGER = sibling("delivery-ledger")
 HEALTH = sibling("delivery-health")
+REVIEW_EVIDENCE = sibling("observation-review-evidence")
 parse_ts, fmt_ts = BASE.parse_ts, BASE.fmt_ts
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAP = timedelta(days=2)
@@ -266,6 +267,7 @@ def preserve_history(previous, record, *, recovering=False):
     latest["source_watermark"] = list(BASE._raw_source_watermark(record))
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
+    REVIEW_EVIDENCE.retain_history(old.get("review_exchange"), new.get("review_exchange"))
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         prior_rows = old.get(field, [])

@@ -87,6 +87,15 @@ For private reporting, `--export-records` outputs an array accepted by
 `observation-protocol.py report --records`. Export only to a private destination and apply the same
 retention. Unverified repository or PR history blocks the entire export. This is not needed for
 routine collection.
+
+New captures retain a versioned `collection_evidence.review_exchange` projection: review and
+attempt references, revision and verdict metadata, and exact file-scope verification when available.
+The projection contains neither review text nor paths. Advisory and benchmark evidence stays
+separate from production scoring; distinct platform identities stay separate even if their numeric
+IDs match. An invalid report is one unresolved observation. A verified re-read can recover
+unavailable edit-status metadata, but cannot clear a known edit or a conflicting observation.
+Older records without the projection are still readable and cannot supply missing review evidence.
+
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the
 normalized contradiction and the earlier evidence. A later read that omits the contradiction is
 not proof of resolution; the collector does not automatically clear this quarantine.
