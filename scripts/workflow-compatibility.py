@@ -1474,6 +1474,21 @@ def _check_target_trigger_prerequisites(
     return ancestry_failed
 
 
+def _is_caller_interface_incomplete(
+    caller_interface: dict[str, Any] | None, uncertainty: list[dict[str, Any]]
+) -> bool:
+    if caller_interface is None:
+        return True
+    missing_core = any(caller_interface.get(k) is None for k in ("with", "secrets", "permissions", "triggers"))
+    if missing_core:
+        _add_uncertainty(
+            uncertainty,
+            "caller_interface_unobserved",
+            "Inventory snapshot is missing one or more caller_interface fields (with/secrets/permissions/triggers).",
+        )
+    return missing_core or caller_interface.get("referenced_outputs") is None
+
+
 def _validate_target_for_non_sha_migration(
     *,
     rec: dict[str, Any],
@@ -1556,11 +1571,7 @@ def _validate_target_for_non_sha_migration(
     has_review_diff = any(d["severity"] == "review" for d in diffs)
     uncertainty_codes = {u.get("code") for u in rec["uncertainty"]}
     has_unverified_prereq = bool(uncertainty_codes & UNVERIFIED_PREREQ_CODES)
-    unverified_caller = caller_interface is None and (
-        any(s["required"] for s in target_contract["inputs"].values())
-        or any(s["required"] for s in target_contract["secrets"].values())
-        or bool(target_contract["permissions"].get("scopes") or target_contract["permissions"].get("shorthand"))
-    )
+    unverified_caller = _is_caller_interface_incomplete(caller_interface, rec["uncertainty"])
 
     if has_breaking:
         rec["compatibility"] = "incompatible_caller_requirements"
@@ -2552,32 +2563,81 @@ def validate_catalog_against_revisions(catalog: dict[str, Any], rev_source: Any,
     return errors
 
 
-def summarize_assessment_intervals(catalog: dict[str, Any], rev_source: Any, target_rev: str | None = None) -> dict[str, dict[str, Any]]:
-    """Enumerate unclassified commits up through assessed_through and unassessed commits after it."""
-    target_sha = rev_source.resolve_rev(target_rev) if target_rev else rev_source.resolve_rev("HEAD")
-    audit: dict[str, dict[str, Any]] = {}
-    for wf_name, spec in catalog["workflows"].items():
-        paths = [spec["path"], *spec["dependencies"]]
-        declared = {c["commit_sha"] for c in spec["changes"]}
-        assessed = spec.get("assessed_through")
-        unclassified_in_window: list[str] = []
-        if assessed and rev_source.has_commit(assessed):
-            through_commits = rev_source.list_all_touching_commits(assessed, paths) or []
-            unclassified_in_window = [sha for sha in through_commits if sha not in declared]
-        after_commits: list[str] = []
-        if assessed and target_sha and rev_source.has_commit(assessed) and rev_source.has_commit(target_sha):
-            delta = rev_source.list_touching_commits(assessed, target_sha, paths) or []
-            after_commits = [sha for sha in delta if sha not in declared]
-        elif not assessed and target_sha and rev_source.has_commit(target_sha):
-            all_commits = rev_source.list_all_touching_commits(target_sha, paths) or []
+def _audit_workflow_interval(
+    wf_name: str, spec: dict[str, Any], rev_source: Any, target_sha: str | None
+) -> tuple[dict[str, Any], list[str]]:
+    paths = [spec["path"], *spec["dependencies"]]
+    declared = {c["commit_sha"] for c in spec["changes"]}
+    assessed = spec.get("assessed_through")
+    errors: list[str] = []
+
+    assessed_ok = assessed is not None and rev_source.has_commit(assessed)
+    unclassified_in_window: list[str] | None = [] if assessed is None else None
+    if assessed is not None:
+        if not assessed_ok:
+            errors.append(f"{wf_name}: assessed_through commit {assessed} unavailable for assessment audit")
+        else:
+            through_commits = rev_source.list_all_touching_commits(assessed, paths)
+            if through_commits is None:
+                errors.append(f"{wf_name}: failed to enumerate commit history through assessed_through {assessed[:12]}")
+            else:
+                unclassified_in_window = [sha for sha in through_commits if sha not in declared]
+
+    after_commits: list[str] | None = None
+    if not target_sha or not rev_source.has_commit(target_sha):
+        errors.append(f"{wf_name}: target revision unavailable for assessment audit")
+    elif assessed is None:
+        all_commits = rev_source.list_all_touching_commits(target_sha, paths)
+        if all_commits is None:
+            errors.append(f"{wf_name}: failed to enumerate commit history at target {target_sha[:12]}")
+        else:
             after_commits = [sha for sha in all_commits if sha not in declared]
-        audit[wf_name] = {
-            "assessed_through": assessed,
-            "declared_change_count": len(declared),
-            "unclassified_commits_in_assessed_window": unclassified_in_window,
-            "unassessed_commits_after_assessed_through": after_commits,
+    elif assessed_ok:
+        delta = rev_source.list_touching_commits(assessed, target_sha, paths)
+        if delta is None:
+            errors.append(f"{wf_name}: failed to enumerate commit history after assessed_through {assessed[:12]}")
+        else:
+            after_commits = [sha for sha in delta if sha not in declared]
+
+    entry = {
+        "assessed_through": assessed,
+        "complete": (unclassified_in_window is not None) and (after_commits is not None),
+        "declared_change_count": len(declared),
+        "unclassified_commits_in_assessed_window": unclassified_in_window,
+        "unassessed_commits_after_assessed_through": after_commits,
+    }
+    return entry, errors
+
+
+def summarize_assessment_intervals(
+    catalog: dict[str, Any], rev_source: Any, target_rev: str | None = None
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Enumerate unclassified commits up through assessed_through and unassessed commits after it.
+
+    Returns (audit_map, errors); failed or shallow history queries stay None and emit errors rather than empty lists.
+    """
+    target_sha = rev_source.resolve_rev(target_rev) if target_rev else rev_source.resolve_rev("HEAD")
+    is_shallow = callable(getattr(rev_source, "is_shallow", None)) and bool(rev_source.is_shallow())
+    if is_shallow:
+        shallow_audit = {
+            wf_name: {
+                "assessed_through": spec.get("assessed_through"),
+                "complete": False,
+                "declared_change_count": len({c["commit_sha"] for c in spec["changes"]}),
+                "unclassified_commits_in_assessed_window": None,
+                "unassessed_commits_after_assessed_through": None,
+            }
+            for wf_name, spec in catalog["workflows"].items()
         }
-    return audit
+        return shallow_audit, ["repository is a shallow clone; full Git history is required for assessment audit"]
+
+    audit: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for wf_name, spec in catalog["workflows"].items():
+        entry, wf_errors = _audit_workflow_interval(wf_name, spec, rev_source, target_sha)
+        audit[wf_name] = entry
+        errors.extend(wf_errors)
+    return audit, errors
 
 
 def _short_ref(rec: dict[str, Any]) -> str:
@@ -2793,8 +2853,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.validate_only:
             validated = validate_compatibility_catalog(compat_raw)
             git_errors = validate_catalog_against_revisions(validated, rev_source, target_rev=args.target_rev)
-            if git_errors:
-                for err in git_errors:
+            audit, audit_errors = summarize_assessment_intervals(validated, rev_source, target_rev=args.target_rev)
+            all_errors = [*git_errors, *[err for err in audit_errors if err not in git_errors]]
+            if all_errors:
+                for err in all_errors:
                     sys.stderr.write(f"ERROR: {INV.sanitize_detail(err)}\n")
                 return 1
             payload = {
@@ -2802,7 +2864,7 @@ def main(argv: list[str] | None = None) -> int:
                 "catalog_id": validated["catalog_id"],
                 "digest": catalog_digest(validated),
                 "workflows": sorted(validated["workflows"]),
-                "assessment_audit": summarize_assessment_intervals(validated, rev_source, target_rev=args.target_rev),
+                "assessment_audit": audit,
             }
             sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             return 0

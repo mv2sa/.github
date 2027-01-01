@@ -1521,17 +1521,73 @@ class WorkflowCompatibilityTests(unittest.TestCase):
         self.assertEqual(rec_loc["migration_recommendation"], "review_required_before_migration")
         self.assertIn("caller_outputs_unobserved", {u["code"] for u in rec_loc["uncertainty"]})
 
-        # Older snapshot mutable caller missing caller_interface against target with required input -> review_required_before_migration!
-        rec_unobs = wc.evaluate_workflow_compatibility(
-            _inventory([_repo_record("acme/mut-unobs", [_caller(ref_kind="tag_or_branch", ref="main", pin_status="unpinned", include_interface=False)])], head_sha=SHA_1),
-            compatibility_catalog=catalog, rev_source=revs, inventory_source="synthetic_fixture",
-        )["callers"][0]
-        self.assertEqual(rec_unobs["migration_recommendation"], "review_required_before_migration")
+        # Older snapshot mutable and disallowed-local callers missing caller_interface (or partial caller_interface) against a minimal on: workflow_call target (0 inputs/secrets/perms/outputs) -> review_required_before_migration!
+        wf_minimal = "name: Minimal\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps: []\n"
+        revs_min = _rev_source({SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": wf_minimal}}})
+        cat_min = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_1)})
+        partial_mut = _caller(ref_kind="tag_or_branch", ref="main", pin_status="unpinned")
+        del partial_mut["caller_interface"]["with"]
+        r_min = wc.evaluate_workflow_compatibility(
+            _inventory([
+                _repo_record("acme/mut-min", [_caller(ref_kind="tag_or_branch", ref="main", pin_status="unpinned", include_interface=False)]),
+                _repo_record("acme/mut-partial", [partial_mut]),
+                _repo_record("acme/loc-min", [_caller(ref_kind="local", ref=None, pin_status="local", include_interface=False)]),
+            ], head_sha=SHA_1),
+            compatibility_catalog=cat_min, policy=_policy({"acme/loc-min": {"allow_local": False}}),
+            rev_source=revs_min, inventory_source="synthetic_fixture",
+        )
+        for rec in r_min["callers"]:
+            self.assertEqual(rec["migration_recommendation"], "review_required_before_migration")
+            self.assertEqual(rec["evidence_completeness"], "insufficient")
+            self.assertIn("caller_interface_unobserved", {u["code"] for u in rec["uncertainty"]})
 
-        # 2. Assessment interval audit enumerates unclassified commits inside assessed_through and unassessed commits after it.
-        audit = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        # 2. Assessment interval audit enumerates unclassified commits inside assessed_through and unassessed commits after it, and fails closed on None or shallow history queries!
+        audit, audit_errs = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        self.assertEqual(audit_errs, [])
+        self.assertTrue(audit["pr-intake.yml"]["complete"])
         self.assertEqual(audit["pr-intake.yml"]["unclassified_commits_in_assessed_window"], [SHA_2])
         self.assertEqual(audit["pr-intake.yml"]["unassessed_commits_after_assessed_through"], [SHA_3])
+
+        # Shallow clone -> complete=False, None (not []), errors non-empty!
+        with mock.patch.object(revs, "is_shallow", create=True, return_value=True):
+            a_sh, e_sh = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        self.assertFalse(a_sh["pr-intake.yml"]["complete"])
+        self.assertIsNone(a_sh["pr-intake.yml"]["unclassified_commits_in_assessed_window"])
+        self.assertIsNone(a_sh["pr-intake.yml"]["unassessed_commits_after_assessed_through"])
+        self.assertTrue(any("shallow" in e for e in e_sh))
+
+        # Failed list_all_touching_commits (with assessed_through) -> complete=False, None (not []), errors non-empty!
+        with mock.patch.object(revs, "list_all_touching_commits", return_value=None):
+            a_fail1, e_fail1 = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        self.assertFalse(a_fail1["pr-intake.yml"]["complete"])
+        self.assertIsNone(a_fail1["pr-intake.yml"]["unclassified_commits_in_assessed_window"])
+        self.assertTrue(e_fail1)
+
+        # Failed list_touching_commits (after assessed_through) -> complete=False, None (not []), errors non-empty!
+        with mock.patch.object(revs, "list_touching_commits", return_value=None):
+            a_fail2, e_fail2 = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        self.assertFalse(a_fail2["pr-intake.yml"]["complete"])
+        self.assertIsNone(a_fail2["pr-intake.yml"]["unassessed_commits_after_assessed_through"])
+        self.assertTrue(e_fail2)
+
+        # No-assessment-boundary branch when list_all_touching_commits returns None -> complete=False, CLI --validate-only exits 1!
+        cat_no_bound = _compat_catalog({"pr-intake.yml": _wf_spec()})
+        with mock.patch.object(revs, "list_all_touching_commits", return_value=None):
+            a_fail3, e_fail3 = wc.summarize_assessment_intervals(cat_no_bound, revs, target_rev=SHA_3)
+        self.assertFalse(a_fail3["pr-intake.yml"]["complete"])
+        self.assertIsNone(a_fail3["pr-intake.yml"]["unassessed_commits_after_assessed_through"])
+        self.assertTrue(e_fail3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cf = Path(tmp) / "cat.json"
+            rf = Path(tmp) / "rev.json"
+            cf.write_text(json.dumps(cat_no_bound), encoding="utf-8")
+            rf.write_text(json.dumps({"schema_version": 1, "refs": {"HEAD": SHA_3}, "commits": {SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": wf_no_outputs}}, SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": wf_no_outputs_v2}}, SHA_3: {"parents": [SHA_2], "files": {".github/workflows/pr-intake.yml": wf_no_outputs_v3}}}}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(wc.SnapshotRevisionSource, "list_all_touching_commits", return_value=None), contextlib.redirect_stderr(stderr):
+                rc = wc.main(["--validate-only", "--compatibility", str(cf), "--revision-snapshot", str(rf)])
+            self.assertEqual(rc, 1)
+            self.assertIn("failed to enumerate", stderr.getvalue())
 
 
 if __name__ == "__main__":
