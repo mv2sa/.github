@@ -111,6 +111,7 @@ jobs:
             const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const MAX_TARGETS = 5;
             const SILENT_SKIP_WAIT_MS = 90_000;
+            const DEFER_MS = 30 * 60 * 1000;
 
             const parseModelList = (raw) => String(raw || '')
               .split(',')
@@ -423,8 +424,9 @@ jobs:
               /^Copilot was unable to review this pull request\b/i.test(String(r.body || '').trim());
 
             const targets = [];
-
-            for (const r of repos) {
+            const slot = Math.floor(Date.now() / (5 * 60 * 1000));
+            const orderedRepos = rotateArray(repos.sort((a, b) => a.name.localeCompare(b.name)), slot);
+            for (const r of orderedRepos) {
               if (targets.length >= MAX_TARGETS) break;
               const repoName = r.name;
               const repoSlug = `${owner}/${repoName}`.toLowerCase();
@@ -446,6 +448,8 @@ jobs:
                   direction: 'desc',
                   per_page: 50,
                 });
+                // Advance each repository's starting PR once per full sweep of repositories.
+                prs = rotateArray(prs.sort((a, b) => a.number - b.number), Math.floor(slot / repos.length));
               }
 
               for (const pr of prs) {
@@ -462,12 +466,14 @@ jobs:
                 const assignmentPrefix = `<!-- mv2sa-assignment:${seed}:`;
                 const dispatchPrefix = `<!-- mv2sa-dispatch:${seed}:`;
                 const blockedMarker = `<!-- mv2sa-rotation-blocked:${seed} -->`;
-                const rotationNotes = comments.filter((c) => trustedBots.has(c.user?.login) &&
-                  [assignmentPrefix, dispatchPrefix, blockedMarker].some(prefix => c.body?.startsWith(prefix)));
+                const botComments = comments.filter(c => trustedBots.has(c.user?.login));
+                const ownsAssignment = c => [assignmentPrefix, dispatchPrefix].some(prefix => c.body?.startsWith(prefix));
+                const rotationOwned = botComments.some(ownsAssignment);
+                const rotationNotes = botComments.filter(c => ownsAssignment(c) || c.body?.startsWith(blockedMarker));
                 const legacyClaim = `<!-- mv2sa-legacy-custom:${seed} -->`;
-                const legacyAssigned = !rotationNotes.length && ((pr.labels || []).some(l => l.name === 'reviewer:custom') ||
-                  comments.some(c => trustedBots.has(c.user?.login) && (c.body?.startsWith(legacyClaim) ||
-                    /<!-- pr-review-(?:meta|advisory|progress|attempt) \{[^\n]*\} -->\s*$/.test(c.body || ''))));
+                const legacyAssigned = !rotationOwned && ((pr.labels || []).some(l => l.name === 'reviewer:custom') ||
+                  botComments.some(c => c.body?.startsWith(legacyClaim) ||
+                    /<!-- pr-review-(?:meta|advisory|progress|attempt) \{[^\n]*\} -->\s*$/.test(c.body || '')));
                 const vendorAssigned = (pr.labels || []).some(({name}) =>
                   name.startsWith('reviewer:') && !['reviewer:copilot', 'reviewer:custom'].includes(name));
                 const policy = Object.hasOwn(rotationPolicies, repoName.toLowerCase())
@@ -480,7 +486,7 @@ jobs:
 
                 // The cutover reserves a cohort even when paused. Persisted assignments also
                 // fence legacy dispatch after rollback, including a forced manual run.
-                if (ownsRotation || rotationNotes.length || vendorAssigned) {
+                if (ownsRotation || rotationOwned) {
                   if (!ownsRotation || policy.enabled !== true || forceDispatch ||
                       (pr.labels || []).some(l => l.name === 'review:approved')) continue;
                   const lastAction = rotationNotes.reduce((last, c) => Math.max(last, c.id), 0);
@@ -498,6 +504,10 @@ jobs:
                   }
                   const digest = createHash('sha256')
                     .update(JSON.stringify([pr.head.sha, pr.base.sha, pr.base.ref])).digest('hex');
+                  const deferred = botComments.some(c => (!request || c.id > request.id) &&
+                    c.body?.startsWith(`<!-- mv2sa-rotation-deferred:${seed}:${digest} -->`) &&
+                    Date.now() - Date.parse(c.created_at) < DEFER_MS);
+                  if (deferred) continue;
                   const dispatched = rotationNotes.some(c => c.body.startsWith(dispatchPrefix));
                   const dispatchedHere = rotationNotes.some(c =>
                     c.body.split('\n', 1)[0].endsWith(`:${digest} -->`));

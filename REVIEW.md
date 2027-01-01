@@ -79,7 +79,8 @@ protected default branch owns the cohort's initial assignment and `/review`
 requests. It scans ready PRs, including draft-to-ready, and pins the head, base
 SHA, and base branch it observed. Legacy dispatch claims ownership before using
 inference, under the same assignment lock as rotation. Existing legacy claims
-and rotation receipts survive policy changes. Do not install the [standalone
+and rotation receipts survive policy changes. Incidental vendor activity alone
+does not disable the existing mandatory writer. Do not install the [standalone
 caller](examples/review-rotation.yml), pilot or watcher alongside central
 rotation. Audit existing default-branch callers and their immutable pins before
 enrollment; remove incompatible callers from the audited tree and drain
@@ -195,6 +196,9 @@ guard does not authorize adding an account or a paid fallback.
   interrupted run means the outcome is unknown. Only a reservation with no
   trigger receipt may resume automatically, and only on its original revision.
   Do not manually apply trigger labels or bypass the caller with vendor commands.
+  Rejected comparisons without a trigger receipt back off for 30 minutes.
+  Polling rotates the first repository and PR so a blocked batch cannot starve
+  later work. A higher risk classification holds any route it makes ineligible.
 * **Push and re-review:** Pushes do not trigger another review or a fallback in
   rotation. Comment `/review <full-head-sha> <full-base-sha>` on the intended
   revision. Post a new comment to correct a request; the workflow ignores edits

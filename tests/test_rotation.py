@@ -45,9 +45,10 @@ if (data.manual) {
 const pr = {created_at:'2026-01-01',draft:Boolean(data.draft),state:data.state || 'open',
   head:{sha:data.head || 'abc',repo:{full_name:data.fork ? 'fork/repo' : fullName}},
   user:{login:data.author || 'owner',type:data.authorType || 'User'},
-  base:{sha:'def',ref:'main',repo:{id:42}},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
+  base:{sha:'def',ref:'main',repo:{id:42,private:false}},labels:data.prior?[{name:'reviewer:'+data.prior}]:[],changed_files:1,additions:3,deletions:0};
 if (data.holdTrigger) pr.labels.push({name:'sourcery-review'});
 if (data.worker) pr.labels.push({name:'reviewer:copilot'}, {name:'reviewer:custom'});
+if (data.highRisk) pr.labels.push({name:'risk:high'});
 let count = 0, reads = 0, reviewReads = 0, repoReads = 0, requestReads = 0;
 const github = {paginate:async fn=>typeof fn === 'function' ? fn() : data.rules ?? [{
   type:'copilot_code_review',parameters:{review_on_push:false,review_draft_pull_requests:false},
@@ -250,6 +251,7 @@ class Rotation(unittest.TestCase):
             ([receipt, {**receipt, "id": 100}], {}, {}, False),
             ([{**receipt, "body": receipt["body"].replace("Run: 19", "Run: 99")}], {}, {}, False),
             ([receipt], {"private": True}, {}, False),
+            ([receipt], {"highRisk": True}, {}, False),
             ([receipt], {}, {"ROUTE_EXPIRES": "1700000000000"}, False),
             ([receipt, {**receipt, "body": '<!-- pr-review-progress {"head":"abc","base":"main","baseSha":"def"} -->'}],
              {}, {}, False),
@@ -269,7 +271,9 @@ class Rotation(unittest.TestCase):
         rotation = [{"id": i, "user": actor, "body": body} for i, body in enumerate(calls[1:3], 20)]
         for entry in ("", "manual", "copilot_fallback", "benchmark"):
             for comments in ([], rotation):
-                env = dict(PATH=os.environ["PATH"], CASE=json.dumps({"comments":comments}),
+                env = dict(PATH=os.environ["PATH"], CASE=json.dumps({
+                    "comments": comments, "prior": "codeant", "history": "codeant", "other": True,
+                }),
                            NUMBER="1", PR_NUMBER="1", CENTRAL_TRIGGER=entry)
                 res = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=True)
                 result = json.loads(res.stdout)
@@ -282,6 +286,24 @@ class Rotation(unittest.TestCase):
                     self.assertEqual(self.run_route("sourcery", central=True, comments=[{
                         "id": 10, "user":actor, "body":claim,
                     }])[0], [])
+
+    def test_rotation_deferral_is_bound_to_the_rejected_revision(self):
+        script = HARNESS + GATE_STEPS["defer"]["with"]["script"] + """
+        })().catch(e=>outputs.error=e.message).finally(()=>console.log(JSON.stringify({calls,outputs})));
+        """
+        env = dict(PATH=os.environ["PATH"], CASE="{}", NUMBER="1", EXPECTED_HEAD="abc",
+                   EXPECTED_BASE_SHA="def", EXPECTED_BASE_REF="main")
+        digest = hashlib.sha256(b'["abc","def","main"]').hexdigest()
+        for head in ("abc", "other"):
+            result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True,
+                                    env={**env, "EXPECTED_HEAD": head})
+            data = json.loads(result.stdout)
+            self.assertEqual(data["outputs"], {})
+            if head == "abc":
+                [note] = data["calls"]
+                self.assertTrue(note.startswith(f"<!-- mv2sa-rotation-deferred:42:1:v1:{digest} -->"))
+            else:
+                self.assertEqual(data["calls"], [])
 
     def test_evidence_base_and_advisory(self):
         collect = runpy.run_path("scripts/review-evidence.py")["collect"]
@@ -558,6 +580,16 @@ class Rotation(unittest.TestCase):
             self.assertNotIn("sourcery-review", calls)
             self.assertNotIn("models", out)
 
+    def test_new_high_risk_label_holds_the_existing_assignment(self):
+        for provider in ("sourcery", "coderabbit", "azure", "openrouter"):
+            with self.subTest(provider=provider):
+                calls, out = self.run_route(provider, central=True, editAt=6, insert="security")
+                self.assertTrue(any(call.startswith("<!-- mv2sa-assignment:") for call in calls))
+                self.assertIn("risk increased", out["error"])
+                self.assertNotIn("sourcery-review", calls)
+                self.assertNotIn("reviewer:coderabbit", calls)
+                self.assertNotIn("models", out)
+
     def test_model_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "output"
@@ -642,6 +674,7 @@ cat response"""
                 ("repository", public, {**public, "id": 43}),
                 ("request", request, {**request, "updated_at": "later"}),
                 ("pr", pr, {**pr, "head": {"sha": "c"*40}}),
+                ("pr", pr, {**pr, "labels": [*pr["labels"], {"name": "risk:high"}]}),
             ):
                 with self.subTest(recheck=name, change=new):
                     (root / name).write_text(json.dumps(new))
@@ -890,16 +923,18 @@ cat response"""
             ("copilot_succeeded_before_review", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail, copilot_ok], [], "true"),
             ("already_reviewed", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [dict(user=dict(login="github-actions[bot]"),
                  body='<h3>Code Review Summary</h3>\n<!-- pr-review-meta {"head":"abc","base":"main","baseSha":"def","verdict":"needs-changes"} -->')], "true"),
-            ("vendor_already_assigned", dict(CENTRAL_TRIGGER="manual"), [{"name": "reviewer:heydeer"}], [], [], "true"),
-            ("vendor_on_earlier_revision", dict(CENTRAL_TRIGGER="manual"), [], [
-                {"user": {"login": "heydeer[bot]"}, "commit_id": "old", "state": "COMMENTED"}], [], "true"),
+            ("historic_vendor_label", dict(CENTRAL_TRIGGER="manual"), [{"name": "reviewer:heydeer"}], [], [], "false"),
+            ("vendor_on_earlier_revision", dict(CENTRAL_TRIGGER="manual"), [{"name": "review:approved"}], [
+                 {"user": {"login": "heydeer[bot]"}, "commit_id": "old", "state": "COMMENTED"}], [], "false"),
             ("clean_fallback", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [], "false"),
-            ("local_manual_caller_blocked", {}, [{"name": "reviewer:sourcery"}], [], [], "true"),
+            ("local_manual_caller_blocked", {}, [], [], [{"user": {"login": "github-actions[bot]"},
+                "body": "<!-- mv2sa-assignment:42:1:v1:sourcery -->"}], "true"),
         ]:
             with self.subTest(case=label):
                 harness = f"""
                 const outputs = {{}}, dispatches = [];
-                const context = {{repo: {{owner: 'owner', repo: 'repo'}}, payload: {{repository: {{default_branch: 'main'}}}}}};
+                const context = {{repo: {{owner: 'owner', repo: 'repo'}}, payload: {{repository: {{id:42,default_branch:'main'}}}}}};
+                const setTimeout = resolve => resolve();
                 const pr = {{state: 'open', draft: false, head: {{sha: 'abc', ref: 'feat'}}, base: {{sha: 'def', ref: 'main'}}, labels: {json.dumps(pr_labels)}, requested_reviewers: []}};
                 const reviews = {json.dumps(reviews)};
                 const comments = {json.dumps(comments)};
@@ -908,7 +943,11 @@ cat response"""
                   rest: {{
                     pulls: {{get: async () => ({{data: pr}}), listReviews: async () => reviews}},
                     issues: {{listComments: async () => comments, listEvents: async () => []}},
-                    actions: {{createWorkflowDispatch: async () => dispatches.push('dispatch')}},
+                    repos: {{listCommitStatusesForRef: async () => []}},
+                    actions: {{createWorkflowDispatch: async (arg) => {{
+                      dispatches.push(arg.inputs["invalidate-approval"]);
+                      pr.labels = pr.labels.filter(label => label.name !== "review:approved");
+                    }}}},
                   }},
                 }};
                 const core = {{setOutput: (k, v) => {{ outputs[k] = v; }}, notice: () => {{}}}};
@@ -920,13 +959,14 @@ cat response"""
                     "PATH": os.environ["PATH"], "PR_NUMBER": "1", "ROTATE": "false", "COPILOT_FALLBACK": "false",
                     "FALLBACK_EVENT": "",
                     "ROUTED_HEAD": "abc", "ROUTED_BASE_SHA": "def", "ROUTED_BASE_REF": "main",
+                    "EXPECTED_HEAD": "abc", "EXPECTED_BASE_SHA": "def", "EXPECTED_BASE_REF": "main",
                     "GITHUB_RUN_ATTEMPT": "1", "ENABLE_REVIEW_GATE": "true",
                     **extra_env,
                 }
                 res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
                 data = json.loads(res.stdout)
                 self.assertEqual(data["outputs"]["skip"], expected_skip)
-                self.assertEqual(data["dispatches"], [])
+                self.assertEqual(data["dispatches"], ["true"] if label == "vendor_on_earlier_revision" else [])
 
     def test_evidence_excludes_copilot_quota_stub_and_tags_fallback(self):
         collect = runpy.run_path("scripts/review-evidence.py")["collect"]

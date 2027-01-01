@@ -171,6 +171,7 @@ jobs:
       roster-repo-id: ${{ steps.route.outputs.repoId }}
       route-expires: ${{ steps.route.outputs.expires }}
       receipt-id: ${{ steps.route.outputs.receiptId }}
+      allow-high-risk: ${{ steps.route.outputs.allowHighRisk }}
       pr-number: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
       review-bot-login: ${{ inputs.review-bot-login || (steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug)) || '' }}
       head: ${{ steps.route.outputs.head || steps.copilot_fallback.outputs.head }}
@@ -328,12 +329,14 @@ jobs:
             const sensitiveRe = process.env.SENSITIVE_PATH_REGEX && new RegExp(process.env.SENSITIVE_PATH_REGEX);
             const sensitive = paths.some(p =>
               (sensitiveRe && sensitiveRe.test(p)) || /^(policy\/|REVIEW\.md$|OBSERVATION_PROTOCOL\.md$)/i.test(p));
-            const high = sensitive || pr.labels.some(l => ['security','risk:high'].includes(l.name)) || paths.some(p =>
+            const hasHighRiskLabel = labels => labels.some(l => ['security','risk:high'].includes(l.name.toLowerCase()));
+            const high = sensitive || hasHighRiskLabel(pr.labels) || paths.some(p =>
               /(^|\/)(\.github|infra|auth|permissions|migration|schema|billing|security|deploy|concurrency|crypto|storage|api|database)/i.test(p));
             const risk = high ? 'high' : paths.every(p => /^(docs\/|[^/]+\.md$)/i.test(p)) ? 'trivial'
               : files.length >= 5 || files.reduce((total, file) => total + file.additions + file.deletions, 0) >= 200
                 ? 'medium' : 'low';
             const frontier = high || policy.frontier === true;
+            const allowHighRisk = frontier && !(central && policy.canaryPr);
             const models = {azure:'azure/gpt-6.2-sol#xhigh',openai:'openai/gpt-6.3-astra#medium',
               openrouter:'openrouter/~z-ai/glm-latest:free'};
             // Expiring authorization for an externally enforced, non-overage allowance.
@@ -491,6 +494,8 @@ jobs:
                 throw Error('Existing reviewer label conflicts with assignment');
               if (latest.labels.some(l => l.name === 'review:approved'))
                 throw Error('Review approval changed during selection');
+              if (!allowHighRisk && !hasHighRiskLabel(pr.labels) && hasHighRiskLabel(latest.labels))
+                throw Error('Review risk increased after selection');
               if (latest.head.sha !== pr.head.sha || latest.base.sha !== pr.base.sha ||
                   latest.base.ref !== pr.base.ref || latest.draft || latest.state !== 'open')
                 throw Error('PR changed during selection');
@@ -620,12 +625,37 @@ jobs:
               core.setOutput('repoId',String(repository.id));
               core.setOutput('expires',String(expires));
               core.setOutput('receiptId',String(receipt.data.id));
+              core.setOutput('allowHighRisk',String(allowHighRisk));
               core.setOutput('command',command);
               if (manual) {
                 core.setOutput('requestId',String(commandId));
                 core.setOutput('requester',user.login);
               }
             }
+      - name: Defer a rejected comparison without claiming reviewer ownership
+        id: defer
+        if: failure() && inputs.central-trigger == 'rotation' && steps.route.outcome == 'failure'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_REPO: ${{ inputs.target-repo }}
+          NUMBER: ${{ inputs.pr-number }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          EXPECTED_BASE_SHA: ${{ inputs.expected-base-sha }}
+          EXPECTED_BASE_REF: ${{ inputs.expected-base-ref }}
+        with:
+          github-token: ${{ steps.app_token.outputs.token || github.token }}
+          script: |
+            const {createHash} = require('node:crypto');
+            const repo = {...context.repo, repo:process.env.TARGET_REPO || context.repo.repo};
+            const number = Number(process.env.NUMBER);
+            const {data: pr} = await github.rest.pulls.get({...repo,pull_number:number});
+            if (pr.state !== 'open' || pr.draft || pr.base.repo.private !== false ||
+                pr.head.sha !== process.env.EXPECTED_HEAD || pr.base.sha !== process.env.EXPECTED_BASE_SHA ||
+                pr.base.ref !== process.env.EXPECTED_BASE_REF) return;
+            const revision = createHash('sha256').update(JSON.stringify([pr.head.sha,pr.base.sha,pr.base.ref])).digest('hex');
+            const body = `<!-- mv2sa-rotation-deferred:${pr.base.repo.id}:${number}:v1:${revision} -->\n` +
+              `Rotation is paused for this comparison after a rejected dispatch check. See Actions run ${context.runId}.`;
+            await github.rest.issues.createComment({...repo,issue_number:number,body});
       - name: Verify Copilot review failure fallback
         id: copilot_fallback
         if: ${{ !inputs.rotate && (github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback') }}
@@ -1002,19 +1032,11 @@ jobs:
                 return;
               }
             }
-            const [history, comments, reviews] = await Promise.all([
-              github.paginate(github.rest.issues.listEvents, {...issue,per_page:100}),
-              github.paginate(github.rest.issues.listComments, {...issue,per_page:100}),
-              github.paginate(github.rest.pulls.listReviews, {...repo,pull_number:number,per_page:100}),
-            ]);
-            const seed = `${pr.base.repo.id}:${number}:v1`;
-            const prefixes = [`<!-- mv2sa-assignment:${seed}:`, `<!-- mv2sa-dispatch:${seed}:`,
-              `<!-- mv2sa-rotation-blocked:${seed} -->`];
-            const trusted = new Set(['github-actions[bot]', process.env.REVIEW_BOT_LOGIN].filter(Boolean));
-            const vendor = name => name?.startsWith('reviewer:') && !['reviewer:copilot','reviewer:custom'].includes(name);
-            if (pr.labels.some(l => vendor(l.name)) || history.some(e => vendor(e.label?.name)) ||
-                reviews.some(r => ['coderabbitai[bot]','heydeer[bot]','sourcery-ai[bot]','codeant-ai[bot]'].includes(r.user?.login)) ||
-                comments.some(c => trusted.has(c.user?.login) && prefixes.some(p => c.body?.startsWith(p)))) {
+             const comments = await github.paginate(github.rest.issues.listComments, {...issue,per_page:100});
+             const seed = `${pr.base.repo.id}:${number}:v1`;
+             const prefixes = [`<!-- mv2sa-assignment:${seed}:`, `<!-- mv2sa-dispatch:${seed}:`];
+             const trusted = new Set(['github-actions[bot]', process.env.REVIEW_BOT_LOGIN].filter(Boolean));
+             if (comments.some(c => trusted.has(c.user?.login) && prefixes.some(p => c.body?.startsWith(p)))) {
               core.notice('Another review lane owns this PR; legacy custom dispatch is blocked.');
               return;
             }
@@ -1129,6 +1151,7 @@ jobs:
           ROUTE_REPO_ID: ${{ needs.gate.outputs.roster-repo-id }}
           ROUTE_EXPIRES: ${{ needs.gate.outputs.route-expires }}
           RECEIPT_ID: ${{ needs.gate.outputs.receipt-id }}
+          ALLOW_HIGH_RISK: ${{ needs.gate.outputs.allow-high-risk }}
           REQUEST_ID: ${{ needs.gate.outputs.request-id }}
           REQUESTER: ${{ needs.gate.outputs.requester }}
           REQUEST_BODY: ${{ needs.gate.outputs.comment-body }}
@@ -1182,10 +1205,13 @@ jobs:
             }
             const vendorLabel = name => name?.startsWith("reviewer:") &&
               !["reviewer:copilot", "reviewer:custom"].includes(name);
-            if (rotation) {
-              if (!pr.labels.some(l => l.name === "reviewer:custom") || !pr.labels.some(l => l.name === "reviewer:copilot") ||
-                  pr.labels.some(l => vendorLabel(l.name) || l.name === "review:approved"))
-                throw Error("Reviewer assignment or approval changed before custom review");
+             if (rotation) {
+               if (!pr.labels.some(l => l.name === "reviewer:custom") || !pr.labels.some(l => l.name === "reviewer:copilot") ||
+                   pr.labels.some(l => vendorLabel(l.name) || l.name === "review:approved"))
+                 throw Error("Reviewer assignment or approval changed before custom review");
+               if (process.env.ALLOW_HIGH_RISK !== "true" &&
+                   pr.labels.some(l => ["security","risk:high"].includes(l.name.toLowerCase())))
+                 throw Error("Review risk increased while the custom job was queued");
               const {createHash} = require("node:crypto");
               const revision = createHash("sha256").update(JSON.stringify([pr.head.sha,pr.base.sha,pr.base.ref])).digest("hex");
               const seed = `${process.env.ROUTE_REPO_ID}:${prNumber}:v1`;
@@ -1229,19 +1255,12 @@ jobs:
                 if (![access.role_name, access.permission].some(role => ["write","maintain","admin"].includes(role)))
                   throw Error("Maintainer permission changed while the review was queued");
               }
-            } else {
-              const issue = {owner, repo, issue_number: prNumber, per_page: 100};
-              const [history, comments, reviews] = await Promise.all([
-                github.paginate(github.rest.issues.listEvents, issue),
-                github.paginate(github.rest.issues.listComments, issue),
-                github.paginate(github.rest.pulls.listReviews, {owner, repo, pull_number: prNumber, per_page: 100}),
-              ]);
-              const seed = `${pr.base.repo?.id || context.payload.repository?.id}:${prNumber}:v1`;
-              const rotationPrefixes = [`<!-- mv2sa-assignment:${seed}:`, `<!-- mv2sa-dispatch:${seed}:`,
-                `<!-- mv2sa-rotation-blocked:${seed} -->`];
-              if (pr.labels.some(l => vendorLabel(l.name)) || history.some(e => vendorLabel(e.label?.name)) ||
-                  reviews.some(r => ["coderabbitai[bot]", "heydeer[bot]", "sourcery-ai[bot]", "codeant-ai[bot]"].includes(r.user?.login)) ||
-                  comments.some(c => trustedBots.has(c.user?.login) && rotationPrefixes.some(p => c.body?.startsWith(p)))) {
+             } else {
+               const issue = {owner, repo, issue_number: prNumber, per_page: 100};
+               const comments = await github.paginate(github.rest.issues.listComments, issue);
+               const seed = `${pr.base.repo?.id || context.payload.repository?.id}:${prNumber}:v1`;
+               const rotationPrefixes = [`<!-- mv2sa-assignment:${seed}:`, `<!-- mv2sa-dispatch:${seed}:`];
+               if (comments.some(c => trustedBots.has(c.user?.login) && rotationPrefixes.some(p => c.body?.startsWith(p)))) {
                 core.notice("Another review lane owns this PR; legacy custom dispatch is blocked.");
                 core.setOutput("skip", "true");
                 return;
@@ -1713,6 +1732,7 @@ jobs:
           ROTATE: ${{ inputs.rotate }}
           ROUTE_REPO_ID: ${{ needs.gate.outputs.roster-repo-id }}
           ROUTE_EXPIRES: ${{ needs.gate.outputs.route-expires }}
+          ALLOW_HIGH_RISK: ${{ needs.gate.outputs.allow-high-risk }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
@@ -1732,8 +1752,10 @@ jobs:
             --json number,title,body,author,baseRefName,headRefName,headRefOid,labels,commits,comments,reviews,url \
             > "$context/pr.json"
           if [[ "$ROTATE" == true ]]; then
-            jq -e --arg head "$REVIEW_HEAD_SHA" --arg ref "$BASE_REF" \
-              '.headRefOid == $head and .baseRefName == $ref' "$context/pr.json" >/dev/null
+            jq -e --arg head "$REVIEW_HEAD_SHA" --arg ref "$BASE_REF" --arg allow "$ALLOW_HIGH_RISK" '
+              .headRefOid == $head and .baseRefName == $ref and
+              ($allow == "true" or all(.labels[]; (.name | ascii_downcase) != "risk:high" and
+                (.name | ascii_downcase) != "security"))' "$context/pr.json" >/dev/null
           fi
 
           # Paginated issue comments ensure PRs with >100 comments never truncate prior review metadata.
@@ -2348,6 +2370,7 @@ jobs:
           REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           ROUTE_REPO_ID: ${{ needs.gate.outputs.roster-repo-id }}
           ROUTE_EXPIRES: ${{ needs.gate.outputs.route-expires }}
+          ALLOW_HIGH_RISK: ${{ needs.gate.outputs.allow-high-risk }}
           REQUEST_ID: ${{ needs.gate.outputs.request-id }}
           REQUESTER: ${{ needs.gate.outputs.requester }}
           REQUEST_BODY: ${{ needs.gate.outputs.comment-body }}
@@ -2372,9 +2395,12 @@ jobs:
                 (.id | tostring) == $id and .visibility == "public" and .private == false and
                 .archived == false and .fork == false and .default_branch == $base' >/dev/null || return 1
             curl -qfsS --max-time 10 -H 'Cache-Control: no-cache' "$api/pulls/${PR_NUMBER}" | jq -e \
-              --arg id "$ROUTE_REPO_ID" --arg head "$REVIEW_HEAD_SHA" --arg sha "$BASE_SHA" --arg ref "$BASE_REF" '
+              --arg id "$ROUTE_REPO_ID" --arg head "$REVIEW_HEAD_SHA" --arg sha "$BASE_SHA" --arg ref "$BASE_REF" \
+              --arg allow "$ALLOW_HIGH_RISK" '
                 (.base.repo.id | tostring) == $id and .base.repo.private == false and .state == "open" and
                 .draft == false and .head.sha == $head and .base.sha == $sha and .base.ref == $ref and
+                ($allow == "true" or all(.labels[]; (.name | ascii_downcase) != "risk:high" and
+                  (.name | ascii_downcase) != "security")) and
                 ([.labels[].name | select(startswith("reviewer:") or . == "review:approved")] | sort) ==
                   ["reviewer:copilot","reviewer:custom"]' >/dev/null || return 1
             if [[ -n "$REQUEST_ID" ]]; then

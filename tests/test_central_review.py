@@ -21,6 +21,7 @@ class CentralReviewTests(unittest.TestCase):
     def run_scan(self, **case):
         harness = r"""
         const data = JSON.parse(process.env.CASE);
+        if (data.nowMs !== undefined) Date.now = () => data.nowMs;
         const outputs = {}, notices = [];
         const context = { repo: { owner: 'mv2sa', repo: '.github' } };
         const repos = data.repos ?? [
@@ -356,6 +357,41 @@ class CentralReviewTests(unittest.TestCase):
                             rotationPolicies={"agent-toolkit": policy},
                             commentsByPr={"agent-toolkit#57": comments})["outputs"]
         self.assertEqual(json.loads(out["targets"])[0]["trigger"], "manual")
+
+    def test_rotation_deferrals_leave_capacity_for_required_legacy_work(self):
+        import hashlib
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 3, tzinfo=timezone.utc)
+        timestamp = now.isoformat()
+        now_ms = int(now.timestamp() * 1000)
+        repos = [
+            {"id": i, "name": name, "full_name": f"mv2sa/{name}", "owner": {"login": "mv2sa"},
+             "private": False, "default_branch": "main"}
+            for i, name in ((42, "advisory"), (43, "mandatory"))
+        ]
+        advisory = [self.make_pr(number=n, repo_full="mv2sa/advisory") for n in range(1, 6)]
+        mandatory = self.make_pr(repo_full="mv2sa/mandatory", labels=["reviewer:codeant", "review:approved"])
+        policy = {"enabled": True, "start": "2025-12-31", "reviewMode": "advisory",
+                  "workflowTreeSha": "1" * 40, "requiredChecks": ["Validate"]}
+        comments = {"mandatory#57": [{"id": 2, "user": {"login":"mv2sa", "type":"User"}, "body":"/review"}]}
+        args = dict(repos=repos, prsByRepo={"advisory": advisory, "mandatory": [mandatory]},
+                    rotationPolicies={"advisory": policy, "mandatory": policy}, commentsByPr=comments,
+                    intakeByRepo={"mandatory": "on:\n  workflow_dispatch:\n"}, enableGateDispatch=True)
+        first = json.loads(self.run_scan(nowMs=now_ms, **args)["outputs"]["targets"])
+        self.assertTrue(all(target["repo"] == "advisory" for target in first))
+        next_batch = json.loads(self.run_scan(nowMs=now_ms + 300000, **args)["outputs"]["targets"])
+        self.assertEqual(next_batch[0]["repo"], "mandatory")
+        for pr in advisory:
+            digest = hashlib.sha256(json.dumps([pr["head"]["sha"], pr["base"]["sha"], "main"],
+                                                separators=(",", ":")).encode()).hexdigest()
+            comments[f"advisory#{pr['number']}"] = [{"id": 5, "created_at": timestamp,
+                "user": {"login":"github-actions[bot]"},
+                "body": f"<!-- mv2sa-rotation-deferred:42:{pr['number']}:v1:{digest} -->"}]
+        [target] = json.loads(self.run_scan(nowMs=now_ms, **args)["outputs"]["targets"])
+        self.assertEqual((target["repo"], target["trigger"], target["enable_review_gate"]),
+                         ("mandatory", "manual", True))
+        resumed = json.loads(self.run_scan(nowMs=now_ms + 1800000, **args)["outputs"]["targets"])
+        self.assertTrue(any(target["trigger"] == "rotation" for target in resumed))
 
     def test_discover_rotates_round1_and_delta_models_deterministically_per_pr(self):
         seen_routine_round1 = set()
