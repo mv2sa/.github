@@ -1051,7 +1051,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(collected["follow_up"]["7"], original)
         self.assertEqual(collected["captures"]["7"]["pr"]["additions"], 999)
         self.assertTrue(C.valid_capture(collected, "30"))
-        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
+        _, _, damaged = C.HEALTH.repository_integrity(REPO, bucket, C.BASE.record_digest, C.valid_milestone)
         self.assertEqual(damaged, {"1"})
 
     def test_capture_copied_to_another_milestone_stays_quarantined(self):
@@ -1076,8 +1076,73 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(retained["captures"]["30"], entry["captures"]["30"])
         self.assertTrue(bucket["failed"])
         self.assertEqual(bucket["unverified_history"], ["1"])
-        _, invalid, _ = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
+        _, invalid, _ = C.HEALTH.repository_integrity(REPO, bucket, C.BASE.record_digest, C.valid_milestone)
         self.assertEqual(invalid, {"1": {"30"}})
+
+    def test_capture_from_another_pull_or_repository_is_quarantined(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        for other_repo in (False, True):
+            with self.subTest(other_repo=other_repo):
+                state = C.new_state(self.window, [REPO])
+                snapshot = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+                entry = self.observe(snapshot, now=week)
+                other = self.observe(record(
+                    1 if other_repo else 2, at=week, state="closed", closed_at=READY, merged_at=READY,
+                ), now=week)
+                foreign_capture = other["captures"]["7"]
+                if other_repo:
+                    foreign_capture["repository"]["repo"] = "mv2sa/other-fixture"
+                    foreign_capture["record_digest"] = C.BASE.record_digest(foreign_capture)
+                    other["follow_up"]["7"]["record_digest"] = foreign_capture["record_digest"]
+                entry["follow_up"]["7"] = other["follow_up"]["7"]
+                entry["captures"]["7"] = foreign_capture
+                self.assertTrue(C.valid_capture(entry, "7"))
+                bucket = state["repositories"][REPO]
+                bucket["pulls"]["1"] = entry
+                _, invalid, damaged = C.HEALTH.repository_integrity(REPO, bucket, C.BASE.record_digest, C.valid_milestone)
+                self.assertEqual(invalid, {"1": {"7"}})
+                self.assertEqual(damaged, {"1"})
+                refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+                C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                          lambda *_: {"1": {}}, lambda _: None)
+                retained = bucket["pulls"]["1"]
+                self.assertTrue(bucket["failed"])
+                self.assertEqual(bucket["unverified_history"], ["1"])
+                self.assertEqual(retained["captures"]["7"], foreign_capture)
+                self.assertTrue(C.valid_capture(retained, "30"))
+
+    def test_current_record_from_another_pull_cannot_replace_owned_history(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        state = C.new_state(self.window, [REPO])
+        entry = self.observe(record(at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+        capture = json.loads(json.dumps(entry["captures"]["7"]))
+        foreign = self.observe(record(2, at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+        entry["record"] = foreign["record"]
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        report, repairs = C.HEALTH.reconcile(
+            state, self.protocol, {REPO: {"starts": {"1": START}, "unknown": set()}}, week,
+            C.OBS, C.BASE, C.valid_milestone, C.parse_ts, C.fmt_ts,
+        )
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"1": ["record_identity"]})
+        self.assertEqual(repairs, {REPO: {"1"}})
+
+        counts = C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: record(2, at=month),
+                           lambda *_: {"1": {}}, lambda _: None)
+        self.assertEqual(counts["mismatched_pulls"], 1)
+        self.assertEqual(bucket["pending_pulls"], ["1"])
+        self.assertIs(bucket["pulls"]["1"], entry)
+
+        refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        repaired = bucket["pulls"]["1"]
+        self.assertEqual(repaired["record"]["pr"]["number"], 1)
+        self.assertEqual(repaired["captures"]["7"], capture)
+        self.assertTrue(C.valid_capture(repaired, "7"))
+        self.assertEqual(bucket["unverified_history"], ["1"])
 
     def test_scheduled_health_quarantines_malformed_milestone_without_stopping_other_repositories(self):
         other = "mv2sa/other-fixture"
@@ -1223,7 +1288,7 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(C.valid_capture(replaced, "7"))
         self.assertFalse(C.valid_capture(replaced, "30"))
         self.assertTrue(C.valid_capture(replaced, "90"))
-        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
+        _, invalid, unverified = C.HEALTH.repository_integrity(REPO, bucket, C.BASE.record_digest, C.valid_milestone)
         self.assertEqual(invalid, {"1": {"30"}})
         self.assertEqual(unverified, {"1"})
 

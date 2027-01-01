@@ -57,6 +57,7 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
   follow-up captures for in-window starts that merge by the lifecycle cutoff. Each milestone owns
   an immutable sanitized snapshot, even when two captures have identical baseline digests.
+  The collector checks that each capture belongs to the repository, PR, and milestone storing it.
   If required policy or PR evidence is unavailable, the capture remains pending and is retried.
   Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic

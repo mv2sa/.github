@@ -184,51 +184,68 @@ def heartbeat_gaps(state, now, parse):
     return gaps
 
 
-def _observed_starts(pulls, protocol, cutoff, inclusive, obs, base, parse):
+def _observed_starts(pulls, protocol, cutoff, inclusive, obs, parse, corrupt):
     observed = {}
     for number, entry in pulls.items():
+        if number in corrupt:
+            continue
         at = parse(entry.get("start_at"))
-        record = entry["record"]
-        if (base.record_digest(record) == record.get("record_digest")
-                and entry["eligibility"] in {"eligible", "observed_non_primary"} and at is not None
+        if (entry["eligibility"] in {"eligible", "observed_non_primary"} and at is not None
                 and (at < cutoff or (inclusive and at == cutoff))):
-            norm = obs._normalize_record(record, protocol, 0)
+            norm = obs._normalize_record(entry["record"], protocol, 0)
             if not obs.readiness_exclusion(norm, protocol["eligible_starts"], cutoff, inclusive=inclusive):
                 observed[number] = entry["start_at"]
     return observed
 
 
-def _record_gaps(entry, bucket, *, corrupt, bad_capture):
-    record = entry["record"]
+def _record_gaps(entry, bucket, *, record_failure, bad_capture):
     gaps = set()
-    if corrupt:
-        gaps.add("record_digest")
-    authorship = record["authorship"]
-    if authorship.get("witness_digest") and authorship.get("body_digest") != authorship["witness_digest"]:
-        gaps.add("provenance_digest")
-    ref = record["policy"].get("ref")
-    if ref and not any(snapshot.get("ref", {}).get("digest") == ref["digest"] for snapshot in bucket["policy"]):
-        gaps.add("policy_snapshot")
+    if record_failure:
+        gaps.add(record_failure)
+    else:
+        record = entry["record"]
+        authorship = record["authorship"]
+        if authorship.get("witness_digest") and authorship.get("body_digest") != authorship["witness_digest"]:
+            gaps.add("provenance_digest")
+        ref = record["policy"].get("ref")
+        if ref and not any(snapshot.get("ref", {}).get("digest") == ref["digest"] for snapshot in bucket["policy"]):
+            gaps.add("policy_snapshot")
     if bad_capture:
         gaps.add("follow_up_capture")
     return sorted(gaps)
 
 
-def repository_integrity(bucket, record_digest, validate_milestone):
+def record_belongs_to(record, repo, number):
+    if not isinstance(record, dict):
+        return False
+    repository, pull = record.get("repository"), record.get("pr")
+    slug = repository.get("repo") if isinstance(repository, dict) else None
+    pull_number = pull.get("number") if isinstance(pull, dict) else None
+    return (isinstance(slug, str) and slug.lower() == repo.lower()
+            and type(pull_number) is int and str(pull_number) == str(number))
+
+
+def repository_integrity(repo, bucket, record_digest, validate_milestone):
     """Return currently corrupt records and historical damage that still cannot be certified."""
-    corrupt = {number for number, entry in bucket["pulls"].items()
-               if record_digest(entry["record"]) != entry["record"].get("record_digest")}
+    corrupt = {}
     bad_captures = {}
     for number, entry in bucket["pulls"].items():
+        record = entry.get("record")
+        if not record_belongs_to(record, repo, number):
+            corrupt[number] = "record_identity"
+        elif record_digest(record) != record.get("record_digest"):
+            corrupt[number] = "record_digest"
         metadata, captures = entry.get("follow_up"), entry.get("captures", {})
         if not isinstance(metadata, dict) or not isinstance(captures, dict):
             # There is no safe way to restore individual milestones from a broken map.
             bad_captures[number] = None
             continue
-        invalid = {key for key in metadata.keys() | captures.keys() if not validate_milestone(entry, key)}
+        invalid = {key for key in metadata.keys() | captures.keys()
+                   if not validate_milestone(entry, key)
+                   or (key in captures and not record_belongs_to(captures[key], repo, number))}
         if invalid:
             bad_captures[number] = invalid
-    return corrupt, bad_captures, corrupt | bad_captures.keys() | set(bucket.get("unverified_history", []))
+    return corrupt, bad_captures, corrupt.keys() | bad_captures.keys() | set(bucket.get("unverified_history", []))
 
 
 def _verified_refs(record, entry, outcome, cutoff, parse):
@@ -309,15 +326,14 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs,
             counts["pair_attrition"] += 1
 
 
-def _confirmed_exclusion(entry, at, window, base, parse):
+def _confirmed_exclusion(entry, at, window, parse):
     if entry is None or entry["eligibility"] not in {
         "bot_authored", "non_default_base", "pilot_or_synthetic", "trivial_zero_diff",
     }:
         return False
     record = entry["record"]
     frozen = record["collection_evidence"].get("start", {})
-    return (base.record_digest(record) == record.get("record_digest")
-            and frozen.get("eligibility") == entry["eligibility"]
+    return (frozen.get("eligibility") == entry["eligibility"]
             and frozen.get("protocol_digest") == window["protocol_digest"]
             and frozen.get("window_start") == window["start"]
             and parse(frozen.get("at")) == parse(at))
@@ -347,12 +363,14 @@ def reconcile(state, protocol, independent, now, obs, base, validate_milestone, 
             defects["collection_failed"] = True
         if bucket.get("enrollment_history_missing"):
             defects["repository_history_not_verified"] = True
-        observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, base, parse)
+        corrupt, bad_captures, unverified_history = repository_integrity(repo, bucket, base.record_digest, validate_milestone)
+        observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, corrupt)
         if source is None:
             defects["independent_enumeration_failed"] = True
         else:
             frozen_conflicts = {number for number, at in source["starts"].items()
-                                if _confirmed_exclusion(bucket["pulls"].get(number), at, state["window"], base, parse)}
+                                 if number not in corrupt
+                                 and _confirmed_exclusion(bucket["pulls"].get(number), at, state["window"], parse)}
             unknown["frozen_eligibility_conflicts"] += len(frozen_conflicts)
             known = {number: at for number, at in source["starts"].items() if number not in frozen_conflicts}
             if primary:
@@ -370,9 +388,8 @@ def reconcile(state, protocol, independent, now, obs, base, validate_milestone, 
             # A record frozen before a later label/scope change need not match current metadata.
             unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
-        corrupt, bad_captures, unverified_history = repository_integrity(bucket, base.record_digest, validate_milestone)
         for number, entry in bucket["pulls"].items():
-            gaps = _record_gaps(entry, bucket, corrupt=number in corrupt, bad_capture=number in bad_captures)
+            gaps = _record_gaps(entry, bucket, record_failure=corrupt.get(number), bad_capture=number in bad_captures)
             if number in unverified_history and number not in corrupt:
                 gaps.append("unverified_history_after_digest_failure")
             if gaps:

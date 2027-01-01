@@ -254,6 +254,7 @@ def preserve_history(previous, record):
 
 
 def valid_capture(entry, milestone):
+    """Verify capture contents and dates; repository_integrity binds them to their ledger owner."""
     metadata = entry.get("follow_up", {}).get(milestone, {})
     snapshot = entry.get("captures", {}).get(milestone)
     days = MILESTONE_DAYS.get(milestone)
@@ -452,7 +453,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
         corrupt_pulls, bad_captures, unverified_history = HEALTH.repository_integrity(
-            bucket, BASE.record_digest, valid_milestone)
+            repo, bucket, BASE.record_digest, valid_milestone)
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             counts["repositories_with_unverified_history"] += 1
@@ -464,7 +465,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         numbers = set(repair[repo]) if repair is not None else pending | {
             number for number, item in pulls.items()
             if bad_captures.get(number, ()) is not None
-            and due_for_refresh(item, window, now, lifecycle_pending=should_scan, blocked_captures=bad_captures.get(number, ()))
+            and (should_scan if number in corrupt_pulls else due_for_refresh(
+                item, window, now, lifecycle_pending=should_scan, blocked_captures=bad_captures.get(number, ())))
         }
         if should_scan:
             floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
@@ -491,6 +493,11 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 collection_failed = True
                 pending.add(number)
                 counts["failed_pulls"] += 1
+                continue
+            if not HEALTH.record_belongs_to(snapshot, repo, number):
+                collection_failed = True
+                pending.add(number)
+                counts["mismatched_pulls"] += 1
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
@@ -616,7 +623,7 @@ def main(argv=None):
             if args.export_records or args.export_health:
                 blockers = {}
                 for repo, bucket in state["repositories"].items():
-                    _, _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_milestone)
+                    _, _, damaged = HEALTH.repository_integrity(repo, bucket, BASE.record_digest, valid_milestone)
                     if damaged:
                         blockers[repo] = sorted(damaged, key=int)
                 if args.export_records:
