@@ -329,6 +329,65 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["sample_and_completeness"]["complete_records"], 0)
 
+    def test_unchanged_revision_recaptured_at_close_supplies_final_coverage(self):
+        review = hosted_review(31, H1, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        earlier = self.observe(record(comments=[review], review_bot="spell-decomposer[bot]",
+                                     compare_review_scope=scope))
+        close = NOW + timedelta(hours=1)
+        at_close = self.observe(record(at=close, state="closed", comments=[review],
+                                      review_bot="spell-decomposer[bot]", compare_review_scope=scope),
+                                previous=earlier, now=close)["record"]
+        self.assertEqual(at_close["collection_evidence"]["review_exchange"]["revision_observed_at"], C.fmt_ts(close))
+        at_close["missing_data"], at_close["incomplete"] = [], False
+        at_close["record_digest"] = C.BASE.record_digest(at_close)
+        report = self.report_exchanges(at_close, close, self.expected_reviewers(at_close, "custom"))
+        self.assertEqual(report["eventual_clean_count"], 1)
+        self.assertEqual(report["evaluated_clean_denominator"], 1)
+
+    def test_exchange_scope_is_unknown_before_an_unbound_post_start_retarget(self):
+        prior = self.observe(record())
+        moved_at = C.fmt_ts(NOW + timedelta(minutes=5))
+        closed_at = NOW + timedelta(hours=1)
+        for reviewed_at, reviewed_base, expected_clean in (
+            (READY, "unrelated", 0), (READY, "main", 0),
+            (moved_at, "maintenance", 0), ("2027-01-02T02:06:00Z", "maintenance", 1),
+            ("2027-01-02T02:06:00Z", "unrelated", 0),
+        ):
+            with self.subTest(reviewed_at=reviewed_at, reviewed_base=reviewed_base):
+                sample = self.observe(record(
+                    at=closed_at, state="closed", events=[event("base_ref_changed", moved_at)],
+                    comments=[hosted_review(31, H1, reviewed_at, "approved", ref=reviewed_base)],
+                    base={"ref": "maintenance", "sha": BASE}, review_bot="spell-decomposer[bot]",
+                    compare_review_scope=Mock(return_value={"paths": ["private-fixture-name.py"]}),
+                ), previous=prior, now=closed_at)["record"]
+                report = self.report_exchanges(sample, closed_at, self.expected_reviewers(sample, "custom"))
+                self.assertEqual(report["eligible_denominator"], 1)
+                self.assertEqual(report["eventual_clean_count"], expected_clean)
+
+    def test_legacy_ledger_keeps_verified_expectations_without_exchange_projection(self):
+        sample = self.observe(record(state="closed"))["record"]
+        sample["collection_evidence"].pop("review_exchange")
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        reviewer = "copilot-pull-request-reviewer[bot]"
+        expected = self.expected_reviewers(sample, "custom", reviewer)
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(NOW),
+                                    records=[sample], reviewer_expectations=expected)
+        metric = report["primary_exchange_metric"]
+        self.assertEqual(metric["observed_reviewer_diagnostics"]["verified_expected_starts"], 2)
+        self.assertEqual(metric["observed_reviewer_diagnostics"]["expected_starts_without_result"], 2)
+        self.assertEqual(metric["by_reviewer"][reviewer]["eligible_observations"], 1)
+        self.assertEqual(metric["by_reviewer"]["custom"]["eligible_observations"], 1)
+        self.assertEqual(report["sample_and_completeness"]["paired_eligible_records"], 1)
+        self.assertEqual(report["sample_and_completeness"]["same_revision_pairs"], 0)
+        self.assertEqual(report["sample_and_completeness"]["complete_records"], 0)
+
+        stale = [dict(expected[0], window_start="2026-12-31T00:00:00Z")]
+        self.assertEqual(self.report_exchanges(sample, NOW, stale)["by_reviewer"], {})
+        sample["record_digest"] = "0" * 12
+        with self.assertRaisesRegex(C.OBS.ProtocolError, "identity or digest"):
+            self.report_exchanges(sample, NOW, expected)
+
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
             event("ready_for_review"), event("convert_to_draft", "2027-01-02T01:30:00Z", 6)

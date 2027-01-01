@@ -4285,7 +4285,9 @@ def build_delivery_record(
             exchange_evidence, exchange_comments, bot_login, compare_review_scope,
             reviews_available and comments_available and timeline_available and issue_events_available,
         )
-        record["collection_evidence"]["review_exchange"]["revision_observed_at"] = collected_iso
+        if not pr.get("merged_at"):
+            # A merge has its own immutable revision evidence; follow-up refreshes need no new witness.
+            record["collection_evidence"]["review_exchange"]["revision_observed_at"] = collected_iso
     record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
     return record

@@ -132,9 +132,11 @@ def ledger_digest_matches(record):
 
 def expectation_key(record):
     frozen = (record.get("collection_evidence") or {}).get("start")
-    if isinstance(frozen, dict) and all(isinstance(frozen.get(key), str)
-                                        for key in ("window_start", "protocol_digest", "at")):
-        return record.get("record_id"), frozen["window_start"], frozen["protocol_digest"], frozen["at"]
+    identity = record.get("record_id")
+    if isinstance(identity, str) and isinstance(frozen, dict) and all(
+        isinstance(frozen.get(key), str) for key in ("window_start", "protocol_digest", "at")
+    ):
+        return identity, frozen["window_start"], frozen["protocol_digest"], frozen["at"]
     return None
 
 
@@ -156,18 +158,23 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     head_at_cutoff = normalized["head_sha"] if (
         state == "merged" or observed_at == timestamp(record.get("collected_at")) == (terminal_at or cutoff)
     ) else None
-    # Pre-start retargets do not establish a different base during the eligible interval.
+    # The current base only identifies the target after the last known retarget.
     retargets = [timestamp(event.get("at")) for event in normalized["collection_evidence"]["lifecycle"]
                  if event["kind"] == "base_ref_changed"]
-    retargets = [at for at in retargets if at is None or at >= start]
-    if retargets:
+    base_ref = pr.get("base_ref")
+
+    def binds_current_base(at):
+        return (at is not None and isinstance(base_ref, str) and base_ref not in ("", "unknown")
+                and all(change is not None and change < at for change in retargets))
+
+    if not binds_current_base(terminal_at or cutoff):
         head_at_cutoff = None
     if state == "merged":
         merge = record.get("merge", {})
         base = merge.get("merge_base_sha") if merge.get("merge_base_verified") is True else None
     else:
         base = pr.get("base_sha") if head_at_cutoff else None
-    final_revision = (head_at_cutoff, pr.get("base_ref"), base) if head_at_cutoff else None
+    final_revision = (head_at_cutoff, base_ref, base) if head_at_cutoff else None
 
     def inside(row):
         at = timestamp(row.get("submitted"))
@@ -197,15 +204,10 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
         if not disputed and (row.get("benchmark") is True or row.get("advisory") is True):
             continue
         # Native reports only bind the head; an unverified or disappeared report cannot decide a pair.
-        # Do not substitute the current branch after a retarget for the review's earlier base.
-        scoped = row.get("scope_verified") is True and data_complete and source == "comment"
-        if not retargets:
-            scoped = scoped and row.get("base") == pr.get("base_ref")
-        else:
-            submitted = timestamp(row.get("submitted"))
-            scoped = scoped and submitted is not None and all(at is not None and submitted < at for at in retargets)
-        if source in ("invalid", "dismissed") or disputed or row.get("missing_on_read"):
-            scoped = False
+        # The comparison attests the files, not the PR's historical target branch.
+        scoped = (row.get("scope_verified") is True and data_complete and source == "comment"
+                  and row.get("base") == base_ref and binds_current_base(timestamp(row.get("submitted")))
+                  and not disputed and not row.get("missing_on_read"))
         counter_source = {"dismissed": "review", "invalid": "comment"}.get(source, source)
         review_rows.append(dict(row, source=counter_source, scope_verified=scoped, retained_conflict=disputed,
                                 benchmark=False if disputed else row.get("benchmark"),

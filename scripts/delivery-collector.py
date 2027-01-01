@@ -269,13 +269,7 @@ def preserve_history(previous, record, *, recovering=False):
     new = latest["collection_evidence"]
     projection = new.get("review_exchange")
     if projection is not None:
-        prior_projection = old.get("review_exchange")
-        EXCHANGE.retain_history(prior_projection, projection)
-        fields = ("head_sha", "base_sha", "base_ref")
-        if any(previous["pr"].get(key) != record["pr"].get(key) for key in fields):
-            projection["revision_observed_at"] = record["collected_at"]
-        elif isinstance(prior_projection, dict) and prior_projection.get("revision_observed_at"):
-            projection["revision_observed_at"] = prior_projection["revision_observed_at"]
+        EXCHANGE.retain_history(old.get("review_exchange"), projection)
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         prior_rows = old.get(field, [])

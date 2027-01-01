@@ -85,6 +85,9 @@ exists; aggregation across multiple reviewers is undefined. The report retains
 every eligible PR, as well as separately reported expected reviewers lacking an
 observed result, even when the current revision or review projection is unavailable.
 Unverifiable final coverage cannot improve record completeness.
+If the PR was retargeted and its base at review time cannot be verified, the
+earlier scoped outcome remains unknown. Older exports can still account for
+verified expected starts; they cannot supply missing exchange evidence.
 The current hosted APIs may leave reviewer expectations or exact scope unknown
 even when collection succeeds.
 

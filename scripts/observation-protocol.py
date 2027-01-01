@@ -1055,9 +1055,12 @@ def _first_pass_clean(raw, exchanges, eventual_clean, path):
     return value
 
 
-def _keep_exchange_projection(raw, pr, merge, path):
+def _keep_exchange_projection(raw, pr, merge, path, expected_reviewers):
     facts = raw.get("collection_evidence")
-    if not isinstance(facts, dict) or "review_exchange" not in facts:
+    if not isinstance(facts, dict):
+        return {}
+    expectation_key = EXCHANGE.expectation_key(raw)
+    if "review_exchange" not in facts and expectation_key not in expected_reviewers:
         return {}
     identity = f"delivery:v1:{raw['repository']['repo'].lower()}#{pr['number']}"
     if raw.get("record_id") != identity or not EXCHANGE.ledger_digest_matches(raw):
@@ -1067,9 +1070,9 @@ def _keep_exchange_projection(raw, pr, merge, path):
         "collected_at": raw.get("collected_at"),
         "merge": {key: merge.get(key) for key in ("merge_base_sha", "merge_base_verified")},
         "collection_evidence": {
-            "review_exchange": facts["review_exchange"],
+            "review_exchange": facts.get("review_exchange"),
         },
-        "expectation_key": EXCHANGE.expectation_key(raw),
+        "expectation_key": expectation_key,
     }}
 
 
@@ -1144,7 +1147,7 @@ def _attributed_review_times(entries):
     return times
 
 
-def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int, *, include_exchange=False) -> dict[str, Any]:
+def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int, *, expected_reviewers=None) -> dict[str, Any]:
     """Normalize either a delivery_baseline v1 record or a lightweight observation record."""
     enrolled_by_lower = {
         slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()
@@ -1318,7 +1321,8 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int, *
             "reviewer_observations": reviewer_observations,
             "non_substantive_events": _normalize_non_substantive(obs.get("non_substantive_events")),
             "follow_up_escapes": _normalize_follow_up_escapes(obs.get("follow_up_escapes")),
-            **(_keep_exchange_projection(raw, pr_sec, merge_sec, f"records[{idx}]") if include_exchange else {}),
+            **(_keep_exchange_projection(raw, pr_sec, merge_sec, f"records[{idx}]", expected_reviewers)
+               if expected_reviewers is not None else {}),
         }
 
     # Lightweight sanitized observation record
@@ -1881,7 +1885,8 @@ def build_report(
     window_complete = eval_dt >= end_dt
 
     # Normalize & dedupe prospective input records
-    norm_input = [_normalize_record(raw, protocol, idx, include_exchange=True) for idx, raw in enumerate(records)]
+    norm_input = [_normalize_record(raw, protocol, idx, expected_reviewers=expected_reviewers)
+                  for idx, raw in enumerate(records)]
     norm_input, input_dupes = _dedupe_records(norm_input)
 
     # Optionally join verified 4.4 regression-linkage follow_up_escapes (keeping immature/incomplete windows None).
@@ -2052,12 +2057,15 @@ def build_report(
                          for item in facts["checkpoints"] if item["at"])
             r["reviewer_attributed"] = any(in_interval(at) for at in r["attributed_review_times"])
             if "exchange_record" in r:
-                exchange_diagnostics["records_with_evidence"] += 1
                 source = r["exchange_record"]
+                has_projection = source["collection_evidence"]["review_exchange"] is not None
+                exchange_diagnostics["records_with_evidence" if has_projection else "records_without_projection"] += 1
                 frozen = facts.get("start") or {}
                 frozen_eligible = (frozen.get("eligibility") == "eligible"
                                    and frozen.get("protocol_digest") == protocol_digest
-                                   and frozen.get("window_start") == _fmt_utc_ts(start_dt))
+                                   and frozen.get("window_start") == _fmt_utc_ts(start_dt)
+                                   and source["expectation_key"] is not None
+                                   and source["expectation_key"][-1] == r["eligible_start_at"])
                 expected = expected_reviewers.get(source["expectation_key"]) if frozen_eligible else None
                 exchange = EXCHANGE.evaluate(source, r, outcome,
                                              max(start_dt, earliest) if earliest else None, cutoff,
@@ -2084,7 +2092,7 @@ def build_report(
                             r["complete"] = (r["source_record_complete"]
                                              and (not primary["first_clean_achieved"] or primary["scope_verified"]
                                                   or primary["final_coverage_invalidated"]))
-                else:
+                elif has_projection:
                     exchange_diagnostics["unusable_projection_records"] += 1
                 if expected is None:
                     exchange_diagnostics["unknown_expected_reviewer_records"] += 1
