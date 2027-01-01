@@ -139,8 +139,9 @@ def _superseded(prior, fresh, shapes):
         return False
     if (prior["source"], current["source"]) in (("review", "dismissed"), ("comment", "invalid")):
         return True
+    # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
-            and current["source"] == "comment" and current.get("scope_verified") is True)
+            and current["source"] == "comment")
 
 
 def platform_source(row):

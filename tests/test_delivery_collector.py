@@ -231,6 +231,34 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(any(row["scope_verified"] for row in rows), edit_at is None)
                 self.assertEqual(any(row["source"] == "invalid" for row in rows), edit_at is not None)
 
+    def test_edit_status_recovery_does_not_depend_on_file_scope_lookup(self):
+        reviewer = "spell-decomposer[bot]"
+        review = hosted_review(31, H1, READY, "approved")
+        missing_status = dict(review, _commentEditStatusKnown=False)
+        compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        first = self.observe(record(comments=[missing_status], review_bot=reviewer, compare_review_scope=compare))
+
+        without_attestation = dict(review, body=review["body"].replace(
+            '["private-fixture-name.py"]', "null",
+        ).replace('"reviewer_inspection_attestation_v1"', "null"))
+        for reread, later_scope in ((review, True), (without_attestation, False)):
+            with self.subTest(attested=later_scope):
+                at = NOW + timedelta(hours=1)
+                middle = self.observe(record(at=at, comments=[reread], review_bot=reviewer,
+                                             compare_review_scope=Mock(return_value=None)), previous=first, now=at)
+                rows = middle["record"]["collection_evidence"]["review_exchange"]["rows"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source"], "comment")
+                self.assertFalse(rows[0]["scope_verified"])
+                self.assertFalse(rows[0].get("retained_conflict"))
+                later = at + timedelta(hours=1)
+                complete = self.observe(record(at=later, comments=[reread], review_bot=reviewer,
+                                                compare_review_scope=compare), previous=middle, now=later)
+                rows = complete["record"]["collection_evidence"]["review_exchange"]["rows"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["scope_verified"], later_scope)
+                self.assertFalse(rows[0].get("retained_conflict"))
+
     def test_native_review_and_workflow_failure_ids_are_distinct(self):
         native_failure = {"id": 50, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                           "state": "COMMENTED", "commit_id": H1, "submitted_at": READY,
