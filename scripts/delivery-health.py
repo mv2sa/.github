@@ -184,10 +184,10 @@ def heartbeat_gaps(state, now, parse):
     return gaps
 
 
-def _observed_starts(pulls, protocol, cutoff, inclusive, obs, parse, corrupt):
+def _observed_starts(pulls, protocol, cutoff, inclusive, obs, parse, unavailable):
     observed = {}
     for number, entry in pulls.items():
-        if number in corrupt:
+        if number in unavailable:
             continue
         at = parse(entry.get("start_at"))
         if (entry["eligibility"] in {"eligible", "observed_non_primary"} and at is not None
@@ -343,12 +343,15 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
             defects["repository_history_not_verified"] = True
         integrity = ledger.repository_integrity(repo, bucket, state["window"], base.record_digest, validate_capture, parse)
         corrupt, bad_captures, unverified_history = integrity.corrupt, integrity.bad_captures, integrity.unverified_history
-        observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, corrupt)
+        unavailable = corrupt.keys() | integrity.pending_conflicts
+        if integrity.pending_conflicts:
+            defects["unresolved_source_conflicts"] = sorted(integrity.pending_conflicts, key=int)
+        observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, unavailable)
         if source is None:
             defects["independent_enumeration_failed"] = True
         else:
             frozen_conflicts = {number for number, at in source["starts"].items()
-                                 if number not in corrupt
+                                 if number not in unavailable
                                  and _confirmed_exclusion(bucket["pulls"].get(number), at, state["window"], parse)}
             unknown["frozen_eligibility_conflicts"] += len(frozen_conflicts)
             known = {number: at for number, at in source["starts"].items() if number not in frozen_conflicts}

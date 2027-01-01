@@ -26,7 +26,7 @@ def readable_repository(bucket, window, now, parse):
             and all(isinstance(row, dict) and isinstance(row.get("ref"), dict)
                     and isinstance(row["ref"].get("digest"), str) for row in policy)
             and all(isinstance(bucket.get(key, []), list) and all(map(pull_key, bucket.get(key, [])))
-                    for key in ("pending_pulls", "unverified_history"))
+                    for key in ("pending_pulls", "unverified_history", "pending_conflicts"))
             and all(map(valid_timestamp, ("scanned_through", "last_success_at", "last_attempt_at")))
             and all(type(bucket.get(key, False)) is bool
                     for key in ("failed", "backfill_pending", "enrollment_history_missing")))
@@ -52,6 +52,11 @@ class RepositoryIntegrity:
     recovery: dict = field(default_factory=dict)
     conflicting: set = field(default_factory=set)
     capture_starts: dict = field(default_factory=dict)
+    pending_conflicts: set = field(default_factory=set)
+
+    @property
+    def unresolved_history(self):
+        return self.unverified_history | self.pending_conflicts
 
 
 def frozen_start(record):
@@ -124,7 +129,8 @@ def _valid_history(entry, record, window, parse):
 
 def repository_integrity(repo, bucket, window, record_digest, validate_capture, parse):
     """Classify damage before the ledger is reused, repaired, or exported."""
-    result = RepositoryIntegrity(unverified_history=set(bucket.get("unverified_history", [])))
+    result = RepositoryIntegrity(unverified_history=set(bucket.get("unverified_history", [])),
+                                 pending_conflicts=set(bucket.get("pending_conflicts", [])))
     for number, entry in bucket["pulls"].items():
         if not isinstance(entry, dict):
             result.corrupt[number] = "record_identity"
