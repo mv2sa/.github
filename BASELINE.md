@@ -45,15 +45,21 @@ Legacy success statuses whose long base was displayed with the old plain
 ellipsis prefix are no longer accepted as new verified witnesses. A newly
 collected record keeps them `unfinalized` and may carry a
 `legacy_witness_candidate_digest` hint. At the exact same source watermark,
-ledger merge preserves a pre-change verified record only when that hint matches
-both the old witness and the unchanged v1 body digest, and all other normalized
-record content is identical. The hint never grants verification to a new
-record. For a shared-head pending witness, the migration hint also requires a
-trusted same-run success with the same target URL and a clean intervening
-status chain. If the old witness was a source-bound required provenance check,
-the replay-only comparison also accounts for its derived coverage,
-completeness, and merge-wait-to-unknown changes. Unrelated timing or record
-changes remain conflicts.
+ledger merge can preserve a pre-change verified record only when the hint
+matches the old witness and unchanged v1 body digest, and a migration-only
+counterfactual digest matches the complete old record projection, either
+directly or after the normal historical-reference union. The counterfactual
+rebuilds from the same source with only the candidate status using the new
+unambiguous base prefix; therefore timing, overlap, coverage, completeness,
+and every other derived field must match exactly. Its digest-bound projection
+delta lets ledger merge reproduce that verified record before applying history
+union. The `legacy_replay` fingerprint is itself digest-significant, and replay
+also checks the fresh unfinalized projection digest before using it. The hint
+never grants verification to a new record or a newer watermark. For a
+shared-head pending witness, candidate extraction still requires a trusted
+same-run success with the same target URL and a clean intervening status chain.
+If either counterfactual or fresh projection differs, the same-watermark merge
+conflicts.
 
 | Section | Trust Layer | Contents (by reference) |
 | --- | --- | --- |

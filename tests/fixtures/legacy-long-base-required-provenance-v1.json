@@ -169,7 +169,7 @@
     "updated_at": "2026-01-01T11:00:00Z",
     "url": "https://github.com/mv2sa/example/pull/42"
   },
-  "record_digest": "377695e0534b",
+  "record_digest": "cb8b00f39162",
   "record_id": "delivery:v1:mv2sa/example#42",
   "record_kind": "delivery_baseline",
   "repository": {
@@ -403,7 +403,7 @@
   "timing": {
     "anomalies": [],
     "category_totals": {
-      "active_agent_work": 960,
+      "active_agent_work": 1260,
       "ci_wait": 240,
       "correction_wait": 1200,
       "merge_wait": 900,
@@ -445,7 +445,7 @@
       "status": "measured",
       "total_owner_actions": 2
     },
-    "parallel_overlap_seconds": 1200,
+    "parallel_overlap_seconds": 1500,
     "per_review_overhead": {
       "by_reviewer": {
         "copilot-pull-request-reviewer[bot]": {
@@ -583,7 +583,7 @@
     "status": "measured",
     "timeline_partition": {
       "active_agent_work": {
-        "seconds": 960,
+        "seconds": 1260,
         "status": "measured"
       },
       "ci_wait": {
@@ -595,7 +595,7 @@
         "status": "measured"
       },
       "merge_wait": {
-        "seconds": 900,
+        "seconds": 600,
         "status": "measured"
       },
       "owner_wait": {

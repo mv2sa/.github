@@ -1363,8 +1363,8 @@ def _legacy_prov_status_digest(status, number, base_ref):
     return digest[1] if digest else None
 
 
-def _legacy_pending_chain_digest(trusted, effective, number, base_ref):
-    """Return a migration-only hint for a legacy pending witness finalized by its shared run."""
+def _legacy_pending_chain_witness(trusted, effective, number, base_ref):
+    """Return the pending witness and digest when its same-run finalizer chain is clean."""
     if not isinstance(effective.get("target_url"), str) or not effective["target_url"]:
         return None
     candidates = [
@@ -1384,7 +1384,7 @@ def _legacy_pending_chain_digest(trusted, effective, number, base_ref):
         or not all(_prov_any_status_digest(status) is not None for status in between)
     ):
         return None
-    return digest
+    return witness, digest
 
 
 def _prov_any_status_digest(status):
@@ -1475,10 +1475,11 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
         if witness is None and eff_view["state"] == "success"
         else None
     )
+    legacy_witness = effective if legacy_witness_digest is not None else None
     if witness is None and eff_view["state"] == "success" and legacy_witness_digest is None:
-        legacy_witness_digest = _legacy_pending_chain_digest(
-            trusted, effective, number, base_ref
-        )
+        legacy_candidate = _legacy_pending_chain_witness(trusted, effective, number, base_ref)
+        if legacy_candidate is not None:
+            legacy_witness, legacy_witness_digest = legacy_candidate
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
@@ -1513,6 +1514,12 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
         # This hint is only for an explicit same-watermark ledger migration. It
         # never populates `digest` or marks this collection as verified.
         result["legacyWitnessDigest"] = legacy_witness_digest
+        if (
+            isinstance(legacy_witness, dict)
+            and isinstance(legacy_witness.get("id"), int)
+            and not isinstance(legacy_witness.get("id"), bool)
+        ):
+            result["legacyWitnessId"] = legacy_witness["id"]
     return result
 
 
