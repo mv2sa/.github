@@ -35,6 +35,16 @@ def event(kind, at=READY, number=5, **fields):
     return {"event": kind, "created_at": at, "id": number, **fields}
 
 
+def graph_pull(number, *, created=START, ready=None, closed=None, draft=False, moved=False):
+    return {
+        "number": number, "createdAt": created, "closedAt": closed, "mergedAt": None, "isDraft": draft,
+        "baseRefName": "main", "changedFiles": 1, "additions": 12, "deletions": 1, "author": {"__typename": "User"},
+        "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+        "draftHistory": {"nodes": [{"__typename": "ReadyForReviewEvent", "createdAt": ready}] if ready else []},
+        "baseHistory": {"nodes": [{"createdAt": READY}] if moved else []},
+    }
+
+
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
            created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None, **fields):
     pr = {
@@ -602,6 +612,312 @@ class CollectorTests(unittest.TestCase):
             with C.locked_directory(path) as fd:
                 self.assertEqual(C.read_state(fd), state)
 
+    def test_independent_pagination_finds_old_drafts_without_rest_watermark(self):
+        calls = []
+        old_draft = graph_pull(1, created="2026-12-01T03:00:00Z", ready=READY)
+        pages = {
+            None: ([graph_pull(3), graph_pull(2, moved=True)], "next"),
+            "next": ([old_draft], None),
+        }
+
+        def page(repo, cursor):
+            calls.append(cursor)
+            nodes, after = pages[cursor]
+            return {"defaultBranchRef": {"name": "main"}, "pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": after is not None, "endCursor": after},
+            }}
+
+        result = C.HEALTH.enumerate_repository(REPO, self.protocol, C.parse_ts(START), NOW, True,
+                                                C.OBS, C.parse_ts, page)
+        self.assertEqual(result, {"starts": {"1": READY, "3": START}, "unknown": {"2"}})
+        self.assertEqual(calls, [None, "next"])
+        pages["next"] = ([], "next")
+        with self.assertRaises(C.HEALTH.EnumerationError):
+            C.HEALTH.enumerate_repository(REPO, self.protocol, C.parse_ts(START), NOW, True,
+                                          C.OBS, C.parse_ts, page)
+
+    def test_day_zero_health_repairs_silent_rest_drop_and_persists_the_recovery(self):
+        state = C.new_state(self.window, [REPO])
+        fetches = []
+        saved = []
+
+        def fetch(repo, number):
+            fetches.append(number)
+            return record(number)
+
+        def enumerate_repo(*_):
+            return {"starts": {"1": START, "2": START}, "unknown": set()}
+
+        arguments = (state, self.protocol, self.inventory, set(), NOW, fetch,
+                     lambda *_: {"1": {}}, lambda current: saved.append(json.loads(json.dumps(current))))
+        _, report = C.collect_with_health(*arguments, enumerate_repo=enumerate_repo)
+        self.assertEqual(report["checkpoint"], "day_zero")
+        self.assertEqual(report["blockers"], {})
+        self.assertEqual(report["repair_attempted"], {REPO: ["2"]})
+        self.assertEqual(set(saved[-1]["repositories"][REPO]["pulls"]), {"1", "2"})
+        self.assertEqual(fetches.count(2), 1)
+        self.assertEqual(saved[-1]["health"]["day_zero"]["independent_primary_starts"], 2)
+        _, repeat = C.collect_with_health(*arguments, enumerate_repo=Mock(side_effect=AssertionError("already checked")))
+        self.assertIsNone(repeat)
+
+    def test_missed_checkpoints_and_unavailable_enumeration_retry_at_window_close(self):
+        state = C.new_state(self.window, [REPO])
+        close = C.parse_ts(self.window["end"]) + timedelta(hours=18)
+
+        def unavailable(*_):
+            raise C.HEALTH.EnumerationError("fixture unavailable")
+
+        args = (state, self.protocol, self.inventory, set(), close, lambda *_: None, lambda *_: {}, lambda _: None)
+        _, blocked = C.collect_with_health(*args, enumerate_repo=unavailable)
+        self.assertEqual(blocked["checkpoint"], "window_close")
+        self.assertEqual(blocked["missed_checkpoints"], ["preflight", "day_zero", "week_1", "week_2", "week_3", "week_4"])
+        self.assertEqual(blocked["stale_before_recovery"], [REPO])
+        self.assertTrue(blocked["was_late"])
+        self.assertEqual(blocked["blockers"], {REPO: {"independent_enumeration_failed": True}})
+        self.assertTrue(blocked["independent_total_is_lower_bound"])
+        _, recovered = C.collect_with_health(*args, enumerate_repo=lambda *_: {"starts": {}, "unknown": set()})
+        self.assertEqual(recovered["status"], "complete")
+        self.assertEqual(recovered["first_evaluated_at"], blocked["first_evaluated_at"])
+        self.assertEqual(recovered["independent_primary_starts"], 0)
+        self.assertEqual(recovered["stale_before_recovery"], [REPO])
+
+    def test_weekly_health_retries_a_persistent_silent_drop_until_recovered(self):
+        state = C.new_state(self.window, [REPO])
+        state["health"] = {"day_zero": {"status": "complete"}}
+        weekly = C.parse_ts(START) + timedelta(days=7)
+        enumeration = lambda *_: {"starts": {"1": START}, "unknown": set()}
+
+        def interrupted(*_):
+            raise RuntimeError("fixture PR read unavailable")
+
+        _, blocked = C.collect_with_health(state, self.protocol, self.inventory, set(), weekly, interrupted,
+                                           lambda *_: {}, lambda _: None, enumerate_repo=enumeration)
+        self.assertEqual(blocked["checkpoint"], "week_1")
+        self.assertEqual(blocked["blockers"][REPO]["missing_starts"], ["1"])
+        self.assertEqual(blocked["repair_attempted"], {REPO: ["1"]})
+        restored_at = weekly + timedelta(hours=6)
+        _, recovered = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), restored_at, lambda *_: record(at=restored_at),
+            lambda *_: {}, lambda _: None, enumerate_repo=enumeration,
+        )
+        self.assertEqual(recovered["status"], "complete")
+        self.assertEqual(recovered["first_evaluated_at"], C.fmt_ts(weekly))
+        self.assertEqual(recovered["evaluated_at"], C.fmt_ts(restored_at))
+        self.assertEqual(recovered["repair_attempted"], {REPO: ["1"]})
+
+    def test_malformed_checkpoint_history_isolated_across_restarts(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        preflight = {"status": "complete"}
+        enumeration = {repo: {"starts": {}, "unknown": set()} for repo in (REPO, other)}
+        malformed = (None, [], {"preflight": preflight, "day_zero": None},
+                     {"preflight": preflight, "day_zero": {"status": "blocked", "first_evaluated_at": None}},
+                     {"preflight": preflight, "day_zero": {"status": "blocked", "repair_attempted": {REPO: [None]}}})
+        for history in malformed:
+            with self.subTest(history=history), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "ledger"
+                state = C.new_state(self.window, [REPO, other])
+                state["health"] = history
+                with C.locked_directory(path) as fd:
+                    C.save_state(path, fd, state)
+                args = ["--day-zero", START, "--state-dir", str(path)]
+                with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                        patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                        patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                        patch.object(C, "updated_pulls", return_value={}), \
+                        patch.object(C.HEALTH, "collect_independent", return_value=enumeration) as enumerate_independent:
+                    for now in (NOW, NOW + timedelta(hours=1)):
+                        clock.now.return_value = now
+                        with redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(C.main(args), 2)
+                        self.assertTrue(json.loads(output.getvalue())["checkpoint_history_not_verified"])
+                        with C.locked_directory(path) as fd:
+                            current = C.read_state(fd)
+                        self.assertEqual(current["health"], history)
+                        for bucket in current["repositories"].values():
+                            self.assertEqual(bucket["scanned_through"], C.fmt_ts(now))
+                    enumerate_independent.assert_not_called()
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(C.main(args + ["--export-health"]), 0)
+                    expected = {"checkpoint_history_not_verified": True}
+                    if isinstance(history, dict):
+                        expected["preflight"] = preflight
+                        clock.now.return_value = C.parse_ts(START) + timedelta(days=7)
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(C.main(args), 2)
+                        with C.locked_directory(path) as fd:
+                            resumed_history = C.read_state(fd)["health"]
+                        self.assertEqual(resumed_history["day_zero"], history["day_zero"])
+                        self.assertEqual(resumed_history["week_1"]["missed_checkpoints"], ["day_zero"])
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+
+    def test_primary_lower_bound_ignores_uncertainty_outside_primary_scope(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = dict(
+            self.config, primary_exchange_cohort=False)
+        self.window = C._window(self.protocol, START)
+        state = C.new_state(self.window, [REPO, other])
+        state["repositories"][REPO]["pulls"]["1"] = self.observe(record(1))
+        primary = {"starts": {"1": START}, "unknown": set()}
+        for secondary in (None, {"starts": {}, "unknown": {"1"}}):
+            with self.subTest(secondary=secondary):
+                report, _ = C.HEALTH.reconcile(
+                    state, self.protocol, {REPO: primary, other: secondary}, NOW,
+                    C.OBS, C.BASE, C.LEDGER, C.valid_capture, C.parse_ts, C.fmt_ts)
+                self.assertEqual(report["independent_primary_starts"], 1)
+                self.assertFalse(report["independent_total_is_lower_bound"])
+                if secondary is None:
+                    self.assertTrue(report["blockers"][other]["independent_enumeration_failed"])
+                else:
+                    self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
+
+    def test_unconfirmed_frozen_primary_start_makes_count_a_lower_bound(self):
+        cutoff = C.parse_ts(START) + timedelta(hours=1)
+        report, repairs = self.health_report([self.observe(record(at=cutoff), now=cutoff)], cutoff, starts={})
+        self.assertEqual(report["independent_primary_starts"], 0)
+        self.assertTrue(report["independent_total_is_lower_bound"])
+        self.assertEqual(report["expected_unknowns"]["collector_starts_not_confirmed_independently"], 1)
+        self.assertEqual(report["blockers"], {})
+        self.assertEqual(repairs, {})
+
+    def test_health_reports_digests_and_missing_repositories(self):
+        state = C.new_state(self.window, [REPO])
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        paired = self.observe(record(1))
+        lost_pair = self.observe(record(2))
+        corrupt = self.observe(record(3))
+        corrupt["record"]["record_digest"] = "000000000000"
+        state["repositories"][REPO]["pulls"] = {"1": paired, "2": lost_pair, "3": corrupt}
+        independent = {REPO: {"starts": {"1": START, "2": START, "3": START}, "unknown": {"4"}},
+                       other: {"starts": {}, "unknown": set()}}
+        report, repairs = C.HEALTH.reconcile(state, self.protocol, independent, NOW, C.OBS, C.BASE, C.LEDGER,
+                                            C.valid_capture, C.parse_ts, C.fmt_ts)
+        self.assertEqual(repairs, {REPO: {"3"}})
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"3": ["record_digest"]})
+        self.assertEqual(report["blockers"][other], {"collector_missing": True})
+        self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
+
+    def health_report(self, entries, now=NOW, **independent):
+        state = C.new_state(self.window, [REPO])
+        state["repositories"][REPO]["pulls"] = {str(entry["record"]["pr"]["number"]): entry for entry in entries}
+        return C.HEALTH.reconcile(state, self.protocol, {REPO: {"unknown": set(), **independent}}, now,
+                                  C.OBS, C.BASE, C.LEDGER, C.valid_capture, C.parse_ts, C.fmt_ts)
+
+    def test_health_preflight_verifies_visibility_without_prospective_counts(self):
+        state = C.new_state(self.window, [REPO])
+        before = C.parse_ts(START) - timedelta(hours=1)
+        _, report = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), before, Mock(side_effect=AssertionError("no pull fetch")),
+            Mock(side_effect=AssertionError("no update scan")), lambda _: None,
+            enumerate_repo=lambda *_: {"starts": {}, "unknown": set()},
+        )
+        self.assertEqual(report["checkpoint"], "preflight")
+        self.assertEqual(report["status"], "complete")
+        self.assertIsNone(state["repositories"][REPO]["scanned_through"])
+        self.assertEqual(C.HEALTH.due_checkpoint(self.window, state["health"], NOW,
+                                                 C.parse_ts, C.fmt_ts)["checkpoint"], "day_zero")
+
+    def test_frozen_exclusion_does_not_mask_genuine_missing_start(self):
+        synthetic = self.observe(record(labels=[{"name": "pilot:synthetic"}]))
+        self.assertEqual(self.observe(record(), previous=synthetic)["eligibility"], "pilot_or_synthetic")
+        report, repairs = self.health_report([synthetic], starts={"1": START, "2": START})
+        self.assertEqual(report["independent_primary_starts"], 1)
+        self.assertEqual(report["expected_unknowns"]["frozen_eligibility_conflicts"], 1)
+        self.assertEqual(report["blockers"][REPO]["missing_starts"], ["2"])
+        self.assertEqual(repairs, {REPO: {"2"}})
+
+    def test_interim_health_respects_creation_time_readiness_rule(self):
+        self.protocol["window"]["eligible_start_timestamp_rule"] = "created_at_utc"
+        self.window = C._window(self.protocol, START)
+        eligible = self.observe(record(events=[event("ready_for_review")]))
+        report, _ = self.health_report([eligible], C.parse_ts(START) + timedelta(minutes=10), starts={})
+        self.assertEqual(report["expected_unknowns"]["collector_starts_not_confirmed_independently"], 0)
+
+    def test_refresh_cannot_reseal_corrupted_historical_references(self):
+        state = C.new_state(self.window, [REPO])
+        bucket = state["repositories"][REPO]
+        corrupt = self.observe(record(head=H2))
+        corrupt["record"]["revisions"].append({"head_sha": H1, "review_refs": [{"source": "review", "id": 99}]})
+        bucket["pulls"]["1"] = corrupt
+        _, report = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), NOW, lambda *_: record(head=H2),
+            lambda *_: {"1": {}}, lambda _: None, enumerate_repo=lambda *_: {"starts": {"1": START}, "unknown": set()},
+        )
+        refreshed = bucket["pulls"]["1"]["record"]
+        self.assertEqual([row["head_sha"] for row in refreshed["revisions"]], [H2])
+        self.assertEqual(refreshed["record_digest"], C.BASE.record_digest(refreshed))
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"1": ["unverified_history_after_digest_failure"]})
+
+    def test_quiet_corruption_blocks_ordinary_runs_after_completed_window_close(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        state = C.new_state(self.window, [REPO, other])
+        mark = C.fmt_ts(cutoff)
+        for bucket in state["repositories"].values():
+            bucket.update(scanned_through=mark, last_success_at=mark)
+        old = self.observe(record(state="closed", closed_at=READY), now=NOW)
+        old["record"]["revisions"].append({"head_sha": H2, "review_refs": [{"id": 99}]})
+        state["repositories"][REPO]["pulls"]["1"] = old
+        state["health"] = {"window_close": {"status": "complete"}}
+        now = cutoff + timedelta(days=2)
+        inventory = self.inventory
+        inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C.INV, "collect_inventory", return_value=inventory), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                    patch.object(C.HEALTH, "collect_independent", side_effect=AssertionError("not due")), \
+                    patch.object(C.BASE, "collect_pr_live", side_effect=AssertionError("quiet and unlisted")), \
+                    redirect_stdout(io.StringIO()) as output:
+                clock.now.return_value = now
+                self.assertEqual(C.main(["--day-zero", START, "--state-dir", str(path)]), 2)
+                self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_history"], 1)
+            with C.locked_directory(path) as fd:
+                restart = C.read_state(fd)
+
+        affected, healthy = (restart["repositories"][key] for key in (REPO, other))
+        self.assertEqual(affected["unverified_history"], ["1"])
+        self.assertEqual(affected["last_success_at"], mark)
+        self.assertEqual(affected["scanned_through"], mark)
+        self.assertEqual(healthy["last_success_at"], C.fmt_ts(now))
+        self.assertEqual(restart["health"], state["health"])
+
+        def list_with_failure(repo, _):
+            if repo == REPO:
+                raise C.CollectionError("fixture_listing_failure")
+            return {}
+
+        C.collect_with_health(
+            restart, self.protocol, inventory, set(), now, lambda *_: record(at=now, state="closed", closed_at=READY),
+            list_with_failure, lambda _: None, backfill=True,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        self.assertEqual(affected["scanned_through"], mark)
+        self.assertTrue(affected["backfill_pending"])
+
+        later = now + timedelta(hours=6)
+        C.collect_with_health(
+            restart, self.protocol, inventory, set(), later,
+            lambda *_: record(at=later, state="closed", closed_at=READY),
+            lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        self.assertEqual([row["head_sha"] for row in affected["pulls"]["1"]["record"]["revisions"]], [H1])
+        self.assertTrue(affected["failed"])
+        self.assertEqual(affected["unverified_history"], ["1"])
+        self.assertEqual(affected["last_success_at"], mark)
+        self.assertEqual(affected["scanned_through"], C.fmt_ts(later))
+        self.assertFalse(affected["backfill_pending"])
+        self.assertEqual(healthy["scanned_through"], C.fmt_ts(now))
+
     def test_missing_repository_history_cannot_be_exported_or_healthy_after_recreation(self):
         other = "mv2sa/other-fixture"
         self.protocol["enrolled_repositories"]["repositories"][other] = self.config
@@ -620,6 +936,7 @@ class CollectorTests(unittest.TestCase):
                     patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
                     patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
                     patch.object(C, "updated_pulls", return_value={}), \
+                    patch.object(C.HEALTH, "collect_independent", side_effect=AssertionError("not due")), \
                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                 clock.now.return_value = now
                 self.assertEqual(C.main(args + ["--export-records"]), 2)
@@ -627,11 +944,41 @@ class CollectorTests(unittest.TestCase):
                 self.assertIn("state_enrollment_history_not_verified", errors.getvalue())
                 self.assertEqual(C.main(args), 2)
                 self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_enrollment_history"], 1)
+                output.seek(0)
+                output.truncate(0)
+                self.assertEqual(C.main(args + ["--export-health"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["current_repository_history_blockers"], [other])
             with C.locked_directory(path) as fd:
                 persisted = C.read_state(fd)
         self.assertTrue(persisted["repositories"][other]["enrollment_history_missing"])
         self.assertIsNone(persisted["repositories"][other]["scanned_through"])
         self.assertEqual(persisted["health"], state["health"])
+
+    def test_corrupted_follow_up_remains_blocked_and_is_not_replaced_by_a_new_capture(self):
+        state = C.new_state(self.window, [REPO])
+        now = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=2)
+        merged = record(at=now, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(merged, now=now)
+        self.assertTrue(C.valid_capture(entry, "7"))
+        entry["captures"]["7"]["pr"]["additions"] = 999
+        original = entry["follow_up"]["7"]
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        bucket["scanned_through"] = self.window["lifecycle_until"]
+        state["health"] = {"window_close": {"status": "complete"}}
+        counts, health = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), now, lambda *_: merged,
+            lambda *_: {"1": {}}, lambda _: None, backfill=True,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        collected = bucket["pulls"]["1"]
+        self.assertEqual(counts["repositories_with_unverified_history"], 1)
+        self.assertTrue(bucket["failed"])
+        self.assertIsNone(health)
+        self.assertEqual(collected["follow_up"]["7"], original)
+        self.assertEqual(collected["captures"]["7"]["pr"]["additions"], 999)
+        self.assertTrue(C.valid_capture(collected, "30"))
+        self.assertEqual(self.inspect_bucket(bucket).unverified_history, {"1"})
 
     def test_capture_copied_to_another_milestone_stays_quarantined(self):
         state = C.new_state(self.window, [REPO])
@@ -700,6 +1047,13 @@ class CollectorTests(unittest.TestCase):
         entry["record"] = foreign["record"]
         bucket = state["repositories"][REPO]
         bucket["pulls"]["1"] = entry
+        report, repairs = C.HEALTH.reconcile(
+            state, self.protocol, {REPO: {"starts": {"1": START}, "unknown": set()}}, week,
+            C.OBS, C.BASE, C.LEDGER, C.valid_capture, C.parse_ts, C.fmt_ts,
+        )
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"1": ["record_identity"]})
+        self.assertEqual(repairs, {REPO: {"1"}})
+
         counts = C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: record(2, at=month),
                            lambda *_: {"1": {}}, lambda _: None)
         self.assertEqual(counts["mismatched_pulls"], 1)
@@ -805,7 +1159,7 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(self.inspect_bucket(affected).unverified_history, {"1"})
                 self.assertEqual(healthy["last_success_at"], C.fmt_ts(later))
 
-    def test_malformed_pull_rows_are_quarantined_across_collection_and_export(self):
+    def test_malformed_pull_rows_are_quarantined_across_collection_health_and_export(self):
         other = "mv2sa/other-fixture"
         self.protocol["enrolled_repositories"]["repositories"][other] = self.config
         self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
@@ -831,6 +1185,9 @@ class CollectorTests(unittest.TestCase):
                     self.assertEqual(output.getvalue(), "")
                     self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
                 with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(C.main(args + ["--export-health"]), 0)
+                    self.assertEqual(json.loads(output.getvalue())["current_integrity_blockers"], {REPO: ["1", "2"]})
+                with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(C.main(args), 2)
                     self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_history"], 1)
             with C.locked_directory(path) as fd:
@@ -840,6 +1197,47 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(affected["pulls"], {"1": None, "2": ["damaged"]})
         self.assertEqual(affected["unverified_history"], ["1", "2"])
         self.assertEqual(restored["repositories"][other]["last_success_at"], C.fmt_ts(now))
+        independent = {repo: {"starts": {}, "unknown": set()} for repo in (REPO, other)}
+        report, _ = C.HEALTH.reconcile(restored, self.protocol, independent, now, C.OBS, C.BASE, C.LEDGER,
+                                      C.valid_capture, C.parse_ts, C.fmt_ts)
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"],
+                         {key: ["follow_up_capture", "record_identity"] for key in ("1", "2")})
+        self.assertNotIn(other, report["blockers"])
+
+    def test_scheduled_health_quarantines_malformed_milestone_without_stopping_other_repositories(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        self.window = C._window(self.protocol, START)
+        now = C.parse_ts(READY) + timedelta(days=8)
+        snapshot = record(at=now, state="closed", closed_at=READY, merged_at=READY)
+        for damage in ("missing_snapshot", "retained_snapshot", "invalid_maps"):
+            with self.subTest(damage=damage):
+                state = C.new_state(self.window, [REPO, other])
+                entry = self.observe(snapshot, now=now)
+                entry["follow_up"]["7"] = None
+                if damage == "missing_snapshot":
+                    del entry["captures"]["7"]
+                if damage == "invalid_maps":
+                    entry["follow_up"] = None
+                    entry["captures"] = []
+                original_metadata = json.loads(json.dumps(entry["follow_up"]))
+                original_captures = json.loads(json.dumps(entry["captures"]))
+                affected, healthy = state["repositories"][REPO], state["repositories"][other]
+                affected["pulls"]["1"] = entry
+                counts, report = C.collect_with_health(
+                    state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                    lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None,
+                    enumerate_repo=lambda repo, *_: {"starts": {"1": START} if repo == REPO else {}, "unknown": set()},
+                )
+                self.assertEqual(counts["repositories_with_unverified_history"], 1)
+                self.assertIn("follow_up_capture", report["blockers"][REPO]["digest_discrepancies"]["1"])
+                self.assertTrue(affected["failed"])
+                self.assertEqual(affected["unverified_history"], ["1"])
+                retained = affected["pulls"]["1"]
+                self.assertEqual(retained["follow_up"], original_metadata)
+                self.assertEqual(retained["captures"], original_captures)
+                self.assertEqual(healthy["last_success_at"], C.fmt_ts(now))
 
     def test_unreadable_repository_is_preserved_while_another_repository_collects(self):
         other = "mv2sa/other-fixture"
@@ -862,6 +1260,9 @@ class CollectorTests(unittest.TestCase):
                 with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
                         patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
                         patch.object(C, "updated_pulls", return_value={}) as enumerate_pulls, \
+                        patch.object(C.HEALTH, "collect_independent", return_value={
+                            repo: {"starts": {}, "unknown": set()} for repo in (REPO, other)
+                        }), \
                         patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
                     clock.now.return_value = NOW
                     with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
@@ -871,6 +1272,12 @@ class CollectorTests(unittest.TestCase):
                     with redirect_stdout(io.StringIO()) as output:
                         self.assertEqual(C.main(args), 2)
                         self.assertEqual(json.loads(output.getvalue())["repositories_with_unreadable_history"], 1)
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(C.main(args + ["--export-health"]), 0)
+                        health = json.loads(output.getvalue())
+                        self.assertEqual(health["current_repository_history_blockers"], [REPO])
+                        self.assertEqual(health["day_zero"]["blockers"], {REPO: {"repository_history_not_verified": True}})
+                        self.assertTrue(health["day_zero"]["independent_total_is_lower_bound"])
                 self.assertEqual([call.args[0] for call in enumerate_pulls.call_args_list], [other])
                 with C.locked_directory(path) as fd:
                     restored = C.read_state(fd)["repositories"]
@@ -1018,6 +1425,58 @@ class CollectorTests(unittest.TestCase):
                   lambda *_: {"1": {}}, lambda _: None)
         self.assertEqual(bucket["pulls"]["1"], untouched)
         self.assertEqual(bucket["unverified_history"], ["1"])
+
+    def test_damaged_and_verified_milestones_survive_conflicting_terminal_refresh(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        quarter = C.parse_ts(READY) + timedelta(days=90)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(first, now=week)
+        month_record = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(month_record, previous=original, now=month)
+        original["captures"]["30"]["pr"]["deletions"] = 999
+        original["record"]["pr"]["additions"] = 999
+        history = json.loads(json.dumps(original["captures"]))
+        metadata = json.loads(json.dumps(original["follow_up"]))
+        state["repositories"][REPO]["pulls"]["1"] = original
+        eligible = record(at=quarter, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), quarter, lambda *_: eligible,
+                  lambda *_: {"1": {}}, lambda _: None)
+        restart = json.loads(json.dumps(state))
+        rebuilt = restart["repositories"][REPO]["pulls"]["1"]
+        self.assertEqual(rebuilt["captures"]["7"], history["7"])
+        self.assertEqual(rebuilt["captures"]["30"], history["30"])
+        self.assertEqual(rebuilt["follow_up"]["7"], metadata["7"])
+        self.assertEqual(rebuilt["follow_up"]["30"], metadata["30"])
+        self.assertEqual(rebuilt["follow_up"]["90"]["captured_at"], C.fmt_ts(quarter))
+        self.assertTrue(C.valid_capture(rebuilt, "90"))
+
+        later = quarter + timedelta(hours=6)
+        no_longer_merged = record(at=later, state="closed", closed_at=READY)
+        C.collect(restart, self.protocol, self.inventory, set(), later, lambda *_: no_longer_merged,
+                  lambda *_: self.fail("explicit repair must not enumerate"), lambda _: None, repair={REPO: {"1"}})
+        bucket = restart["repositories"][REPO]
+        replaced = bucket["pulls"]["1"]
+        self.assertEqual(replaced["record"]["pr"]["state"], "merged")
+        self.assertEqual(bucket["pending_pulls"], [])
+        self.assertEqual(bucket["conflict_evidence"],
+                         {"1": {"kind": "merge", "reported_at": None, "event_id": None, "observed_at": C.fmt_ts(later)}})
+        report, repairs = C.HEALTH.reconcile(
+            restart, self.protocol, {REPO: {"starts": {"1": START}, "unknown": set()}}, later,
+            C.OBS, C.BASE, C.LEDGER, C.valid_capture, C.parse_ts, C.fmt_ts,
+        )
+        self.assertEqual(report["blockers"][REPO]["unresolved_source_conflicts"], ["1"])
+        self.assertEqual(report["blockers"][REPO]["missing_starts"], ["1"])
+        self.assertEqual(repairs, {})
+        self.assertEqual(replaced["captures"], rebuilt["captures"])
+        self.assertEqual(replaced["follow_up"], rebuilt["follow_up"])
+        self.assertTrue(C.valid_capture(replaced, "7"))
+        self.assertFalse(C.valid_capture(replaced, "30"))
+        self.assertTrue(C.valid_capture(replaced, "90"))
+        integrity = self.inspect_bucket(bucket)
+        self.assertEqual(integrity.bad_captures, {"1": {"30"}})
+        self.assertEqual(integrity.unverified_history, {"1"})
 
     def test_partial_read_preserves_merge_conflicts_across_restart(self):
         week = C.parse_ts(READY) + timedelta(days=7)

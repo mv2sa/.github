@@ -31,6 +31,7 @@ BASE = sibling("delivery-baseline")
 OBS = sibling("observation-protocol")
 INV = sibling("inventory-rules")
 LEDGER = sibling("delivery-ledger")
+HEALTH = sibling("delivery-health")
 parse_ts, fmt_ts = BASE.parse_ts, BASE.fmt_ts
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAP = timedelta(days=2)
@@ -437,7 +438,7 @@ def inventory_source_failed(unknowns):
     return False
 
 
-def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, *, backfill=False):
+def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, *, backfill=False, repair=None):
     window = state["window"]
     start = parse_ts(window["start"])
     enrolled = protocol["enrolled_repositories"]["repositories"]
@@ -448,6 +449,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     available_policy = {row["repo"].lower(): row for row in inventory["repositories"]}
     shared_policy_failed = inventory_source_failed(inventory.get("central_review", {}).get("unknowns", []))
     for repo, bucket in state["repositories"].items():
+        if repair is not None and repo not in repair:
+            continue
         if not LEDGER.readable_repository(bucket, window, now, parse_ts):
             counts["repositories_with_unreadable_history"] += 1
             continue
@@ -465,7 +468,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         else:
             policy_available = False
             counts["repositories_without_inventory"] += 1
-        collection_failed = not policy_available or bucket.get("enrollment_history_missing", False)
+        collection_failed = (not policy_available or bucket.get("enrollment_history_missing", False)
+                             or (repair is not None and bucket.get("failed", False)))
         if bucket.get("enrollment_history_missing"):
             counts["repositories_with_unverified_enrollment_history"] += 1
 
@@ -483,8 +487,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         replay = backfill or bucket.get("backfill_pending", False)
-        should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
-        numbers = pending | {
+        should_scan = repair is None and now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
+        numbers = set(repair[repo]) if repair is not None else pending | {
             number for number, item in pulls.items()
             if bad_captures.get(number, ()) is not None and number not in integrity.conflicting
             and number not in conflicts
@@ -590,9 +594,48 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             counts["repositories_with_pending_conflicts"] += 1
         if conflict_evidence:
             bucket["conflict_evidence"] = conflict_evidence
-        bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
+        if repair is None:
+            bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
         persist(state)
     return counts
+
+
+def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist,
+                        *, backfill=False, enumerate_repo=HEALTH.enumerate_repository):
+    history = state.get("health", {})
+    usable, verified = HEALTH.verified_history(history, parse_ts)
+    checkpoint = HEALTH.due_checkpoint(state["window"], usable, now, parse_ts, fmt_ts)
+    name = checkpoint["checkpoint"] if checkpoint else None
+    if not isinstance(history, dict) or (name in history and name not in usable):
+        # Never overwrite a damaged checkpoint with a later reading.
+        checkpoint = None
+    pre_run_stale = HEALTH.heartbeat_gaps(state, now, parse_ts) if checkpoint else []
+    counts = collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, backfill=backfill)
+    if not verified:
+        counts["checkpoint_history_not_verified"] = True
+    if checkpoint is None:
+        return counts, None
+
+    independent = HEALTH.collect_independent(state, protocol, now, OBS, parse_ts, enumerate_repo)
+    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, LEDGER, valid_capture, parse_ts, fmt_ts)
+    if repairs:
+        counts.update(collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, repair=repairs))
+        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, LEDGER, valid_capture, parse_ts, fmt_ts)
+
+    preserved = usable.get(name, {})
+    report.update(checkpoint)
+    report["first_evaluated_at"] = preserved.get("first_evaluated_at", fmt_ts(now))
+    report["was_late"] = parse_ts(report["first_evaluated_at"]) - parse_ts(report["due_at"]) > HEALTH.HEARTBEAT_LIMIT
+    report["stale_before_recovery"] = sorted(set(pre_run_stale) | set(preserved.get("stale_before_recovery", [])))
+    report["missing_collectors_before_recovery"] = sorted(set(state.pop("missing_collectors", []))
+                                                          | set(preserved.get("missing_collectors_before_recovery", [])))
+    attempted = {repo: set(numbers) for repo, numbers in preserved.get("repair_attempted", {}).items()}
+    for repo, numbers in repairs.items():
+        attempted.setdefault(repo, set()).update(numbers)
+    report["repair_attempted"] = {repo: sorted(numbers, key=int) for repo, numbers in attempted.items()}
+    state.setdefault("health", {})[name] = report
+    persist(state)
+    return counts, report
 
 
 def main(argv=None):
@@ -600,7 +643,9 @@ def main(argv=None):
     parser.add_argument("--day-zero", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--backfill", action="store_true", help="Rescan updates from day zero.")
-    parser.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
+    export = parser.add_mutually_exclusive_group()
+    export.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
+    export.add_argument("--export-health", action="store_true", help="Emit retained collection health reports privately.")
     args = parser.parse_args(argv)
     try:
         path = args.state_dir.absolute()
@@ -610,7 +655,7 @@ def main(argv=None):
             if state is not None:
                 if now >= stored_expiry(state):
                     save_state(path, fd, dict(schema_version=1, window=state["window"], repositories={}, expired=True))
-                    print("[]" if args.export_records else '{"status":"retention_expired"}')
+                    print("[]" if args.export_records else "{}" if args.export_health else '{"status":"retention_expired"}')
                     return 0
             local_protocol = read_private_json(fd, "protocol.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             local_catalog = read_private_json(fd, "catalog.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
@@ -624,7 +669,7 @@ def main(argv=None):
             window = _window(protocol, args.day_zero)
             if state is None and now >= parse_ts(window["expires_at"]):
                 save_state(path, fd, dict(schema_version=1, window=window, repositories={}, expired=True))
-                print("[]" if args.export_records else '{"status":"retention_expired"}')
+                print("[]" if args.export_records else "{}" if args.export_health else '{"status":"retention_expired"}')
                 return 0
             if state is None:
                 state = new_state(window, repos)
@@ -639,22 +684,40 @@ def main(argv=None):
                 repo for repo, bucket in state["repositories"].items()
                 if isinstance(bucket, dict) and bucket.get("enrollment_history_missing") is True
             }
-            if args.export_records:
-                if unverified_collectors:
-                    raise CollectionError("state_enrollment_history_not_verified")
-                if any(not LEDGER.readable_repository(bucket, window, now, parse_ts)
-                       for bucket in state["repositories"].values()):
-                    raise CollectionError("state_repository_history_not_verified")
-                if any(LEDGER.repository_integrity(repo, bucket, window, BASE.record_digest, valid_capture,
-                                                   parse_ts).unresolved_history
-                       for repo, bucket in state["repositories"].items()):
-                    raise CollectionError("state_pull_history_not_verified")
-                print(json.dumps([item["record"] for repo in state["repositories"].values()
-                                  for item in repo["pulls"].values()], sort_keys=True))
+            if args.export_records or args.export_health:
+                unreadable = {repo for repo, bucket in state["repositories"].items()
+                              if not LEDGER.readable_repository(bucket, window, now, parse_ts)}
+                blockers = {}
+                for repo, bucket in state["repositories"].items():
+                    if repo in unreadable:
+                        continue
+                    damaged = LEDGER.repository_integrity(
+                        repo, bucket, window, BASE.record_digest, valid_capture, parse_ts).unresolved_history
+                    if damaged:
+                        blockers[repo] = sorted(damaged, key=int)
+                if args.export_records:
+                    if unverified_collectors:
+                        raise CollectionError("state_enrollment_history_not_verified")
+                    if unreadable:
+                        raise CollectionError("state_repository_history_not_verified")
+                    if blockers:
+                        raise CollectionError("state_pull_history_not_verified")
+                    print(json.dumps([item["record"] for repo in state["repositories"].values()
+                                      for item in repo["pulls"].values()], sort_keys=True))
+                    return 0
+                health, verified = HEALTH.verified_history(state.get("health", {}), parse_ts)
+                if not verified:
+                    health["checkpoint_history_not_verified"] = True
+                if blockers:
+                    health["current_integrity_blockers"] = blockers
+                if unverified_collectors or unreadable:
+                    health["current_repository_history_blockers"] = sorted(unverified_collectors | unreadable)
+                print(json.dumps(health, sort_keys=True))
                 return 0
             if missing_collectors:
                 for repo, bucket in new_state(window, sorted(missing_collectors))["repositories"].items():
                     state["repositories"][repo] = dict(bucket, enrollment_history_missing=True)
+                state["missing_collectors"] = sorted(missing_collectors | set(state.get("missing_collectors", [])))
             labels = {item["name"] for item in json.loads((ROOT / "labels.json").read_text())["labels"]}
             inventory = read_private_json(fd, "inventory.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             if inventory is None:
@@ -667,11 +730,15 @@ def main(argv=None):
                 return BASE.collect_pr_live(repo, number, inventory=inventory, central_reviewer=central[repo],
                                             include_collection_evidence=True)
 
-            counts = collect(state, protocol, inventory, labels, now, fetch, updated_pulls,
-                             lambda current: save_state(path, fd, current), backfill=args.backfill)
+            counts, report = collect_with_health(state, protocol, inventory, labels, now, fetch, updated_pulls,
+                                                 lambda current: save_state(path, fd, current), backfill=args.backfill)
+            if report is not None and report["blockers"]:
+                counts["repositories_with_health_blockers"] = len(report["blockers"])
             print(json.dumps(dict(counts), sort_keys=True))
-            blocked = counts["repositories_with_unreadable_history"] or any(
-                bucket["failed"] for bucket in state["repositories"].values())
+            blocked = (counts["repositories_with_unreadable_history"]
+                       or counts["checkpoint_history_not_verified"]
+                       or any(bucket["failed"] for bucket in state["repositories"].values())
+                       or bool(report and report["blockers"]))
             return 2 if blocked else 0
     except CollectionError as exc:
         print(str(exc), file=sys.stderr)

@@ -63,7 +63,7 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
   later runs replay the overlap or catch up from the last successful scan. Quarantined PR history
-  still prevents a successful run or export, but a successful scan can advance the checkpoint. Failed reads
+  still blocks health and export, but a successful scan can advance the checkpoint. Failed reads
   preserve the last verified observation and remain due for retry even after the lifecycle cutoff.
   Malformed repository state is preserved without blocking collection of other repositories.
   Exit `2` signals a failed/partial run and prints only
@@ -85,3 +85,32 @@ routine collection.
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the
 normalized contradiction and the earlier evidence. A later read that omits the contradiction is
 not proof of resolution; the collector does not automatically clear this quarantine.
+
+## Collection health (2.8)
+
+The same scheduled process verifies repository visibility and collector readiness before day zero,
+then checks day zero, UTC days 7/14/21/28, and window close. Preflight does not certify prospective
+starts. A missed checkpoint is recorded with the actual check time; a later result does not stand in for a
+measurement on the missed date. A failed check retries on the next scheduled run until it
+passes or the next checkpoint becomes due.
+
+The health check independently walks GitHub's creation-ordered GraphQL pull request pages,
+including closed PRs and pre-window drafts. It compares eligible PR numbers and start times
+with the REST collector's ledger. It does not use the REST scan cursor to decide what GraphQL
+should find. It makes one targeted retry for independently found starts that were skipped or
+recorded with a different time. A still-missing or mismatched start, inaccessible repository,
+stale collector, or digest discrepancy remains an actionable blocker. The command exits `2`
+and prints aggregate counts; repository details stay in the private ledger.
+
+Current GitHub metadata cannot always confirm eligibility frozen before a
+retarget or label change. The report records those as unknowns, separate from actionable failures.
+The independent primary-start count is a lower bound when eligibility or enumeration is uncertain
+in a repository counted toward that total, including when a frozen start cannot be confirmed.
+
+`--export-health` emits checkpoint reports for private inspection. The report data shares the
+ledger's existing expiry. Every collector run checks retained digests, even after the final
+checkpoint. The export includes unresolved integrity failures found between checkpoints.
+A malformed checkpoint is retained privately and omitted from the export. The collector reports
+`checkpoint_history_not_verified` and continues ordinary repository scans and unaffected checkpoints.
+A recreated repository ledger or a later PR read cannot certify missing historical evidence.
+No additional scheduler, storage, or review dispatch is required.
