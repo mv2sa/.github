@@ -484,6 +484,10 @@ class ComparisonTests(unittest.TestCase):
         sample["intervention_history"] = history(evidence["repo"], {1: {"copilot": False}, 2: {"copilot": "unknown"},
                                                                   3: {"copilot": False}})
         self.assertEqual(outcome()["status"], "uncertain_intervention")
+        sample["intervention_history"] = history(evidence["repo"].upper(), {
+            1: {"copilot": False}, 2: {"copilot": False, "unknowns": ["branch_rules"]}, 3: {"copilot": False},
+        })
+        self.assertEqual(outcome()["status"], "uncertain_intervention")
         legacy = history(evidence["repo"])
         legacy.pop("policy_coverage")
         legacy["history_digest"] = history_module["_canonical_digest"]({k: v for k, v in legacy.items() if k != "history_digest"})
@@ -491,6 +495,13 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(outcome()["status"], "uncertain_intervention")
         sample["intervention_history"] = history(evidence["repo"])
         self.assertEqual(outcome()["status"], "matched")
+        record["pr"]["ready_for_review_at"] = utc(2, 1)
+        record["collection_evidence"]["start"]["at"] = utc(2, 1)
+        record["record_digest"] = record_digest(record)
+        self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", "out_of_window_pair"))
+        record["pr"].pop("ready_for_review_at")
+        record["collection_evidence"]["start"]["at"] = utc(2)
+        record["record_digest"] = record_digest(record)
         report = c["integrity"]
         for section, key, value, expected in (
             (report["routes"], "unexplained", ["heydeer"], "unreconciled_pair"),

@@ -88,7 +88,8 @@ def get_result(evidence, ref):
 
 def witnesses_subject(witness, subject, ref):
     return (type(witness.get("number")) is int and token(witness.get("ref"), DIGEST)
-            and witness.get("review_ref") == ref and all(witness.get(key) == value for key, value in subject.items()))
+            and witness.get("review_ref") == ref
+            and all(witness.get(key) == subject[key] for key in ("repo", "number", "head", "baseSha", "baseRef", "scope_digest")))
 
 
 def integrity_for(case, subject):
@@ -469,10 +470,11 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
         first = coverage.get("firstRound") if isinstance(coverage, dict) else None
         if spec["phase"] == "blind" and (not isinstance(first, dict) or revision(first) != revision(subject)):
             return {**result, "status": "unverified_first_round"}
-    if spec["population"] == "prospective" and any(
-            not timestamp(baseline["window"]["start_utc"]) <= timestamp(arm["started_at"])
-            <= timestamp(arm["submitted_at"]) < timestamp(baseline["window"]["end_utc"]) for arm in arms):
-        return {**result, "status": "out_of_window_pair"}
+    if spec["population"] == "prospective":
+        eligible_at = timestamp(case["observation"]["collection_evidence"]["start"]["at"])
+        window_end = timestamp(baseline["window"]["end_utc"])
+        if any(not eligible_at <= timestamp(arm["started_at"]) <= timestamp(arm["submitted_at"]) < window_end for arm in arms):
+            return {**result, "status": "out_of_window_pair"}
     if arms[0]["review_ref"] == arms[1]["review_ref"] or arms[0]["mode"] != arms[1]["mode"]:
         return {**result, "status": "incompatible_pair"}
     levels = (spec.get("control_level", spec["level"]), spec["level"])

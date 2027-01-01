@@ -378,6 +378,8 @@ def _extract_policy_snapshot_repos(
 
     for slug, obj in pairs:
         low = slug.lower()
+        if low in repo_states:
+            raise HistoryError("Policy snapshot contains duplicate repository names")
         review_policy: dict[str, Any] = {}
         workflow_pins: dict[str, Any] = {}
         routing_cfg: dict[str, Any] = {}
@@ -464,7 +466,7 @@ def _derive_policy_snapshot_interventions(
     for ts, repo_states, missing_fields in parsed:
         if window_start_dt is not None and window_end_dt is not None and ts < window_end_dt:
             in_window_count += int(ts >= window_start_dt)
-            discovery_missing = any(field.startswith("*:") for field in missing_fields)
+            missing_repos = {field.split(":", 1)[0].lower() for field in missing_fields}
             disappeared = last_known_repos.keys() - repo_states.keys()
             affected = repo_states.keys() | disappeared
             for slug in affected:
@@ -474,7 +476,7 @@ def _derive_policy_snapshot_interventions(
                           if key != "category"]
                 usable = (any(value is not None for value in values) and not any(map(_contains_unknown, values))
                           and sample_counts[ts, slug] == 1
-                          and not discovery_missing and not any(field.startswith(f"{slug}:") for field in missing_fields))
+                          and "*" not in missing_repos and slug not in missing_repos)
                 samples = policy_samples.setdefault(slug, {})
                 samples[ts] = usable and samples.get(ts, True)
 

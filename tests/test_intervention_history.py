@@ -356,6 +356,15 @@ class InterventionHistoryTests(unittest.TestCase):
             window_end_utc=fixture["window_end_utc"],
         )
 
+        for repos in (
+            {"mv2sa/example": {"copilot": "unknown"}, "MV2SA/EXAMPLE": {"copilot": False}},
+            [{"repo": "mv2sa/example", "copilot": "unknown"}, {"repo": "mv2sa/example", "copilot": False}],
+        ):
+            with self.assertRaises(IH.HistoryError):
+                IH.build_intervention_history(policy_snapshots=[{
+                    "timestamp_utc": fixture["window_start_utc"], "repositories": repos,
+                }])
+
         def _re_digest(doc: dict) -> dict:
             d = copy.deepcopy(doc)
             d.pop("history_digest", None)

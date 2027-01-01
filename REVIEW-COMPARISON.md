@@ -73,7 +73,8 @@ the report checks bindings, not the authenticity of user-supplied files.
   alone cannot establish scope. For prospective cases also supply the frozen
   `observation_baseline` from item 3.7 and the collector's `observation` delivery
   record for each case, including the protocol-bound start. Later labels do not
-  rewrite the frozen start. A `compromised_pair`
+  rewrite the frozen start. Reviews performed before that start stay in
+  attrition. A `compromised_pair`
   stays in attrition. Pilots, fixtures, pre-window starts and retired CodeAnt do
   not contribute prospective pairs. CodeAnt remains identifiable in history.
 - Optional `response` and `billing` carry the same result and subject binding
