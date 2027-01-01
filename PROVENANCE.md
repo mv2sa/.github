@@ -149,11 +149,12 @@ GitHub's platform `job.workflow_sha` context in the fragment of the existing
 trusted GitHub Actions status on the exact PR head, and then corroborate the
 linked Actions run through GitHub's run metadata. The run ID and repository
 must match the status URL; the run must reference this exact reusable workflow
-with a resolved SHA equal to the fragment. PR number, base ref, PR creation
-time, and terminal cutoff must also match. Missing, contradictory, ambiguous,
-or out-of-window evidence remains unknown. A status SHA supplied by an offline
-snapshot must agree with its row; `statuses_head_sha` may bind API-shaped rows
-that omit SHA. The endpoint must be the PR head for any rows from that
+with a resolved SHA equal to the fragment. If the referenced-workflow path pins
+a full commit SHA, that pin must also equal the resolved SHA. PR number, base
+ref, PR creation time, and terminal cutoff must also match. Missing,
+contradictory, ambiguous, or out-of-window evidence remains unknown. A status
+SHA supplied by an offline snapshot must agree with its row;
+`statuses_head_sha` may bind API-shaped rows that omit SHA. The endpoint must be the PR head for any rows from that
 collection to be used. Rows whose explicit SHA contradicts the endpoint are
 excluded; the endpoint binding never overwrites an explicit row value.
 
@@ -164,6 +165,10 @@ attempts are left unknown because the status target URL does not bind an
 attempt. This revision evidence is separate from author-provided context.
 Never infer the called workflow revision from the PR body or from the caller's
 workflow SHA.
+
+Unknown JSON keys in either provenance block are rejected with fixed
+diagnostics; supplied key names are not copied into status descriptions or
+workflow logs.
 
 ## `pr-review-provenance:v1` Hosted `/review` Marker
 

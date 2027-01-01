@@ -33,6 +33,9 @@ H2 = "2" * 40
 H3 = "3" * 40
 BASE = "b" * 40
 MERGE_COMMIT = "c" * 40
+LEGACY_LONG_BASE_RECORD = (
+    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-record-v1.json"
+)
 
 
 def _make_provenance_block(
@@ -697,6 +700,52 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
         divergent["pr"]["additions"] += 1
         divergent["source_watermark"] = list(legacy["source_watermark"])
         conflict = db.merge_records([legacy], [divergent])
+        self.assertEqual(conflict["stats"]["conflicts"], 1)
+
+    def test_prechange_long_base_witness_replay_is_preserved_without_new_verification(self):
+        long_base = "release/" + ("legacy-branch-" * 4)
+        snapshot = _full_snapshot(with_agent_spans=True)
+        block, payload = _make_provenance_block(
+            head=H2,
+            base_ref=long_base,
+            recorded_at="2026-01-01T10:30:00Z",
+        )
+        snapshot["pr"]["base"]["ref"] = long_base
+        snapshot["pr"]["body"] = (
+            "## What and why\n\nHistorical baseline record.\n\n"
+            "## Provenance\n\n"
+            f"{block}\n"
+        )
+        digest = db.REV.digest12(payload)
+        snapshot["statuses"][0]["description"] = (
+            f"#42@{long_base[:39]}… | OK v1 sha256:{digest}"
+        )
+
+        # This fixture was emitted by the pre-change collector at PR base
+        # 63544dc4; it is not synthesized from the new collector's output.
+        old_record = json.loads(LEGACY_LONG_BASE_RECORD.read_text())
+        self.assertEqual(old_record["pr"]["base_ref"], long_base)
+        self.assertEqual(old_record["authorship"]["witness_status"], "verified")
+        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
+
+        fresh = db.build_from_snapshot(snapshot)
+        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
+        self.assertIsNone(fresh["authorship"]["witness_digest"])
+        self.assertEqual(fresh["authorship"]["legacy_witness_candidate_digest"], digest)
+
+        replay = db.merge_records([old_record], [fresh])
+        self.assertEqual(replay["stats"]["unchanged"], 1)
+        self.assertEqual(replay["stats"]["conflicts"], 0)
+        self.assertEqual(replay["records"][0]["authorship"]["witness_status"], "verified")
+
+        first_collection = db.merge_records([], [fresh])
+        self.assertEqual(first_collection["records"][0]["authorship"]["witness_status"], "unfinalized")
+        self.assertEqual(first_collection["stats"]["conflicts"], 0)
+
+        changed = json.loads(json.dumps(snapshot))
+        changed["pr"]["additions"] += 1
+        divergent = db.build_from_snapshot(changed)
+        conflict = db.merge_records([old_record], [divergent])
         self.assertEqual(conflict["stats"]["conflicts"], 1)
 
     def test_cross_record_ledger_merge_idempotency_monotonicity_and_conflicts(self):

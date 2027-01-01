@@ -667,6 +667,16 @@ def extract_authorship(
         "context_witness_status": "not_applicable",
         "context": None,
     }
+    legacy_witness_digest = prov_status.get("legacyWitnessDigest")
+    if (
+        not status_digest
+        and isinstance(legacy_witness_digest, str)
+        and re.fullmatch(r"[0-9a-f]{12}", legacy_witness_digest)
+        and body_meta["digest"] == legacy_witness_digest
+    ):
+        # Preserve the candidate only as a migration hint. The ambiguous legacy
+        # prefix does not grant verification in a newly collected record.
+        base_out["legacy_witness_candidate_digest"] = legacy_witness_digest
 
     if unterminated or body_meta["status"] != "present" or len(blocks) != 1:
         reason = f"body_block_{body_meta['status']}"
@@ -4465,6 +4475,89 @@ def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -
     return merged
 
 
+def _legacy_witness_replay_compatible(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    """Preserve only a prior verified record for an unchanged legacy long-base replay."""
+    if _watermark(existing) != _watermark(incoming):
+        return False
+    old_pr, new_pr = existing.get("pr") or {}, incoming.get("pr") or {}
+    if not isinstance(old_pr, dict) or not isinstance(new_pr, dict):
+        return False
+    base_ref = old_pr.get("base_ref")
+    if not isinstance(base_ref, str) or len(base_ref) <= 40 or new_pr.get("base_ref") != base_ref:
+        return False
+    old_auth, new_auth = existing.get("authorship") or {}, incoming.get("authorship") or {}
+    if not isinstance(old_auth, dict) or not isinstance(new_auth, dict):
+        return False
+    old_digest = old_auth.get("witness_digest")
+    if not (
+        old_auth.get("witness_status") == "verified"
+        and new_auth.get("witness_status") == "unfinalized"
+        and isinstance(old_digest, str)
+        and old_auth.get("body_digest") == old_digest
+        and new_auth.get("body_digest") == old_digest
+        and new_auth.get("legacy_witness_candidate_digest") == old_digest
+    ):
+        return False
+
+    def without_witness_fields(record: dict[str, Any], *, old_verified: bool) -> dict[str, Any]:
+        result = json.loads(json.dumps(record))
+        authorship = result.get("authorship")
+        if isinstance(authorship, dict):
+            for key in (
+                "witness_status",
+                "witness_digest",
+                "legacy_witness_candidate_digest",
+            ):
+                authorship.pop(key, None)
+        if old_verified:
+            verification = result.get("verification")
+            summary = (
+                verification.get("final_head_summary")
+                if isinstance(verification, dict)
+                else None
+            )
+            if (
+                not isinstance(summary, dict)
+                or not _is_int(summary.get("total"))
+                or summary["total"] < 1
+                or not _is_int(summary.get("passed"))
+                or summary["passed"] < 1
+            ):
+                return {}
+            summary["total"] -= 1
+            summary["passed"] -= 1
+        else:
+            missing_data = result.get("missing_data")
+            if isinstance(missing_data, list):
+                result["missing_data"] = [
+                    item
+                    for item in missing_data
+                    if not (
+                        isinstance(item, dict)
+                        and item.get("section") == "review_evidence"
+                        and item.get("field") == "at_merge_reconstruction"
+                        and item.get("reason") == "provenance_witness_unfinalized"
+                    )
+                ]
+            review_evidence = result.get("review_evidence")
+            summary = (
+                review_evidence.get("at_merge_summary")
+                if isinstance(review_evidence, dict)
+                else None
+            )
+            if isinstance(summary, dict) and isinstance(summary.get("missing"), list):
+                summary["missing"] = [
+                    item for item in summary["missing"] if item != "provenance_witness_unfinalized"
+                ]
+        return result
+
+    old_normalized = without_witness_fields(existing, old_verified=True)
+    new_normalized = without_witness_fields(incoming, old_verified=False)
+    return bool(old_normalized and new_normalized) and record_digest(old_normalized) == record_digest(
+        new_normalized
+    )
+
+
 def merge_records(
     existing_records: list[dict[str, Any]],
     incoming_records: list[dict[str, Any]],
@@ -4512,6 +4605,15 @@ def merge_records(
             cur["last_observed_at"] = candidate.get("last_observed_at")
             if inc_wm > cur_wm:
                 cur["source_watermark"] = list(inc_wm)
+            stats["unchanged"] += 1
+            return
+
+        if _legacy_witness_replay_compatible(cur, rec_copy):
+            cur["last_observed_at"] = _max_ts_str(
+                cur.get("last_observed_at"),
+                rec_copy.get("last_observed_at"),
+                rec_copy.get("collected_at"),
+            )
             stats["unchanged"] += 1
             return
 

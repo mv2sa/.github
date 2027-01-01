@@ -2103,7 +2103,7 @@ jobs:
               const missing = requiredKeys.filter((k) => !Object.prototype.hasOwnProperty.call(obj, k));
               const extra = actual.filter((k) => !reqSet.has(k));
               if (missing.length > 0) errors.push(`${label} missing keys: ${missing.join(", ")}`);
-              if (extra.length > 0) errors.push(`${label} has unknown keys: ${extra.join(", ")}`);
+              if (extra.length > 0) errors.push(`${label} has unknown keys`);
               return missing.length === 0 && extra.length === 0;
             };
 

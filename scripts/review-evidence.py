@@ -283,7 +283,7 @@ def _context_exact_keys(value, expected, label, errors):
     if missing:
         errors.append(f"{label} missing keys: {', '.join(missing)}")
     if extra:
-        errors.append(f"{label} has unknown keys: {', '.join(extra)}")
+        errors.append(f"{label} has unknown keys")
     return not missing and not extra
 
 
@@ -647,6 +647,10 @@ def _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, ba
         or not isinstance(resolved_sha, str)
         or not SHA_RE.fullmatch(resolved_sha)
         or resolved_sha.lower() != workflow_sha.lower()
+        or (
+            re.fullmatch(r"[0-9a-fA-F]{40}", path_ref) is not None
+            and path_ref.lower() != resolved_sha.lower()
+        )
     ):
         return False
 
@@ -1333,6 +1337,32 @@ def _prov_status_digest(status, number, base_ref):
     return found[1] if found else None
 
 
+def _legacy_prov_status_digest(status, number, base_ref):
+    """Return a non-verifying digest hint for the old plain-ellipsis prefix."""
+    if (
+        not isinstance(status, dict)
+        or status.get("state") != "success"
+        or not isinstance(base_ref, str)
+        or not base_ref
+    ):
+        return None
+    description = status.get("description")
+    if not isinstance(description, str):
+        return None
+    match = re.fullmatch(rf"#{number}@([^|\r\n]+) \| (.+)", description)
+    if match is None:
+        return None
+    displayed_base, tail = match.groups()
+    if (
+        len(displayed_base) != 40
+        or not displayed_base.endswith("…")
+        or not base_ref.startswith(displayed_base[:-1])
+    ):
+        return None
+    digest = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
+    return digest[1] if digest else None
+
+
 def _prov_any_status_digest(status):
     """Validate a peer's canonical pending witness without assuming our PR/base."""
     if not isinstance(status, dict) or status.get("state") != "pending":
@@ -1416,6 +1446,11 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
     witness = trusted[witness_idx] if witness_idx is not None else None
     eff_view = _status_view(effective, _prov_status_digest(effective, number, base_ref))
     wit_view = _status_view(witness, _prov_status_digest(witness, number, base_ref))
+    legacy_witness_digest = (
+        _legacy_prov_status_digest(effective, number, base_ref)
+        if witness is None and eff_view["state"] == "success"
+        else None
+    )
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
@@ -1436,7 +1471,7 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
             )
             if same_run and clean_chain:
                 digest, finalized = wit_view["digest"], True
-    return dict(
+    result = dict(
         state=eff_view["state"],
         description=eff_view["description"],
         at=eff_view["at"],
@@ -1446,6 +1481,11 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
         supersededByOtherPr=bool(witness and effective["id"] != witness["id"]
                                  and not _prov_prefix_ok(effective.get("description"), number, base_ref)),
     )
+    if legacy_witness_digest is not None:
+        # This hint is only for an explicit same-watermark ledger migration. It
+        # never populates `digest` or marks this collection as verified.
+        result["legacyWitnessDigest"] = legacy_witness_digest
+    return result
 
 
 def _labels_at(events, until=None):

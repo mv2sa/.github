@@ -1,0 +1,730 @@
+{
+  "authorship": {
+    "authorship_mode": "ai_assisted",
+    "body_digest": "231d75fd78f6",
+    "body_status": "present",
+    "change_kind": "fix_round",
+    "claimed_revisions_count": 2,
+    "coarse_tokens_present": true,
+    "development": [
+      {
+        "actor_type": "ai",
+        "attempts_count": 1,
+        "failed_attempts": 0,
+        "role": "primary_author",
+        "succeeded_models": [
+          "openai/gpt-6.3-astra#high"
+        ]
+      }
+    ],
+    "head_matches_pr": true,
+    "head_sha_claimed": "2222222222222222222222222222222222222222",
+    "internal_review": {
+      "mode": "independent_subagent",
+      "pass_count": 1,
+      "strategy": "single_pass_code",
+      "succeeded_models": [
+        "azure/gpt-6.2-sol#medium"
+      ]
+    },
+    "missing_reason": null,
+    "pr_author_type": "User",
+    "recorded_at": "2026-01-01T10:30:00Z",
+    "telemetry_status": "auto_collected",
+    "trust": "author_claimed",
+    "witness_digest": "231d75fd78f6",
+    "witness_status": "verified"
+  },
+  "collected_at": "2026-01-01T12:00:00Z",
+  "cost": {
+    "deferred_item": "4.3",
+    "note": "Cost accounting deferred per mv2sa/.github#46 scope.",
+    "status": "deferred"
+  },
+  "deduplication": {
+    "duplicate_check_runs_removed": 0,
+    "duplicate_comments_removed": 0,
+    "duplicate_commits_removed": 0,
+    "duplicate_events_removed": 0,
+    "duplicate_reviews_removed": 0,
+    "duplicate_statuses_removed": 0,
+    "total_duplicates_removed": 0
+  },
+  "follow_up": {
+    "cross_references": [
+      {
+        "actor_type": "User",
+        "created_at": "2026-01-01T11:05:00Z",
+        "kind": "issue",
+        "number": 46,
+        "repo": "mv2sa/.github"
+      }
+    ],
+    "deferred_item": "4.4",
+    "linked_issues": [],
+    "observation_windows": {
+      "d30": {
+        "reason": "deferred_4_4",
+        "status": "not_evaluated"
+      },
+      "d7": {
+        "reason": "deferred_4_4",
+        "status": "not_evaluated"
+      },
+      "d90": {
+        "reason": "deferred_4_4",
+        "status": "not_evaluated"
+      }
+    },
+    "status": "deferred_4_4"
+  },
+  "incomplete": true,
+  "merge": {
+    "approved_on_final_at_merge": true,
+    "closed_at": "2026-01-01T11:00:00Z",
+    "gate_status_at_merge": "unknown",
+    "merge_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_base_verified": true,
+    "merge_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "merged": true,
+    "merged_at": "2026-01-01T11:00:00Z",
+    "post_merge_events_count": 0,
+    "provenance_status_at_merge": "success",
+    "state": "merged"
+  },
+  "missing_data": [
+    {
+      "detail": null,
+      "field": "at_merge_reconstruction",
+      "reason": "review_gate_status_at_merge",
+      "section": "review_evidence"
+    },
+    {
+      "detail": "pr_base=release/legacy-branch-legacy-branch-legacy-branch-legacy-branch- inventory_default=main",
+      "field": "branch_rules",
+      "reason": "target_branch_differs_from_inventory_default",
+      "section": "policy"
+    }
+  ],
+  "policy": {
+    "branch_protection_status": "unknown",
+    "branch_scope_match": false,
+    "copilot_status": "unknown",
+    "inventory_branch": "main",
+    "inventory_unknowns": [
+      {
+        "field": "copilot.account_allowance",
+        "reason": "not_exposed_by_api"
+      }
+    ],
+    "observed_gates": {
+      "provenance_gate_present": true,
+      "review_gate_present": false
+    },
+    "observed_reviewer_labels": [
+      "reviewer:custom"
+    ],
+    "pinned_workflows": [
+      {
+        "caller_file": ".github/workflows/pr-intake.yml",
+        "pin_status": "current",
+        "target_workflow": "pr-intake.yml",
+        "uses": "mv2sa/.github/.github/workflows/pr-intake.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "policy_temporal_scope": "historical_or_concurrent",
+    "provenance_policy": {
+      "effective_mode": "strict",
+      "enabled": true,
+      "scope": "maintainers",
+      "status_check": "not_required"
+    },
+    "ref": {
+      "digest": "e23c61b10704",
+      "generated_at": "2026-01-01T09:00:00Z",
+      "inventory_schema_version": 1,
+      "repo": "mv2sa/example"
+    },
+    "required_checks": "unknown",
+    "required_checks_source_bound": false,
+    "reviewer_mode": {
+      "central_mode": "enabled",
+      "central_policy_eligible": true,
+      "per_repo_mode": "disabled",
+      "review_gate_mode": "required"
+    },
+    "status": "partial",
+    "workflow_pin_summary": "current"
+  },
+  "pr": {
+    "additions": 200,
+    "author_type": "User",
+    "base_ref": "release/legacy-branch-legacy-branch-legacy-branch-legacy-branch-",
+    "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "changed_files": 3,
+    "closed_at": "2026-01-01T11:00:00Z",
+    "commits_count": 2,
+    "created_at": "2026-01-01T10:00:00Z",
+    "deletions": 10,
+    "draft": false,
+    "head_sha": "2222222222222222222222222222222222222222",
+    "labels": [
+      "review:approved",
+      "reviewer:custom"
+    ],
+    "merge_commit_sha": "cccccccccccccccccccccccccccccccccccccccc",
+    "merged": true,
+    "merged_at": "2026-01-01T11:00:00Z",
+    "number": 42,
+    "state": "merged",
+    "updated_at": "2026-01-01T11:00:00Z",
+    "url": "https://github.com/mv2sa/example/pull/42"
+  },
+  "record_digest": "a652b618589a",
+  "record_id": "delivery:v1:mv2sa/example#42",
+  "record_kind": "delivery_baseline",
+  "repository": {
+    "archived": false,
+    "default_branch": "main",
+    "name": "example",
+    "owner": "mv2sa",
+    "private": false,
+    "repo": "mv2sa/example",
+    "visibility": "public"
+  },
+  "review_evidence": {
+    "at_merge_summary": {
+      "absent_gates": [],
+      "approved_on_final": true,
+      "changed_since_merge": [],
+      "exemptions": [],
+      "final_revision_refs": [
+        {
+          "actor": "copilot-pull-request-reviewer[bot]",
+          "advisory": false,
+          "current": true,
+          "id": 9002,
+          "source": "review",
+          "state": "APPROVED"
+        },
+        {
+          "actor": "custom",
+          "advisory": false,
+          "current": false,
+          "id": 5002,
+          "source": "comment",
+          "state": "approved"
+        }
+      ],
+      "missing": [
+        "review_gate_status_at_merge"
+      ],
+      "scope": "at_merge",
+      "stale_approval_refs": [
+        {
+          "id": 5002,
+          "source": "comment"
+        }
+      ]
+    },
+    "central_reviewer": {
+      "login": "spell-decomposer[bot]",
+      "source": "cli",
+      "status": "configured"
+    },
+    "dismissed_refs": [],
+    "entries": [
+      {
+        "actor": "custom",
+        "advisory": false,
+        "base_ref": "main",
+        "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "benchmark": false,
+        "coverage": null,
+        "current": false,
+        "declared_model": "azure/gpt-6.3-astra",
+        "failed_attempts": 0,
+        "fallback": false,
+        "head": "1111111111111111111111111111111111111111",
+        "id": 5001,
+        "mode": "full",
+        "provenance_status": "present",
+        "round": 1,
+        "source": "comment",
+        "state": "needs-changes",
+        "submitted": "2026-01-01T10:10:00Z",
+        "succeeded_model": "azure/gpt-6.3-astra#medium",
+        "trigger": null
+      },
+      {
+        "actor": "copilot-pull-request-reviewer[bot]",
+        "advisory": false,
+        "base_ref": null,
+        "base_sha": null,
+        "benchmark": null,
+        "coverage": null,
+        "current": true,
+        "declared_model": null,
+        "failed_attempts": 0,
+        "fallback": null,
+        "head": "2222222222222222222222222222222222222222",
+        "id": 9002,
+        "mode": null,
+        "provenance_status": null,
+        "round": null,
+        "source": "review",
+        "state": "APPROVED",
+        "submitted": "2026-01-01T10:34:00Z",
+        "succeeded_model": null,
+        "trigger": null
+      },
+      {
+        "actor": "custom",
+        "advisory": false,
+        "base_ref": "main",
+        "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "benchmark": false,
+        "coverage": null,
+        "current": false,
+        "declared_model": "azure/gpt-6.3-astra",
+        "failed_attempts": 0,
+        "fallback": false,
+        "head": "2222222222222222222222222222222222222222",
+        "id": 5002,
+        "mode": "delta",
+        "provenance_status": "present",
+        "round": 2,
+        "source": "comment",
+        "state": "approved",
+        "submitted": "2026-01-01T10:35:00Z",
+        "succeeded_model": "azure/gpt-6.3-astra#medium",
+        "trigger": null
+      }
+    ],
+    "failures": [
+      {
+        "actor": "copilot-pull-request-reviewer[bot]",
+        "head": "1111111111111111111111111111111111111111",
+        "id": 9001,
+        "kind": "unable_to_review",
+        "submitted": "2026-01-01T10:05:00Z"
+      }
+    ],
+    "hosted_wrappers_count": 0,
+    "invalid": [],
+    "trust": "platform_verified",
+    "unresolved_wrappers_count": 0
+  },
+  "revisions": [
+    {
+      "change_kind": "initial",
+      "claimed_merge_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "claimed_recorded_at": "2026-01-01T10:00:00Z",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "index": 1,
+      "is_final": false,
+      "merge_base_sha": null,
+      "observed_at": "2026-01-01T09:58:00Z",
+      "observed_source": "commit",
+      "provenance_claimed": true,
+      "push_count": 1,
+      "review_refs": [
+        {
+          "actor": "custom",
+          "current": false,
+          "id": 5001,
+          "source": "comment",
+          "state": "needs-changes"
+        }
+      ],
+      "verification_refs": [
+        {
+          "category": "ci",
+          "conclusion": "success",
+          "id": 8001,
+          "name": "Validate",
+          "source": "check_run"
+        },
+        {
+          "category": "ci",
+          "conclusion": "success",
+          "id": 8002,
+          "name": "Lint",
+          "source": "check_run"
+        }
+      ]
+    },
+    {
+      "change_kind": "fix_round",
+      "claimed_merge_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "claimed_recorded_at": "2026-01-01T10:30:00Z",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "index": 2,
+      "is_final": true,
+      "merge_base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "observed_at": "2026-01-01T10:30:00Z",
+      "observed_source": "commit",
+      "provenance_claimed": true,
+      "push_count": 1,
+      "review_refs": [
+        {
+          "actor": "copilot-pull-request-reviewer[bot]",
+          "current": true,
+          "id": 9002,
+          "source": "review",
+          "state": "APPROVED"
+        },
+        {
+          "actor": "custom",
+          "current": false,
+          "id": 5002,
+          "source": "comment",
+          "state": "approved"
+        }
+      ],
+      "verification_refs": [
+        {
+          "category": "ci",
+          "conclusion": "success",
+          "id": 8003,
+          "name": "Validate",
+          "source": "check_run"
+        },
+        {
+          "category": "governance",
+          "conclusion": "success",
+          "id": 7001,
+          "name": "mv2sa/pr-provenance",
+          "source": "commit_status"
+        },
+        {
+          "category": "governance",
+          "conclusion": "success",
+          "id": 7002,
+          "name": "mv2sa/review-gate",
+          "source": "commit_status"
+        }
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "source_watermark": [
+    3,
+    "2026-01-01T11:00:00Z",
+    "2026-01-01T11:00:00Z",
+    2,
+    3,
+    5,
+    1,
+    ""
+  ],
+  "timing": {
+    "anomalies": [],
+    "category_totals": {
+      "active_agent_work": 960,
+      "ci_wait": 240,
+      "correction_wait": 1200,
+      "merge_wait": 900,
+      "owner_wait": 600,
+      "review_wait": 900
+    },
+    "owner_interruptions": {
+      "by_category": {
+        "human_comments": 0,
+        "human_review_submissions": 0,
+        "manual_label_edits": 0,
+        "manual_merges": 1,
+        "manual_review_commands": 0,
+        "tradeoff_or_hold_resolutions": 1
+      },
+      "events": [
+        {
+          "actor_role": "owner",
+          "at": "2026-01-01T10:45:00Z",
+          "category": "tradeoff_or_hold_resolutions",
+          "id": 6002,
+          "kind": "labeled:human:tradeoff-approved",
+          "source": "event"
+        },
+        {
+          "actor_role": "owner",
+          "at": "2026-01-01T11:00:00Z",
+          "category": "manual_merges",
+          "id": 6003,
+          "kind": "merged",
+          "source": "event"
+        }
+      ],
+      "mid_flight_count": 1,
+      "owner_logins_configured": [
+        "mv2sa"
+      ],
+      "owner_wait_seconds": 600,
+      "status": "measured",
+      "total_owner_actions": 2
+    },
+    "parallel_overlap_seconds": 1200,
+    "per_review_overhead": {
+      "by_reviewer": {
+        "copilot-pull-request-reviewer[bot]": {
+          "blocking_reviews": 0,
+          "failed_reviews": 1,
+          "median_review_wait_seconds": 265,
+          "p90_review_wait_seconds": 293,
+          "reviews": 2,
+          "total_known_overhead_seconds": 530,
+          "total_review_wait_seconds": 530,
+          "unknown_wait_count": 0
+        },
+        "custom": {
+          "blocking_reviews": 1,
+          "failed_reviews": 0,
+          "median_review_wait_seconds": 450,
+          "p90_review_wait_seconds": 570,
+          "reviews": 2,
+          "total_known_overhead_seconds": 2220,
+          "total_review_wait_seconds": 900,
+          "unknown_wait_count": 0
+        }
+      },
+      "reviews": [
+        {
+          "execution_seconds": null,
+          "follow_up_correction_seconds": null,
+          "follow_up_head": null,
+          "queue_wait_seconds": null,
+          "re_ci_seconds": null,
+          "review_ref": {
+            "actor": "copilot-pull-request-reviewer[bot]",
+            "advisory": false,
+            "head": "1111111111111111111111111111111111111111",
+            "id": 9001,
+            "outcome": "failed",
+            "round": null,
+            "source": "failure",
+            "state": "unable_to_review"
+          },
+          "review_wait_seconds": 300,
+          "started_at": null,
+          "submitted_at": "2026-01-01T10:05:00Z",
+          "total_known_overhead_seconds": 300,
+          "trigger_at": "2026-01-01T10:00:00Z",
+          "trigger_source": "pr_created",
+          "unknown_fields": [
+            "execution_seconds",
+            "queue_wait_seconds"
+          ]
+        },
+        {
+          "execution_seconds": null,
+          "follow_up_correction_seconds": 1200,
+          "follow_up_head": "2222222222222222222222222222222222222222",
+          "queue_wait_seconds": null,
+          "re_ci_seconds": 120,
+          "review_ref": {
+            "actor": "custom",
+            "advisory": false,
+            "head": "1111111111111111111111111111111111111111",
+            "id": 5001,
+            "outcome": "completed",
+            "round": 1,
+            "source": "comment",
+            "state": "needs-changes"
+          },
+          "review_wait_seconds": 600,
+          "started_at": null,
+          "submitted_at": "2026-01-01T10:10:00Z",
+          "total_known_overhead_seconds": 1920,
+          "trigger_at": "2026-01-01T10:00:00Z",
+          "trigger_source": "pr_created",
+          "unknown_fields": [
+            "execution_seconds",
+            "queue_wait_seconds"
+          ]
+        },
+        {
+          "execution_seconds": 180,
+          "follow_up_correction_seconds": null,
+          "follow_up_head": null,
+          "queue_wait_seconds": 50,
+          "re_ci_seconds": null,
+          "review_ref": {
+            "actor": "copilot-pull-request-reviewer[bot]",
+            "advisory": false,
+            "head": "2222222222222222222222222222222222222222",
+            "id": 9002,
+            "outcome": "completed",
+            "round": null,
+            "source": "review",
+            "state": "approved"
+          },
+          "review_wait_seconds": 230,
+          "started_at": "2026-01-01T10:31:00Z",
+          "submitted_at": "2026-01-01T10:34:00Z",
+          "total_known_overhead_seconds": 230,
+          "trigger_at": "2026-01-01T10:30:10Z",
+          "trigger_source": "review_requested",
+          "unknown_fields": []
+        },
+        {
+          "execution_seconds": null,
+          "follow_up_correction_seconds": null,
+          "follow_up_head": null,
+          "queue_wait_seconds": null,
+          "re_ci_seconds": null,
+          "review_ref": {
+            "actor": "custom",
+            "advisory": false,
+            "head": "2222222222222222222222222222222222222222",
+            "id": 5002,
+            "outcome": "completed",
+            "round": 2,
+            "source": "comment",
+            "state": "approved"
+          },
+          "review_wait_seconds": 300,
+          "started_at": null,
+          "submitted_at": "2026-01-01T10:35:00Z",
+          "total_known_overhead_seconds": 300,
+          "trigger_at": "2026-01-01T10:30:00Z",
+          "trigger_source": "check_run_started",
+          "unknown_fields": [
+            "execution_seconds",
+            "queue_wait_seconds"
+          ]
+        }
+      ],
+      "reviews_count": 4,
+      "status": "measured",
+      "total_known_overhead_seconds": 2750
+    },
+    "status": "measured",
+    "timeline_partition": {
+      "active_agent_work": {
+        "seconds": 960,
+        "status": "measured"
+      },
+      "ci_wait": {
+        "seconds": 240,
+        "status": "measured"
+      },
+      "correction_wait": {
+        "seconds": 240,
+        "status": "measured"
+      },
+      "merge_wait": {
+        "seconds": 900,
+        "status": "measured"
+      },
+      "owner_wait": {
+        "seconds": 600,
+        "status": "measured"
+      },
+      "review_wait": {
+        "seconds": 660,
+        "status": "measured"
+      },
+      "unknown": {
+        "seconds": 0,
+        "status": "explicit_unknown"
+      }
+    },
+    "unknown_accounting": {
+      "pre_pr_active_work": {
+        "seconds": 1080,
+        "status": "measured"
+      },
+      "unattributed_pr_seconds": 0,
+      "unknown_intervals": [],
+      "unseparated_active_vs_wait_seconds": 0
+    },
+    "window": {
+      "censored": false,
+      "end": "2026-01-01T11:00:00Z",
+      "start": "2026-01-01T10:00:00Z",
+      "total_pr_elapsed_seconds": 3600
+    }
+  },
+  "verification": {
+    "final_head_summary": {
+      "failed": 0,
+      "passed": 2,
+      "pending": 0,
+      "skipped_or_neutral": 0,
+      "total": 2,
+      "unknown": 0
+    },
+    "policy_temporal_scope": "historical_or_concurrent",
+    "refs": [
+      {
+        "app": "github-actions",
+        "at_merge": true,
+        "category": "ci",
+        "completed_at": "2026-01-01T10:01:30Z",
+        "conclusion": "success",
+        "head_sha": "1111111111111111111111111111111111111111",
+        "id": 8001,
+        "name": "Validate",
+        "source": "check_run",
+        "started_at": "2026-01-01T10:00:00Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "at_merge": true,
+        "category": "ci",
+        "completed_at": "2026-01-01T10:02:00Z",
+        "conclusion": "success",
+        "head_sha": "1111111111111111111111111111111111111111",
+        "id": 8002,
+        "name": "Lint",
+        "source": "check_run",
+        "started_at": "2026-01-01T10:00:30Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions",
+        "at_merge": true,
+        "category": "ci",
+        "completed_at": "2026-01-01T10:32:00Z",
+        "conclusion": "success",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "id": 8003,
+        "name": "Validate",
+        "source": "check_run",
+        "started_at": "2026-01-01T10:30:00Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions[bot]",
+        "at_merge": true,
+        "category": "governance",
+        "completed_at": "2026-01-01T10:31:00Z",
+        "conclusion": "success",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "id": 7001,
+        "name": "mv2sa/pr-provenance",
+        "source": "commit_status",
+        "started_at": "2026-01-01T10:31:00Z",
+        "status": "completed"
+      },
+      {
+        "app": "github-actions[bot]",
+        "at_merge": true,
+        "category": "governance",
+        "completed_at": "2026-01-01T10:45:00Z",
+        "conclusion": "success",
+        "head_sha": "2222222222222222222222222222222222222222",
+        "id": 7002,
+        "name": "mv2sa/review-gate",
+        "source": "commit_status",
+        "started_at": "2026-01-01T10:45:00Z",
+        "status": "completed"
+      }
+    ],
+    "required_checks_coverage": "unknown",
+    "required_checks_source_attested": false,
+    "status": "present",
+    "trust": "platform_verified"
+  }
+}

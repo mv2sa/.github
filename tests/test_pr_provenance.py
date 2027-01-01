@@ -443,6 +443,25 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             ),
             [],
         )
+        contradictory_path_pin = [{
+            **run_metadata[0],
+            "referenced_workflows": [{
+                **run_metadata[0]["referenced_workflows"][0],
+                "path": f"mv2sa/.github/.github/workflows/pr-intake.yml@{PRIOR_SHA}",
+            }],
+        }]
+        self.assertEqual(
+            DELIVERY.REV.hosted_workflow_revisions(
+                statuses,
+                HEAD_SHA,
+                repo="mv2sa/example",
+                run_metadata=contradictory_path_pin,
+                number=42,
+                base_ref="main",
+                pr_created_at="2026-12-21T20:00:00Z",
+            ),
+            [],
+        )
         for conflicting_run in (
             {**run_metadata[0], "run_attempt": 2},
             {
@@ -728,6 +747,45 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertFalse(rejected_unknown["ok"])
         self.assertTrue(any("unknown keys" in error for error in rejected_unknown["errors"]))
 
+    def test_unknown_context_keys_are_not_published_or_logged(self):
+        private_key = "/tmp/opencode/private-context-UNIQUE-91d2"
+        payload = make_valid_payload()
+        context = make_valid_context()
+        context["current"][private_key] = "unrecognized private field"
+        body = make_body(payload, context=context)
+
+        js_result = run_validator(body)
+        self.assertFalse(js_result["ok"])
+        self.assertTrue(any("unknown keys" in error for error in js_result["errors"]))
+        self.assertNotIn(private_key, json.dumps(js_result["errors"]))
+
+        python_result = DELIVERY.REV.body_provenance_context(
+            body,
+            expected_head_sha=HEAD_SHA,
+        )
+        self.assertEqual(python_result["status"], "invalid")
+        self.assertNotIn(private_key, json.dumps(python_result["errors"]))
+
+        pr = {
+            "number": 1,
+            "draft": False,
+            "user": {"login": "mv2sa", "type": "User"},
+            "head": {"sha": HEAD_SHA},
+            "base": {"ref": "main", "sha": OBS_BASE_SHA},
+            "body": body,
+        }
+        published = self._run_gate_orchestrator(
+            prs=[pr],
+            perm_map={"mv2sa": {"permission": "admin"}},
+            enforcement="advisory",
+        )
+        self.assertEqual(published["result"]["state"], "success")
+        self.assertIn("Advisory (would fail): context.current has unknown keys", published["result"]["description"])
+        self.assertEqual(published["published"][-1]["state"], "success")
+        self.assertNotIn(private_key, json.dumps(published["published"]))
+        self.assertNotIn(private_key, json.dumps(published["logs"]))
+        self.assertTrue(any("unknown keys" in line for line in published["logs"]))
+
         duplicate = make_body(payload, context=make_valid_context())
         duplicate += "\n<!-- pr-provenance-context:v1 {} -->\n"
         rejected_duplicate = run_validator(duplicate)
@@ -994,6 +1052,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
               const cfg = JSON.parse(process.argv[1]);
               const published = [];
               const warnings = [];
+              const logs = [];
               let listCalls = 0;
               const github = {
                 paginate: async () => {
@@ -1030,8 +1089,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 },
               };
               const core = {
-                info: () => {},
-                warning: (m) => warnings.push(m),
+                info: (m) => logs.push(m),
+                warning: (m) => { warnings.push(m); logs.push(m); },
               };
               const result = await evaluateProvenanceForSha({
                 github,
@@ -1045,7 +1104,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 workflowSha: cfg.workflowSha,
                 core,
               });
-              process.stdout.write(JSON.stringify({ result, published, warnings }));
+              process.stdout.write(JSON.stringify({ result, published, warnings, logs }));
             })().catch((e) => { console.error(e); process.exit(1); });
             """
         )

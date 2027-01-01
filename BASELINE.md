@@ -41,6 +41,14 @@ run metadata leaves the evidence `unknown`. The new absent-context and empty
 hosted-evidence defaults are omitted from the v1 digest projection so replaying
 an older v1 record remains idempotent; actual context or verified revision
 evidence remains digest-significant.
+Legacy success statuses whose long base was displayed with the old plain
+ellipsis prefix are no longer accepted as new verified witnesses. A newly
+collected record keeps them `unfinalized` and may carry a
+`legacy_witness_candidate_digest` hint. At the exact same source watermark,
+ledger merge preserves a pre-change verified record only when that hint matches
+both the old witness and the unchanged v1 body digest, and all other normalized
+record content is identical. The hint never grants verification to a new
+record.
 
 | Section | Trust Layer | Contents (by reference) |
 | --- | --- | --- |
