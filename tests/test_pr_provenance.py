@@ -343,6 +343,17 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 "created_at": "2026-12-21T20:08:00Z",
                 "target_url": "https://github.com/other/repo/actions/runs/45#mv2sa-workflow-sha=" + "1" * 40,
             },
+            {
+                "context": "mv2sa/pr-provenance",
+                "creator": {"login": "github-actions[bot]"},
+                "sha": HEAD_SHA,
+                "state": "success",
+                "created_at": "2026-12-21T20:09:00Z",
+                "target_url": (
+                    "https://example.invalid/mv2sa/example/actions/runs/46#mv2sa-workflow-sha="
+                    + "2" * 40
+                ),
+            },
         ]
         found = DELIVERY.REV.hosted_workflow_revisions(statuses, HEAD_SHA, repo="mv2sa/example")
         self.assertEqual(len(found), 1)
@@ -448,6 +459,38 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         rejected_leak = run_validator(make_body(payload, context=leaked))
         self.assertFalse(rejected_leak["ok"])
         self.assertTrue(any("sensitive local data" in error for error in rejected_leak["errors"]))
+
+        for private_value in ("C:/private/project", "ses_ab-cdefgh"):
+            with self.subTest(private_value=private_value):
+                private_context = make_valid_context()
+                private_context["current"]["toolkit"]["version"] = private_value
+                body = make_body(payload, context=private_context)
+                js_result = run_validator(body)
+                self.assertFalse(js_result["ok"])
+                self.assertTrue(any("sensitive local data" in error for error in js_result["errors"]))
+                python_result = DELIVERY.REV.body_provenance_context(body, expected_head_sha=HEAD_SHA)
+                self.assertEqual(python_result["status"], "invalid")
+                self.assertTrue(
+                    any("secret-like data" in error for error in python_result["errors"]),
+                    python_result,
+                )
+
+        escaped_path_context = make_valid_context()
+        escaped_path_context["current"]["toolkit"]["version"] = "C:/private/project"
+        escaped_path_body = make_body(payload, context=escaped_path_context).replace(
+            "C:/private/project", r"\u0043:/private/project"
+        )
+        escaped_js_result = run_validator(escaped_path_body)
+        self.assertFalse(escaped_js_result["ok"])
+        self.assertTrue(
+            any("local filesystem path" in error for error in escaped_js_result["errors"]),
+            escaped_js_result,
+        )
+        escaped_python_result = DELIVERY.REV.body_provenance_context(
+            escaped_path_body,
+            expected_head_sha=HEAD_SHA,
+        )
+        self.assertEqual(escaped_python_result["status"], "invalid")
 
         unknown = make_valid_context()
         unknown["current"]["untrusted"] = "ignored?"

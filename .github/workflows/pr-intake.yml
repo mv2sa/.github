@@ -1854,6 +1854,8 @@ jobs:
               /(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)/;
             const PROV_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:\\)/;
             const PROV_SESSION_ID_RE = /\b(?:ses|msg)_[A-Za-z0-9]{8,}\b/;
+            const PROV_CONTEXT_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:[\\/])/;
+            const PROV_CONTEXT_SESSION_ID_RE = /\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b/;
             const PROV_MAX_BYTES = 32768;
 
             const PROV_AUTHORSHIP_MODES = new Set(["ai_assisted", "manual_only", "unknown"]);
@@ -2062,8 +2064,10 @@ jobs:
             };
 
             // Scan decoded JSON keys and string values recursively so JSON escapes cannot bypass privacy guards.
-            const provScanDecodedPrivacy = (value) => {
+            const provScanDecodedPrivacy = (value, { context = false } = {}) => {
               const stack = [value];
+              const pathPattern = context ? PROV_CONTEXT_PATH_RE : PROV_PATH_RE;
+              const sessionIdPattern = context ? PROV_CONTEXT_SESSION_ID_RE : PROV_SESSION_ID_RE;
               let foundSecret = false;
               let foundPath = false;
               let foundSid = false;
@@ -2071,8 +2075,8 @@ jobs:
                 const cur = stack.pop();
                 if (typeof cur === "string") {
                   if (!foundSecret && PROV_SECRET_RE.test(cur)) foundSecret = true;
-                  if (!foundPath && PROV_PATH_RE.test(cur)) foundPath = true;
-                  if (!foundSid && PROV_SESSION_ID_RE.test(cur)) foundSid = true;
+                  if (!foundPath && pathPattern.test(cur)) foundPath = true;
+                  if (!foundSid && sessionIdPattern.test(cur)) foundSid = true;
                 } else if (Array.isArray(cur)) {
                   for (const item of cur) stack.push(item);
                 } else if (cur && typeof cur === "object") {
@@ -2697,14 +2701,14 @@ jobs:
                   errors.push("pr-provenance-context:v1 payload exceeds 16384 bytes");
                 } else if (
                   PROV_SECRET_RE.test(rawContext) ||
-                  PROV_PATH_RE.test(rawContext) ||
-                  PROV_SESSION_ID_RE.test(rawContext)
+                  PROV_CONTEXT_PATH_RE.test(rawContext) ||
+                  PROV_CONTEXT_SESSION_ID_RE.test(rawContext)
                 ) {
                   errors.push("pr-provenance-context:v1 payload contains sensitive local data");
                 } else {
                   try {
                     context = JSON.parse(rawContext.trim());
-                    const contextPrivacyErrors = provScanDecodedPrivacy(context).map(
+                    const contextPrivacyErrors = provScanDecodedPrivacy(context, { context: true }).map(
                       error => error.replace("pr-provenance:v1", "pr-provenance-context:v1"),
                     );
                     if (contextPrivacyErrors.length > 0) errors.push(...contextPrivacyErrors);

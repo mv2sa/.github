@@ -261,6 +261,7 @@ def _blocks(text, marker="pr-provenance:v1"):
 PROVENANCE_CONTEXT_MARKER = "pr-provenance-context:v1"
 PROVENANCE_WORKFLOW_NAME = "mv2sa/.github/.github/workflows/pr-intake.yml"
 PROVENANCE_WORKFLOW_SHA_FRAGMENT = "mv2sa-workflow-sha"
+PROVENANCE_WORKFLOW_HOST = "github.com"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 CONTEXT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,79}$")
 CONTEXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -496,6 +497,7 @@ def hosted_workflow_revisions(statuses, head_sha, repo=None):
         try:
             parsed = urlsplit(target_url)
             fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
+            port = parsed.port
         except ValueError:
             continue
         expected_path = (
@@ -505,6 +507,8 @@ def hosted_workflow_revisions(statuses, head_sha, repo=None):
         )
         if (
             parsed.scheme != "https"
+            or parsed.hostname != PROVENANCE_WORKFLOW_HOST
+            or port not in (None, 443)
             or not parsed.netloc
             or parsed.username is not None
             or parsed.password is not None
