@@ -80,7 +80,7 @@ jobs:
           repositories: agent-toolkit
           permission-contents: read
           permission-issues: write
-          permission-pull-requests: read
+          permission-pull-requests: write
 
       - name: Reserve or label the pinned qualification PR
         id: qualify
@@ -146,11 +146,53 @@ jobs:
               github.paginate(github.rest.pulls.listReviews, {...pull,per_page:100}),
             ]);
             const copilot = review => review.user?.login === copilotLogin;
-            const rabbitSkip = /^<!-- coderabbit-ai-generated:v1 -->\s*<!-- This is an auto-generated comment: summarize by coderabbit\.ai -->\s*<!-- This is an auto-generated comment: skip review by coderabbit\.ai -->/;
+            const matchesLines = (actual, expected) => actual.length === expected.length &&
+              expected.every((line, i) => line instanceof RegExp ? line.test(actual[i]) : line === actual[i]);
+            // Recognize only the complete label-limited skip notices observed on Toolkit.
+            const isRabbitSkip = body => {
+              const end = '<!-- end of auto-generated comment: skip review by coderabbit.ai -->';
+              const [notice, tail, ...extra] = body.replace(/\r\n/g, '\n').trim().split(end);
+              if (tail === undefined || extra.length) return false;
+
+              const lines = notice.split('\n').filter(line => line.trim() && line.trim() !== '>');
+              const hint = '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.';
+              if (lines.at(-3) === hint) lines.splice(-3, 1);
+              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
+              if (!matchesLines(lines, [
+                '<!-- coderabbit-ai-generated:v1 -->',
+                '<!-- This is an auto-generated comment: summarize by coderabbit.ai -->',
+                '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->',
+                '> [!IMPORTANT]', '> ## Review skipped',
+                '> Auto reviews are limited based on label configuration.',
+                '> <details>',
+                '> <summary><strong>:label: Required labels (at least one): 1</strong></summary>',
+                '> <dl>', '> <dd>', '> <br>', `> * ${label}`,
+                '> </dd>', '> </dl>', '> </details>',
+                '> Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.',
+                '> <details>',
+                `> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
+                '> <dl>', '> <dd>', '> <br>', '> - **Source mode**: Auto',
+                '> - **Repository**: Unavailable', '> - **Branch**: Unavailable',
+                '> - **File**: No configuration file from this repository applied',
+                '> - **Commit**: Unavailable', '> - **Layers**: Organization UI',
+                /^> - \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
+                /^> - \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
+                /^> - \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
+                '> </dd>', '> </dl>', '> </details>',
+                '> Use the checkbox below for a quick retry:',
+                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/,
+              ])) return false;
+
+              return !tail.trim() || matchesLines(tail.trim().split('\n'), [
+                '<!-- autopilot:start -->',
+                /^- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> <strong title="Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts">Autofix<\/strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts$/,
+                '<!-- autopilot:end -->',
+              ]);
+            };
             if (timeline.some(event => secondaryLabel(event.label?.name?.toLowerCase() || '')) ||
                 reviews.some(review => !copilot(review) && review.user?.type === 'Bot') ||
                 comments.some(comment => otherVendors.includes(comment.user?.login) ||
-                  (comment.user?.login === 'coderabbitai[bot]' && !rabbitSkip.test(comment.body || ''))))
+                  (comment.user?.login === 'coderabbitai[bot]' && !isRabbitSkip(comment.body || ''))))
               throw Error('Another secondary assignment or review already exists');
             const seed = `${repoId}:${number}:v1`;
             const digest = createHash('sha256').update(JSON.stringify([head,base,'main'])).digest('hex');

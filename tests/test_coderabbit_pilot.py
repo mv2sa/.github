@@ -21,6 +21,55 @@ ASSIGNMENT = (
     f"Initial revision: {REVISION}\nQualification only: mv2sa/.github#70."
 )
 RECEIPT = f"<!-- mv2sa-dispatch:{SEED}:coderabbit:{REVISION} -->"
+SKIP_END = "<!-- end of auto-generated comment: skip review by coderabbit.ai -->"
+SKIP_HINT = (
+    "> You can disable this status message by setting the `reviews.output.walkthrough.review_status` "
+    "to `false` in the CodeRabbit configuration file."
+)
+ICONS = "https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1"
+LABEL_SKIP = f"""<!-- coderabbit-ai-generated:v1 -->
+
+<!-- This is an auto-generated comment: summarize by coderabbit.ai -->
+<!-- This is an auto-generated comment: skip review by coderabbit.ai -->
+
+> [!IMPORTANT]
+> ## Review skipped
+>
+> Auto reviews are limited based on label configuration.
+> <details>
+> <summary><strong>:label: Required labels (at least one): 1</strong></summary>
+> <dl>
+> <dd>
+> <br>
+> * reviewer:coderabbit
+> </dd>
+> </dl>
+> </details>
+> Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.
+> <details>
+> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="{ICONS}/cog-dark.svg"><img src="{ICONS}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>
+> <dl>
+> <dd>
+> <br>
+> - **Source mode**: Auto
+> - **Repository**: Unavailable
+> - **Branch**: Unavailable
+> - **File**: No configuration file from this repository applied
+> - **Commit**: Unavailable
+> - **Layers**: Organization UI
+> - **Review profile**: ASSERTIVE
+> - **Plan**: Advanced
+> - **Run ID**: `12345678-1234-abcd-1234-abcdefabcdef`
+> </dd>
+> </dl>
+> </details>
+> Use the checkbox below for a quick retry:
+> - [ ] <!-- {{"checkboxId":"12345678-1234-abcd-1234-abcdefabcdef"}} --> Trigger review
+
+{SKIP_END}"""
+AUTOFIX_FOOTER = """<!-- autopilot:start -->
+- [ ] <!-- {"checkboxId":"12345678-1234-abcd-1234-abcdefabcdef"} --> <strong title="Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts">Autofix</strong> · Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts
+<!-- autopilot:end -->"""
 
 HARNESS = r"""
 const input = JSON.parse(process.env.CASE), calls = [];
@@ -83,16 +132,33 @@ class CodeRabbitPilot(unittest.TestCase):
             self.assertIn(required, JOB["if"])
         self.assertNotIn("secrets.OPENAI", json.dumps(JOB))
         self.assertEqual(WORKFLOW["jobs"]["pilot"]["permissions"]["pull-requests"], "write")
+        token = next(step["with"] for step in JOB["steps"] if step.get("id") == "app_token")
+        self.assertEqual(token["repositories"], "agent-toolkit")
+        self.assertEqual(token["permission-pull-requests"], "write")
 
     def test_reservation_is_inert_and_dispatch_sends_only_one_positive_label(self):
-        self.assertEqual(self.run_pilot("reserve"), {"calls": [ASSIGNMENT]})
-        result = self.run_pilot("dispatch", notes=[ASSIGNMENT])
+        self.assertEqual(self.run_pilot("reserve", vendorComment=LABEL_SKIP), {"calls": [ASSIGNMENT]})
+        prior_skip = LABEL_SKIP.replace(
+            "> Use the checkbox", f"{SKIP_HINT}\n> Use the checkbox"
+        ) + "\n\n" + AUTOFIX_FOOTER
+        result = self.run_pilot("dispatch", notes=[ASSIGNMENT], vendorComment=prior_skip)
         self.assertNotIn("error", result)
         pending, label, recorded = result["calls"]
         self.assertTrue(pending.startswith(RECEIPT))
         self.assertEqual(label, "reviewer:coderabbit")
         self.assertTrue(recorded.startswith(RECEIPT))
         self.assertIn("Dispatch recorded.", recorded)
+
+    def test_a_skip_notice_cannot_hide_review_findings(self):
+        for comment in (
+            LABEL_SKIP.replace(SKIP_END, "> Review finding: a regression was found.\n" + SKIP_END),
+            LABEL_SKIP + "\n\nReview finding: a regression was found.",
+            LABEL_SKIP + "\n\n" + AUTOFIX_FOOTER + "\n\nReview finding: a regression was found.",
+        ):
+            with self.subTest(comment=comment[-120:]):
+                result = self.run_pilot("dispatch", notes=[ASSIGNMENT], vendorComment=comment)
+                self.assertIn("Another secondary assignment or review", result.get("error", ""))
+                self.assertEqual(result["calls"], [])
 
     def test_dispatch_rejects_stale_or_competing_work_before_touching_the_pr(self):
         for case in (
