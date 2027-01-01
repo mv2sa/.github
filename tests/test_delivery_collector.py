@@ -1348,7 +1348,10 @@ class CollectorTests(unittest.TestCase):
         self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
         self.window = C._window(self.protocol, START)
         for damage in (None, {"pulls": None}, {"pulls": {"not-a-pr": None}},
-                       {"pending_pulls": None}, {"unverified_history": ["not-a-pr"]}, {"policy": [None]}):
+                       {"pending_pulls": None}, {"unverified_history": ["not-a-pr"]}, {"policy": [None]},
+                       {"scanned_through": "0001-01-01T00:00:00Z"},
+                       {"scanned_through": "2099-01-01T00:00:00Z"},
+                       {"last_success_at": "2099-01-01T00:00:00Z"}):
             with self.subTest(damage=damage), tempfile.TemporaryDirectory() as temporary:
                 state = C.new_state(self.window, [REPO, other])
                 original = dict(state["repositories"][REPO], **damage) if damage is not None else None
@@ -1576,6 +1579,31 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(integrity.bad_captures, {"1": {"30"}})
         self.assertEqual(integrity.unverified_history, {"1"})
 
+    def test_normal_refresh_cannot_change_the_start_bound_to_a_verified_capture(self):
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        merge = cutoff - timedelta(days=10)
+        week, month = merge + timedelta(days=7), merge + timedelta(days=30)
+        merged_at = C.fmt_ts(merge)
+        created = C.fmt_ts(C.parse_ts(START) - timedelta(days=1))
+        earlier = C.fmt_ts(C.parse_ts(START) + timedelta(hours=12))
+        first = self.observe(record(at=week, created=created, state="closed", closed_at=merged_at, merged_at=merged_at,
+                                    events=[event("ready_for_review")]), now=week)
+        self.assertEqual(first["start_at"], READY)
+        self.assertTrue(C.valid_capture(first, "7"))
+        state = C.new_state(self.window, [REPO])
+        bucket = state["repositories"][REPO]
+        bucket.update(scanned_through=C.fmt_ts(cutoff), pulls={"1": first})
+        original = json.loads(json.dumps(first))
+        fresh = record(at=month, created=created, state="closed", closed_at=merged_at, merged_at=merged_at,
+                       events=[event("ready_for_review"), event("ready_for_review", earlier, 4)])
+        self.assertEqual(self.observe(fresh, now=month)["start_at"], earlier)
+        counts = C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: fresh,
+                           Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
+        self.assertEqual(counts["conflicting_pulls"], 1)
+        self.assertEqual(bucket["pending_pulls"], ["1"])
+        self.assertTrue(bucket["failed"])
+        self.assertEqual(bucket["pulls"]["1"], original)
+        self.assertNotIn("30", bucket["pulls"]["1"]["captures"])
 
 if __name__ == "__main__":
     unittest.main()

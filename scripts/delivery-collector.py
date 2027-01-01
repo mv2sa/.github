@@ -280,7 +280,8 @@ def valid_capture(entry, milestone):
                 and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
 
 
-def save_observation(prior, record, window, protocol, excluded, now, *, policy_available, recovery_history=None):
+def save_observation(prior, record, window, protocol, excluded, now, *, policy_available,
+                     recovery_history=None, capture_start=None):
     if prior is not None:
         record = preserve_history(prior["record"], record, recovering=recovery_history is not None)
     for evidence in recovery_history or ():
@@ -334,6 +335,8 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         "eligibility": status, "at": first, "protocol_digest": window["protocol_digest"],
         "window_start": window["start"],
     }
+    if capture_start is not None and facts["start"] != capture_start:
+        raise CollectionError("conflicting_capture_start")
     checkpoints = facts["checkpoints"]
     latest_approval = max((entry["submitted"] or "" for entry in record["review_evidence"]["entries"]
                            if entry["actor"] == "custom" and entry["state"] == "approved"
@@ -438,7 +441,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     for repo, bucket in state["repositories"].items():
         if repair is not None and repo not in repair:
             continue
-        if not LEDGER.readable_repository(bucket, parse_ts):
+        if not LEDGER.readable_repository(bucket, window, now, parse_ts):
             counts["repositories_with_unreadable_history"] += 1
             continue
         policy = available_policy.get(repo.lower())
@@ -461,8 +464,6 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             counts["repositories_with_unverified_enrollment_history"] += 1
 
         checkpoint = parse_ts(bucket["scanned_through"])
-        if checkpoint and checkpoint > now:
-            raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
         integrity = LEDGER.repository_integrity(repo, bucket, window, BASE.record_digest, valid_capture, parse_ts)
         corrupt_pulls, bad_captures = integrity.corrupt, integrity.bad_captures
@@ -482,7 +483,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                                 corrupt=number in corrupt_pulls, pending_deadlines=integrity.pending.get(number, ()))
         }
         if should_scan:
-            floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
+            floor = start if replay or checkpoint is None or checkpoint - start <= OVERLAP else checkpoint - OVERLAP
             try:
                 listed = enumerate_pulls(repo, floor)
                 numbers.update(number for number, row in listed.items()
@@ -539,7 +540,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             observed = parse_ts(record["collected_at"]) or now
             try:
                 observation = save_observation(prior, record, window, protocol, excluded, observed,
-                                               policy_available=policy_available, recovery_history=recovery_history)
+                                               policy_available=policy_available, recovery_history=recovery_history,
+                                               capture_start=integrity.capture_starts.get(number))
             except CollectionError:
                 collection_failed = True
                 pending.add(number)
@@ -655,7 +657,7 @@ def main(argv=None):
             }
             if args.export_records or args.export_health:
                 unreadable = {repo for repo, bucket in state["repositories"].items()
-                              if not LEDGER.readable_repository(bucket, parse_ts)}
+                              if not LEDGER.readable_repository(bucket, window, now, parse_ts)}
                 blockers = {}
                 for repo, bucket in state["repositories"].items():
                     if repo in unreadable:
