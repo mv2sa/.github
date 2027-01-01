@@ -178,7 +178,7 @@ def heartbeat_gaps(state, now, parse):
         return []
     gaps = []
     for repo, bucket in state["repositories"].items():
-        last = parse(bucket.get("last_success_at"))
+        last = parse(bucket.get("last_success_at")) if isinstance(bucket, dict) else None
         if last is None or now - last > HEARTBEAT_LIMIT:
             gaps.append(repo)
     return gaps
@@ -235,6 +235,7 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
     unknown = Counter()
     repair = {}
     independent_total = 0
+    incomplete_total = False
     enrolled = protocol["enrolled_repositories"]["repositories"]
     stale = set(heartbeat_gaps(state, now, parse))
     for repo, config in enrolled.items():
@@ -242,8 +243,13 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         bucket = state["repositories"].get(repo)
         source = independent.get(repo)
         defects = {}
-        if bucket is None:
+        if repo not in state["repositories"]:
             blockers[repo] = {"collector_missing": True}
+            incomplete_total |= primary
+            continue
+        if not ledger.readable_repository(bucket, parse):
+            blockers[repo] = {"repository_history_not_verified": True}
+            incomplete_total |= primary
             continue
         if repo in stale:
             defects["stale_collector"] = True
@@ -299,6 +305,6 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         "blockers": blockers,
         "expected_unknowns": dict(unknown),
         "independent_primary_starts": independent_total,
-        "independent_total_is_lower_bound": bool(unknown["frozen_eligibility_conflicts"]) or
+        "independent_total_is_lower_bound": incomplete_total or bool(unknown["frozen_eligibility_conflicts"]) or
         any(source is None or source["unknown"] for source in independent.values()),
     }, repair
