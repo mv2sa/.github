@@ -2381,6 +2381,46 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
             self.assertEqual(rc_m, 0, err_m.getvalue())
             self.assertIn("Delivery Cost Cohort Rollup", out_m.getvalue())
             self.assertIn("amortized_benchmark", out_m.getvalue())
+            self.assertIn("status=", out_m.getvalue())
+
+        # 5. Round-1 Copilot fixes:
+        #    (a) Legacy deferred_4_3_b placeholder records preserve unknown benchmark contribution (never not_applicable/known)!
+        legacy_rec = json.loads(json.dumps(priv_2))
+        legacy_rec["pr"]["number"] = 99
+        legacy_rec["pr"]["state"] = "unknown"
+        legacy_rec["pr"]["merged"] = False
+        legacy_rec["categories"]["amortized_benchmark"] = {"status": "deferred_4_3_b", "deferred_item": "4.3_scope_b"}
+        legacy_rec["totals"]["deferred_categories"] = ["amortized_benchmark"]
+        roll_leg = dc.build_cohort_rollup([legacy_rec, priv_2])
+        self.assertEqual(roll_leg["overall"]["by_category"]["amortized_benchmark"]["equivalent_api_estimate"]["status"], "partial")
+        self.assertEqual(roll_leg["overall"]["by_category"]["amortized_benchmark"]["equivalent_api_estimate"]["unknown_pr_count"], 1)
+        self.assertEqual(roll_leg["overall"]["subscription_usage"]["status"], "unknown")
+        self.assertEqual(roll_leg["overall"]["subscription_usage"]["unknown_pr_count"], 1)
+        #    (b) Unknown PR state stays in `unknown` cohort, NOT `closed_unmerged`!
+        self.assertIn("unknown", roll_leg["by_merge_state"])
+        self.assertNotIn("closed_unmerged", roll_leg["by_merge_state"])
+        #    (c) Cost-pool-scoped over-allocation: two PRs on DIFFERENT pools with N=1 -> False;
+        #        three PRs on SAME pool with N=2, 2, 3 (sum=4/3 > 1) -> True!
+        upkeep_other = dc.normalize_benchmark_upkeep({
+            "schema_version": 1, "scope": {"revision": "d" * 40},
+            "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 5.0, "partial_recorded_usd": None},
+                       "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "complete"}},
+        })
+        rec_pA = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=10, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=upkeep, amortization_prs=1)
+        rec_pB = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=11, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=upkeep_other, amortization_prs=1)
+        roll_disjoint = dc.build_cohort_rollup([rec_pA, rec_pB])
+        self.assertFalse(roll_disjoint["overall"]["amortized_benchmark_summary"]["amortized_share_exceeds_denominator"])
+
+        rec_m1 = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=21, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=upkeep, amortization_prs=2)
+        rec_m2 = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=22, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=upkeep, amortization_prs=2)
+        rec_m3 = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=23, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=upkeep, amortization_prs=3)
+        roll_mixed = dc.build_cohort_rollup([rec_m1, rec_m2, rec_m3])
+        self.assertTrue(roll_mixed["overall"]["amortized_benchmark_summary"]["amortized_share_exceeds_denominator"])
+
+        #    (d) Markdown subscription summary explicitly includes status and unknown PR counts!
+        md_leg = dc.format_rollup_markdown(roll_leg)
+        self.assertIn("Subscription usage:", md_leg)
+        self.assertIn("unknown=1", md_leg)
 
 
 if __name__ == "__main__":

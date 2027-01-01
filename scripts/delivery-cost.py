@@ -29,6 +29,7 @@ import argparse
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -4074,16 +4075,41 @@ def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
-    totals_objs = [r["totals"] for r in group]
+    totals_objs: list[dict[str, Any]] = []
+    for r in group:
+        tot = r["totals"]
+        if tot.get("deferred_categories"):
+            # Legacy v1 records with deferred categories cannot report known/none totals across all 6 categories!
+            t_adj = deepcopy(tot)
+            for pkey in ("actual_incremental_spend", "equivalent_api_estimate"):
+                pobj = t_adj.get(pkey)
+                if isinstance(pobj, dict) and pobj.get("status") in ("known", "not_applicable"):
+                    pobj["status"] = "partial" if pobj.get("usd") is not None and pobj.get("status") == "known" else UNKNOWN
+            sub_obj = t_adj.get("subscription_usage")
+            if isinstance(sub_obj, dict):
+                if sub_obj.get("status") == "observed":
+                    sub_obj["status"] = "partial"
+                elif sub_obj.get("status") == "none":
+                    sub_obj["status"] = UNKNOWN
+            totals_objs.append(t_adj)
+        else:
+            totals_objs.append(tot)
     planes = _rollup_plane_bucket(totals_objs)
+    unknown_cat_stub = {
+        "actual_incremental_spend": {"status": UNKNOWN},
+        "equivalent_api_estimate": {"status": UNKNOWN},
+        "subscription_usage": {"status": UNKNOWN},
+    }
     by_category: dict[str, dict[str, Any]] = {}
     for cat_key in ALL_CATEGORY_KEYS:
-        cat_objs = [
-            r["categories"][cat_key]
-            for r in group
-            if isinstance((r.get("categories") or {}).get(cat_key), dict)
-            and "actual_incremental_spend" in r["categories"][cat_key]
-        ]
+        cat_objs: list[dict[str, Any]] = []
+        for r in group:
+            c_entry = (r.get("categories") or {}).get(cat_key)
+            if isinstance(c_entry, dict) and "actual_incremental_spend" in c_entry:
+                cat_objs.append(c_entry)
+            else:
+                # Preserve missing or legacy deferred_4_3_b placeholder categories as unknown contributions!
+                cat_objs.append(unknown_cat_stub)
         by_category[cat_key] = _rollup_plane_bucket(cat_objs)
 
     reason_counts: dict[str, int] = {}
@@ -4096,10 +4122,12 @@ def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
             rsn = str(uc.get("reason") or UNKNOWN)
             reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
 
-    # Detect amortized benchmark over-allocation when K PRs in cohort exceed amortization_prs denominator N.
+    # Scope over-allocation check per upkeep cost pool using exact rational 1/N summation!
     amort_denoms: set[int] = set()
     amort_supplied_prs = 0
     amort_redacted_prs = 0
+    pool_shares: dict[str, Fraction] = {}
+    pool_check_unknown = False
     for r in group:
         bcat = (r.get("categories") or {}).get("amortized_benchmark") or {}
         bc = bcat.get("counts") if isinstance(bcat.get("counts"), dict) else {}
@@ -4107,13 +4135,21 @@ def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
             amort_redacted_prs += 1
         if bc.get("upkeep_supplied") or bc.get("amortization_prs") is not None or bc.get("amortization_prs_redacted"):
             amort_supplied_prs += 1
-            if _is_int(bc.get("amortization_prs")):
-                amort_denoms.add(int(bc["amortization_prs"]))
+            denom_val = bc.get("amortization_prs")
+            if _is_int(denom_val) and int(denom_val) >= 1:
+                amort_denoms.add(int(denom_val))
+            pool_id = bc.get("upkeep_digest") if isinstance(bc.get("upkeep_digest"), str) and bc["upkeep_digest"] else None
+            if bc.get("amortization_prs_redacted") or pool_id is None or not (_is_int(denom_val) and int(denom_val) >= 1):
+                pool_check_unknown = True
+            else:
+                pool_shares[pool_id] = pool_shares.get(pool_id, Fraction(0)) + Fraction(1, int(denom_val))
     over_allocated: bool | None
-    if amort_redacted_prs > 0:
+    if any(share > 1 for share in pool_shares.values()):
+        over_allocated = True
+    elif pool_check_unknown:
         over_allocated = None
     else:
-        over_allocated = bool(len(amort_denoms) == 1 and amort_supplied_prs > next(iter(amort_denoms)))
+        over_allocated = False
 
     return {
         "pr_count": len(group),
@@ -4123,6 +4159,7 @@ def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
         "unknown_reason_counts": dict(sorted(reason_counts.items())),
         "amortized_benchmark_summary": {
             "prs_with_amortization": amort_supplied_prs,
+            "cost_pools_observed": sorted(pool_shares.keys()),
             "denominators_observed": sorted(amort_denoms),
             "denominators_redacted": amort_redacted_prs > 0,
             "amortized_share_exceeds_denominator": over_allocated,
@@ -4136,9 +4173,12 @@ def _merge_state_bucket(rec: dict[str, Any]) -> str:
     pr = rec.get("pr") or {}
     if pr.get("merged"):
         return "merged"
-    if str(pr.get("state") or "").lower() == "open":
+    st = str(pr.get("state") or "").strip().lower()
+    if st == "open":
         return "open"
-    return "closed_unmerged"
+    if st == "closed":
+        return "closed_unmerged"
+    return UNKNOWN
 
 
 def build_cohort_rollup(
@@ -4209,7 +4249,7 @@ def format_rollup_markdown(rollup: dict[str, Any]) -> str:
         f"- **PRs:** {ov['pr_count']} (`complete_direct={ov['complete_direct_pr_count']}`, `complete_all={ov['complete_all_pr_count']}`, `with_unknowns={ov['unknown_cost_pr_count']}`)",
         f"- **Actual incremental spend:** {_fmt_usd(act.get('sum_known_and_partial_usd'), redacted=bool(act.get('redacted_private_billing')))} (`status={act['status']}`, `known={act['known_pr_count']}`, `partial={act['partial_pr_count']}`, `unknown={act['unknown_pr_count']}`)",
         f"- **Equivalent API estimate:** {_fmt_usd(est.get('sum_known_and_partial_usd'), redacted=bool(est.get('redacted_private_billing')))} (`status={est['status']}`, `known={est['known_pr_count']}`, `partial={est['partial_pr_count']}`, `unknown={est['unknown_pr_count']}`)",
-        f"- **Subscription usage:** `{sub['total_requests']} req` / `{sub_mins_str}`",
+        f"- **Subscription usage:** `{sub['total_requests']} req` / `{sub_mins_str}` (`status={sub['status']}`, `observed={sub['observed_pr_count']}`, `partial={sub['partial_pr_count']}`, `unknown={sub['unknown_pr_count']}`)",
         "",
         "## By Category",
         "",
