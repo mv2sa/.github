@@ -2564,6 +2564,41 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         # Stays unresolved through merge (10:32 -> 11:00 = 1680s), not closed at 10:34 (120s).
         self.assertEqual(by_id_nb[("comment", 5091)]["follow_up_correction_seconds"], 1680)
 
+        # 3. An unknown-base, same-head blocking report must still supersede an older approval.
+        snap_unknown_blocker = _full_snapshot(with_agent_spans=True)
+        unknown_blocker = _custom_review_comment(
+            5094,
+            head=H2,
+            verdict="needs-changes",
+            round_num=3,
+            created_at="2026-01-01T10:36:00Z",
+            mode="delta",
+        )
+        unknown_blocker["body"] = (
+            unknown_blocker["body"]
+            .replace('"base": "main", ', "")
+            .replace(f'"baseSha": "{BASE}", ', "")
+        )
+        unknown_blocker["body"] = "\n".join(
+            line for line in unknown_blocker["body"].splitlines()
+            if not line.startswith("<!-- pr-review-provenance:v1 ")
+        )
+        snap_unknown_blocker["comments"] = [
+            _custom_review_comment(
+                5093,
+                head=H2,
+                verdict="approved",
+                round_num=2,
+                created_at="2026-01-01T10:34:00Z",
+                mode="delta",
+            ),
+            unknown_blocker,
+        ]
+        rec_unknown_blocker = db.build_from_snapshot(snap_unknown_blocker)
+        self.assertFalse(
+            rec_unknown_blocker["review_evidence"]["at_merge_summary"]["approved_on_final"]
+        )
+
     def test_local_p1_3_app_bound_status_bot_suffix_and_scoped_failure_correction(self):
         # 1. App-bound commit status {"context": "mv2sa/review-gate", "app": "github-actions"} matches github-actions[bot].
         # 2. Unrelated app's failing "Validate" check does NOT open failure-driven correction_wait for

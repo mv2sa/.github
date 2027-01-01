@@ -1334,6 +1334,28 @@ class BlockerRegressions(unittest.TestCase):
         self.assertFalse(rec["atMerge"]["approvedOnFinal"])
         self.assertEqual(len(rec["atMerge"]["finalRevision"]), 3)
 
+    def test_unknown_base_same_head_blocker_withholds_an_older_approval(self):
+        blocking = comment(
+            2,
+            meta(verdict="needs-changes", base=None, baseSha=None),
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocking,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        for name, view in (
+            ("latest", reconstruction["latest"]),
+            ("atMerge", reconstruction["atMerge"]),
+        ):
+            with self.subTest(view=name):
+                blocker = next(row for row in view["finalRevision"] if row["id"] == 2)
+                self.assertIsNone(blocker["current"])
+                self.assertEqual(blocker["state"], "needs-changes")
+                self.assertFalse(view["approvedOnFinal"])
+
     def test_blocker4_spell_decomposer_inline_wrapper_is_not_native_review(self):
         wrapper = native(
             50, H2, state="COMMENTED", at=BEFORE, login="spell-decomposer[bot]",

@@ -1217,6 +1217,182 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 self.assertNotIn("720", verified)
                 self.assertIn("720", unverified)
 
+    def test_invalid_blocker_with_conflicting_binding_withholds_current_base_approval(self):
+        submitted = "2026-12-31T12:00:00Z"
+        blocked_at = "2026-12-31T12:10:00Z"
+        approved_meta = {
+            "head": "h2",
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": "base",
+            "round": 2,
+        }
+        approved = dict(
+            source="comment",
+            id=728,
+            actor="custom",
+            head="h2",
+            submitted=submitted,
+            state="approved",
+            mode="full",
+            base="main",
+            baseSha="base",
+            round=2,
+            provenance="present",
+        )
+        blocker_meta = dict(
+            approved_meta,
+            verdict="needs-changes",
+            baseSha="old-base",
+            round=3,
+        )
+        blocker_provenance = {
+            "head_sha": "h2",
+            "base_sha": "base",
+            "base_ref": "main",
+        }
+        approved["route"] = MOD["REV"]["route"](blocker_provenance, approved_meta)
+        blocker = dict(
+            source="comment",
+            id=729,
+            actor="custom",
+            head="h2",
+            submitted=blocked_at,
+            state="needs-changes",
+            mode="full",
+            base="main",
+            baseSha="old-base",
+            round=3,
+            provenance="conflict",
+            route=MOD["REV"]["route"](blocker_provenance, blocker_meta),
+        )
+        approved_comment = {
+            "id": 728,
+            "created_at": submitted,
+            "updated_at": submitted,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 "
+                + json.dumps(blocker_provenance)
+                + " -->\n<!-- pr-review-meta "
+                + json.dumps(approved_meta)
+                + " -->"
+            ),
+        }
+        blocker_comment = {
+            "id": 729,
+            "created_at": blocked_at,
+            "updated_at": blocked_at,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 "
+                + json.dumps(blocker_provenance)
+                + " -->\n<!-- pr-review-meta "
+                + json.dumps(blocker_meta)
+                + " -->"
+            ),
+        }
+        verified_alone, unverified_alone, _ = MOD["_verified_comment_report_ids"](
+            [approved],
+            with_graphql_edit_status([approved_comment]),
+            True,
+            [copy.deepcopy(approved)],
+            review_bot=REVIEW_BOT,
+            current_head="h2",
+        )
+        self.assertEqual(verified_alone, {"728"})
+        self.assertEqual(unverified_alone, set())
+
+        for disputed_route in (
+            blocker["route"],
+            {"status": "malformed", "revisionBinding": None},
+        ):
+            with self.subTest(route=disputed_route):
+                disputed_blocker = dict(blocker, route=disputed_route)
+                verified, unverified, _ = MOD["_verified_comment_report_ids"](
+                    [approved, disputed_blocker],
+                    with_graphql_edit_status([approved_comment, blocker_comment]),
+                    True,
+                    [copy.deepcopy(approved), copy.deepcopy(disputed_blocker)],
+                    review_bot=REVIEW_BOT,
+                    invalid_rows=[{
+                        "id": 729,
+                        "actor": "custom",
+                        "submitted": blocked_at,
+                        "reason": "invalid_review_provenance_conflict",
+                    }],
+                    current_head="h2",
+                )
+                self.assertEqual(verified, set())
+                self.assertEqual(unverified, {"728", "729"})
+
+    def test_verified_same_head_blocker_with_incomplete_revision_withholds_approval(self):
+        submitted = "2026-12-31T12:00:00Z"
+        blocked_at = "2026-12-31T12:10:00Z"
+        provenance = {
+            "head_sha": "h2",
+            "base_sha": "base",
+            "base_ref": "main",
+        }
+        approved_meta = {
+            "head": "h2",
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": "base",
+            "round": 2,
+        }
+        blocker_meta = dict(approved_meta, verdict="needs-changes", round=3)
+        blocker_meta.pop("base")
+        blocker_meta.pop("baseSha")
+
+        def report(report_id, meta, created_at, route_provenance):
+            route = MOD["REV"]["route"](route_provenance, meta)
+            row = dict(
+                source="comment",
+                id=report_id,
+                actor="custom",
+                head=meta["head"],
+                submitted=created_at,
+                state=meta["verdict"],
+                mode=meta["mode"],
+                base=meta.get("base"),
+                baseSha=meta.get("baseSha"),
+                round=meta["round"],
+                provenance=route["status"],
+                route=route,
+            )
+            lines = ["<h3>Code Review Summary</h3>"]
+            if route_provenance is not None:
+                lines.append(
+                    "<!-- pr-review-provenance:v1 "
+                    + json.dumps(route_provenance)
+                    + " -->"
+                )
+            lines.append("<!-- pr-review-meta " + json.dumps(meta) + " -->")
+            comment = {
+                "id": report_id,
+                "created_at": created_at,
+                "updated_at": created_at,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": "\n".join(lines),
+            }
+            return row, comment
+
+        approval, approval_comment = report(730, approved_meta, submitted, provenance)
+        blocker, blocker_comment = report(731, blocker_meta, blocked_at, None)
+        verified, unverified, _ = MOD["_verified_comment_report_ids"](
+            [approval, blocker],
+            with_graphql_edit_status([approval_comment, blocker_comment]),
+            True,
+            [copy.deepcopy(approval), copy.deepcopy(blocker)],
+            review_bot=REVIEW_BOT,
+            current_head="h2",
+        )
+        self.assertEqual(verified, {"731"})
+        self.assertEqual(unverified, {"730"})
+
     def test_shared_actions_comment_cannot_supply_report_or_workflow_marker_evidence(self):
         report = dict(
             source="comment",

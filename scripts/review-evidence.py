@@ -167,7 +167,8 @@ def _custom_route_disputed(row):
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
     and no unresolved final-head dismissal could have been a blocker.
-    Blocking decisions (needs-changes / changes_requested) always count even with INCOMPLETE coverage."""
+    Blocking decisions (needs-changes / changes_requested) remain effective when same-head
+    revision binding is unknown or coverage is INCOMPLETE."""
     if unresolved_dismissals:
         return False
     latest = {}
@@ -176,8 +177,12 @@ def approved_on(final, unresolved_dismissals=False):
             r for r in final
             if not r.get("advisory")
             and not r.get("benchmark")
-            and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
+            and (
+                r.get("current") is True
+                or r.get("current") is None
+                and str(r["state"]).lower() in BLOCKING_STATES
+            )
             and (
                 str(r["state"]).lower() in BLOCKING_STATES
                 or r.get("kind") != "trust-boundary"

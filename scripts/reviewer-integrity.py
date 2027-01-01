@@ -646,6 +646,37 @@ def _verified_comment_report_ids(
             and str(row.get("state") or "").lower() in ("needs-changes", "changes_requested")
         )
 
+    def report_revisions(row):
+        """Keep every revision implicated by a disputed report binding."""
+        revisions = set()
+        metadata_revision = report_revision(row)
+        if metadata_revision is not None:
+            revisions.add(metadata_revision)
+        route = row.get("route")
+        binding = route.get("revisionBinding") if isinstance(route, dict) else None
+        if isinstance(binding, dict):
+            bound_revision = (
+                binding.get("headSha"),
+                binding.get("baseSha"),
+                binding.get("baseRef"),
+            )
+            if all(isinstance(value, str) and value for value in bound_revision):
+                revisions.add(bound_revision)
+        if (
+            row.get("head") == current_head
+            and is_blocking_report(row)
+            and not _report_route_binding_matches(row)
+        ):
+            revisions.add(None)
+        return revisions
+
+    def revision_observations(row, observed_at):
+        revisions = report_revisions(row)
+        return (
+            [(revision, observed_at) for revision in revisions]
+            if revisions else [(None, observed_at)]
+        )
+
     raw_blocking_observations = []
     raw_invalid_observations = []
     trusted_login = REV["_trusted_review_bot"](review_bot)
@@ -733,8 +764,8 @@ def _verified_comment_report_ids(
                 kind=meta.get("kind"),
             )
             if is_blocking_report(raw_row):
-                raw_blocking_observations.append(
-                    (report_revision(raw_row), observed_at)
+                raw_blocking_observations.extend(
+                    revision_observations(raw_row, observed_at)
                 )
 
     blocking_observations = []
@@ -744,29 +775,42 @@ def _verified_comment_report_ids(
         reparsed = reparsed_by_id.get(report_id)
         if reparsed is None:
             unverified.add(report_id)
-            blocking_observations.extend(
-                (report_revision(row), _timestamp(row.get("submitted")))
-                for row in rows if is_blocking_report(row)
-            )
+            for row in rows:
+                if is_blocking_report(row):
+                    blocking_observations.extend(
+                        revision_observations(
+                            row, _timestamp(row.get("submitted"))
+                        )
+                    )
             continue
         unverified.add(report_id)
         if reparsed.get("kind") == "trust-boundary":
             trust_boundary.add(report_id)
             continue
         if is_blocking_report(reparsed):
-            blocking_observations.append(
-                (report_revision(reparsed), _timestamp(reparsed.get("submitted")))
+            blocking_observations.extend(
+                revision_observations(
+                    reparsed, _timestamp(reparsed.get("submitted"))
+                )
             )
 
     # A first-read blocker that no longer reconciles on the second read is still
     # capable of superseding an older approval. Keep its revision and event time
     # for conservative decision reconciliation rather than silently dropping it.
     for report_id, rows in evidence_groups.items():
-        if report_id not in verified:
-            blocking_observations.extend(
-                (report_revision(row), _timestamp(row.get("submitted")))
-                for row in rows if is_blocking_report(row)
+        for row in rows:
+            incomplete_current_blocker = (
+                row.get("head") == current_head
+                and report_revision(row) is None
             )
+            if is_blocking_report(row) and (
+                report_id not in verified or incomplete_current_blocker
+            ):
+                blocking_observations.extend(
+                    revision_observations(
+                        row, _timestamp(row.get("submitted"))
+                    )
+                )
 
     invalid_observations = []
     for invalid in invalid_rows or []:
@@ -784,8 +828,9 @@ def _verified_comment_report_ids(
             or _timestamp(invalid.get("submitted"))
         )
         associated_revisions = {
-            report_revision(row) for row in associated_rows
-            if report_revision(row) is not None
+            revision
+            for row in associated_rows
+            for revision in report_revisions(row)
         }
         invalid_observations.extend(
             (revision, observed_at) for revision in associated_revisions
