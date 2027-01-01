@@ -64,7 +64,7 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   later runs replay the overlap or catch up from the last successful scan. Failed reads preserve
   the last verified observation and remain due for retry even after the lifecycle cutoff. Other repositories still
   make progress. Exit `2` signals a failed/partial run and prints only aggregate counts or a fixed
-  error code. Collection health and independent checks for silent omissions are item 2.8.
+  error code.
 - The collector checks lifecycle changes through 90 days after window close. After that cutoff it
   finishes due follow-up reads; records still open can remain censored. The first invocation after
   the lifecycle cutoff plus 90 days and a seven-day reporting grace purges the evidence. Expiry
@@ -78,3 +78,28 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 For private reporting, `--export-records` outputs an array accepted by
 `observation-protocol.py report --records`. Export only to a private destination and apply the same
 retention. This is not needed for routine collection.
+
+## Collection health (2.8)
+
+The same scheduled process checks day zero, UTC days 7/14/21/28, and window close. A missed
+checkpoint is recorded with the actual check time; a later result does not stand in for a
+measurement on the missed date. A failed check retries on the next scheduled run until it
+passes or the next checkpoint becomes due.
+
+The health check independently walks GitHub's creation-ordered GraphQL pull request pages,
+including closed PRs and pre-window drafts. It compares eligible PR numbers and start times
+with the REST collector's ledger. It does not use the REST scan cursor to decide what GraphQL
+should find. It makes one targeted retry for independently found starts that were skipped or
+recorded with a different time. A still-missing or mismatched start, inaccessible repository,
+stale collector, or digest discrepancy remains an actionable blocker. The command exits `2`
+and prints aggregate counts; repository details stay in the private ledger.
+
+The report also retains unknown eligibility, reviewer attribution, evidenced benchmark pair
+attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair attrition uses only
+assignments with a benchmark evidence marker. A missing marker or an unverified head or base
+never proves coverage. Current GitHub metadata cannot always confirm eligibility frozen before a
+retarget or label change, so those cases stay unknown rather than becoming false missing starts.
+Sample risk and expected unknowns are reported without failing the run.
+
+`--export-health` emits checkpoint reports for private inspection. The report data shares the
+ledger's existing expiry. No additional scheduler, storage, or review dispatch is required.

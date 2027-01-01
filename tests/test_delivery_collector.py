@@ -35,6 +35,16 @@ def event(kind, at=READY, number=5, **fields):
     return {"event": kind, "created_at": at, "id": number, **fields}
 
 
+def graph_pull(number, *, created=START, ready=None, closed=None, draft=False, moved=False):
+    return {
+        "number": number, "createdAt": created, "closedAt": closed, "mergedAt": None, "isDraft": draft,
+        "baseRefName": "main", "changedFiles": 1, "additions": 12, "deletions": 1, "author": {"__typename": "User"},
+        "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+        "draftHistory": {"nodes": [{"__typename": "ReadyForReviewEvent", "createdAt": ready}] if ready else []},
+        "baseHistory": {"nodes": [{"createdAt": READY}] if moved else []},
+    }
+
+
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
            created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None, **fields):
     pr = {
@@ -595,6 +605,130 @@ class CollectorTests(unittest.TestCase):
             self.assertIn("state_window_or_version_mismatch", errors.getvalue())
             with C.locked_directory(path) as fd:
                 self.assertEqual(C.read_state(fd), state)
+
+    def test_independent_pagination_finds_old_drafts_without_rest_watermark(self):
+        calls = []
+        old_draft = graph_pull(1, created="2026-12-01T03:00:00Z", ready=READY)
+        pages = {
+            None: ([graph_pull(3), graph_pull(2, moved=True)], "next"),
+            "next": ([old_draft], None),
+        }
+
+        def page(repo, cursor):
+            calls.append(cursor)
+            nodes, after = pages[cursor]
+            return {"defaultBranchRef": {"name": "main"}, "pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": after is not None, "endCursor": after},
+            }}
+
+        result = C.HEALTH.enumerate_repository(REPO, self.protocol, C.parse_ts(START), NOW, True,
+                                                C.OBS, C.parse_ts, page)
+        self.assertEqual(result, {"starts": {"1": READY, "3": START}, "unknown": {"2"}})
+        self.assertEqual(calls, [None, "next"])
+        pages["next"] = ([], "next")
+        with self.assertRaises(C.HEALTH.EnumerationError):
+            C.HEALTH.enumerate_repository(REPO, self.protocol, C.parse_ts(START), NOW, True,
+                                          C.OBS, C.parse_ts, page)
+
+    def test_day_zero_health_repairs_silent_rest_drop_and_persists_the_recovery(self):
+        state = C.new_state(self.window, [REPO])
+        fetches = []
+        saved = []
+
+        def fetch(repo, number):
+            fetches.append(number)
+            return record(number)
+
+        def enumerate_repo(*_):
+            return {"starts": {"1": START, "2": START}, "unknown": set()}
+
+        arguments = (state, self.protocol, self.inventory, set(), NOW, fetch,
+                     lambda *_: {"1": {}}, lambda current: saved.append(json.loads(json.dumps(current))))
+        _, report = C.collect_with_health(*arguments, enumerate_repo=enumerate_repo)
+        self.assertEqual(report["checkpoint"], "day_zero")
+        self.assertEqual(report["blockers"], {})
+        self.assertEqual(report["repair_attempted"], {REPO: ["2"]})
+        self.assertEqual(set(saved[-1]["repositories"][REPO]["pulls"]), {"1", "2"})
+        self.assertEqual(fetches.count(2), 1)
+        self.assertTrue(saved[-1]["health"]["day_zero"]["sample_size_risk"])
+        _, repeat = C.collect_with_health(*arguments, enumerate_repo=Mock(side_effect=AssertionError("already checked")))
+        self.assertIsNone(repeat)
+
+    def test_missed_checkpoints_and_unavailable_enumeration_retry_at_window_close(self):
+        state = C.new_state(self.window, [REPO])
+        close = C.parse_ts(self.window["end"]) + timedelta(hours=18)
+
+        def unavailable(*_):
+            raise C.HEALTH.EnumerationError("fixture unavailable")
+
+        args = (state, self.protocol, self.inventory, set(), close, lambda *_: None, lambda *_: {}, lambda _: None)
+        _, blocked = C.collect_with_health(*args, enumerate_repo=unavailable)
+        self.assertEqual(blocked["checkpoint"], "window_close")
+        self.assertEqual(blocked["missed_checkpoints"], ["day_zero", "week_1", "week_2", "week_3", "week_4"])
+        self.assertEqual(blocked["stale_before_recovery"], [REPO])
+        self.assertTrue(blocked["was_late"])
+        self.assertEqual(blocked["blockers"], {REPO: {"independent_enumeration_failed": True}})
+        self.assertTrue(blocked["independent_total_is_lower_bound"])
+        _, recovered = C.collect_with_health(*args, enumerate_repo=lambda *_: {"starts": {}, "unknown": set()})
+        self.assertEqual(recovered["status"], "complete")
+        self.assertEqual(recovered["first_evaluated_at"], blocked["first_evaluated_at"])
+        self.assertTrue(recovered["sample_size_risk"])
+        self.assertEqual(recovered["stale_before_recovery"], [REPO])
+
+    def test_weekly_health_retries_a_persistent_silent_drop_until_recovered(self):
+        state = C.new_state(self.window, [REPO])
+        state["health"] = {"day_zero": {"status": "complete"}}
+        weekly = C.parse_ts(START) + timedelta(days=7)
+        enumeration = lambda *_: {"starts": {"1": START}, "unknown": set()}
+
+        def interrupted(*_):
+            raise RuntimeError("fixture PR read unavailable")
+
+        _, blocked = C.collect_with_health(state, self.protocol, self.inventory, set(), weekly, interrupted,
+                                           lambda *_: {}, lambda _: None, enumerate_repo=enumeration)
+        self.assertEqual(blocked["checkpoint"], "week_1")
+        self.assertEqual(blocked["blockers"][REPO]["missing_starts"], ["1"])
+        self.assertEqual(blocked["repair_attempted"], {REPO: ["1"]})
+        restored_at = weekly + timedelta(hours=6)
+        _, recovered = C.collect_with_health(
+            state, self.protocol, self.inventory, set(), restored_at, lambda *_: record(at=restored_at),
+            lambda *_: {}, lambda _: None, enumerate_repo=enumeration,
+        )
+        self.assertEqual(recovered["status"], "complete")
+        self.assertEqual(recovered["first_evaluated_at"], C.fmt_ts(weekly))
+        self.assertEqual(recovered["evaluated_at"], C.fmt_ts(restored_at))
+        self.assertEqual(recovered["repair_attempted"], {REPO: ["1"]})
+
+    def test_health_reports_digests_missing_repositories_and_cohort_attrition(self):
+        state = C.new_state(self.window, [REPO])
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        paired = self.observe(record(1))
+        lost_pair = self.observe(record(2))
+        corrupt = self.observe(record(3))
+        for entry in (paired, lost_pair):
+            reviews = entry["record"]["review_evidence"]["entries"]
+            reviews.append({"source": "comment", "id": 91, "actor": "custom", "head": H1, "submitted": READY,
+                            "current": True, "benchmark": True, "provenance_status": "present",
+                            "succeeded_model": "fixture/model"})
+            if entry is paired:
+                reviews.append({"source": "review", "id": 92, "actor": "copilot-pull-request-reviewer[bot]",
+                                "head": H1, "submitted": READY, "current": True})
+            entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+        corrupt["record"]["record_digest"] = "000000000000"
+        state["repositories"][REPO]["pulls"] = {"1": paired, "2": lost_pair, "3": corrupt}
+        independent = {REPO: {"starts": {"1": START, "2": START, "3": START}, "unknown": {"4"}},
+                       other: {"starts": {}, "unknown": set()}}
+        report, repairs = C.HEALTH.reconcile(state, self.protocol, independent, NOW, C.OBS, C.BASE,
+                                            C.valid_capture, C.parse_ts, C.fmt_ts)
+        self.assertEqual(repairs, {})
+        self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"3": ["record_digest"]})
+        self.assertEqual(report["blockers"][other], {"collector_missing": True})
+        self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
+        cohort = report["cohorts"][0]
+        self.assertEqual((cohort["starts"], cohort["pairs_observed_assigned"], cohort["pairs_matched"],
+                          cohort["pair_attrition"]), (2, 2, 1, 1))
+        self.assertTrue(cohort["sample_size_risk"])
 
 
 if __name__ == "__main__":
