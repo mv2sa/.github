@@ -3,18 +3,33 @@ name: Manual review pilot
 on:
   issue_comment:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Reserve the draft, or dispatch after native Copilot finishes
+        type: choice
+        required: true
+        options: [reserve, dispatch]
+      pr-number:
+        description: Toolkit qualification PR number
+        type: number
+        required: true
+      head-sha:
+        description: Full qualification PR head SHA
+        type: string
+        required: true
+      base-sha:
+        description: Full qualification PR base SHA
+        type: string
+        required: true
 
-# Match the local reusable workflow. Only its gate runs without model secrets.
-permissions:
-  contents: read
-  issues: read
-  pull-requests: write
-  actions: write
+permissions: {}
 
 jobs:
   pilot:
     if: >-
       github.repository == 'mv2sa/.github' &&
+      github.event_name == 'issue_comment' &&
       vars.CENTRAL_REVIEW_ROTATION_POLICY == '' &&
       (vars.CENTRAL_REVIEW_APP_CLIENT_ID == '' || vars.CENTRAL_REVIEW_ENABLED == 'false') &&
       github.event.issue.pull_request &&
@@ -24,9 +39,161 @@ jobs:
     # GitHub runs issue_comment from the default branch. Resolve the router at
     # that same commit so this caller cannot retain retired adapters.
     uses: ./.github/workflows/pr-review.yml
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+      actions: write
     with:
       rotate: true
       pr-number: ${{ github.event.issue.number }}
       commenter: ${{ github.event.comment.user.login }}
       comment-body: ${{ github.event.comment.body }}
       enable-review-gate: false
+
+  toolkit-coderabbit:
+    name: Toolkit CodeRabbit qualification
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'mv2sa/.github' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '2573094' &&
+      github.triggering_actor == github.actor &&
+      github.run_attempt == 1 &&
+      vars.TOOLKIT_CODERABBIT_CANARY_PR != '' &&
+      vars.TOOLKIT_CODERABBIT_CANARY_PR == format('{0}', inputs.pr-number)
+    runs-on: ubuntu-latest
+    environment: central-review
+    timeout-minutes: 5
+    concurrency:
+      group: review-assignment-mv2sa/agent-toolkit
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Mint a Toolkit-only token using the existing central App
+        id: app_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.CENTRAL_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+          owner: mv2sa
+          repositories: agent-toolkit
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: read
+
+      - name: Reserve or label the pinned qualification PR
+        id: qualify
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          APP_SLUG: ${{ steps.app_token.outputs.app-slug }}
+          PHASE: ${{ inputs.phase }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          EXPECTED_HEAD: ${{ inputs.head-sha }}
+          EXPECTED_BASE: ${{ inputs.base-sha }}
+        with:
+          github-token: ${{ steps.app_token.outputs.token }}
+          script: |
+            const {createHash} = require('node:crypto');
+            const repo = {owner:'mv2sa', repo:'agent-toolkit'};
+            const repoId = 1494876355;
+            const authorId = 2573094;
+            const actor = 'spell-decomposer[bot]';
+            const label = 'reviewer:coderabbit';
+            const copilotLogin = 'copilot-pull-request-reviewer[bot]';
+            const otherVendors = ['sourcery-ai[bot]', 'heydeer[bot]', 'codeant-ai[bot]'];
+            const number = Number(process.env.PR_NUMBER);
+            const head = process.env.EXPECTED_HEAD;
+            const base = process.env.EXPECTED_BASE;
+            const phase = process.env.PHASE;
+            if (process.env.APP_SLUG !== 'spell-decomposer' || !['reserve','dispatch'].includes(phase) ||
+                !Number.isSafeInteger(number) || number < 1 || !/^[0-9a-f]{40}$/.test(head || '') ||
+                !/^[0-9a-f]{40}$/.test(base || ''))
+              throw Error('Expected the production App and one pinned qualification comparison');
+            const pull = {...repo, pull_number:number};
+            const issue = {...repo, issue_number:number};
+            const secondaryLabel = name => name === 'sourcery-review' ||
+              (name.startsWith('reviewer:') && name !== 'reviewer:copilot');
+            const readPR = async (assigned = false) => {
+              const {data: repository} = await github.rest.repos.get(repo);
+              if (repository.id !== repoId || repository.owner?.id !== authorId ||
+                  repository.visibility !== 'public' || repository.private !== false ||
+                  repository.archived || repository.fork || repository.default_branch !== 'main')
+                throw Error('The qualification repository is no longer eligible');
+              const {data: pr} = await github.rest.pulls.get(pull);
+              const labels = pr.labels.map(entry => entry.name.toLowerCase());
+              const secondaries = labels.filter(secondaryLabel);
+              if (pr.state !== 'open' || pr.draft !== (phase === 'reserve') || pr.locked ||
+                  pr.user?.id !== authorId || pr.head.repo?.id !== repoId || pr.base.repo?.id !== repoId ||
+                  pr.head.ref !== 'qualify/70-coderabbit' || pr.head.sha !== head ||
+                  pr.base.ref !== 'main' || pr.base.sha !== base || pr.changed_files !== 1 ||
+                  labels.some(name => ['review:approved','security','risk:high'].includes(name)) ||
+                  secondaries.length !== Number(assigned) || (assigned && secondaries[0] !== label))
+                throw Error('The qualification PR, comparison or labels changed');
+            };
+            await readPR();
+            const {data: comparison} = await github.rest.repos.compareCommitsWithBasehead({
+              ...repo, basehead:`${base}...${head}`, per_page:1,
+            });
+            const [file] = comparison.files || [];
+            if (comparison.base_commit?.sha !== base || comparison.files?.length !== 1 ||
+                file?.filename !== 'README.md' || file.status !== 'modified' ||
+                !Number.isSafeInteger(file.changes) || file.changes < 1 || file.changes > 12)
+              throw Error('The pilot accepts only its small immutable README comparison');
+            const [timeline, comments, reviews] = await Promise.all([
+              github.paginate(github.rest.issues.listEvents, {...issue,per_page:100}),
+              github.paginate(github.rest.issues.listComments, {...issue,per_page:100}),
+              github.paginate(github.rest.pulls.listReviews, {...pull,per_page:100}),
+            ]);
+            const copilot = review => review.user?.login === copilotLogin;
+            const rabbitSkip = /^<!-- coderabbit-ai-generated:v1 -->\s*<!-- This is an auto-generated comment: summarize by coderabbit\.ai -->\s*<!-- This is an auto-generated comment: skip review by coderabbit\.ai -->/;
+            if (timeline.some(event => secondaryLabel(event.label?.name?.toLowerCase() || '')) ||
+                reviews.some(review => !copilot(review) && review.user?.type === 'Bot') ||
+                comments.some(comment => otherVendors.includes(comment.user?.login) ||
+                  (comment.user?.login === 'coderabbitai[bot]' && !rabbitSkip.test(comment.body || ''))))
+              throw Error('Another secondary assignment or review already exists');
+            const seed = `${repoId}:${number}:v1`;
+            const digest = createHash('sha256').update(JSON.stringify([head,base,'main'])).digest('hex');
+            const assignment = `<!-- mv2sa-assignment:${seed}:`;
+            const dispatch = `<!-- mv2sa-dispatch:${seed}:`;
+            const trusted = comments.filter(comment => [actor,'github-actions[bot]'].includes(comment.user?.login));
+            const reservations = trusted.filter(comment => comment.body?.startsWith(assignment));
+            if (trusted.some(comment => comment.body?.startsWith(dispatch) ||
+                comment.body?.startsWith(`<!-- mv2sa-legacy-custom:${seed} -->`) ||
+                /<!-- pr-review-(?:meta|advisory|attempt|progress) \{[^\n]*\} -->\s*$/.test(comment.body || '')))
+              throw Error('A dispatcher has already claimed or attempted this PR');
+            const marker = `${assignment}coderabbit -->`;
+            const reservation = `${marker}\nInitial revision: ${digest}\nQualification only: mv2sa/.github#70.`;
+            if (phase === 'reserve') {
+              if (reservations.length) throw Error('A qualification reservation already exists');
+              await readPR();
+              await github.rest.issues.createComment({...issue,body:reservation});
+              return;
+            }
+            if (reservations.length !== 1 || reservations[0].user.login !== actor || reservations[0].body !== reservation)
+              throw Error('The pinned CodeRabbit reservation is missing or no longer applies');
+            if (!reviews.some(review => copilot(review) && review.commit_id === head &&
+                review.state === 'COMMENTED' && review.body?.trim() &&
+                !/^Copilot was unable to review/i.test(review.body.trim())))
+              throw Error('Native Copilot has not assessed this head');
+            // Public status read, without sending the installation credential.
+            const reply = await fetch(`https://api.github.com/repos/mv2sa/agent-toolkit/commits/${head}/check-runs?filter=all&per_page=100`, {
+              headers:{Accept:'application/vnd.github+json'},
+            });
+            if (!reply.ok) throw Error('Cannot verify existing vendor checks');
+            const checks = await reply.json();
+            if (!Array.isArray(checks.check_runs) || checks.total_count !== checks.check_runs.length ||
+                checks.check_runs.some(check => /coderabbit|sourcery|heydeer|codeant/i.test(`${check.app?.slug} ${check.name}`) &&
+                  check.conclusion !== 'skipped'))
+              throw Error('Existing vendor activity must be reconciled before dispatch');
+            const receipt = `${dispatch}coderabbit:${digest} -->`;
+            await readPR();
+            const {data: claim} = await github.rest.issues.createComment({
+              ...issue, body:`${receipt}\nLabel dispatch pending for ${head}. Run: ${context.runId}`,
+            });
+            await readPR();
+            await github.rest.issues.addLabels({...issue,labels:[label]});
+            await readPR(true);
+            await github.rest.issues.updateComment({...repo,comment_id:claim.id,
+              body:`${receipt}\nDispatch recorded. Label applied to ${head}; verify vendor coverage separately. Run: ${context.runId}`,
+            });

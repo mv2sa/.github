@@ -47,6 +47,30 @@ If delivery is uncertain, preserve the receipt and inspect vendor activity.
 The pilot is dormant unless both of its variables are configured. The central
 poller must be disabled and drained, with its rotation policy unset.
 
+### Toolkit CodeRabbit qualification
+
+For [#70](https://github.com/mv2sa/.github/issues/70), the owner can dispatch
+`review-pilot.yml` on `main` using the existing central GitHub App and the
+`central-review` environment. The pilot is dormant until
+`TOOLKIT_CODERABBIT_CANARY_PR` is set to the number of the Toolkit qualification
+draft. Toolkit keeps its own intake and branch protections.
+
+1. Open one README-only draft from `qualify/70-coderabbit` to Toolkit `main`.
+   Mark it as qualification evidence excluded from prospective observation.
+   Set the variable to that PR number and dispatch `reserve` with the PR number
+   and full head and base SHAs. Verify the App's reservation before marking it
+   ready. The reservation fences out the central legacy review.
+2. Verify native Copilot completed a substantive review of that head and no
+   secondary has run. Dispatch `dispatch` with the same inputs. The App adds
+   only `reviewer:coderabbit`. A pending receipt means the label write may have
+   happened; inspect the timeline instead of repeating it.
+3. Record the label event, actor, comparison, vendor check and run ID. Allow 30
+   minutes for an assessment or skip, and verify billing separately. After a
+   successful review, check that a later push is silent and use
+   [Toolkit #52](https://github.com/mv2sa/agent-toolkit/runs/162275065868) as the
+   unassigned control. Close the qualification PR after the pilot and clear
+   `TOOLKIT_CODERABBIT_CANARY_PR`. Preserve the reservation and dispatch receipts.
+
 ### Verify a hosted pilot run
 
 Open the Actions run linked to the owner's command. Other comments can produce

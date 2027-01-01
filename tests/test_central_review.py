@@ -358,6 +358,21 @@ class CentralReviewTests(unittest.TestCase):
                             commentsByPr={"agent-toolkit#57": comments})["outputs"]
         self.assertEqual(json.loads(out["targets"])[0]["trigger"], "manual")
 
+    def test_qualification_reservation_fences_only_its_pr_from_legacy_benchmark(self):
+        repo = {"id": 1494876355, "name": "agent-toolkit", "full_name": "mv2sa/agent-toolkit",
+                "owner": {"login": "mv2sa"}, "private": False, "default_branch": "main"}
+        prs = [self.make_pr(number=n) for n in (76, 77)]
+        copilot = [{"user": {"login": "copilot-pull-request-reviewer[bot]"},
+                    "commit_id": prs[0]["head"]["sha"], "state": "COMMENTED", "body": "Reviewed."}]
+        out = self.run_scan(
+            repos=[repo], prsByRepo={"agent-toolkit": prs}, benchmarkPct=100, reviewBotLogin="spell-decomposer[bot]",
+            commentsByPr={"agent-toolkit#76": [{"id": 10, "user": {"login": "spell-decomposer[bot]"},
+                "body": "<!-- mv2sa-assignment:1494876355:76:v1:coderabbit -->\nQualification only."}]},
+            reviewsByPr={f"agent-toolkit#{pr['number']}": copilot for pr in prs},
+        )["outputs"]
+        targets = json.loads(out["targets"])
+        self.assertEqual([(target["pr_number"], target["trigger"]) for target in targets], [(77, "benchmark")])
+
     def test_rotation_deferrals_leave_capacity_for_required_legacy_work(self):
         import hashlib
         from datetime import datetime, timezone
