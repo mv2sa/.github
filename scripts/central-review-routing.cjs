@@ -1,7 +1,8 @@
 const { createHash } = require('node:crypto');
 
 const NOISE_FILE_RE = /(^|\/)(docs\/|__snapshots__\/|dist\/|build\/)|\.(md|snap|min\.js)$|(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock)$/i;
-const TEST_FILE_RE = /(^|\/)(tests?\/|__tests__\/|test_[^/]+\.py$)|(_test\.go|\.(test|spec)\.[a-z0-9]+)$/i;
+const TEST_DIRECTORY_RE = /(?:^|\/)(?:tests?|__tests__)\//i;
+const TEST_FILE_RE = /(?:(?:^|\/)test_[^/]+\.py|_test\.go|\.(?:test|spec)\.[a-z0-9]+)$/i;
 const STRICT_RISK_RE = /(^|\/)(?!(author|tokeni[sz]|secretar)[a-z]*)(auth|permissions|security|crypto|billing|migration|schema|database|concurrency|secret|token|oauth|rbac)/i;
 
 function parseModelList(raw) {
@@ -89,7 +90,8 @@ function tierFromRequest(tierOverride, labels) {
 
 function tierFromFiles(files, lineThreshold, fileThreshold) {
   if (files.length >= 3000) return { tier: 'high', reason: 'files>=3000' };
-  const isProdPath = (p) => Boolean(p) && !NOISE_FILE_RE.test(p) && !TEST_FILE_RE.test(p);
+  const isProdPath = (p) => Boolean(p) && !NOISE_FILE_RE.test(p) &&
+    !TEST_DIRECTORY_RE.test(p) && !TEST_FILE_RE.test(p);
   const prodFiles = files.filter((f) => {
     const cur = String(f?.filename || '');
     const prev = String(f?.previous_filename || '');

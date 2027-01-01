@@ -55,6 +55,13 @@ class CentralReviewTests(unittest.TestCase):
         ], 800, 10), {tier: 'high', reason: 'strict_risk_path'});
         assert.deepEqual(routing.tierFromFiles([{filename: 'src/main.js', additions: 800}], 800, 10),
           {tier: 'high', reason: 'prod_lines=800>=800'});
+        const testPaths = ['src/tests/main.js', 'src/__tests__/main.js', 'src/TEST_main.PY',
+          'src/main_test.go', 'src/main.spec.ts'];
+        assert.deepEqual(routing.tierFromFiles(testPaths.map(filename => ({filename, additions: 800})), 800, 10),
+          {tier: 'routine', reason: 'prod_lines=0,prod_files=0'});
+        const productionPaths = ['src/contests/main.js', 'src/test_main.py.bak', 'src/main_test.go/data.js'];
+        assert.deepEqual(routing.tierFromFiles(productionPaths.map(filename => ({filename, additions: 800})), 800, 10),
+          {tier: 'high', reason: 'prod_lines=2400>=800'});
         assert.deepEqual(routing.orderModels('mv2sa/repo', 1, ['a#high'], ['a#high', 'b']), {
           models: 'a#high,b', delta_models: 'a#high,b',
         });
