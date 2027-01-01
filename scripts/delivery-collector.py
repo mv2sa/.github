@@ -389,11 +389,11 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     }
 
 
-def due_for_refresh(entry, window, now, *, lifecycle_pending, blocked_captures=()):
-    if entry["source_failed"]:
+def due_for_refresh(entry, window, now, *, lifecycle_pending, corrupt=False, blocked_captures=()):
+    if entry.get("source_failed"):
         return True
     if lifecycle_pending:
-        if entry["record"]["pr"]["state"] == "open":
+        if corrupt or entry["record"]["pr"]["state"] == "open":
             return True
         if any(key not in entry.get("outcomes_at_cutoff", {}) and now >= parse_ts(window[key])
                for key in ("end", "lifecycle_until")):
@@ -465,8 +465,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         numbers = set(repair[repo]) if repair is not None else pending | {
             number for number, item in pulls.items()
             if bad_captures.get(number, ()) is not None
-            and (should_scan if number in corrupt_pulls else due_for_refresh(
-                item, window, now, lifecycle_pending=should_scan, blocked_captures=bad_captures.get(number, ())))
+            and due_for_refresh(item, window, now, lifecycle_pending=should_scan,
+                                corrupt=number in corrupt_pulls, blocked_captures=bad_captures.get(number, ()))
         }
         if should_scan:
             floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)

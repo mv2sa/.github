@@ -230,6 +230,10 @@ def repository_integrity(repo, bucket, record_digest, validate_milestone):
     corrupt = {}
     bad_captures = {}
     for number, entry in bucket["pulls"].items():
+        if not isinstance(entry, dict):
+            corrupt[number] = "record_identity"
+            bad_captures[number] = None
+            continue
         record = entry.get("record")
         if not record_belongs_to(record, repo, number):
             corrupt[number] = "record_identity"
