@@ -10,7 +10,6 @@ import runpy
 
 
 COUNTER = runpy.run_path(str(Path(__file__).with_name("review-exchanges.py")))
-REVIEW_EVIDENCE = runpy.run_path(str(Path(__file__).with_name("review-evidence.py")))
 REVIEWER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,72}(?:\[bot\])?\Z")
 SOURCES = frozenset({"review", "comment", "dismissed", "failure", "invalid"})
 FAILURE_CATEGORY = re.compile(r"[a-z][a-z0-9_-]{0,39}\Z")
@@ -138,13 +137,6 @@ def _model_name(model):
         return "unknown"
     label = f"{provider}/{name}#{effort}"
     return label if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}", label) else "unknown"
-
-
-def ledger_digest_matches(record):
-    stable = {key: value for key, value in record.items() if key not in (
-        "record_digest", "collected_at", "first_observed_at", "last_observed_at", "source_watermark",
-    )}
-    return REVIEW_EVIDENCE["digest12"](stable) == record.get("record_digest")
 
 
 def expectation_key(record):

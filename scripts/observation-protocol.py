@@ -48,6 +48,7 @@ RP = _load_sibling("_mv2sa_resolve_policy_for_observation", "resolve-policy.py")
 DR = RP.DR
 INV = DR.INV
 EXCHANGE = _load_sibling("_mv2sa_observation_exchange", "observation-exchange.py")
+BASE = _load_sibling("_mv2sa_observation_delivery_baseline", "delivery-baseline.py")
 
 SCHEMA_VERSION = 1
 BASELINE_KIND = "observation_baseline"
@@ -1063,7 +1064,7 @@ def _keep_exchange_projection(raw, pr, merge, path, expected_reviewers):
     if "review_exchange" not in facts and expectation_key not in expected_reviewers:
         return {}
     identity = f"delivery:v1:{raw['repository']['repo'].lower()}#{pr['number']}"
-    if raw.get("record_id") != identity or not EXCHANGE.ledger_digest_matches(raw):
+    if raw.get("record_id") != identity or BASE.record_digest(raw) != raw.get("record_digest"):
         raise ProtocolError(f"{path} has an invalid delivery record identity or digest")
     return {"exchange_record": {
         "pr": {key: pr.get(key) for key in ("base_ref", "base_sha")},
