@@ -74,11 +74,11 @@ assume removing a label cancels an accepted request.
 | `reviewer:coderabbit` | Adding this label can start CodeRabbit. |
 | `reviewer:heydeer` | The workflow posts a HeyDeer command. |
 | `reviewer:sourcery` | The workflow adds `sourcery-review` separately. Sourcery removes it after processing. |
-| `reviewer:codeant` | The workflow posts a CodeAnt command. |
 
-`no-ants-allowed` is the CodeAnt exclusion label. It requires a matching
-exclusion rule in CodeAnt. Creating the label does not enable that rule or
-assign a reviewer. Applying it after a review starts may be too late.
+CodeAnt is retired. `reviewer:codeant` remains readable on historical PRs and is
+no longer assigned or provisioned. Preserve past assignments and existing
+`no-ants-allowed` exclusions. The exclusion label is no longer provisioned and
+still suppresses CodeAnt where an installation has the matching exclusion rule.
 
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
