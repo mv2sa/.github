@@ -290,10 +290,13 @@ def _mask_inline_code(text):
                 break
             cursor = comment_end + 3
             continue
-        if text[cursor] != "`" or _backtick_is_escaped(text, cursor):
+        if text[cursor] != "`":
             cursor += 1
             continue
         run_end, _run_length = run_by_start[cursor]
+        if _backtick_is_escaped(text, cursor):
+            cursor = run_end
+            continue
         closing = next_run[cursor]
         if closing is None:
             cursor = run_end

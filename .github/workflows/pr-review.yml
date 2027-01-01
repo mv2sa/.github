@@ -1968,10 +1968,13 @@ jobs:
                           break
                       cursor = comment_end + 3
                       continue
-                  if body[cursor] != "`" or escaped_backtick(cursor):
+                  if body[cursor] != "`":
                       cursor += 1
                       continue
                   run_end, _run_length = run_by_start[cursor]
+                  if escaped_backtick(cursor):
+                      cursor = run_end
+                      continue
                   closing = next_run[cursor]
                   if closing is None:
                       cursor = run_end
@@ -2847,11 +2850,15 @@ jobs:
                   cursor = commentEnd + 3;
                   continue;
                 }
-                if (fenced[cursor] !== "`" || escapedBacktick(fenced, cursor)) {
+                if (fenced[cursor] !== "`") {
                   cursor += 1;
                   continue;
                 }
                 const [runEnd] = runByStart.get(cursor);
+                if (escapedBacktick(fenced, cursor)) {
+                  cursor = runEnd;
+                  continue;
+                }
                 const closing = nextRun.get(cursor);
                 if (closing === null) {
                   cursor = runEnd;

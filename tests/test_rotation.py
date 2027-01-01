@@ -265,6 +265,14 @@ class Rotation(unittest.TestCase):
             + " -->"
         )
         self.assertEqual(len(scope["prior_findings"](item)), 1)
+        for ticks in ("``", "```"):
+            with self.subTest(ticks=ticks):
+                item["body"] = (
+                    "Literal " + "\\" + ticks + " before marker.\n<!-- pr-review-findings:v1 "
+                    + json.dumps(escaped_payload)
+                    + " -->"
+                )
+                self.assertEqual(len(scope["prior_findings"](item)), 1)
         item["body"] = marker
         self.assertEqual(findings[0]["evidence_digest"], hashlib.sha256(
             json.dumps({

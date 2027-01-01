@@ -366,6 +366,31 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(result["findingCoverage"][0]["status"], "present")
         self.assertEqual(len(result["findings"]), 1)
 
+    def test_escaped_multi_backtick_runs_do_not_crash_marker_extraction(self):
+        for index, ticks in enumerate(("``", "```"), start=93):
+            with self.subTest(ticks=ticks):
+                row = comment(index, meta(verdict="approved"), None)
+                finding = dict(
+                    path="src/auth.ts",
+                    line=42,
+                    severity="P2",
+                    category="security",
+                    title="Check `value`.",
+                    evidence="The check needs clarification.",
+                )
+                marker = "<!-- pr-review-findings:v1 " + json.dumps(
+                    dict(schema_version=1, status="present", findings=[finding]),
+                    separators=(",", ":"),
+                ) + " -->"
+                row["body"] = row["body"].replace(
+                    "<!-- pr-review-meta ",
+                    "Literal " + "\\" + ticks + " before marker.\n"
+                    + marker + "\n<!-- pr-review-meta ",
+                )
+                result = run_collect([row])
+                self.assertEqual(result["findingCoverage"][0]["status"], "present")
+                self.assertEqual(len(result["findings"]), 1)
+
     def test_unpaired_surrogate_in_finding_text_is_invalid_not_fatal(self):
         row = comment(89, meta(verdict="needs-changes"), None)
         finding = dict(
