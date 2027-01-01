@@ -238,6 +238,12 @@ def private_record(record, repos, labels):
 def source_failed(record):
     """Retry source failures; expected attribution/coverage gaps are reported by 2.8."""
     for gap in record["missing_data"]:
+        if (
+            gap.get("section") == "review_evidence"
+            and gap.get("field") == "comment_edit_statuses"
+            and gap.get("reason") == "unavailable"
+        ):
+            return True
         if gap["reason"] == "not_found" and str(gap["field"]).startswith("check_runs:"):
             # GitHub can no longer resolve an old force-pushed revision; retain the explicit gap.
             continue

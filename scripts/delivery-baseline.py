@@ -2891,8 +2891,8 @@ def _analyze_reviews_and_corrections(
                 and str(other["row"].get("actor") or UNKNOWN) == actor
                 and str(other["row"].get("head") or "") == head
                 and not other["row"].get("advisory")
-                and str(other["row"].get("state") or "").lower() == "approved"
-                and not REV._is_incomplete_row(other["row"])
+                and not other["row"].get("benchmark")
+                and REV.approved(other["row"])
                 and _same_base_eligible(other["row"])
             ]
             supersede_at = same_head_supersede[0] if same_head_supersede else None
@@ -3240,6 +3240,10 @@ def _extract_merge_wait_with_reviews(
             continue
         state = str(row.get("state") or "").lower()
         if state not in REV.DECISION_STATES:
+            continue
+        if row.get("benchmark"):
+            continue
+        if state == "approved" and not REV.approved(row):
             continue
         if REV._is_incomplete_row(row) and state not in REV.BLOCKING_STATES:
             continue

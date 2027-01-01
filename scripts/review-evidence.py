@@ -1807,7 +1807,12 @@ def report(entries, central_reviewer=None):
         ]
         unverified_custom = [
             r for r in final
-            if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+            if r["actor"] == "custom"
+            and (
+                r.get("current") is None
+                or (r.get("current") is True and not _positive_decision_route_valid(r))
+            )
+            and not _is_incomplete_row(r)
             and not r.get("advisory") and not r.get("benchmark")
             and r.get("kind") != "trust-boundary"
             and not _custom_route_disputed(r)

@@ -498,6 +498,16 @@ class CollectorTests(unittest.TestCase):
                   lambda *_: {}, lambda _: None)
         self.assertEqual(bucket["scanned_through"], C.fmt_ts(NOW))
 
+    def test_unavailable_comment_edit_status_lookup_is_retryable(self):
+        collected = record()
+        collected["missing_data"].append({
+            "section": "review_evidence",
+            "field": "comment_edit_statuses",
+            "reason": "unavailable",
+        })
+
+        self.assertTrue(C.source_failed(collected))
+
     def test_final_catch_up_refreshes_quiet_open_pr_and_keeps_late_close_outside_cutoff(self):
         state = C.new_state(self.window, [REPO])
         C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: record(),

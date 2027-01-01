@@ -3140,6 +3140,65 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         self.assertEqual(rec_comp["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1500)
         self.assertTrue(rec_comp["merge"]["approved_on_final_at_merge"])
 
+    def test_disputed_and_policy_only_approvals_do_not_close_correction_windows(self):
+        scenarios = ("conflicting_provenance", "incomplete_provenance", "trust_boundary")
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                snap = _full_snapshot(with_agent_spans=True)
+                snap["issue_events"] = [e for e in snap["issue_events"] if e.get("event") == "merged"]
+                snap["statuses"] = [snap["statuses"][0]]
+                snap["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+                blocker = _custom_review_comment(
+                    50015,
+                    head=H2,
+                    verdict="needs-changes",
+                    round_num=2,
+                    created_at="2026-01-01T10:33:00Z",
+                    mode="delta",
+                )
+                approval = _custom_review_comment(
+                    5002,
+                    head=H2,
+                    verdict="approved",
+                    round_num=3,
+                    created_at="2026-01-01T10:35:00Z",
+                    mode="delta",
+                )
+
+                if scenario == "conflicting_provenance":
+                    marker = "<!-- pr-review-provenance:v1 "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    provenance = json.loads(payload)
+                    provenance["verdict"] = "needs-changes"
+                    approval["body"] = prefix + marker + json.dumps(provenance) + " -->" + suffix
+                elif scenario == "incomplete_provenance":
+                    marker = "<!-- pr-review-provenance:v1 "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    provenance = json.loads(payload)
+                    provenance.pop("base_sha")
+                    approval["body"] = prefix + marker + json.dumps(provenance) + " -->" + suffix
+                else:
+                    marker = "<!-- pr-review-meta "
+                    prefix, payload = approval["body"].split(marker, 1)
+                    payload, suffix = payload.split(" -->", 1)
+                    metadata = json.loads(payload)
+                    metadata["kind"] = "trust-boundary"
+                    approval["body"] = prefix + marker + json.dumps(metadata) + " -->" + suffix
+
+                snap["comments"].insert(1, blocker)
+                snap["comments"][2] = approval
+                record = db.build_from_snapshot(snap)
+                by_id = {
+                    (row["review_ref"]["source"], row["review_ref"]["id"]): row
+                    for row in record["timing"]["per_review_overhead"]["reviews"]
+                }
+
+                self.assertEqual(by_id[("comment", 50015)]["follow_up_correction_seconds"], 1620)
+                self.assertFalse(record["merge"]["approved_on_final_at_merge"])
+                self.assertEqual(record["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

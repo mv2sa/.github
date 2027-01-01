@@ -1712,6 +1712,25 @@ class Completeness(unittest.TestCase):
         )
         self.assertEqual(len(out["invalidEvidence"]), 2)
 
+    def test_incomplete_noncontradictory_binding_is_unverified_even_when_metadata_is_current(self):
+        entry = self.entry(
+            10,
+            [comment(10, meta(), prov(base_sha=None))],
+            [native(20, H2)],
+        )
+        key = f"mv2sa/example#10@{H2[:7]}"
+        row = entry[1]["atMerge"]["finalRevision"][0]
+        self.assertIs(row["current"], True)
+        self.assertFalse(MOD["_positive_decision_route_valid"](row))
+        self.assertFalse(MOD["_custom_route_disputed"](row))
+
+        out = report([entry])
+
+        self.assertEqual(out["pairs"]["unverified"], [key])
+        self.assertEqual(out["pairs"]["nativeOnly"], [])
+        self.assertEqual(out["finalCoverage"]["baseUnverified"], [key])
+        self.assertTrue(out["incomplete"])
+
     def test_empty_status_digest_with_missing_body_block_is_reported(self):
         out = report([self.entry(1, [comment(1, meta(), prov())], digest="a" * 12)])
         self.assertEqual(out["digestDiscrepancies"][0]["kind"], "body_block_absent")
