@@ -126,7 +126,14 @@ class Replay:
         stamp = self._stamp()
         user = {"login": actor, "type": "Bot" if actor.endswith("[bot]") else "User"}
         issue = f"https://api.github.com/repos/{self.state['repository']['full_name']}/issues/{self.pr['number']}"
-        self.state["comments"].append(dict(stamp, user=user, issue_url=issue, updated_at=stamp["created_at"], body=body))
+        self.state["comments"].append(dict(
+            stamp,
+            node_id=f"IC_kw_{stamp['id']}",
+            user=user,
+            issue_url=issue,
+            updated_at=stamp["created_at"],
+            body=body,
+        ))
         self.state["timeline"].append(dict(stamp, event="commented", actor=user))
         return stamp["id"]
 
@@ -237,11 +244,41 @@ class Replay:
         path = f"repos/{self.state['repository']['full_name']}"
         number = self.pr["number"]
         pr_path = f"{path}/pulls/{number}"
+        comments = [
+            {
+                **comment,
+                "node_id": comment.get("node_id") or f"IC_kw_{comment['id']}",
+            }
+            for comment in self.state["comments"]
+        ]
         pages = {f"{pr_path}/reviews?per_page=100": self.state["reviews"],
                  f"{pr_path}/comments?per_page=100": [],
-                 f"{path}/issues/{number}/comments?per_page=100": self.state["comments"]}
+                 f"{path}/issues/{number}/comments?per_page=100": comments}
 
-        def reply(args):
+        def reply(args, **kwargs):
+            if args[:3] == ["gh", "api", "graphql"]:
+                nodes = [
+                    {
+                        "id": comment.get("node_id") or f"IC_kw_{comment['id']}",
+                        "lastEditedAt": comment.get("last_edited_at"),
+                    }
+                    for comment in comments
+                ]
+                return json.dumps([{
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "comments": {
+                                    "nodes": nodes,
+                                    "pageInfo": {
+                                        "hasNextPage": False,
+                                        "endCursor": None,
+                                    },
+                                },
+                            },
+                        },
+                    },
+                }])
             if args == ["gh", "api", pr_path]:
                 return json.dumps(self.pr)
             rows = pages[args[-1]]

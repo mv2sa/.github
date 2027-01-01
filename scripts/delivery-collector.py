@@ -239,6 +239,12 @@ def private_record(record, repos, labels):
 def source_failed(record):
     """Retry source failures; expected attribution/coverage gaps are reported by 2.8."""
     for gap in record["missing_data"]:
+        if (
+            gap.get("section") == "review_evidence"
+            and gap.get("field") == "comment_edit_statuses"
+            and gap.get("reason") == "unavailable"
+        ):
+            return True
         if gap["reason"] == "not_found" and str(gap["field"]).startswith("check_runs:"):
             # GitHub can no longer resolve an old force-pushed revision; retain the explicit gap.
             continue
@@ -262,7 +268,16 @@ def preserve_history(previous, record, *, recovering=False):
     new = latest["collection_evidence"]
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
-        unique = {json.dumps(item, sort_keys=True): item for item in old.get(field, []) + new.get(field, [])}
+        prior_rows = old.get(field, [])
+        prior_contract_version = old.get("trust_contract_version")
+        if field in {"checkpoints", "benchmark_attempts"} and (
+            type(prior_contract_version) is not int
+            or prior_contract_version != BASE.COLLECTION_EVIDENCE_TRUST_VERSION
+        ):
+            # Older ledgers lack publisher/edit-status guarantees and cannot be revalidated
+            # from the sanitized reference-only rows, so do not restore their comment evidence.
+            prior_rows = []
+        unique = {json.dumps(item, sort_keys=True): item for item in prior_rows + new.get(field, [])}
         new[field] = sorted(unique.values(), key=lambda item: (item["at"] or "", item["id"] or 0))
     current_refs = {(row["source"], row["id"], row["head"]) for row in record["review_evidence"]["entries"]}
     for revision in latest["revisions"]:
@@ -349,13 +364,19 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     if capture_start is not None and facts["start"] != capture_start:
         raise ObservationConflict("start", first)
     checkpoints = facts["checkpoints"]
-    latest_approval = max((entry["submitted"] or "" for entry in record["review_evidence"]["entries"]
-                           if entry["actor"] == "custom" and entry["state"] == "approved"
-                           and entry["current"] is True and not entry["advisory"]), default="")
+    approval_times = [
+        submitted
+        for entry in record["review_evidence"]["entries"]
+        if entry.get("technical_approval_eligible") is True
+        and (submitted := parse_ts(entry.get("submitted"))) is not None
+    ]
+    latest_approval = max(approval_times, default=None)
     capped = any(
         item["head"] == pr["head_sha"] and item["base_ref"] == pr["base_ref"]
         and item["base_sha"] is not None and item["base_sha"] == pr["base_sha"]
-        and (item["at"] or "") > latest_approval for item in checkpoints
+        and (checkpoint_at := parse_ts(item.get("at"))) is not None
+        and (latest_approval is None or checkpoint_at >= latest_approval)
+        for item in checkpoints
     )
     abandoned = facts["abandoned"] or any(
         event["abandoned"] and event["at"] == pr["closed_at"] for event in facts["lifecycle"]

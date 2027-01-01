@@ -15,12 +15,19 @@ UNKNOWN = "unknown"
 GATE_CONTEXT = "mv2sa/review-gate"
 PROVENANCE_CONTEXT = "mv2sa/pr-provenance"
 STATUS_PUBLISHER = "github-actions[bot]"
+SHARED_WORKFLOW_BOT = STATUS_PUBLISHER
 STATE_LABEL = re.compile(r"^(review|human):")
 UNABLE = re.compile(r"^Copilot was unable to review this pull request\b", re.I)
 INLINE_WRAPPER = re.compile(
     r"^Spell Decomposer attached \d+ inline blocker annotation\(s\) for HEAD `[0-9a-f]{7,40}`\.?$"
 )
 FINDINGS_MARKER_PREFIX = "pr-review-findings:v1"
+ASSIGNMENT_RECEIPT_RE = re.compile(
+    r"^<!-- mv2sa-assignment:\d+:\d+:v1:[a-z0-9-]+ -->"
+)
+DISPATCH_RECEIPT_RE = re.compile(
+    r"^<!-- mv2sa-dispatch:\d+:\d+:v1:[a-z0-9-]+:[0-9a-f]{64} -->"
+)
 FINDING_CATEGORIES = {
     "correctness",
     "security",
@@ -66,14 +73,102 @@ def _is_incomplete_row(row):
     return cov is not None and str(cov).upper() != "COMPLETE"
 
 
+def _trusted_review_bot(value):
+    """Return a dedicated GitHub App login, never the shared Actions identity."""
+    if not isinstance(value, str):
+        return None
+    login = value.strip()
+    if (
+        not login
+        or login.lower() == SHARED_WORKFLOW_BOT
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+\[bot\]", login)
+    ):
+        return None
+    return login
+
+
+def _configured_review_bot(value, source):
+    login = _trusted_review_bot(value)
+    if login is None:
+        return dict(
+            status="unverified",
+            login=None,
+            source=source,
+            reason="shared_or_invalid_publisher_identity",
+        )
+    return dict(status="configured", login=login, source=source)
+
+
 def approved(row):
-    return str(row["state"]).lower() == "approved" and not _is_incomplete_row(row)
+    return (
+        str(row["state"]).lower() == "approved"
+        and not _is_incomplete_row(row)
+        and row.get("kind") != "trust-boundary"
+        and _positive_decision_route_valid(row)
+    )
+
+
+def _positive_decision_route_valid(row):
+    """Allow absent legacy routes, but never credit disputed custom provenance."""
+    if row.get("source") != "comment" and row.get("actor") != "custom":
+        return True
+    if "provenance" not in row and "route" not in row:
+        return True
+    route_data = row.get("route")
+    route_status = route_data.get("status") if isinstance(route_data, dict) else None
+    provenance = row.get("provenance")
+    if route_status == "absent" and provenance in (None, "absent"):
+        return True
+    if route_status != "present" or provenance not in (None, "present"):
+        return False
+    binding = route_data.get("revisionBinding")
+    return (
+        isinstance(binding, dict)
+        and all(
+            isinstance(row.get(key), str) and bool(row[key])
+            for key in ("head", "baseSha", "base")
+        )
+        and binding.get("headSha") == row.get("head")
+        and binding.get("baseSha") == row.get("baseSha")
+        and binding.get("baseRef") == row.get("base")
+    )
+
+
+def _custom_route_disputed(row):
+    """Exclude contradictory provenance while preserving incomplete bindings as unverified."""
+    if row.get("source") != "comment" and row.get("actor") != "custom":
+        return False
+    if "provenance" not in row and "route" not in row:
+        return False
+    route_data = row.get("route")
+    route_status = route_data.get("status") if isinstance(route_data, dict) else None
+    provenance = row.get("provenance")
+    if route_status == "absent" and provenance in (None, "absent"):
+        return False
+    if route_status != "present" or provenance not in (None, "present"):
+        return True
+    binding = route_data.get("revisionBinding")
+    if not isinstance(binding, dict):
+        return False
+    return any(
+        isinstance(row.get(row_key), str)
+        and bool(row[row_key])
+        and isinstance(binding.get(binding_key), str)
+        and bool(binding[binding_key])
+        and row[row_key] != binding[binding_key]
+        for row_key, binding_key in (
+            ("head", "headSha"),
+            ("baseSha", "baseSha"),
+            ("base", "baseRef"),
+        )
+    )
 
 
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
     and no unresolved final-head dismissal could have been a blocker.
-    Blocking decisions (needs-changes / changes_requested) always count even with INCOMPLETE coverage."""
+    Blocking decisions (needs-changes / changes_requested) remain effective when same-head
+    revision binding is unknown or coverage is INCOMPLETE."""
     if unresolved_dismissals:
         return False
     latest = {}
@@ -81,9 +176,22 @@ def approved_on(final, unresolved_dismissals=False):
         (
             r for r in final
             if not r.get("advisory")
-            and r.get("current") is True
+            and not r.get("benchmark")
             and str(r["state"]).lower() in DECISION_STATES
+            and (
+                r.get("current") is True
+                or r.get("current") is None
+                and str(r["state"]).lower() in BLOCKING_STATES
+            )
+            and (
+                str(r["state"]).lower() in BLOCKING_STATES
+                or r.get("kind") != "trust-boundary"
+            )
             and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
+            and (
+                str(r["state"]).lower() in BLOCKING_STATES
+                or _positive_decision_route_valid(r)
+            )
         ),
         key=lambda r: (r["submitted"], r["id"]),
     ):
@@ -161,6 +269,11 @@ def route(prov, meta):
             status = "malformed"
         elif suc is not None and not _valid_model_dict(suc):
             status = "malformed"
+        elif prov.get("coverage") is not None and (
+            not isinstance(prov.get("coverage"), str)
+            or prov["coverage"].upper() not in ("COMPLETE", "INCOMPLETE")
+        ):
+            status = "malformed"
 
     configured, attempts, succeeded = [], [], None
     if status == "present":
@@ -170,9 +283,23 @@ def route(prov, meta):
         if succeeded and declared and succeeded["provider"] != UNKNOWN and succeeded["model"] != UNKNOWN:
             if declared != f"{succeeded['provider']}/{succeeded['model']}":
                 conflicts.append("succeeded_model_differs_from_meta")
-        for prov_key, meta_key in (("round", "round"), ("mode", "mode"), ("verdict", "verdict")):
+        for prov_key, meta_key in (
+            ("base_ref", "base"),
+            ("base_sha", "baseSha"),
+            ("round", "round"),
+            ("mode", "mode"),
+            ("verdict", "verdict"),
+        ):
             if prov.get(prov_key) is not None and meta.get(meta_key) is not None and prov[prov_key] != meta[meta_key]:
                 conflicts.append(f"{prov_key}_differs_from_meta")
+        prov_coverage = prov.get("coverage")
+        meta_coverage = meta.get("coverage")
+        if (
+            isinstance(prov_coverage, str)
+            and isinstance(meta_coverage, str)
+            and prov_coverage.upper() != meta_coverage.upper()
+        ):
+            conflicts.append("coverage_differs_from_meta")
         if conflicts:
             status = "conflict"
             configured, attempts, succeeded = [], [], None
@@ -187,16 +314,49 @@ def route(prov, meta):
             elif all(a["outcome"] == "succeeded" for a in before):
                 fallback = False
 
+    revision_binding = None
+    if isinstance(prov, dict):
+        def binding_value(key, limit):
+            value = prov.get(key)
+            return value if isinstance(value, str) and 0 < len(value) <= limit else None
+
+        revision_binding = dict(
+            headSha=binding_value("head_sha", 64),
+            baseSha=binding_value("base_sha", 64),
+            baseRef=binding_value("base_ref", 255),
+        )
+
     return dict(
         status=status,
         source="provenance" if (status == "present" and succeeded) else None,
         declaredModel=declared,
+        revisionBinding=revision_binding,
         configured=configured,
         attempts=attempts,
         succeeded=succeeded,
         fallback=fallback,
         conflicts=conflicts,
     )
+
+
+def _comment_provenance(body):
+    """Parse one workflow provenance footer; distinguish absence from malformed evidence."""
+    if not isinstance(body, str):
+        return None
+    marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
+    if not marker_count:
+        return None
+    match = re.search(
+        r'\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n'
+        r'<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$',
+        body,
+    )
+    if marker_count != 1 or not match:
+        return ""
+    try:
+        return json.loads(match[1])
+    except (json.JSONDecodeError, RecursionError):
+        return ""
 
 
 def _canon(value):
@@ -620,14 +780,227 @@ def _matches_inline_wrapper(review):
     )
 
 
+def _valid_review_meta(meta):
+    if not isinstance(meta, dict):
+        return False
+    optional_text = (
+        "base", "baseSha", "succeededModel", "kind", "reviewedPathsStatus",
+        "reviewedPathsSource",
+    )
+    optional_fields_valid = all(
+        meta.get(key) is None
+        or isinstance(meta.get(key), str) and bool(meta.get(key))
+        for key in optional_text
+    )
+    schema_version = meta.get("schemaVersion")
+    round_number = meta.get("round")
+    mode = meta.get("mode")
+    benchmark = meta.get("benchmark")
+    coverage = meta.get("coverage")
+    reviewed_paths = meta.get("reviewedPaths")
+    reviewed_paths_status = meta.get("reviewedPathsStatus")
+    reviewed_paths_source = meta.get("reviewedPathsSource")
+    return (
+        isinstance(meta.get("head"), str) and bool(meta["head"])
+        and meta.get("verdict") in ("approved", "needs-changes", "incomplete")
+        and optional_fields_valid
+        and (
+            schema_version is None
+            or isinstance(schema_version, int) and not isinstance(schema_version, bool)
+            and schema_version > 0
+        )
+        and (
+            round_number is None
+            or isinstance(round_number, int)
+            and not isinstance(round_number, bool)
+            and round_number > 0
+        )
+        and (mode is None or mode in ("full", "delta", "base-sync"))
+        and (benchmark is None or isinstance(benchmark, bool))
+        and (
+            coverage is None
+            or isinstance(coverage, str) and coverage.upper() in ("COMPLETE", "INCOMPLETE")
+        )
+        and (
+            reviewed_paths_status is None
+            or reviewed_paths_status in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
+            and reviewed_paths is None
+        )
+        and (
+            reviewed_paths_source is None
+            or reviewed_paths_source == "reviewer_inspection_attestation_v1"
+            and isinstance(reviewed_paths, list)
+        )
+        and (
+            reviewed_paths is None
+            or isinstance(reviewed_paths, list)
+            and all(isinstance(path, str) and bool(path) for path in reviewed_paths)
+            and len(reviewed_paths) == len(set(reviewed_paths))
+        )
+    )
+
+
+def _comment_is_unedited(comment):
+    created = comment.get("created_at") if isinstance(comment, dict) else None
+    updated = comment.get("updated_at") if isinstance(comment, dict) else None
+    status_known = (
+        comment.get("_commentEditStatusKnown") is True
+        if isinstance(comment, dict) else False
+    )
+    last_edited_at = (
+        comment.get("_commentLastEditedAt")
+        if isinstance(comment, dict) else None
+    )
+    return (
+        status_known
+        and last_edited_at is None
+        and isinstance(created, str) and bool(created)
+        and isinstance(updated, str) and updated == created
+    )
+
+
+def _recognizable_review_report(body):
+    if not isinstance(body, str):
+        return False
+    body = body.replace("\r\n", "\n")
+    return (
+        body.startswith("<h3>Code Review Summary</h3>")
+        or re.search(r"<!--\s*pr-review-(?:meta|advisory)\b", body) is not None
+    )
+
+
+def _independently_identified_receipt(body):
+    if not isinstance(body, str):
+        return False
+    body = body.replace("\r\n", "\n")
+    return bool(
+        ASSIGNMENT_RECEIPT_RE.match(body)
+        or DISPATCH_RECEIPT_RE.match(body)
+    )
+
+
+def _comment_has_edit_signal(comment):
+    if not isinstance(comment, dict):
+        return False
+    if comment.get("_commentEditStatusKnown") is True:
+        if isinstance(comment.get("_commentLastEditedAt"), str) and comment[
+            "_commentLastEditedAt"
+        ]:
+            return True
+    created = comment.get("created_at")
+    updated = comment.get("updated_at")
+    return (
+        isinstance(created, str)
+        and isinstance(updated, str)
+        and created != updated
+    )
+
+
+def _comment_edit_time(comment, edit_statuses, comment_key):
+    if (
+        edit_statuses is not None
+        and comment_key in edit_statuses
+        and isinstance(edit_statuses[comment_key], str)
+        and edit_statuses[comment_key]
+    ):
+        return edit_statuses[comment_key]
+    if _comment_has_edit_signal(comment):
+        updated = comment.get("updated_at")
+        if isinstance(updated, str) and updated:
+            return updated
+    return None
+
+
+def _comment_edit_statuses(repo, number):
+    """Return authoritative GraphQL edit timestamps keyed by opaque REST node ID."""
+    owner, name = repo.split("/", 1)
+    query = """
+      query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) {
+            comments(first: 100, after: $endCursor) {
+              nodes { id lastEditedAt }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }
+    """
+    raw = subprocess.check_output(
+        [
+            "gh", "api", "graphql", "--paginate", "--slurp",
+            "-f", f"query={query}",
+            "-F", f"owner={owner}",
+            "-F", f"name={name}",
+            "-F", f"number={number}",
+        ],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        pages = json.loads(raw)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise ValueError("GitHub comment edit response is invalid") from error
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("GitHub comment edit response has no pages")
+    statuses = {}
+    for index, page in enumerate(pages):
+        if not isinstance(page, dict) or page.get("errors") not in (None, []):
+            raise ValueError("GitHub comment edit response contains GraphQL errors")
+        try:
+            connection = page["data"]["repository"]["pullRequest"]["comments"]
+            nodes = connection["nodes"]
+            page_info = connection["pageInfo"]
+        except (KeyError, TypeError) as error:
+            raise ValueError("GitHub comment edit response is incomplete") from error
+        if (
+            not isinstance(nodes, list)
+            or not isinstance(page_info, dict)
+            or not isinstance(page_info.get("hasNextPage"), bool)
+        ):
+            raise ValueError("GitHub comment edit response is malformed")
+        has_next = page_info["hasNextPage"]
+        if has_next and (
+            index == len(pages) - 1
+            or not isinstance(page_info.get("endCursor"), str)
+            or not page_info["endCursor"]
+        ):
+            raise ValueError("GitHub comment edit pagination is incomplete")
+        if not has_next and index != len(pages) - 1:
+            raise ValueError("GitHub comment edit pagination is inconsistent")
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ValueError("GitHub comment edit node is malformed")
+            node_id = node.get("id")
+            edited_at = node.get("lastEditedAt")
+            if (
+                not isinstance(node_id, str)
+                or not node_id
+                or "lastEditedAt" not in node
+                or edited_at is not None and not isinstance(edited_at, str)
+            ):
+                raise ValueError("GitHub comment edit identity is malformed")
+            key = node_id
+            if key in statuses and statuses[key] != edited_at:
+                raise ValueError("GitHub comment edit identity conflicts")
+            statuses[key] = edited_at
+    return statuses
+
+
 def collect(repo, number, review_bot=None):
+    """Collect review evidence from dedicated, unedited App-authored comments."""
     url = f"repos/{repo}"
     pr = json.loads(subprocess.check_output(["gh", "api", f"{url}/pulls/{number}"]))
-    trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
+    trusted_bot = _trusted_review_bot(review_bot)
+    trusted_bots = {trusted_bot.lower()} if trusted_bot else set()
     rows, dismissed, failures, invalid, wrappers, unresolved_wrappers = [], [], [], [], [], []
     native_reviews = pages(f"{url}/pulls/{number}/reviews?per_page=100")
     inline_comments = pages(f"{url}/pulls/{number}/comments?per_page=100")
     issue_comments = pages(f"{url}/issues/{number}/comments?per_page=100")
+    report_revision_tuples = set()
     for review in native_reviews:
         user = review.get("user") or {}
         if user.get("type") != "Bot" or review["state"] == "PENDING":
@@ -635,7 +1008,8 @@ def collect(repo, number, review_bot=None):
         login = user.get("login")
         if _matches_inline_wrapper(review):
             entry = dict(actor=login, head=review["commit_id"], id=review["id"], submitted=review["submitted_at"])
-            (wrappers if login in trusted_bots else unresolved_wrappers).append(entry)
+            (wrappers if isinstance(login, str) and login.lower() in trusted_bots
+             else unresolved_wrappers).append(entry)
             continue
         if review["state"] == "DISMISSED":
             dismissed.append(dict(source="review", actor=login, head=review["commit_id"], id=review["id"],
@@ -652,41 +1026,131 @@ def collect(repo, number, review_bot=None):
         rows.append(dict(source="review", actor=login, head=review["commit_id"], id=review["id"],
                          submitted=review["submitted_at"], state=review["state"]))
     findings, finding_coverage = [], []
+    try:
+        comment_edit_statuses = _comment_edit_statuses(repo, number)
+    except (subprocess.CalledProcessError, ValueError, TypeError):
+        comment_edit_statuses = None
     for comment in issue_comments:
-        if (comment.get("user") or {}).get("login") not in trusted_bots:
+        publisher = (comment.get("user") or {}).get("login")
+        if not isinstance(publisher, str) or publisher.lower() not in trusted_bots:
             continue
-        body = (comment.get("body") or "").replace("\r\n", "\n")
+        raw_body = comment.get("body")
+        body = raw_body.replace("\r\n", "\n") if isinstance(raw_body, str) else ""
+        recognizable_report = _recognizable_review_report(body)
+        comment_key = comment.get("node_id")
+        if not isinstance(comment_key, str) or not comment_key:
+            comment_key = None
+        edit_status_known = (
+            comment_edit_statuses is not None and comment_key in comment_edit_statuses
+        )
+        annotated_comment = dict(
+            comment,
+            _commentEditStatusKnown=edit_status_known,
+            _commentLastEditedAt=(
+                comment_edit_statuses.get(comment_key)
+                if edit_status_known else None
+            ),
+        )
+        if not _comment_is_unedited(annotated_comment):
+            if recognizable_report or (
+                not _independently_identified_receipt(body)
+                and _comment_has_edit_signal(annotated_comment)
+            ):
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    actor="custom",
+                    submitted=comment.get("created_at"),
+                    **(
+                        {"editedAt": edited_at}
+                        if (
+                            edited_at := _comment_edit_time(
+                                comment, comment_edit_statuses, comment_key
+                            )
+                        )
+                        else {}
+                    ),
+                    reason=(
+                        "comment_edit_status_unavailable"
+                        if not edit_status_known
+                        else "edited_publisher_comment"
+                    ),
+                ))
+            continue
         match = re.search(r'<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$', body)
         if not match or not body.startswith("<h3>Code Review Summary</h3>"):
+            if recognizable_report:
+                invalid.append(dict(
+                    id=comment.get("id"),
+                    actor="custom",
+                    submitted=comment.get("created_at"),
+                    reason="malformed_review_meta",
+                ))
             continue
         try:
             meta = json.loads(match[2])
-            head, verdict = meta["head"], meta["verdict"]
-        except (json.JSONDecodeError, KeyError, TypeError):
-            invalid.append(dict(id=comment["id"], reason="malformed_review_meta"))
+        except (json.JSONDecodeError, RecursionError):
+            invalid.append(dict(
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
+                reason="malformed_review_meta",
+            ))
             continue
-        prov_match = re.search(
-            r'\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$',
-            body,
-        )
-        prov = None
-        if prov_match:
-            try:
-                prov = json.loads(prov_match[1])
-            except json.JSONDecodeError:
-                prov = ""
+        if not isinstance(meta, dict):
+            invalid.append(dict(
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
+                reason="malformed_review_meta",
+            ))
+            continue
+        prov = _comment_provenance(body)
         path = route(prov, meta)
+        metadata_revision = (
+            meta.get("head"), meta.get("baseSha"), meta.get("base")
+        )
+        if all(isinstance(value, str) and value for value in metadata_revision):
+            report_revision_tuples.add(metadata_revision)
+        binding = path.get("revisionBinding")
+        if isinstance(binding, dict):
+            route_revision = (
+                binding.get("headSha"), binding.get("baseSha"), binding.get("baseRef")
+            )
+            if all(isinstance(value, str) and value for value in route_revision):
+                report_revision_tuples.add(route_revision)
+        if not _valid_review_meta(meta):
+            invalid.append(dict(
+                id=comment["id"], actor="custom", submitted=comment.get("created_at"),
+                reason="malformed_review_meta",
+            ))
+            continue
+        head, verdict = meta["head"], meta["verdict"]
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
         cov = _normalized_coverage(meta, bound)
         row = dict(source="comment", actor="custom", head=head, id=comment["id"],
-                   advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
-                   submitted=comment["created_at"], model=meta.get("succeededModel"),
-                   state=verdict, round=meta.get("round"), mode=meta.get("mode"),
-                   benchmark=True if meta.get("benchmark") or trigger == "benchmark"
+                    advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
+                    submitted=comment["created_at"], model=meta.get("succeededModel"),
+                    state=verdict, round=meta.get("round"), mode=meta.get("mode"),
+                    reviewedPaths=meta.get("reviewedPaths"),
+                    reviewedPathsSource=meta.get("reviewedPathsSource"),
+                    reviewedPathsStatus=meta.get("reviewedPathsStatus"),
+                    kind=meta.get("kind"),
+                    benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,
-                   provenance=path["status"], route=path)
+                    provenance=path["status"], route=path)
+        invalid_route = path["status"] not in ("absent", "present")
+        unbound_route = (
+            path["status"] == "present"
+            and not _positive_decision_route_valid(row)
+        )
+        if invalid_route or unbound_route:
+            invalid.append(dict(
+                id=comment["id"],
+                actor="custom",
+                submitted=comment.get("created_at"),
+                reason=(
+                    f"invalid_review_provenance_{path['status']}"
+                    if invalid_route else "unbound_review_provenance"
+                ),
+            ))
         if cov is not None:
             row["coverage"] = cov
         if bound.get("handled_comment_id"):
@@ -773,6 +1237,11 @@ def collect(repo, number, review_bot=None):
                 state=pr.get("state"), merged=bool(pr.get("merged_at")), mergedAt=pr.get("merged_at"),
                 mergeCommit=pr.get("merge_commit_sha"), authorType=(pr.get("user") or {}).get("type"),
                 body=body_provenance(pr.get("body")), revisions=revisions(rows, pr["head"]["sha"]),
+                reportRevisionTuples=[
+                    dict(head=item[0], baseSha=item[1], baseRef=item[2])
+                    for item in sorted(report_revision_tuples)
+                ],
+                commentEditStatuses=comment_edit_statuses,
                 dismissedReviews=dismissed, hostedWrappers=wrappers, unresolvedWrappers=unresolved_wrappers,
                 failures=failures, invalid=invalid, evidence=rows, findings=findings,
                 findingCoverage=finding_coverage)
@@ -957,6 +1426,37 @@ def reconstruct(evidence, statuses, label_events):
     post_merge_base_changed = bool(merged_at and any(at > merged_at for at in base_changes))
     merge_base_ref = None if post_merge_base_changed else base_ref
 
+    def invalid_observation_time(item, until=None):
+        edited = item.get("editedAt")
+        if isinstance(edited, str) and edited:
+            if until is None or edited <= until:
+                return edited
+        submitted = item.get("submitted")
+        return submitted if isinstance(submitted, str) and submitted else None
+
+    def invalid_visible_at(item, until):
+        observed_at = invalid_observation_time(item, until)
+        return until is None or observed_at is None or observed_at <= until
+
+    def invalid_may_supersede_approval(item, final, until):
+        observed_at = invalid_observation_time(item, until)
+        actor = item.get("actor")
+        if observed_at is None or not isinstance(actor, str) or not actor:
+            return True
+        actor = actor.lower()
+        return not any(
+            isinstance(row.get("actor"), str)
+            and row["actor"].lower() == actor
+            and row.get("current") is True
+            and not row.get("advisory")
+            and not row.get("benchmark")
+            and row.get("kind") != "trust-boundary"
+            and approved(row)
+            and isinstance(row.get("submitted"), str)
+            and row["submitted"] > observed_at
+            for row in final
+        )
+
     def active_rows(until):
         out, unresolved_final = [], False
         for r in rows:
@@ -985,25 +1485,60 @@ def reconstruct(evidence, statuses, label_events):
         prov = _prov_status_at(statuses, number, effective_base_ref, until)
         scoped, unresolved_final = active_rows(until)
         final = [r for r in scoped if r["head"] == head]
+        visible_invalid = [
+            item for item in evidence.get("invalid") or []
+            if invalid_visible_at(item, until)
+        ]
+        invalid_publisher_comments = [
+            dict(
+                id=item.get("id"),
+                reason=item.get("reason"),
+                submitted=item.get("submitted"),
+                **({"editedAt": item["editedAt"]} if item.get("editedAt") else {}),
+            )
+            for item in visible_invalid
+        ]
+        unresolved_invalid = any(
+            invalid_may_supersede_approval(item, final, until)
+            for item in visible_invalid
+        )
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
             finalRevision=[
                 dict(
                     _ref(r),
                     actor=r["actor"],
+                    head=r.get("head"),
                     state=r["state"],
                     current=r["current"],
                     advisory=bool(r.get("advisory")),
+                    benchmark=bool(r.get("benchmark")),
+                    kind=r.get("kind"),
+                    provenance=r.get("provenance"),
+                    route=(
+                        dict(
+                            status=r["route"].get("status"),
+                            revisionBinding=r["route"].get("revisionBinding"),
+                        )
+                        if isinstance(r.get("route"), dict) else None
+                    ),
+                    base=r.get("base"),
+                    baseSha=r.get("baseSha"),
                     **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
                 )
                 for r in final
             ],
-            approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
+            approvedOnFinal=approved_on(
+                final,
+                unresolved_dismissals=unresolved_final or unresolved_invalid,
+            ),
+            invalidPublisherComments=invalid_publisher_comments,
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
-                                                  for r in scoped if r["head"] == h])
+                                                   for r in scoped if r["head"] == h])
                             for h in dict.fromkeys(r["head"] for r in scoped if r["head"] != head)],
             staleApprovals=[_ref(r) for r in scoped
-                            if approved(r) and (r["head"] != head or r["current"] is False)])
+                            if str(r["state"]).lower() == "approved"
+                            and (r["head"] != head or r["current"] is False)])
 
     latest = view(None, base_ref)
     if not merged_at:
@@ -1059,6 +1594,13 @@ def reconstruct(evidence, statuses, label_events):
             elif ev["at"] > merged_at and ev["state"] == UNKNOWN:
                 missing.append(f"dismissed_review_state_unknown_{r['id']}")
     missing += [f"unparsed_review_{i['id']}" for i in evidence.get("invalid") or []]
+    missing += [
+        f"unverified_publisher_comment_{item.get('id', 'unknown')}"
+        for item in evidence.get("invalid") or []
+        if item.get("reason") in (
+            "edited_publisher_comment", "comment_edit_status_unavailable"
+        )
+    ]
 
     exemptions = [e for e in (_exemption(merge_view["provenance"], PROVENANCE_CONTEXT),) if e]
     if evidence.get("authorType") == "Bot" and not exemptions:
@@ -1150,7 +1692,11 @@ def _resolve_central_bot_from_runs(client_id):
                 continue
             m = re.search(r"Scan installed repositories[^\n]*?\bREVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
             if m:
-                return dict(status="configured", login=m[1], source=f"central_workflow_run:{run['id']}")
+                resolved = _configured_review_bot(
+                    m[1], f"central_workflow_run:{run['id']}"
+                )
+                if resolved["status"] == "configured":
+                    return resolved
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return _review_config_failure(error, "central_workflow_run")
     return None
@@ -1159,7 +1705,7 @@ def _resolve_central_bot_from_runs(client_id):
 def resolve_review_bot(repo, review_bot=None):
     """Resolve the central review bot login from trusted configuration, never from PR comments."""
     if review_bot:
-        return dict(status="configured", login=review_bot, source="cli")
+        return _configured_review_bot(review_bot, "cli")
     # 1. Check trusted default-branch workflows in the target repo for a literal review-bot-login.
     try:
         wf_list = json.loads(_review_config_output(["api", f"repos/{repo}/contents/.github/workflows"]))
@@ -1174,7 +1720,7 @@ def resolve_review_bot(repo, review_bot=None):
                     continue
                 m = re.search(r"^\s*review-bot-login:\s*['\"]?([a-zA-Z0-9_.-]+\[bot\])['\"]?\s*$", raw, re.M)
                 if m:
-                    return dict(status="configured", login=m[1], source=f"repo_workflow:{name}")
+                    return _configured_review_bot(m[1], f"repo_workflow:{name}")
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     # 2. Check trusted account-level variables in mv2sa/.github.
@@ -1184,7 +1730,9 @@ def resolve_review_bot(repo, review_bot=None):
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return _review_config_failure(error, "central_variable")
     if vars_map.get("CENTRAL_REVIEW_BOT_LOGIN"):
-        return dict(status="configured", login=vars_map["CENTRAL_REVIEW_BOT_LOGIN"], source="central_variable")
+        return _configured_review_bot(
+            vars_map["CENTRAL_REVIEW_BOT_LOGIN"], "central_variable"
+        )
     if vars_map.get("CENTRAL_REVIEW_APP_CLIENT_ID"):
         resolved = _resolve_central_bot_from_runs(vars_map["CENTRAL_REVIEW_APP_CLIENT_ID"])
         if resolved:
@@ -1266,10 +1814,21 @@ def report(entries, central_reviewer=None):
         verified_custom = [
             r for r in final
             if r["actor"] == "custom" and r.get("current") is True and not _is_incomplete_row(r)
+            and not r.get("advisory") and not r.get("benchmark")
+            and r.get("kind") != "trust-boundary"
+            and _positive_decision_route_valid(r)
         ]
         unverified_custom = [
             r for r in final
-            if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+            if r["actor"] == "custom"
+            and (
+                r.get("current") is None
+                or (r.get("current") is True and not _positive_decision_route_valid(r))
+            )
+            and not _is_incomplete_row(r)
+            and not r.get("advisory") and not r.get("benchmark")
+            and r.get("kind") != "trust-boundary"
+            and not _custom_route_disputed(r)
         ]
 
         if verified_native and verified_custom:
@@ -1339,7 +1898,19 @@ def main():
             entries.append((result, result["reconstruction"]))
         print(json.dumps(report(entries, central_reviewer=central), indent=2))
     else:
-        print(json.dumps((at_merge if args.at_merge else collect)(args.repo, args.number, args.review_bot), indent=2))
+        central = resolve_review_bot(args.repo, args.review_bot)
+        result = (at_merge if args.at_merge else collect)(
+            args.repo, args.number, central.get("login")
+        )
+        result["centralReviewer"] = central
+        if central.get("status") != "configured":
+            result["evidenceGaps"] = [
+                "central_reviewer_identity_unverified"
+                if central.get("status") == "unverified"
+                else "central_reviewer_not_configured"
+            ]
+            result["incomplete"] = True
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

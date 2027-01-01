@@ -324,7 +324,7 @@ class ReviewReplayTests(unittest.TestCase):
     def test_approval_revocation_has_a_bounded_wait_before_rereview(self):
         replay = Replay()
         self.effects(replay.intake(replay.event("opened")))
-        self.effects(replay.publish(pin_values(replay)))
+        self.effects(replay.publish(pin_values(replay), publisher=APP))
         self.effects(replay.intake())
         self.gate(replay, "success")
 
@@ -347,7 +347,7 @@ class ReviewReplayTests(unittest.TestCase):
     def test_at_merge_coverage_and_required_status_are_independent(self):
         replay = Replay()
         self.effects(replay.intake(replay.event("opened")))
-        self.effects(replay.publish(pin_values(replay)))
+        self.effects(replay.publish(pin_values(replay), publisher=APP))
         self.effects(replay.intake())
         replay.advance(1)
         replay.pr.update(state="closed", merged_at=timestamp(replay.state["now"]), merge_commit_sha="d" * 40)
@@ -384,7 +384,7 @@ class ReviewReplayTests(unittest.TestCase):
         replay.comment("coderabbitai[bot]", READY_LABEL_SKIP)
         [target] = replay.scan(policy)
         result = replay.route(policy, target=target)
-        self.assertEqual([e[0] for e in self.effects(result)], ["label+", "comment", "comment", "label+", "label+", "edit"])
+        self.assertEqual([e[0] for e in self.effects(result)], ["label+", "comment", "comment", "label+", "label+", "comment"])
         self.assertEqual([e[1] for e in result["effects"] if e[0] == "label+"],
                          ["reviewer:copilot", "reviewer:sourcery", "sourcery-review"])
         self.assertNotIn("models", result["outputs"])
@@ -408,11 +408,11 @@ class ReviewReplayTests(unittest.TestCase):
         [target2] = replay.scan(rotation_policy("heydeer", "sourcery"))
         self.assertEqual(target2["comment_id"], authorized)
         again = replay.route(rotation_policy("heydeer", "sourcery"), target=target2)
-        self.assertEqual([e[0] for e in self.effects(again)], ["comment", "label+", "edit"])
+        self.assertEqual([e[0] for e in self.effects(again)], ["comment", "label+", "comment"])
         self.assertEqual(again["effects"][1], ["label+", "sourcery-review"])
         self.assertEqual(self.effects(replay.route(policy, target=target2)), [])
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
-        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 2)
+        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 4)
 
     def test_coderabbit_pilot_receipt_is_not_a_vendor_assessment(self):
         replay = Replay(draft=True, path="README.md")
@@ -480,7 +480,7 @@ class ReviewReplayTests(unittest.TestCase):
         target["comment_id"] = request
         self.assertEqual(replay.route(policy, target=target, protected=False)["effects"], [])
         dispatch = replay.route(policy, target=target)
-        self.assertEqual([e[0] for e in self.effects(dispatch)], ["label+", "comment", "comment", "label+", "comment", "edit"])
+        self.assertEqual([e[0] for e in self.effects(dispatch)], ["label+", "comment", "comment", "label+", "comment", "comment"])
         [sent] = review_records(replay, "@heydeer review standard")
         self.assertEqual(sent["user"]["login"], BOT)
         self.assertEqual(replay.collect()["evidence"], [])
@@ -510,7 +510,7 @@ class ReviewReplayTests(unittest.TestCase):
             (fault("issues.createComment", at=1), 0, 0),  # No assignment yet.
             (fault("issues.createComment", at=2), 1, 0),  # Reserved, no trigger receipt.
             (fault("issues.addLabels", at=3), 1, 0),  # Pending receipt, trigger not confirmed.
-            (fault("issues.updateComment"), 1, 1),  # Trigger sent, confirmation lost.
+            (fault("issues.createComment", at=3), 1, 1),  # Trigger sent, confirmation lost.
         ):
             with self.subTest(boundary=failure):
                 replay = Replay()
@@ -532,7 +532,10 @@ class ReviewReplayTests(unittest.TestCase):
                     retry = replay.route(policy, target=recovered, run=20)
                     self.assertEqual(self.effects(retry).count(["label+", "sourcery-review"]), 1)
                 self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
-                self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
+                self.assertEqual(
+                    len(review_records(replay, "<!-- mv2sa-dispatch:")),
+                    2 if not pending else 1,
+                )
                 self.assertEqual(replay.scan(policy), [])
                 self.assertEqual(replay.collect()["evidence"], [])
                 self.assertEqual(replay.route(policy, target=target, attempt=2)["effects"], [])
@@ -555,7 +558,10 @@ class ReviewReplayTests(unittest.TestCase):
         dispatched = replay.route(policy, target=resumed, run=20)
         self.assertEqual(self.effects(dispatched).count(["label+", "sourcery-review"]), 1)
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
-        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
+        receipts = review_records(replay, "<!-- mv2sa-dispatch:")
+        self.assertEqual(len(receipts), 2)
+        self.assertIn("Dispatch pending", receipts[0]["body"])
+        self.assertIn("Dispatch recorded.", receipts[1]["body"])
         self.assertEqual(replay.scan(policy), [])
 
     def test_head_changes_during_selection_forbid_stale_dispatch(self):
@@ -606,8 +612,9 @@ class ReviewReplayTests(unittest.TestCase):
         [target] = replay.scan(app_policy)
         accepted = replay.route(app_policy, target=target, via_app=True)
         self.assertEqual(self.effects(accepted).count(["label+", "sourcery-review"]), 1)
-        [receipt] = review_records(replay, "<!-- mv2sa-dispatch:")
-        self.assertEqual(receipt["user"]["login"], APP)
+        receipts = review_records(replay, "<!-- mv2sa-dispatch:")
+        self.assertEqual(len(receipts), 2)
+        self.assertTrue(all(receipt["user"]["login"] == APP for receipt in receipts))
         self.assertEqual(self.effects(replay.route(app_policy, target=target, via_app=True)), [])
         self.assertEqual(replay.scan(app_policy), [])
 
@@ -812,7 +819,7 @@ class ReviewReplayTests(unittest.TestCase):
             self.assertEqual(self.effects(claim), [])
             self.assertNotIn("allowed", claim["outputs"])
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
-        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
+        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 2)
         self.assertEqual(review_records(replay, "<!-- mv2sa-legacy-custom:"), [])
 
     def test_custom_fallback_is_one_assignment_and_failed_execution_stays_incomplete(self):
@@ -829,7 +836,7 @@ class ReviewReplayTests(unittest.TestCase):
                 via_app = case == "App-owned receipt"
                 sender = APP if via_app else BOT
                 routed = replay.route(policy, target=target, via_app=via_app)
-                self.assertEqual([e[0] for e in self.effects(routed)], ["label+", "comment", "comment", "label+", "edit"])
+                self.assertEqual([e[0] for e in self.effects(routed)], ["label+", "comment", "comment", "label+", "comment"])
                 route = routed["outputs"]
                 self.assertIn("unique receipt owned by this run", replay.pin_rotation(route, run=20, via_app=via_app)["error"])
                 if via_app:
@@ -875,15 +882,22 @@ class ReviewReplayTests(unittest.TestCase):
                         self.assertEqual(posted["effects"], [])
                     else:
                         self.assertEqual([e[0] for e in self.effects(posted)], ["comment", "delete", "label+"])
-                        [row] = replay.collect()["evidence"]
-                        self.assertEqual((row["trigger"], row["handledCommentId"], row["provenance"]), ("rotation", command, "present"))
-                        self.assertEqual([a["outcome"] for a in row["route"]["attempts"]], ["failed", "succeeded"])
-                        self.assertEqual(row["coverage"], "INCOMPLETE" if case == "incomplete verdict" else "COMPLETE")
                         if via_app:
+                            [row] = replay.collect()["evidence"]
+                            self.assertEqual((row["trigger"], row["handledCommentId"], row["provenance"]),
+                                             ("rotation", command, "present"))
+                            self.assertEqual([a["outcome"] for a in row["route"]["attempts"]], ["failed", "succeeded"])
+                            self.assertEqual(row["coverage"], "COMPLETE")
                             self.assertEqual(replay.collect(review_bot=None)["evidence"], [])
+                        else:
+                            # The shared Actions identity is not a dedicated review publisher.
+                            self.assertEqual(replay.collect()["evidence"], [])
                         self.assertFalse(replay.latest()["approvedOnFinal"])
                         replay.pr["base"]["sha"] = "d" * 40
-                        self.assertIs(replay.collect()["evidence"][0]["current"], False)
+                        if via_app:
+                            self.assertIs(replay.collect()["evidence"][0]["current"], False)
+                        else:
+                            self.assertEqual(replay.collect()["evidence"], [])
                 if case in ("expired", "error after work", "publication denied", "no coverage"):
                     report = replay.step("review_failure", env=dict(
                         review_env(pinned), TRIGGER="rotation", RECEIPT_ID=route["receiptId"],

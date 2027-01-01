@@ -10,6 +10,7 @@ collect, reconstruct, report, route = MOD["collect"], MOD["reconstruct"], MOD["r
 body_provenance, digest12, resolve_review_bot = MOD["body_provenance"], MOD["digest12"], MOD["resolve_review_bot"]
 
 H1, H2, BASE = "1" * 40, "2" * 40, "b" * 40
+REVIEW_BOT = "reviewerbot[bot]"
 MERGED = "2026-01-02T00:00:00Z"
 BEFORE, AFTER = "2026-01-01T12:00:00Z", "2026-01-03T00:00:00Z"
 
@@ -28,12 +29,37 @@ def prov(**over):
     return base
 
 
-def comment(cid, meta, provenance, created=BEFORE, user="github-actions[bot]", marker="meta"):
+def comment(cid, meta, provenance, created=BEFORE, user=REVIEW_BOT, marker="meta"):
     lines = ["<h3>Code Review Summary</h3>", "body"]
     if provenance is not None:
         lines.append("<!-- pr-review-provenance:v1 " + (provenance if isinstance(provenance, str) else json.dumps(provenance)) + " -->")
     lines.append(f"<!-- pr-review-{marker} " + (meta if isinstance(meta, str) else json.dumps(meta)) + " -->")
-    return dict(id=cid, created_at=created, user=dict(login=user), body="\n".join(lines))
+    return dict(
+        id=cid, created_at=created, updated_at=created,
+        node_id=f"IC_kw_{cid}",
+        user=dict(login=user), body="\n".join(lines),
+    )
+
+
+def comment_edit_status_payload(comments):
+    nodes = []
+    for row in comments:
+        last_edited_at = row.get("_graphql_last_edited_at")
+        if last_edited_at is None and row.get("updated_at") != row.get("created_at"):
+            last_edited_at = row.get("updated_at")
+        nodes.append(dict(id=row["node_id"], lastEditedAt=last_edited_at))
+    return json.dumps([{
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "comments": {
+                        "nodes": nodes,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    },
+                },
+            },
+        },
+    }])
 
 
 def meta(head=H2, **over):
@@ -45,17 +71,27 @@ def native(rid, head, state="APPROVED", at=BEFORE, body="", login="copilot-pull-
     return dict(id=rid, commit_id=head, state=state, submitted_at=at, body=body, user=dict(login=login, type="Bot"))
 
 
-def run_collect(comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE, inline_comments=()):
+def run_collect(
+    comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE, inline_comments=(),
+):
     pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
               merged_at=MERGED, merge_commit_sha="c" * 40, user=dict(type="User"), body="")
     pr.update(pr_extra or {})
-    with patch("subprocess.check_output", side_effect=[
-        json.dumps(pr),
-        json.dumps([list(reviews)]),
-        json.dumps([list(inline_comments)]),
-        json.dumps([comments]),
-    ]):
-        out = collect("mv2sa/example", 7, review_bot=review_bot)
+    with patch(
+        "subprocess.check_output",
+        side_effect=[
+            json.dumps(pr),
+            json.dumps([list(reviews)]),
+            json.dumps([list(inline_comments)]),
+            json.dumps([comments]),
+            comment_edit_status_payload(comments),
+        ],
+    ):
+        out = collect(
+            "mv2sa/example",
+            7,
+            review_bot=review_bot or REVIEW_BOT,
+        )
     if out.get("merged") and merge_base_sha is not None:
         out["mergeBaseSha"] = merge_base_sha
     return out
@@ -77,6 +113,140 @@ def label(event, name, at):
 
 
 class RouteEvidence(unittest.TestCase):
+    def test_graphql_comment_ids_are_opaque_and_support_large_rest_ids(self):
+        large_id = 2**31 + 901
+        row = comment(large_id, meta(), prov())
+        result = run_collect([row])
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertEqual(result["commentEditStatuses"], {row["node_id"]: None})
+
+    def test_missing_edit_timestamp_or_graphql_errors_fail_closed(self):
+        pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[])
+        row = comment(903, meta(), prov())
+        good_shape = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [{"id": row["node_id"]}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }
+        error_shape = {
+            "data": good_shape["data"],
+            "errors": [{"message": "partial response"}],
+        }
+        for malformed in (good_shape, error_shape):
+            with self.subTest(malformed=malformed):
+                with patch(
+                    "subprocess.check_output",
+                    side_effect=[
+                        json.dumps(pr),
+                        "[]",
+                        "[]",
+                        json.dumps([[row]]),
+                        json.dumps([malformed]),
+                    ],
+                ):
+                    result = collect("mv2sa/example", 7, review_bot=REVIEW_BOT)
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(
+                    result["invalid"][0]["reason"],
+                    "comment_edit_status_unavailable",
+                )
+
+    def test_graphql_edit_status_is_authoritative_for_same_second_edits(self):
+        edited = comment(900, meta(), prov())
+        edited["_graphql_last_edited_at"] = BEFORE
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["invalid"][0]["reason"], "edited_publisher_comment")
+
+    def test_base_sync_report_preserves_verdict_without_scope_credit(self):
+        base_sync = comment(
+            901,
+            meta(mode="base-sync", verdict="needs-changes"),
+            prov(mode="base-sync", verdict="needs-changes"),
+        )
+        row = run_collect([base_sync])["evidence"][0]
+        self.assertEqual(row["mode"], "base-sync")
+        self.assertEqual(row["state"], "needs-changes")
+
+    def test_malformed_reviewed_paths_are_rejected(self):
+        for reviewed_paths in (["src/a.py", "src/a.py"], [1], "src/a.py"):
+            with self.subTest(reviewed_paths=reviewed_paths):
+                result = run_collect([
+                    comment(902, meta(reviewedPaths=reviewed_paths), prov())
+                ])
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(result["invalid"][0]["reason"], "malformed_review_meta")
+
+    def test_size_limited_scope_attestation_is_preserved_as_unknown(self):
+        for marker_id, status in (
+            (904, "unknown_size_limit"),
+            (908, "unknown_inspection_attestation"),
+        ):
+            with self.subTest(status=status):
+                result = run_collect([
+                    comment(marker_id, meta(reviewedPathsStatus=status), prov())
+                ])
+                self.assertEqual(len(result["evidence"]), 1)
+                self.assertEqual(result["evidence"][0]["reviewedPathsStatus"], status)
+                self.assertIsNone(result["evidence"][0]["reviewedPaths"])
+        malformed = run_collect([
+            comment(
+                905,
+                meta(reviewedPaths=["src/a.py"], reviewedPathsStatus="unknown_size_limit"),
+                prov(),
+            )
+        ])
+        self.assertEqual(malformed["evidence"], [])
+        self.assertEqual(
+            malformed["invalid"][0]["reason"],
+            "malformed_review_meta",
+        )
+
+    def test_explicit_inspection_attestation_source_is_preserved(self):
+        result = run_collect([
+            comment(
+                906,
+                meta(
+                    reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
+                ),
+                prov(),
+            )
+        ])
+        self.assertEqual(
+            result["evidence"][0]["reviewedPathsSource"],
+            "reviewer_inspection_attestation_v1",
+        )
+        malformed = run_collect([
+            comment(
+                907,
+                meta(
+                    reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="untrusted_inventory_copy",
+                ),
+                prov(),
+            )
+        ])
+        self.assertEqual(malformed["evidence"], [])
+        self.assertEqual(malformed["invalid"][0]["reason"], "malformed_review_meta")
+
+    def test_route_exposes_revision_binding_for_integrity_revalidation(self):
+        result = route(prov(), meta())
+        self.assertEqual(result["revisionBinding"], {
+            "headSha": H2,
+            "baseSha": BASE,
+            "baseRef": "main",
+        })
+        changed = route(prov(base_sha="e" * 40), meta())
+        self.assertEqual(changed["revisionBinding"]["baseSha"], "e" * 40)
+
     def test_fallback_preserves_ordered_attempts_and_requested_effort(self):
         row = run_collect([comment(1, meta(), prov(trigger="copilot_fallback", handled_comment_id=9))])["evidence"][0]
         path = row["route"]
@@ -123,6 +293,79 @@ class RouteEvidence(unittest.TestCase):
         self.assertIsNone(row["route"]["succeeded"])
         self.assertIsNone(row["route"]["declaredModel"])
 
+    def test_malformed_provenance_footer_is_not_treated_as_absent(self):
+        malformed_payloads = (
+            "not-json",
+            '{"head_sha":\n"' + H2 + '"}',
+        )
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                row = run_collect([comment(1, meta(), payload)])["evidence"][0]
+                self.assertEqual(row["provenance"], "malformed")
+                self.assertEqual(row["route"]["status"], "malformed")
+
+        body = (
+            "<h3>Code Review Summary</h3>\nbody\n"
+            "<!-- pr-review-provenance:v1 not-json -->\n"
+            "<!-- pr-review-meta " + json.dumps(meta()) + " -->"
+        )
+        duplicated = run_collect([{
+            "id": 2,
+            "created_at": BEFORE,
+            "updated_at": BEFORE,
+            "node_id": "IC_kw_2",
+            "user": {"login": REVIEW_BOT},
+            "body": body,
+        }])["evidence"][0]
+        self.assertEqual(duplicated["provenance"], "malformed")
+
+    def test_shared_actions_comments_are_not_trusted_review_publisher_evidence(self):
+        row = comment(
+            53,
+            meta(),
+            prov(),
+            user="github-actions[bot]",
+        )
+        result = run_collect([row])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [])
+        self.assertEqual(
+            resolve_review_bot("mv2sa/example", "github-actions[bot]"),
+            dict(
+                status="unverified",
+                login=None,
+                source="cli",
+                reason="shared_or_invalid_publisher_identity",
+            ),
+        )
+
+    def test_edited_app_comment_cannot_supply_report_evidence(self):
+        edited = comment(
+            54,
+            meta(head=H1, baseSha="a" * 40),
+            prov(head_sha=H1, base_sha="a" * 40),
+        )
+        edited["updated_at"] = AFTER
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [])
+        self.assertEqual(result["invalid"][0]["reason"], "edited_publisher_comment")
+
+    def test_markerless_edited_publisher_comment_remains_invalid(self):
+        edited = comment(55, meta(), prov())
+        edited["body"] = "Review content removed"
+        edited["updated_at"] = AFTER
+        edited["_graphql_last_edited_at"] = AFTER
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["invalid"], [{
+            "id": 55,
+            "actor": "custom",
+            "submitted": BEFORE,
+            "editedAt": AFTER,
+            "reason": "edited_publisher_comment",
+        }])
+
     def test_identity_conflict_rejects_provenance_credit_and_retains_declared_model(self):
         row = run_collect([comment(1, meta(succeededModel="azure/sol"),
                                    prov(trigger="benchmark", handled_comment_id=5))])["evidence"][0]
@@ -137,6 +380,73 @@ class RouteEvidence(unittest.TestCase):
         self.assertNotIn("handledCommentId", row)
         self.assertIsNot(row["benchmark"], True)
 
+    def test_provenance_coverage_conflicts_reject_approval_in_both_directions(self):
+        for metadata_coverage, provenance_coverage in (
+            ("COMPLETE", "INCOMPLETE"),
+            ("INCOMPLETE", "COMPLETE"),
+        ):
+            with self.subTest(
+                metadata_coverage=metadata_coverage,
+                provenance_coverage=provenance_coverage,
+            ):
+                result = run_collect([comment(
+                    60,
+                    meta(coverage=metadata_coverage),
+                    prov(coverage=provenance_coverage),
+                )])
+                row = result["evidence"][0]
+                self.assertEqual(row["route"]["status"], "conflict")
+                self.assertIn(
+                    "coverage_differs_from_meta",
+                    row["route"]["conflicts"],
+                )
+                self.assertFalse(
+                    reconstruct(result, [], [])["atMerge"]["approvedOnFinal"]
+                )
+
+    def test_invalid_route_approvals_cannot_establish_or_clear_approval(self):
+        malformed_approval = comment(
+            2, meta(), "{not-json}", created="2026-01-01T18:00:00Z"
+        )
+        invalid_approvals = (
+            comment(
+                3,
+                meta(verdict="approved"),
+                prov(verdict="needs-changes"),
+                created="2026-01-01T20:00:00Z",
+            ),
+            comment(
+                4,
+                meta(),
+                prov(base_sha="e" * 40),
+                created="2026-01-01T20:00:00Z",
+            ),
+            comment(
+                5,
+                meta(),
+                prov(head_sha=None),
+                created="2026-01-01T20:00:00Z",
+            ),
+        )
+        for invalid_approval in invalid_approvals:
+            with self.subTest(comment_id=invalid_approval["id"]):
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed_approval,
+                    invalid_approval,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+                invalid_row = next(
+                    row for row in evidence["evidence"]
+                    if row["id"] == invalid_approval["id"]
+                )
+                self.assertIn(
+                    invalid_row["provenance"],
+                    ("conflict", "unbound"),
+                )
+
     def test_malformed_route_types_mark_provenance_malformed(self):
         for bad in (prov(attempts=3), prov(configured="x"), prov(attempts=["bad"]), prov(succeeded="openai/astra")):
             row = run_collect([comment(1, meta(), bad)])["evidence"][0]
@@ -146,7 +456,10 @@ class RouteEvidence(unittest.TestCase):
 
     def test_malformed_meta_is_recorded_not_fatal(self):
         result = run_collect([comment(5, "{bad}", None), comment(6, meta(), prov())])
-        self.assertEqual(result["invalid"], [dict(id=5, reason="malformed_review_meta")])
+        self.assertEqual(
+            result["invalid"],
+            [dict(id=5, actor="custom", submitted=BEFORE, reason="malformed_review_meta")],
+        )
         self.assertEqual(len(result["evidence"]), 1)
 
     def test_structured_findings_are_revision_bound_and_text_is_not_emitted(self):
@@ -555,6 +868,46 @@ class RouteEvidence(unittest.TestCase):
         rejected = run_collect([], reviews=[review], inline_comments=[inline])
         self.assertEqual(rejected["findings"], [])
 
+    def test_malformed_revision_metadata_is_rejected_before_row_indexing(self):
+        malformed = (
+            ("head", ["not-a-head"]),
+            ("verdict", None),
+            ("verdict", "unknown"),
+            ("verdict", ["approved"]),
+            ("base", {"ref": "main"}),
+            ("baseSha", ["not-a-sha"]),
+            ("mode", {"name": "full"}),
+            ("round", True),
+        )
+        for field, value in malformed:
+            with self.subTest(field=field, value=value):
+                metadata = dict(meta(), **{field: value})
+                result = run_collect([comment(50, metadata, prov())])
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(
+                    result["invalid"],
+                    [dict(
+                        id=50,
+                        actor="custom",
+                        submitted=BEFORE,
+                        reason="malformed_review_meta",
+                    )],
+                )
+
+    def test_invalid_report_still_exposes_valid_revision_observation(self):
+        metadata = meta(verdict="unsupported")
+        result = run_collect([comment(51, metadata, prov(verdict="unsupported"))])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [{
+            "head": H2, "baseSha": BASE, "baseRef": "main",
+        }])
+
+    def test_report_kind_is_preserved_for_integrity_reconciliation(self):
+        result = run_collect([
+            comment(52, meta(kind="trust-boundary"), prov()),
+        ])
+        self.assertEqual(result["evidence"][0]["kind"], "trust-boundary")
+
     def test_revisions_and_native_failures(self):
         stub = native(3, H2, "COMMENTED", body="Copilot was unable to review this pull request because quota")
         result = run_collect([comment(1, meta(head=H1), prov(head_sha=H1), created=BEFORE)],
@@ -629,7 +982,14 @@ class MergeReconstruction(unittest.TestCase):
     def test_missing_evidence_vs_absent_gates_are_separated(self):
         row = comment(1, {k: v for k, v in meta().items() if k != "baseSha"}, prov())
         rec = reconstruct(self.evidence([row, comment(9, "{bad}", None)]), [], [])
-        self.assertEqual(rec["missing"], ["custom_review_base_unverified", "unparsed_review_9"])
+        self.assertEqual(
+            rec["missing"],
+            [
+                "custom_review_base_unverified",
+                "unparsed_review_1",
+                "unparsed_review_9",
+            ],
+        )
         self.assertEqual(rec["absentGates"], ["review_gate_status_at_merge", "provenance_status_at_merge"])
         # When a gate status exists post-merge, the gate WAS configured, so its absence at merge is in missing
         rec_late = reconstruct(self.evidence([row]), [status(MOD["GATE_CONTEXT"], "success", AFTER)], [])
@@ -654,6 +1014,43 @@ class MergeReconstruction(unittest.TestCase):
                             comment(2, meta(baseSha="a" * 40), prov())])
         self.assertFalse(reconstruct(ev, [], [])["atMerge"]["approvedOnFinal"])
         self.assertEqual(reconstruct(ev, [], [])["atMerge"]["staleApprovals"], [dict(source="comment", id=2)])
+
+    def test_later_unbound_blocker_withholds_older_approval(self):
+        approval_time = "2026-01-01T10:00:00Z"
+        blocker_time = "2026-01-01T11:00:00Z"
+        unbound_meta = meta(verdict="needs-changes")
+        unbound_meta.pop("baseSha")
+        comments = [
+            comment(1, meta(), prov(), created=approval_time),
+            comment(
+                2,
+                unbound_meta,
+                prov(verdict="needs-changes"),
+                created=blocker_time,
+            ),
+        ]
+
+        evidence = self.evidence(comments)
+        result = reconstruct(evidence, [], [])
+        self.assertFalse(result["atMerge"]["approvedOnFinal"])
+        self.assertFalse(result["latest"]["approvedOnFinal"])
+        self.assertEqual(
+            result["latest"]["invalidPublisherComments"],
+            [{
+                "id": 2,
+                "reason": "unbound_review_provenance",
+                "submitted": blocker_time,
+            }],
+        )
+
+        later_approval = comment(
+            3,
+            meta(),
+            prov(),
+            created="2026-01-01T12:00:00Z",
+        )
+        recovered = reconstruct(self.evidence(comments + [later_approval]), [], [])
+        self.assertTrue(recovered["atMerge"]["approvedOnFinal"])
 
 
 class BlockerRegressions(unittest.TestCase):
@@ -717,6 +1114,185 @@ class BlockerRegressions(unittest.TestCase):
         self.assertEqual(rec["changedSinceMerge"], ["approvedOnFinal"])
         self.assertEqual(rec["postMerge"][0]["kind"], "review_dismissed")
 
+    def test_edited_later_blocker_withholds_current_and_merge_time_approval(self):
+        blocker_created = "2026-01-01T18:00:00Z"
+        blocker = comment(
+            2,
+            meta(verdict="needs-changes"),
+            prov(verdict="needs-changes"),
+            created=blocker_created,
+        )
+        blocker["_graphql_last_edited_at"] = blocker_created
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocker,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["reason"],
+            "edited_publisher_comment",
+        )
+
+    def test_edited_non_report_dispatch_receipt_is_not_an_approval_blocker(self):
+        receipt = {
+            "id": 20,
+            "node_id": "IC_kw_20",
+            "created_at": BEFORE,
+            "updated_at": "2026-01-01T12:01:00Z",
+            "user": {"login": REVIEW_BOT},
+            "body": (
+                "<!-- mv2sa-dispatch:123:7:v1:custom:"
+                + ("a" * 64)
+                + " -->\nDispatch recorded."
+            ),
+            "_graphql_last_edited_at": "2026-01-01T12:01:00Z",
+        }
+        evidence = run_collect([receipt])
+        self.assertEqual(evidence["evidence"], [])
+        self.assertEqual(evidence["invalid"], [])
+
+    def test_unparseable_later_publisher_report_withholds_older_approval(self):
+        malformed = comment(
+            3,
+            "{not-json}",
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            malformed,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_earlier_malformed_report_does_not_suppress_newer_verified_approval(self):
+        malformed = comment(
+            3,
+            "{not-json}",
+            None,
+            created="2026-01-01T10:00:00Z",
+        )
+        evidence = run_collect([
+            malformed,
+            comment(1, meta(), prov(), created=BEFORE),
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertTrue(reconstruction["latest"]["approvedOnFinal"])
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["latest"]["invalidPublisherComments"]), 1)
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+
+    def test_post_merge_edit_keeps_merge_time_state_conservative(self):
+        edited = comment(4, meta(), prov(), created=BEFORE)
+        edited["updated_at"] = AFTER
+        edited["_graphql_last_edited_at"] = AFTER
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            edited,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+        self.assertEqual(
+            reconstruction["latest"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+
+    def test_post_merge_edit_of_pre_merge_blocker_stays_unresolved_at_merge(self):
+        blocker = comment(
+            4,
+            meta(verdict="needs-changes"),
+            prov(verdict="needs-changes"),
+            created="2026-01-01T18:00:00Z",
+        )
+        blocker["updated_at"] = AFTER
+        blocker["_graphql_last_edited_at"] = AFTER
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocker,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(len(reconstruction["atMerge"]["invalidPublisherComments"]), 1)
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["editedAt"],
+            AFTER,
+        )
+
+    def test_advisory_and_benchmark_approvals_cannot_clear_invalid_reports(self):
+        malformed = comment(
+            2,
+            "{not-json}",
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        later_advisory = comment(
+            3,
+            meta(),
+            prov(),
+            created="2026-01-01T20:00:00Z",
+            marker="advisory",
+        )
+        later_benchmark = comment(
+            4,
+            meta(benchmark=True),
+            prov(),
+            created="2026-01-01T20:00:00Z",
+        )
+        for later in (later_advisory, later_benchmark):
+            with self.subTest(comment_id=later["id"]):
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed,
+                    later,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_missing_or_truncated_later_report_metadata_withholds_approval(self):
+        malformed_bodies = (
+            "<h3>Code Review Summary</h3>\nreview finished without metadata",
+            "<h3>Code Review Summary</h3>\n<!-- pr-review-meta {\"head\":",
+            "<h3>Code Review Summary</h3>\n<!-- pr-review-meta [\"approved\"] -->",
+        )
+        for body in malformed_bodies:
+            with self.subTest(body=body):
+                malformed = comment(3, meta(), prov(), created="2026-01-01T18:00:00Z")
+                malformed["body"] = body
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+                self.assertEqual(
+                    reconstruction["atMerge"]["invalidPublisherComments"][0]["reason"],
+                    "malformed_review_meta",
+                )
+
+    def test_post_merge_invalid_report_is_excluded_from_merge_time_view(self):
+        malformed = comment(4, "{not-json}", None, created=AFTER)
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            malformed,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertEqual(reconstruction["atMerge"]["invalidPublisherComments"], [])
+        self.assertEqual(len(reconstruction["latest"]["invalidPublisherComments"]), 1)
+
     def test_blocker2_undated_dismissal_and_base_change_mark_unknown_and_incomplete(self):
         # Undated dismissal
         ev_d = run_collect([], reviews=[native(10, H2, state="DISMISSED", at=BEFORE)])
@@ -758,6 +1334,28 @@ class BlockerRegressions(unittest.TestCase):
         self.assertFalse(rec["atMerge"]["approvedOnFinal"])
         self.assertEqual(len(rec["atMerge"]["finalRevision"]), 3)
 
+    def test_unknown_base_same_head_blocker_withholds_an_older_approval(self):
+        blocking = comment(
+            2,
+            meta(verdict="needs-changes", base=None, baseSha=None),
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocking,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        for name, view in (
+            ("latest", reconstruction["latest"]),
+            ("atMerge", reconstruction["atMerge"]),
+        ):
+            with self.subTest(view=name):
+                blocker = next(row for row in view["finalRevision"] if row["id"] == 2)
+                self.assertIsNone(blocker["current"])
+                self.assertEqual(blocker["state"], "needs-changes")
+                self.assertFalse(view["approvedOnFinal"])
+
     def test_blocker4_spell_decomposer_inline_wrapper_is_not_native_review(self):
         wrapper = native(
             50, H2, state="COMMENTED", at=BEFORE, login="spell-decomposer[bot]",
@@ -781,6 +1379,8 @@ class BlockerRegressions(unittest.TestCase):
     def test_blocker5_central_reviewer_resolution_and_unverified_gap(self):
         self.assertEqual(resolve_review_bot("mv2sa/a", "spell-decomposer[bot]"),
                          dict(status="configured", login="spell-decomposer[bot]", source="cli"))
+        self.assertEqual(resolve_review_bot("mv2sa/a", "github-actions[bot]")["status"],
+                         "unverified")
         wf_yml = base64.b64encode(b"uses: mv2sa/.github/.github/workflows/pr-intake.yml@sha\nwith:\n  review-bot-login: spell-decomposer[bot]\n").decode()
         with patch("subprocess.check_output", side_effect=[
             json.dumps([dict(name="pr-intake.yml")]),
@@ -804,6 +1404,59 @@ class BlockerRegressions(unittest.TestCase):
         # Config lookup error -> unverified
         with patch("subprocess.check_output", side_effect=[json.dumps([]), subprocess.CalledProcessError(1, "gh")]):
             self.assertEqual(resolve_review_bot("mv2sa/a")["status"], "unverified")
+
+    def test_single_pr_cli_resolves_default_publisher_and_surfaces_identity_gap(self):
+        globals_ = MOD["main"].__globals__
+        calls = []
+        output = {}
+
+        def collect_for_bot(repo, number, review_bot):
+            calls.append((repo, number, review_bot))
+            return dict(repo=repo, number=number, evidence=[])
+
+        def capture_print(value, **_kwargs):
+            output["json"] = value
+
+        for central, expected_gap in (
+            (
+                dict(
+                    status="configured",
+                    login="spell-decomposer[bot]",
+                    source="repo_workflow",
+                ),
+                None,
+            ),
+            (
+                dict(
+                    status="unverified",
+                    login=None,
+                    source="central_variable",
+                    reason="central_app_client_id_without_verified_login",
+                ),
+                "central_reviewer_identity_unverified",
+            ),
+        ):
+            with self.subTest(status=central["status"]):
+                calls.clear()
+                output.clear()
+                with patch.dict(
+                    globals_,
+                    {
+                        "resolve_review_bot": lambda _repo, _login, central=central: central,
+                        "collect": collect_for_bot,
+                    },
+                ), patch("sys.argv", ["review-evidence.py", "mv2sa/example", "7"]), patch(
+                    "builtins.print", capture_print
+                ):
+                    MOD["main"]()
+                result = json.loads(output["json"])
+                self.assertEqual(calls, [("mv2sa/example", 7, central["login"])])
+                self.assertEqual(result["centralReviewer"], central)
+                if expected_gap:
+                    self.assertEqual(result["evidenceGaps"], [expected_gap])
+                    self.assertTrue(result["incomplete"])
+                else:
+                    self.assertNotIn("evidenceGaps", result)
 
     def test_blocker6_and_7_invalid_unverified_and_stale_gaps_propagate_to_report(self):
         # Conflict in route evidence is not credited as modelKnown
@@ -1010,9 +1663,10 @@ class Round2Regressions(unittest.TestCase):
         # 1. Multi-commit squash merge: 1 parent == pr.base.sha -> verified
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
         ]):
-            sq = at_merge_fn("mv2sa/example", 7)
+            sq = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(sq["mergeBaseSha"], BASE)
         self.assertIs(sq["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
         self.assertTrue(sq["reconstruction"]["atMerge"]["approvedOnFinal"])
@@ -1021,9 +1675,10 @@ class Round2Regressions(unittest.TestCase):
         rebased_parent = "e" * 40
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=rebased_parent)])), "[]", "[]",
         ]):
-            rb = at_merge_fn("mv2sa/example", 7)
+            rb = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertIsNone(rb["mergeBaseSha"])
         self.assertIsNone(rb["reconstruction"]["atMerge"]["finalRevision"][0]["current"])
         self.assertFalse(rb["reconstruction"]["atMerge"]["approvedOnFinal"])
@@ -1033,18 +1688,20 @@ class Round2Regressions(unittest.TestCase):
         pr_one = dict(pr_base, commits=1, base=dict(sha="d" * 40, ref="main"))
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_one), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
         ]):
-            one = at_merge_fn("mv2sa/example", 7)
+            one = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(one["mergeBaseSha"], BASE)
         self.assertIs(one["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
 
         # 4. Standard 2-parent merge commit [BASE, H2] -> verified
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE), dict(sha=H2)])), "[]", "[]",
         ]):
-            mc = at_merge_fn("mv2sa/example", 7)
+            mc = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(mc["mergeBaseSha"], BASE)
         self.assertIs(mc["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
 
@@ -1100,6 +1757,75 @@ class Completeness(unittest.TestCase):
         self.assertFalse(out["incomplete"])
         self.assertEqual(out["clients"]["custom"]["failedExecution"], 0)
 
+    def test_advisory_benchmark_and_disputed_provenance_do_not_cover_pairs(self):
+        policy_only_unverified = self.entry(
+            9, [comment(9, meta(kind="trust-boundary"), prov())]
+        )
+        policy_only_unverified[1]["atMerge"]["finalRevision"][0]["current"] = None
+        entries = [
+            self.entry(
+                1,
+                [comment(1, meta(), prov(), marker="advisory")],
+                [native(11, H2)],
+            ),
+            self.entry(
+                2,
+                [comment(2, meta(benchmark=True), prov())],
+                [native(12, H2)],
+            ),
+            self.entry(
+                3,
+                [comment(3, meta(), prov(head_sha=H1))],
+                [native(13, H2)],
+            ),
+            self.entry(4, [comment(4, meta(), prov(), marker="advisory")]),
+            self.entry(5, [comment(5, meta(benchmark=True), prov())]),
+            self.entry(6, [comment(6, meta(), prov(head_sha=H1))]),
+            self.entry(
+                7,
+                [comment(7, meta(kind="trust-boundary"), prov())],
+                [native(17, H2)],
+            ),
+            self.entry(8, [comment(8, meta(kind="trust-boundary"), prov())]),
+            policy_only_unverified,
+        ]
+        out = report(entries)
+
+        self.assertEqual(
+            out["pairs"],
+            dict(
+                matched=[],
+                nativeOnly=[f"mv2sa/example#{n}@{H2[:7]}" for n in (1, 2, 3, 7)],
+                customOnly=[],
+                unverified=[],
+            ),
+        )
+        self.assertEqual(out["finalCoverage"]["covered"], 4)
+        self.assertEqual(
+            out["finalCoverage"]["uncovered"],
+            [f"mv2sa/example#{n}@{H2[:7]}" for n in (4, 5, 6, 8, 9)],
+        )
+        self.assertEqual(len(out["invalidEvidence"]), 2)
+
+    def test_incomplete_noncontradictory_binding_is_unverified_even_when_metadata_is_current(self):
+        entry = self.entry(
+            10,
+            [comment(10, meta(), prov(base_sha=None))],
+            [native(20, H2)],
+        )
+        key = f"mv2sa/example#10@{H2[:7]}"
+        row = entry[1]["atMerge"]["finalRevision"][0]
+        self.assertIs(row["current"], True)
+        self.assertFalse(MOD["_positive_decision_route_valid"](row))
+        self.assertFalse(MOD["_custom_route_disputed"](row))
+
+        out = report([entry])
+
+        self.assertEqual(out["pairs"]["unverified"], [key])
+        self.assertEqual(out["pairs"]["nativeOnly"], [])
+        self.assertEqual(out["finalCoverage"]["baseUnverified"], [key])
+        self.assertTrue(out["incomplete"])
+
     def test_empty_status_digest_with_missing_body_block_is_reported(self):
         out = report([self.entry(1, [comment(1, meta(), prov())], digest="a" * 12)])
         self.assertEqual(out["digestDiscrepancies"][0]["kind"], "body_block_absent")
@@ -1120,6 +1846,40 @@ class ReviewFixes(unittest.TestCase):
                           comment(2, meta(verdict="needs-changes"), prov(verdict="needs-changes"),
                                   created="2026-01-01T02:00:00Z")])
         self.assertFalse(reconstruct(ev, [], [])["atMerge"]["approvedOnFinal"])
+
+    def test_trust_boundary_approval_is_not_technical_or_invalid_evidence_recovery(self):
+        standalone = run_collect([
+            comment(1, meta(kind="trust-boundary"), prov())
+        ])
+        self.assertFalse(reconstruct(standalone, [], [])["atMerge"]["approvedOnFinal"])
+
+        earlier_approval = comment(
+            2, meta(), prov(), created="2026-01-01T10:00:00Z"
+        )
+        malformed = comment(
+            3, "{bad}", None, created="2026-01-01T11:00:00Z"
+        )
+        later_policy_approval = comment(
+            4,
+            meta(kind="trust-boundary"),
+            prov(),
+            created="2026-01-01T12:00:00Z",
+        )
+        unresolved = run_collect([
+            earlier_approval, malformed, later_policy_approval
+        ])
+        self.assertFalse(reconstruct(unresolved, [], [])["atMerge"]["approvedOnFinal"])
+
+        policy_blocker = run_collect([
+            comment(5, meta(), prov(), created="2026-01-01T10:00:00Z"),
+            comment(
+                6,
+                meta(kind="trust-boundary", verdict="needs-changes"),
+                prov(verdict="needs-changes"),
+                created="2026-01-01T12:00:00Z",
+            ),
+        ])
+        self.assertFalse(reconstruct(policy_blocker, [], [])["atMerge"]["approvedOnFinal"])
 
     def test_exemption_reason_ignores_base_branch_name(self):
         ev = run_collect([comment(1, meta(), prov())])

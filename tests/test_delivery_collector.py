@@ -24,8 +24,13 @@ START = "2027-01-01T00:00:00Z"
 READY = "2027-01-02T01:00:00Z"
 NOW = C.parse_ts("2027-01-02T02:00:00Z")
 CAP = {
-    "id": 81, "user": {"login": "github-actions[bot]"}, "created_at": READY,
+    "id": 81, "node_id": "IC_kw_cap", "user": {"login": "spell-decomposer[bot]"},
+    "created_at": READY, "updated_at": READY,
+    "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
     "body": '<h3>Code Review Summary</h3>\n#### Convergence checkpoint (round 4 of 4)\n'
+            f'<!-- pr-review-provenance:v1 {{"schema_version":1,"trust":"platform_verified",'
+            f'"head_sha":"{H1}","base_ref":"main","base_sha":"{BASE}","round":4,'
+            '"mode":"full","verdict":"needs-changes"} -->\n'
             f'<!-- pr-review-meta {{"head":"{H1}","base":"main","baseSha":"{BASE}",'
             '"verdict":"needs-changes","round":4,"tradeoff":true} -->',
 }
@@ -46,7 +51,8 @@ def graph_pull(number, *, created=START, ready=None, closed=None, draft=False, m
 
 
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
-           created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None, **fields):
+           created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None,
+           review_bot=None, **fields):
     pr = {
         "created_at": created, "updated_at": C.fmt_ts(at), "draft": draft,
         "state": state, "closed_at": C.fmt_ts(at) if state == "closed" else None,
@@ -59,6 +65,7 @@ def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=Tru
         reviews=list(reviews), comments=list(comments), statuses=[], timeline_events=list(events),
         observed_at=at, timeline_available=timeline, include_collection_evidence=True,
         central_reviewer=central_reviewer,
+        review_bot=review_bot,
     )
 
 
@@ -74,11 +81,11 @@ class CollectorTests(unittest.TestCase):
                               "branch_rules": {"protected": True}}],
         }
 
-    def observe(self, value, *, previous=None, now=NOW):
+    def observe(self, value, *, previous=None, now=NOW, recovery_history=None):
         excluded = set(self.protocol["exclusions"]["excluded_labels"])
         private = C.private_record(value, {REPO}, {"size:S"} | excluded)
         return C.save_observation(previous, private, self.window, self.protocol, excluded, now,
-                                   policy_available=True)
+                                   policy_available=True, recovery_history=recovery_history)
 
     def inspect_bucket(self, bucket):
         return C.LEDGER.repository_integrity(REPO, bucket, self.window, C.BASE.record_digest,
@@ -104,7 +111,8 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.observe(record(timeline=False))["eligibility"], "unknown_start")
 
     def test_clear_cap_and_closed_reopened_outcomes_are_distinct(self):
-        capped = self.observe(record(comments=[CAP]))
+        central = {"status": "configured", "login": "spell-decomposer[bot]"}
+        capped = self.observe(record(comments=[CAP], central_reviewer=central))
         self.assertEqual(capped["observations"][-1]["detail"], "capped")
         closed_time = NOW + timedelta(days=1)
         abandoned = self.observe(record(
@@ -116,10 +124,98 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(reopened["record"]["collection_evidence"]["checkpoints"]), 1)
         self.assertEqual(self.observe(record(state="closed"))["observations"][-1]["detail"], "closed_unmerged")
         spoof = dict(CAP, user={"login": "untrusted-user"})
-        self.assertEqual(self.observe(record(comments=[spoof]))["observations"][-1]["detail"], "open")
-        moved_base = self.observe(record(base={"ref": "main", "sha": H2}), previous=capped)
+        self.assertEqual(
+            self.observe(record(comments=[spoof], central_reviewer=central))["observations"][-1]["detail"],
+            "open",
+        )
+        moved_base = self.observe(
+            record(base={"ref": "main", "sha": H2}, central_reviewer=central),
+            previous=capped,
+        )
         self.assertEqual(moved_base["observations"][-1]["detail"], "open")
         self.assertEqual(len(moved_base["record"]["collection_evidence"]["checkpoints"]), 1)
+
+    def test_only_validated_strictly_later_technical_approval_clears_cap(self):
+        central = {"status": "configured", "login": "spell-decomposer[bot]"}
+        base_entry = {
+            "source": "comment",
+            "id": 91,
+            "actor": "custom",
+            "head": H1,
+            "base_ref": "main",
+            "base_sha": BASE,
+            "state": "approved",
+            "current": True,
+            "advisory": False,
+            "benchmark": False,
+        }
+
+        def detail(entry):
+            snapshot = record(comments=[CAP], central_reviewer=central)
+            snapshot["review_evidence"]["entries"] = [entry]
+            snapshot["source_watermark"] = list(C.BASE._raw_source_watermark(snapshot))
+            snapshot["record_digest"] = C.BASE.record_digest(snapshot)
+            return self.observe(snapshot)["observations"][-1]["detail"]
+
+        for label, fields in (
+            ("unflagged", {}),
+            ("ineligible", {"technical_approval_eligible": False}),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    detail(dict(base_entry, submitted=C.fmt_ts(NOW), **fields)),
+                    "capped",
+                )
+
+        self.assertEqual(
+            detail(dict(
+                base_entry,
+                submitted=READY,
+                technical_approval_eligible=True,
+            )),
+            "capped",
+        )
+        self.assertEqual(
+            detail(dict(
+                base_entry,
+                submitted=C.fmt_ts(NOW),
+                technical_approval_eligible=True,
+            )),
+            "open",
+        )
+
+    def test_checkpoint_requires_valid_nonbenchmark_revision_provenance(self):
+        central = {"status": "configured", "login": "spell-decomposer[bot]"}
+
+        def update_marker(comment_id, marker, changes):
+            prefix = f"<!-- {marker} "
+            start = CAP["body"].index(prefix)
+            payload_start = start + len(prefix)
+            payload_end = CAP["body"].index(" -->", payload_start)
+            value = json.loads(CAP["body"][payload_start:payload_end])
+            value.update(changes)
+            return dict(
+                CAP,
+                id=comment_id,
+                node_id=f"IC_kw_{comment_id}",
+                body=CAP["body"][:payload_start]
+                + json.dumps(value)
+                + CAP["body"][payload_end:],
+            )
+
+        reports = [
+            CAP,
+            update_marker(82, "pr-review-meta", {"benchmark": True}),
+            update_marker(83, "pr-review-provenance:v1", {"trigger": "benchmark"}),
+            update_marker(84, "pr-review-provenance:v1", {"base_sha": H2}),
+            update_marker(85, "pr-review-meta", {"kind": "trust-boundary"}),
+        ]
+        collected = record(comments=reports, central_reviewer=central)
+
+        self.assertEqual(
+            [row["id"] for row in collected["collection_evidence"]["checkpoints"]],
+            [CAP["id"]],
+        )
 
     def test_revision_refs_survive_restarts_without_remaining_current(self):
         review = {"id": 77, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
@@ -270,9 +366,10 @@ class CollectorTests(unittest.TestCase):
             return self.observe(record(
                 number, at=evaluated, created="2026-12-20T10:00:00Z",
                 events=[event("ready_for_review", READY)],
-                comments=[dict(CAP, created_at=checkpoint)],
+                comments=[dict(CAP, created_at=checkpoint, updated_at=checkpoint)],
                 reviews=[{"id": 71, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
                           "state": "COMMENTED", "commit_id": H1, "submitted_at": review}],
+                central_reviewer={"status": "configured", "login": "spell-decomposer[bot]"},
             ), now=evaluated)["record"]
 
         before_ready = "2027-01-01T10:00:00Z"
@@ -387,6 +484,26 @@ class CollectorTests(unittest.TestCase):
                     self.assertIn("collection_evidence", errors.getvalue())
                     self.assertNotIn("Traceback", errors.getvalue())
 
+    def test_unversioned_and_unknown_comment_evidence_is_not_reported(self):
+        for version in (None, 1, 3):
+            with self.subTest(version=version):
+                raw = record()
+                evidence = raw["collection_evidence"]
+                if version is None:
+                    evidence.pop("trust_contract_version")
+                else:
+                    evidence["trust_contract_version"] = version
+                evidence["checkpoints"] = [{
+                    "id": 71, "head": H1, "round": 4, "cap": 4, "at": READY,
+                    "base_ref": "main", "base_sha": BASE,
+                }]
+                evidence["benchmark_attempts"] = [{
+                    "id": 72, "head": H1, "base_ref": "main", "base_sha": BASE, "at": READY,
+                }]
+                normalized = C.OBS._normalize_record(raw, self.protocol, 0)
+                self.assertEqual(normalized["collection_evidence"]["checkpoints"], [])
+                self.assertEqual(normalized["collection_evidence"]["benchmark_attempts"], [])
+
     def test_paginated_restart_backfill_preserves_older_observations(self):
         state = C.new_state(self.window, [REPO])
         first = record(number=1)
@@ -461,6 +578,16 @@ class CollectorTests(unittest.TestCase):
         C.collect(state, self.protocol, self.inventory, set(), NOW, lambda *_: flaky,
                   lambda *_: {}, lambda _: None)
         self.assertEqual(bucket["scanned_through"], C.fmt_ts(NOW))
+
+    def test_unavailable_comment_edit_status_lookup_is_retryable(self):
+        collected = record()
+        collected["missing_data"].append({
+            "section": "review_evidence",
+            "field": "comment_edit_statuses",
+            "reason": "unavailable",
+        })
+
+        self.assertTrue(C.source_failed(collected))
 
     def test_final_catch_up_refreshes_quiet_open_pr_and_keeps_late_close_outside_cutoff(self):
         state = C.new_state(self.window, [REPO])
@@ -877,12 +1004,29 @@ class CollectorTests(unittest.TestCase):
         report, _ = self.health_report([merged], after, starts={"1": START})
         self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
 
-    def test_trusted_failed_benchmark_attempt_counts_once_and_survives_replay(self):
+    def test_only_unedited_configured_bot_benchmark_attempt_counts_and_survives_replay(self):
         payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
-        comment = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+        comment = {"id": 51, "created_at": READY, "updated_at": READY,
+                   "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
+                   "user": {"login": "spell-decomposer[bot]"},
                    "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
-        forged = dict(comment, id=52, user={"login": "fixture-human"})
-        original = self.observe(record(comments=[comment, comment, forged]))
+        shared_actions = dict(comment, id=52, user={"login": "github-actions[bot]"})
+        forged = dict(comment, id=53, user={"login": "fixture-human"})
+        malformed_payload = dict(
+            comment,
+            id=54,
+            body="<!-- pr-review-attempt [] -->",
+        )
+        malformed_timestamp = dict(comment, id=55, created_at="not-a-timestamp")
+        edited = dict(comment, id=56, _commentLastEditedAt=READY)
+        edit_status_unknown = dict(comment, id=57, _commentEditStatusKnown=False)
+        original = self.observe(record(
+            review_bot="spell-decomposer[bot]",
+            comments=[
+                comment, comment, shared_actions, forged, malformed_payload,
+                malformed_timestamp, edited, edit_status_unknown,
+            ],
+        ))
         replay = self.observe(record(), previous=original)
         attempts = replay["record"]["collection_evidence"]["benchmark_attempts"]
         self.assertEqual([row["id"] for row in attempts], [51])
@@ -900,6 +1044,40 @@ class CollectorTests(unittest.TestCase):
         report, _ = self.health_report([replay], starts={"1": START})
         self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
         self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+
+    def test_legacy_comment_evidence_is_not_restored_during_history_merge(self):
+        previous = self.observe(record())
+        legacy = previous["record"]
+        history = legacy["collection_evidence"]
+        history.pop("trust_contract_version")
+        history["lifecycle"] = [{
+            "kind": "reopened", "id": 70, "at": READY, "head": None, "abandoned": False,
+        }]
+        history["checkpoints"] = [{
+            "id": 71, "head": H1, "round": 4, "cap": 4, "at": READY,
+            "base_ref": "main", "base_sha": BASE,
+        }]
+        history["benchmark_attempts"] = [{
+            "id": 72, "head": H1, "base_ref": "main", "base_sha": BASE, "at": READY,
+        }]
+        legacy["source_watermark"] = list(C.BASE._raw_source_watermark(legacy))
+        legacy["record_digest"] = C.BASE.record_digest(legacy)
+
+        merged = self.observe(
+            record(),
+            previous=previous,
+            recovery_history=[legacy],
+        )["record"]
+        self.assertEqual(
+            merged["collection_evidence"]["trust_contract_version"],
+            C.BASE.COLLECTION_EVIDENCE_TRUST_VERSION,
+        )
+        self.assertEqual(
+            [item["id"] for item in merged["collection_evidence"]["lifecycle"]],
+            [70],
+        )
+        self.assertEqual(merged["collection_evidence"]["checkpoints"], [])
+        self.assertEqual(merged["collection_evidence"]["benchmark_attempts"], [])
 
     def test_incomplete_benchmark_cannot_match_native_review_on_open_or_merged_pr(self):
         for merged in (False, True):
@@ -1006,9 +1184,12 @@ class CollectorTests(unittest.TestCase):
         closed_at = C.fmt_ts(cutoff + timedelta(seconds=1))
         observed = cutoff + timedelta(seconds=3)
         payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
-        before = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+        before = {"id": 51, "created_at": READY, "updated_at": READY,
+                  "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
+                  "user": {"login": "spell-decomposer[bot]"},
                   "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
         after = dict(before, id=52, created_at=C.fmt_ts(cutoff + timedelta(seconds=2)),
+                     updated_at=C.fmt_ts(cutoff + timedelta(seconds=2)),
                      body=f"<!-- pr-review-attempt {json.dumps(dict(payload, head=H2))} -->")
         for case, options in (
             ("closed", {"state": "closed", "closed_at": closed_at}),
@@ -1017,7 +1198,12 @@ class CollectorTests(unittest.TestCase):
             ("still open", {}),
         ):
             with self.subTest(case=case):
-                snapshot = record(at=observed, comments=[before, after], **options)
+                snapshot = record(
+                    at=observed,
+                    comments=[before, after],
+                    review_bot="spell-decomposer[bot]",
+                    **options,
+                )
                 entry = self.observe(snapshot, now=observed)
                 report, _ = self.health_report([entry], cutoff, starts={"1": START})
                 self.assertEqual(report["reported_cutoff"], C.fmt_ts(cutoff))

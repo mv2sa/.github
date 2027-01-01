@@ -727,14 +727,29 @@ class CentralReviewTests(unittest.TestCase):
         comment = dict(
             id=42,
             created_at="now",
+            updated_at="now",
+            node_id="IC_kw_42",
             user=dict(login="mv2sa-pr-reviewer[bot]"),
             body="<h3>Code Review Summary</h3>\n"
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
-        with patch("subprocess.check_output", side_effect=[
-            json.dumps(pr), "[]", "[]", json.dumps([[comment]])
-        ]):
+        edit_statuses = json.dumps([{
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [{"id": "IC_kw_42", "lastEditedAt": None}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }])
+        with patch(
+            "subprocess.check_output",
+            side_effect=[json.dumps(pr), "[]", "[]", json.dumps([[comment]]), edit_statuses],
+        ):
             rows = collect("mv2sa/example", 1, review_bot="mv2sa-pr-reviewer[bot]")["evidence"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["actor"], "custom")

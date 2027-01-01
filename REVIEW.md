@@ -268,9 +268,11 @@ Custom rows also carry the normalized hosted route (`route`: configured models, 
 `attempts` with failure category, HTTP status and exit code, the succeeded route, `declaredModel`
 from meta, and `fallback` as `true`/`false`/`null` when unknown), plus `round`, `mode`, `trigger`,
 `benchmark` and the revision list. Requested effort, trigger and handled-comment id are copied
-only from a structurally valid, non-conflicting `pr-review-provenance:v1` block bound to that
-review's head (`provenance: present`); anything missing, malformed, unbound, conflicting or bound
-to another head stays `unknown`/unset and the row's `provenance` says why. Native reviewers expose
+only from structurally valid provenance whose head matches the report; `revisionBinding` shows
+whether the complete head/base SHA/base ref tuple is present. An incomplete, malformed, conflicting
+or mismatched present route cannot establish or clear positive approval. A genuinely absent legacy
+route remains distinct and may still support a legacy approval; absence is not treated as a malformed
+or mismatched route. Native reviewers expose
 no model identity, so none is attributed. Spell Decomposer inline annotation wrappers from trusted
 hosted publishers are excluded from independent reviews (`hostedWrappers`). Copilot "unable to
 review" stubs are listed under `failures`, not as reviews. Unparseable markers go under `invalid`.
@@ -293,12 +295,14 @@ on the final head to be non-blocking, with at least one approval; advisory, unve
 and superseded-base reviews do not count. Rows carry `source` (`review` or `comment`) because their
 ids are separate id spaces. Check `latest` only for current state.
 
-`python3 scripts/review-evidence.py mv2sa/REPO --report [--limit 30]` needs no operator input.
-It resolves the central review bot from trusted repository workflows (`review-bot-login`),
+Both single-PR commands and
+`python3 scripts/review-evidence.py mv2sa/REPO --report [--limit 30]` resolve the central review
+bot from trusted repository workflows (`review-bot-login`),
 `mv2sa/.github` Actions variables (`CENTRAL_REVIEW_BOT_LOGIN`), or a successful `main`-branch
 `central-pr-review.yml` run log whose `client-id` matches the currently configured
 `CENTRAL_REVIEW_APP_CLIENT_ID` (never from PR comments; if identity still cannot be verified,
-`centralReviewer.status: "unverified"` marks the report incomplete and Spell Decomposer inline
+`centralReviewer.status: "unverified"` and an explicit `evidenceGaps` entry mark single-PR output
+incomplete; report output is also incomplete. Spell Decomposer inline
 wrapper candidates stay excluded from independent coverage under `unresolvedWrappers`). It reconstructs
 the latest merged PRs and reports verified matched native/custom pairs per final head (separating
 unverified pairs), per-client attribution, final-revision coverage at merge time (later reviews do

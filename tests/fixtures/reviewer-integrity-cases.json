@@ -1,0 +1,138 @@
+{
+  "cases": [
+    {
+      "caseId": "mv2sa/agent-toolkit#45",
+      "repo": "mv2sa/agent-toolkit",
+      "number": 45,
+      "firstRoundHead": "h1",
+      "head": "h4",
+      "baseSha": "base",
+      "changedPaths": ["src/adapter.py", "tests/test_adapter.py"],
+      "labels": [],
+      "events": [
+        {"id": 11, "event": "review_requested", "created_at": "t1", "requested_reviewer": {"login": "Copilot"}},
+        {"id": 11, "event": "review_requested", "created_at": "t1", "requested_reviewer": {"login": "Copilot"}}
+      ],
+      "evidence": {
+        "head": "h4",
+        "baseSha": "base",
+        "evidence": [
+          {"source": "review", "id": 1, "actor": "copilot-pull-request-reviewer[bot]", "head": "h1", "submitted": "t2", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 2, "actor": "coderabbitai[bot]", "head": "h1", "submitted": "t3", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 3, "actor": "copilot-pull-request-reviewer[bot]", "head": "h2", "submitted": "t4", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 4, "actor": "sourcery-ai[bot]", "head": "h3", "submitted": "t5", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 5, "actor": "heydeer[bot]", "head": "h4", "submitted": "t6", "state": "COMMENTED", "current": true},
+          {"source": "review", "id": 5, "actor": "heydeer[bot]", "head": "h4", "submitted": "t6", "state": "COMMENTED", "current": true}
+        ]
+      },
+      "annotations": [
+        {"id": 101, "reviewId": 1, "path": "src/adapter.py", "line": 12, "body": "synthetic finding"},
+        {"id": 101, "reviewId": 1, "path": "src/adapter.py", "line": 12, "body": "synthetic finding"}
+      ],
+      "checkAnnotations": [
+        {"id": 201, "reviewer": "copilot", "head": "h1", "path": "src/adapter.py", "start_line": 12, "message": "synthetic finding"}
+      ],
+      "checks": [
+        {"id": 301, "reviewer": "copilot", "name": "copilot-pull-request-reviewer", "head": "h1", "status": "completed", "conclusion": "success", "startedAt": "t1"},
+        {"id": 301, "reviewer": "copilot", "name": "copilot-pull-request-reviewer", "head": "h1", "status": "completed", "conclusion": "success", "startedAt": "t1"}
+      ],
+      "policy": {"eligibility": {"status": "unknown", "reviewers": {}}}
+    },
+    {
+      "caseId": "mv2sa/agent-toolkit#47",
+      "repo": "mv2sa/agent-toolkit",
+      "number": 47,
+      "firstRoundHead": "h1",
+      "head": "h5",
+      "baseSha": "base",
+      "changedPaths": ["src/adapter.py", "tests/test_adapter.py"],
+      "labels": [],
+      "events": [
+        {"id": 21, "event": "review_requested", "created_at": "t1", "requested_reviewer": {"login": "Copilot"}},
+        {"id": 22, "event": "review_requested", "created_at": "t3", "requested_reviewer": {"login": "Copilot"}}
+      ],
+      "evidence": {
+        "head": "h5",
+        "baseSha": "base",
+        "evidence": [
+          {"source": "review", "id": 11, "actor": "copilot-pull-request-reviewer[bot]", "head": "h1", "submitted": "t2", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 12, "actor": "copilot-pull-request-reviewer[bot]", "head": "h2", "submitted": "t4", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 13, "actor": "sourcery-ai[bot]", "head": "h2", "submitted": "t5", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 14, "actor": "heydeer[bot]", "head": "h3", "submitted": "t6", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 15, "actor": "copilot-pull-request-reviewer[bot]", "head": "h5", "submitted": "t7", "state": "COMMENTED", "current": true}
+        ]
+      },
+      "failures": [{"id": 16, "actor": "copilot-pull-request-reviewer[bot]", "head": "h3", "category": "quota"}],
+      "policy": {"eligibility": {"status": "unknown", "reviewers": {}}}
+    },
+    {
+      "caseId": "mv2sa/agent-toolkit#71",
+      "repo": "mv2sa/agent-toolkit",
+      "number": 71,
+      "firstRoundHead": "h1",
+      "head": "h3",
+      "baseSha": "base",
+      "changedPaths": ["lib/installer.py"],
+      "labels": ["reviewer:copilot", "reviewer:custom"],
+      "events": [
+        {"id": 35, "event": "review_requested", "created_at": "t2", "requested_reviewer": {"login": "Copilot"}}
+      ],
+      "evidence": {
+        "head": "h3",
+        "baseSha": "base",
+        "evidence": [
+          {"source": "comment", "id": 21, "actor": "custom", "head": "h1", "submitted": "t1", "state": "needs-changes", "round": 1, "mode": "full", "baseSha": "base", "current": false},
+          {"source": "comment", "id": 22, "actor": "custom", "head": "h2", "submitted": "t2", "state": "needs-changes", "round": 2, "mode": "delta", "baseSha": "base", "current": false},
+          {"source": "comment", "id": 23, "actor": "custom", "head": "h3", "submitted": "t3", "state": "approved", "round": 3, "mode": "full", "baseSha": "base", "current": true}
+        ]
+      },
+      "checks": [
+        {"id": 401, "reviewer": "copilot", "name": "copilot-pull-request-reviewer", "head": "h3", "status": "completed", "conclusion": "skipped", "startedAt": "t3"}
+      ],
+      "failures": [
+        {"id": 36, "actor": "copilot-pull-request-reviewer[bot]", "head": "h2", "category": "quota"}
+      ],
+      "policy": {
+        "copilotReviewOnPush": false,
+        "eligibility": {"status": "unknown", "reviewers": {}}
+      }
+    },
+    {
+      "caseId": "mv2sa/agent-toolkit#74",
+      "repo": "mv2sa/agent-toolkit",
+      "number": 74,
+      "firstRoundHead": "h1",
+      "head": "h2",
+      "baseSha": "base",
+      "changedPaths": ["benchmarks/runner.py", "tests/test_runner.py"],
+      "labels": ["reviewer:copilot", "reviewer:custom", "reviewer:heydeer"],
+      "events": [
+        {"id": 41, "event": "labeled", "created_at": "t1", "label": {"name": "reviewer:copilot"}},
+        {"id": 42, "event": "labeled", "created_at": "t1", "label": {"name": "reviewer:custom"}},
+        {"id": 43, "event": "labeled", "created_at": "t2", "label": {"name": "reviewer:heydeer"}}
+      ],
+      "comments": [
+        {"id": 501, "body": "<h3>Code Review Summary</h3>\n<!-- pr-review-meta {\"kind\":\"trust-boundary\",\"head\":\"h1\",\"verdict\":\"needs-changes\"} -->"}
+      ],
+      "evidence": {
+        "head": "h2",
+        "baseSha": "base",
+        "evidence": [
+          {"source": "comment", "id": 31, "actor": "custom", "head": "h1", "submitted": "t1", "state": "needs-changes", "round": 1, "mode": "full", "baseSha": "base", "current": false},
+          {"source": "comment", "id": 32, "actor": "custom", "head": "h2", "submitted": "t3", "state": "approved", "round": 2, "mode": "full", "baseSha": "base", "current": true,
+           "route": {"fallback": true, "attempts": [
+             {"outcome": "failed", "failure_category": "rate_limited"},
+             {"outcome": "succeeded", "failure_category": null}
+           ]}},
+          {"source": "comment", "id": 501, "actor": "custom", "head": "h1", "submitted": "t2", "state": "needs-changes", "round": 1, "mode": "full", "baseSha": "base", "current": false},
+          {"source": "review", "id": 33, "actor": "heydeer[bot]", "head": "h1", "submitted": "t2", "state": "COMMENTED", "current": false},
+          {"source": "review", "id": 34, "actor": "heydeer[bot]", "head": "h2", "submitted": "t4", "state": "COMMENTED", "current": true}
+        ]
+      },
+      "policy": {
+        "copilotReviewOnPush": false,
+        "eligibility": {"status": "unknown", "reviewers": {}}
+      }
+    }
+  ]
+}
