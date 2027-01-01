@@ -2002,13 +2002,22 @@ def analyze(snapshot):
             startCount=start_count,
             finalStartCount=final_start_count,
             unboundStartCount=unbound_start_count,
-            completionCount=len(own),
+            completionCount=sum(
+                not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
             eligibleCompletionCount=sum(
                 not r.get("executionOnly") and not REV["_is_incomplete_row"](r)
                 for r in own
             ),
-            advisoryCompletionCount=sum(bool(r.get("advisory")) for r in own),
-            benchmarkCompletionCount=sum(bool(r.get("benchmark")) for r in own),
+            advisoryCompletionCount=sum(
+                bool(r.get("advisory")) and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
+            benchmarkCompletionCount=sum(
+                bool(r.get("benchmark")) and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
             firstRound=dict(
                 head=first_head,
                 baseSha=first_base_sha,

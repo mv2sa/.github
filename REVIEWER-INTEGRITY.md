@@ -186,6 +186,12 @@ Native head-only reviews are listed
 separately and do not satisfy that pair. `ineligiblePairStarts` and `unknownPairStarts` remain distinct from the eligible
 denominator. `incomplete: true` is expected when policy, scope, request binding or history is
 unavailable.
+`completionCount`, `advisoryCompletionCount` and `benchmarkCompletionCount` count only non-incomplete
+reports. Aggregate evidence coverage also excludes advisory and benchmark reports and contradictory
+custom provenance, plus trust-boundary policy-only reports; incomplete but non-contradictory revision
+bindings remain explicitly unverified.
+Trust-boundary policy-only approvals do not satisfy technical approval or clear invalid evidence,
+while their blocking decisions remain blocking.
 
 The collector cannot recover a historical policy snapshot that GitHub never exposed. In
 particular, a current ruleset is not retroactively applied to a merged PR. The four sanitized

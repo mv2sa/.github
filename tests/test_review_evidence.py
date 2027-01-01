@@ -1662,6 +1662,56 @@ class Completeness(unittest.TestCase):
         self.assertFalse(out["incomplete"])
         self.assertEqual(out["clients"]["custom"]["failedExecution"], 0)
 
+    def test_advisory_benchmark_and_disputed_provenance_do_not_cover_pairs(self):
+        policy_only_unverified = self.entry(
+            9, [comment(9, meta(kind="trust-boundary"), prov())]
+        )
+        policy_only_unverified[1]["atMerge"]["finalRevision"][0]["current"] = None
+        entries = [
+            self.entry(
+                1,
+                [comment(1, meta(), prov(), marker="advisory")],
+                [native(11, H2)],
+            ),
+            self.entry(
+                2,
+                [comment(2, meta(benchmark=True), prov())],
+                [native(12, H2)],
+            ),
+            self.entry(
+                3,
+                [comment(3, meta(), prov(head_sha=H1))],
+                [native(13, H2)],
+            ),
+            self.entry(4, [comment(4, meta(), prov(), marker="advisory")]),
+            self.entry(5, [comment(5, meta(benchmark=True), prov())]),
+            self.entry(6, [comment(6, meta(), prov(head_sha=H1))]),
+            self.entry(
+                7,
+                [comment(7, meta(kind="trust-boundary"), prov())],
+                [native(17, H2)],
+            ),
+            self.entry(8, [comment(8, meta(kind="trust-boundary"), prov())]),
+            policy_only_unverified,
+        ]
+        out = report(entries)
+
+        self.assertEqual(
+            out["pairs"],
+            dict(
+                matched=[],
+                nativeOnly=[f"mv2sa/example#{n}@{H2[:7]}" for n in (1, 2, 3, 7)],
+                customOnly=[],
+                unverified=[],
+            ),
+        )
+        self.assertEqual(out["finalCoverage"]["covered"], 4)
+        self.assertEqual(
+            out["finalCoverage"]["uncovered"],
+            [f"mv2sa/example#{n}@{H2[:7]}" for n in (4, 5, 6, 8, 9)],
+        )
+        self.assertEqual(len(out["invalidEvidence"]), 2)
+
     def test_empty_status_digest_with_missing_body_block_is_reported(self):
         out = report([self.entry(1, [comment(1, meta(), prov())], digest="a" * 12)])
         self.assertEqual(out["digestDiscrepancies"][0]["kind"], "body_block_absent")
@@ -1682,6 +1732,40 @@ class ReviewFixes(unittest.TestCase):
                           comment(2, meta(verdict="needs-changes"), prov(verdict="needs-changes"),
                                   created="2026-01-01T02:00:00Z")])
         self.assertFalse(reconstruct(ev, [], [])["atMerge"]["approvedOnFinal"])
+
+    def test_trust_boundary_approval_is_not_technical_or_invalid_evidence_recovery(self):
+        standalone = run_collect([
+            comment(1, meta(kind="trust-boundary"), prov())
+        ])
+        self.assertFalse(reconstruct(standalone, [], [])["atMerge"]["approvedOnFinal"])
+
+        earlier_approval = comment(
+            2, meta(), prov(), created="2026-01-01T10:00:00Z"
+        )
+        malformed = comment(
+            3, "{bad}", None, created="2026-01-01T11:00:00Z"
+        )
+        later_policy_approval = comment(
+            4,
+            meta(kind="trust-boundary"),
+            prov(),
+            created="2026-01-01T12:00:00Z",
+        )
+        unresolved = run_collect([
+            earlier_approval, malformed, later_policy_approval
+        ])
+        self.assertFalse(reconstruct(unresolved, [], [])["atMerge"]["approvedOnFinal"])
+
+        policy_blocker = run_collect([
+            comment(5, meta(), prov(), created="2026-01-01T10:00:00Z"),
+            comment(
+                6,
+                meta(kind="trust-boundary", verdict="needs-changes"),
+                prov(verdict="needs-changes"),
+                created="2026-01-01T12:00:00Z",
+            ),
+        ])
+        self.assertFalse(reconstruct(policy_blocker, [], [])["atMerge"]["approvedOnFinal"])
 
     def test_exemption_reason_ignores_base_branch_name(self):
         ev = run_collect([comment(1, meta(), prov())])

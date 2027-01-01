@@ -24,8 +24,13 @@ START = "2027-01-01T00:00:00Z"
 READY = "2027-01-02T01:00:00Z"
 NOW = C.parse_ts("2027-01-02T02:00:00Z")
 CAP = {
-    "id": 81, "user": {"login": "github-actions[bot]"}, "created_at": READY,
+    "id": 81, "node_id": "IC_kw_cap", "user": {"login": "spell-decomposer[bot]"},
+    "created_at": READY, "updated_at": READY,
+    "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
     "body": '<h3>Code Review Summary</h3>\n#### Convergence checkpoint (round 4 of 4)\n'
+            f'<!-- pr-review-provenance:v1 {{"schema_version":1,"trust":"platform_verified",'
+            f'"head_sha":"{H1}","base_ref":"main","base_sha":"{BASE}","round":4,'
+            '"mode":"full","verdict":"needs-changes"} -->\n'
             f'<!-- pr-review-meta {{"head":"{H1}","base":"main","baseSha":"{BASE}",'
             '"verdict":"needs-changes","round":4,"tradeoff":true} -->',
 }
@@ -94,7 +99,8 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.observe(record(timeline=False))["eligibility"], "unknown_start")
 
     def test_clear_cap_and_closed_reopened_outcomes_are_distinct(self):
-        capped = self.observe(record(comments=[CAP]))
+        central = {"status": "configured", "login": "spell-decomposer[bot]"}
+        capped = self.observe(record(comments=[CAP], central_reviewer=central))
         self.assertEqual(capped["observations"][-1]["detail"], "capped")
         closed_time = NOW + timedelta(days=1)
         abandoned = self.observe(record(
@@ -106,10 +112,49 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(reopened["record"]["collection_evidence"]["checkpoints"]), 1)
         self.assertEqual(self.observe(record(state="closed"))["observations"][-1]["detail"], "closed_unmerged")
         spoof = dict(CAP, user={"login": "untrusted-user"})
-        self.assertEqual(self.observe(record(comments=[spoof]))["observations"][-1]["detail"], "open")
-        moved_base = self.observe(record(base={"ref": "main", "sha": H2}), previous=capped)
+        self.assertEqual(
+            self.observe(record(comments=[spoof], central_reviewer=central))["observations"][-1]["detail"],
+            "open",
+        )
+        moved_base = self.observe(
+            record(base={"ref": "main", "sha": H2}, central_reviewer=central),
+            previous=capped,
+        )
         self.assertEqual(moved_base["observations"][-1]["detail"], "open")
         self.assertEqual(len(moved_base["record"]["collection_evidence"]["checkpoints"]), 1)
+
+    def test_checkpoint_requires_valid_nonbenchmark_revision_provenance(self):
+        central = {"status": "configured", "login": "spell-decomposer[bot]"}
+
+        def update_marker(comment_id, marker, changes):
+            prefix = f"<!-- {marker} "
+            start = CAP["body"].index(prefix)
+            payload_start = start + len(prefix)
+            payload_end = CAP["body"].index(" -->", payload_start)
+            value = json.loads(CAP["body"][payload_start:payload_end])
+            value.update(changes)
+            return dict(
+                CAP,
+                id=comment_id,
+                node_id=f"IC_kw_{comment_id}",
+                body=CAP["body"][:payload_start]
+                + json.dumps(value)
+                + CAP["body"][payload_end:],
+            )
+
+        reports = [
+            CAP,
+            update_marker(82, "pr-review-meta", {"benchmark": True}),
+            update_marker(83, "pr-review-provenance:v1", {"trigger": "benchmark"}),
+            update_marker(84, "pr-review-provenance:v1", {"base_sha": H2}),
+            update_marker(85, "pr-review-meta", {"kind": "trust-boundary"}),
+        ]
+        collected = record(comments=reports, central_reviewer=central)
+
+        self.assertEqual(
+            [row["id"] for row in collected["collection_evidence"]["checkpoints"]],
+            [CAP["id"]],
+        )
 
     def test_revision_refs_survive_restarts_without_remaining_current(self):
         review = {"id": 77, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
@@ -260,9 +305,10 @@ class CollectorTests(unittest.TestCase):
             return self.observe(record(
                 number, at=evaluated, created="2026-12-20T10:00:00Z",
                 events=[event("ready_for_review", READY)],
-                comments=[dict(CAP, created_at=checkpoint)],
+                comments=[dict(CAP, created_at=checkpoint, updated_at=checkpoint)],
                 reviews=[{"id": 71, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
                           "state": "COMMENTED", "commit_id": H1, "submitted_at": review}],
+                central_reviewer={"status": "configured", "login": "spell-decomposer[bot]"},
             ), now=evaluated)["record"]
 
         before_ready = "2027-01-01T10:00:00Z"

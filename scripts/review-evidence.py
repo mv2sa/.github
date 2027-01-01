@@ -103,6 +103,7 @@ def approved(row):
     return (
         str(row["state"]).lower() == "approved"
         and not _is_incomplete_row(row)
+        and row.get("kind") != "trust-boundary"
         and _positive_decision_route_valid(row)
     )
 
@@ -133,6 +134,36 @@ def _positive_decision_route_valid(row):
     )
 
 
+def _custom_route_disputed(row):
+    """Exclude contradictory provenance while preserving incomplete bindings as unverified."""
+    if row.get("source") != "comment" and row.get("actor") != "custom":
+        return False
+    if "provenance" not in row and "route" not in row:
+        return False
+    route_data = row.get("route")
+    route_status = route_data.get("status") if isinstance(route_data, dict) else None
+    provenance = row.get("provenance")
+    if route_status == "absent" and provenance in (None, "absent"):
+        return False
+    if route_status != "present" or provenance not in (None, "present"):
+        return True
+    binding = route_data.get("revisionBinding")
+    if not isinstance(binding, dict):
+        return False
+    return any(
+        isinstance(row.get(row_key), str)
+        and bool(row[row_key])
+        and isinstance(binding.get(binding_key), str)
+        and bool(binding[binding_key])
+        and row[row_key] != binding[binding_key]
+        for row_key, binding_key in (
+            ("head", "headSha"),
+            ("baseSha", "baseSha"),
+            ("base", "baseRef"),
+        )
+    )
+
+
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
     and no unresolved final-head dismissal could have been a blocker.
@@ -147,6 +178,10 @@ def approved_on(final, unresolved_dismissals=False):
             and not r.get("benchmark")
             and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
+            and (
+                str(r["state"]).lower() in BLOCKING_STATES
+                or r.get("kind") != "trust-boundary"
+            )
             and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
             and (
                 str(r["state"]).lower() in BLOCKING_STATES
@@ -1402,6 +1437,7 @@ def reconstruct(evidence, statuses, label_events):
             and row.get("current") is True
             and not row.get("advisory")
             and not row.get("benchmark")
+            and row.get("kind") != "trust-boundary"
             and approved(row)
             and isinstance(row.get("submitted"), str)
             and row["submitted"] > observed_at
@@ -1459,9 +1495,22 @@ def reconstruct(evidence, statuses, label_events):
                 dict(
                     _ref(r),
                     actor=r["actor"],
+                    head=r.get("head"),
                     state=r["state"],
                     current=r["current"],
                     advisory=bool(r.get("advisory")),
+                    benchmark=bool(r.get("benchmark")),
+                    kind=r.get("kind"),
+                    provenance=r.get("provenance"),
+                    route=(
+                        dict(
+                            status=r["route"].get("status"),
+                            revisionBinding=r["route"].get("revisionBinding"),
+                        )
+                        if isinstance(r.get("route"), dict) else None
+                    ),
+                    base=r.get("base"),
+                    baseSha=r.get("baseSha"),
                     **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
                 )
                 for r in final
@@ -1752,10 +1801,16 @@ def report(entries, central_reviewer=None):
         verified_custom = [
             r for r in final
             if r["actor"] == "custom" and r.get("current") is True and not _is_incomplete_row(r)
+            and not r.get("advisory") and not r.get("benchmark")
+            and r.get("kind") != "trust-boundary"
+            and _positive_decision_route_valid(r)
         ]
         unverified_custom = [
             r for r in final
             if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+            and not r.get("advisory") and not r.get("benchmark")
+            and r.get("kind") != "trust-boundary"
+            and not _custom_route_disputed(r)
         ]
 
         if verified_native and verified_custom:

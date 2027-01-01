@@ -2261,6 +2261,39 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertNotIn("custom", result["routes"]["successfulFinal"])
         self.assertIn("custom", result["routes"]["missing"])
 
+        incomplete_counters = CoverageAndCorrectionJoins().snapshot()
+        incomplete_counters["evidence"]["evidence"][2].update(
+            state="incomplete", coverage="INCOMPLETE"
+        )
+        incomplete_counters["evidence"]["evidence"].extend([
+            dict(
+                source="comment", id=5, actor="custom", head="h2", submitted="t3",
+                state="incomplete", current=True, executionOnly=True, advisory=True,
+                coverage="INCOMPLETE",
+            ),
+            dict(
+                source="comment", id=6, actor="custom", head="h2", submitted="t4",
+                state="incomplete", current=True, executionOnly=True, benchmark=True,
+                coverage="INCOMPLETE",
+            ),
+            dict(
+                source="comment", id=7, actor="custom", head="h2", submitted="t5",
+                state="approved", current=True, executionOnly=True, advisory=True,
+                coverage="COMPLETE",
+            ),
+            dict(
+                source="comment", id=8, actor="custom", head="h2", submitted="t6",
+                state="approved", current=True, executionOnly=True, benchmark=True,
+                coverage="COMPLETE",
+            ),
+        ])
+        result = analyze(incomplete_counters)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["completionCount"], 3)
+        self.assertEqual(custom["eligibleCompletionCount"], 1)
+        self.assertEqual(custom["advisoryCompletionCount"], 1)
+        self.assertEqual(custom["benchmarkCompletionCount"], 1)
+
         incomplete_first_round = CoverageAndCorrectionJoins().snapshot()
         incomplete_first_round.pop("firstRoundHead")
         incomplete_first_round.pop("firstRoundBaseSha")
