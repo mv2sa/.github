@@ -33,7 +33,8 @@ for name, job, prefix in (
 SCRIPTS["qualify"] = QUALIFY_STEP["with"]["script"]
 SCRIPTS["provenance"] = INTAKE_WF["jobs"]["provenance"]["steps"][0]["with"]["script"]
 BOT = "github-actions[bot]"
-APP = "spell-decomposer[bot]"
+APP_SLUG = "spell-decomposer"
+APP = f"{APP_SLUG}[bot]"
 COPILOT = "copilot-pull-request-reviewer[bot]"
 HEAD, BASE, NEXT_HEAD = "a" * 40, "b" * 40, "c" * 40
 GATE = "mv2sa/review-gate"
@@ -181,21 +182,26 @@ class Replay:
             raise AssertionError(out["error"])
         return json.loads(out["targets"])
 
-    def route(self, policy, *, target=None, protected=True, attempt=1, **options):
+    def route(self, policy, *, target=None, protected=True, attempt=1, via_app=False, **options):
         target = target or dict(head_sha=self.pr["head"]["sha"], base_sha=self.pr["base"]["sha"],
                                 base_ref=self.pr["base"]["ref"], comment_id=0)
-        return self.step("route", env=dict(
+        return self.step("route", publisher=APP if via_app else BOT, env=dict(
             CENTRAL_TRIGGER="rotation", ROTATION_PROTECTED=str(protected).lower(), ENABLE_REVIEW_GATE="false",
             GITHUB_RUN_ATTEMPT=str(attempt),
+            TARGET_REPO=target.get("repo", self.state["repository"]["name"]) if via_app else "",
+            APP_SLUG=APP_SLUG if via_app else "",
             CENTRAL_COMMENT_ID=str(target["comment_id"]), EXPECTED_HEAD=target["head_sha"],
             EXPECTED_BASE_SHA=target["base_sha"], EXPECTED_BASE_REF=target["base_ref"],
-            REVIEW_BOT_LOGIN=APP, ROTATION_POLICIES=json.dumps({self.state["repository"]["name"]: policy}),
+            REVIEW_BOT_LOGIN=APP if via_app else "", ROTATION_POLICIES=json.dumps({self.state["repository"]["name"]: policy}),
             AZURE="true", OPENAI="true", SENSITIVE_PATH_REGEX=r"^\.github/workflows/",
         ), **options)
 
-    def pin_rotation(self, route, **options):
+    def pin_rotation(self, route, *, via_app=False, review_bot=None, **options):
+        if review_bot is None:
+            review_bot = APP if via_app else ""
         return self.step("pr", env=dict(
             ROTATE="true", ENABLE_REVIEW_GATE="false", ROUTED_HEAD=route["head"],
+            TARGET_REPO=self.state["repository"]["name"] if via_app else "", REVIEW_BOT_LOGIN=review_bot,
             ROUTED_BASE_SHA=route["baseSha"], ROUTED_BASE_REF=route["baseRef"],
             ROUTE_REPO_ID=route["repoId"], ROUTE_EXPIRES=route["expires"],
             RECEIPT_ID=route["receiptId"], ALLOW_HIGH_RISK=route["allowHighRisk"],

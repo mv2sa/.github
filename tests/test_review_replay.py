@@ -570,6 +570,22 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(self.effects(sent).count(["label+", "sourcery-review"]), 1)
         self.assertEqual(replay.scan(restored), [])
 
+    def test_cross_repository_rotation_qualifies_the_actual_sender(self):
+        replay = Replay()
+        policy = rotation_policy("sourcery")
+        [target] = replay.scan(policy)
+        denied = replay.route(policy, target=target, via_app=True)
+        self.assertIn("Secondary coverage unavailable", denied["error"])
+        self.assertEqual(denied["effects"], [["label+", "reviewer:copilot"]])
+        app_policy = dict(policy, qualified={"sourcery": APP})
+        [target] = replay.scan(app_policy)
+        accepted = replay.route(app_policy, target=target, via_app=True)
+        self.assertEqual(self.effects(accepted).count(["label+", "sourcery-review"]), 1)
+        [receipt] = review_records(replay, "<!-- mv2sa-dispatch:")
+        self.assertEqual(receipt["user"]["login"], APP)
+        self.assertEqual(self.effects(replay.route(app_policy, target=target, via_app=True)), [])
+        self.assertEqual(replay.scan(app_policy), [])
+
     def test_discovery_and_routing_share_the_audited_workflow_tree(self):
         replay = Replay()
         old_policy = rotation_policy("sourcery")
@@ -687,22 +703,28 @@ class ReviewReplayTests(unittest.TestCase):
         response = {"type": "text", "part": {"messageID": "synthetic", "text": answer}}
         policy = dict(rotation_policy("azure", "openai"), creditExpiry={"azure": "2026-01-02T12:00:00Z"})
         for case in ("declined before work", "error after work", "expired", "publication denied",
-                     "no coverage", "incomplete verdict"):
+                     "no coverage", "incomplete verdict", "App-owned receipt"):
             with self.subTest(case=case):
                 replay = Replay()
                 command = replay.request()
                 [target] = replay.scan(policy)
-                routed = replay.route(policy, target=target)
+                via_app = case == "App-owned receipt"
+                sender = APP if via_app else BOT
+                routed = replay.route(policy, target=target, via_app=via_app)
                 self.assertEqual([e[0] for e in self.effects(routed)], ["label+", "comment", "comment", "label+", "edit"])
                 route = routed["outputs"]
-                self.assertIn("unique receipt owned by this run", replay.pin_rotation(route, run=20)["error"])
-                pin = replay.pin_rotation(route)
+                self.assertIn("unique receipt owned by this run", replay.pin_rotation(route, run=20, via_app=via_app)["error"])
+                if via_app:
+                    unknown = replay.pin_rotation(route, via_app=True, review_bot="unknown[bot]")
+                    self.assertIn("unique receipt owned by this run", unknown["error"])
+                    self.assertEqual(unknown["effects"], [])
+                pin = replay.pin_rotation(route, via_app=via_app)
                 self.assertEqual(self.effects(pin), [])
                 self.assertEqual(pin["outputs"]["skip"], "false")
                 pinned = pin["outputs"]
-                progress = replay.step("progress", env=review_env(pinned))
+                progress = replay.step("progress", env=review_env(pinned), publisher=sender)
                 [progress_write] = self.effects(progress)
-                self.assertIn("already exists", replay.pin_rotation(route)["error"])
+                self.assertIn("already exists", replay.pin_rotation(route, via_app=via_app)["error"])
                 self.assertEqual(replay.scan(policy), [])
                 first = [{"type": "step_finish"}, quota] if case == "error after work" else [quota]
                 if case == "expired":
@@ -722,7 +744,7 @@ class ReviewReplayTests(unittest.TestCase):
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     if case == "no coverage":
                         markdown = make_review_body(head=HEAD, include_coverage_field=False)
-                    posted = replay.publish(pinned, markdown=markdown, provenance=provenance, rotate=True,
+                    posted = replay.publish(pinned, markdown=markdown, provenance=provenance, rotate=True, publisher=sender,
                                             comment_id=command, progress_id=progress_write[1],
                                             fault=fault("issues.createComment", status=403) if case == "publication denied" else None)
                     if case == "publication denied":
@@ -737,6 +759,8 @@ class ReviewReplayTests(unittest.TestCase):
                         self.assertEqual((row["trigger"], row["handledCommentId"], row["provenance"]), ("rotation", command, "present"))
                         self.assertEqual([a["outcome"] for a in row["route"]["attempts"]], ["failed", "succeeded"])
                         self.assertEqual(row["coverage"], "INCOMPLETE" if case == "incomplete verdict" else "COMPLETE")
+                        if via_app:
+                            self.assertEqual(replay.collect(review_bot=None)["evidence"], [])
                         self.assertFalse(replay.latest()["approvedOnFinal"])
                         replay.pr["base"]["sha"] = "d" * 40
                         self.assertIs(replay.collect()["evidence"][0]["current"], False)
