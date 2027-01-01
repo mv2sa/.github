@@ -720,7 +720,7 @@ class CollectorTests(unittest.TestCase):
         independent = {REPO: {"starts": {"1": START, "2": START, "3": START}, "unknown": {"4"}},
                        other: {"starts": {}, "unknown": set()}}
         report, repairs = C.HEALTH.reconcile(state, self.protocol, independent, NOW, C.OBS, C.BASE,
-                                            C.valid_capture, C.parse_ts, C.fmt_ts)
+                                            C.valid_milestone, C.parse_ts, C.fmt_ts)
         self.assertEqual(repairs, {REPO: {"3"}})
         self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"3": ["record_digest"]})
         self.assertEqual(report["blockers"][other], {"collector_missing": True})
@@ -734,7 +734,7 @@ class CollectorTests(unittest.TestCase):
         state = C.new_state(self.window, [REPO])
         state["repositories"][REPO]["pulls"] = {str(entry["record"]["pr"]["number"]): entry for entry in entries}
         return C.HEALTH.reconcile(state, self.protocol, {REPO: {"unknown": set(), **independent}}, now,
-                                  C.OBS, C.BASE, C.valid_capture, C.parse_ts, C.fmt_ts)
+                                  C.OBS, C.BASE, C.valid_milestone, C.parse_ts, C.fmt_ts)
 
     def test_health_preflight_verifies_visibility_without_prospective_counts(self):
         state = C.new_state(self.window, [REPO])
@@ -816,6 +816,33 @@ class CollectorTests(unittest.TestCase):
         report, _ = self.health_report([replay], starts={"1": START})
         self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
         self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+
+    def test_incomplete_benchmark_cannot_match_native_review_on_open_or_merged_pr(self):
+        for merged in (False, True):
+            entry = self.observe(record(state="closed", closed_at=READY, merged_at=READY) if merged else record())
+            for coverage in ("COMPLETE", "INCOMPLETE"):
+                with self.subTest(merged=merged, coverage=coverage):
+                    benchmark = {
+                        "id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                        "base": "main", "baseSha": BASE, "current": True, "benchmark": True,
+                        "state": "approved", "provenance": "present", "coverage": coverage,
+                    }
+                    native = {
+                        "id": 92, "source": "review", "actor": "copilot-pull-request-reviewer[bot]",
+                        "head": H1, "submitted": READY, "current": True, "state": "commented",
+                    }
+                    summary = C.BASE.summarize_review_evidence(
+                        {"evidence": [benchmark, native]},
+                        {"merged": merged, "atMerge": {"finalRevision": [benchmark, native]}}, None,
+                    )
+                    self.assertEqual(summary["entries"][0]["coverage"], coverage)
+                    entry["record"]["review_evidence"] = summary
+                    entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+                    report, _ = self.health_report([entry], starts={"1": START})
+                    cohort = report["cohorts"][0]
+                    self.assertEqual(cohort["pairs_observed_assigned"], 1)
+                    self.assertEqual(cohort.get("pairs_matched", 0), int(coverage == "COMPLETE"))
+                    self.assertEqual(cohort.get("pair_coverage_unknown", 0), int(coverage == "INCOMPLETE"))
 
     def test_post_cutoff_revision_change_cannot_confirm_a_historical_pair(self):
         end = C.parse_ts(self.window["end"])
@@ -1024,8 +1051,33 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(collected["follow_up"]["7"], original)
         self.assertEqual(collected["captures"]["7"]["pr"]["additions"], 999)
         self.assertTrue(C.valid_capture(collected, "30"))
-        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture, C.parse_ts)
+        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
         self.assertEqual(damaged, {"1"})
+
+    def test_capture_copied_to_another_milestone_stays_quarantined(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(first, now=week)
+        entry["follow_up"]["30"] = dict(entry["follow_up"]["7"])
+        entry["captures"]["30"] = entry["captures"]["7"]
+        self.assertTrue(C.valid_capture(entry, "7"))
+        self.assertFalse(C.valid_capture(entry, "30"))
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        snapshot = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: snapshot,
+                  lambda *_: {"1": {}}, lambda _: None)
+        retained = bucket["pulls"]["1"]
+        self.assertTrue(C.valid_capture(retained, "7"))
+        self.assertFalse(C.valid_capture(retained, "30"))
+        self.assertEqual(retained["follow_up"]["30"], entry["follow_up"]["30"])
+        self.assertEqual(retained["captures"]["30"], entry["captures"]["30"])
+        self.assertTrue(bucket["failed"])
+        self.assertEqual(bucket["unverified_history"], ["1"])
+        _, invalid, _ = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
+        self.assertEqual(invalid, {"1": {"30"}})
 
     def test_scheduled_health_quarantines_malformed_milestone_without_stopping_other_repositories(self):
         other = "mv2sa/other-fixture"
@@ -1171,7 +1223,7 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(C.valid_capture(replaced, "7"))
         self.assertFalse(C.valid_capture(replaced, "30"))
         self.assertTrue(C.valid_capture(replaced, "90"))
-        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture, C.parse_ts)
+        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_milestone)
         self.assertEqual(invalid, {"1": {"30"}})
         self.assertEqual(unverified, {"1"})
 

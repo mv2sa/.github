@@ -37,6 +37,7 @@ OVERLAP = timedelta(days=2)
 LIFECYCLE_GRACE = timedelta(days=90)
 RETENTION_GRACE = timedelta(days=7)
 PAGE_SIZE = 100
+MILESTONE_DAYS = {str(days): days for days in OBS.REQUIRED_FOLLOW_UP_WINDOWS}
 ADMIN_INVENTORY_FIELDS = {
     "branch_rules.classic_protection", "reviewers.repo_variables", "workflows.activation_states",
     "workflows.actions_permissions", "workflows.actions_workflow_permissions",
@@ -255,12 +256,25 @@ def preserve_history(previous, record):
 def valid_capture(entry, milestone):
     metadata = entry.get("follow_up", {}).get(milestone, {})
     snapshot = entry.get("captures", {}).get(milestone)
-    if not isinstance(metadata, dict) or not isinstance(snapshot, dict):
+    days = MILESTONE_DAYS.get(milestone)
+    if days is None or not isinstance(metadata, dict) or not isinstance(snapshot, dict):
         return False
+    pr = snapshot.get("pr")
+    merged_at = parse_ts(pr.get("merged_at")) if isinstance(pr, dict) else None
     at = parse_ts(metadata.get("captured_at"))
     due = parse_ts(metadata.get("due_at"))
-    return bool(snapshot and at and due and at >= due and snapshot.get("last_observed_at") == metadata["captured_at"]
+    return bool(merged_at and at and due and due - merged_at == timedelta(days=days)
+                and at >= due and snapshot.get("last_observed_at") == metadata["captured_at"]
                 and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
+
+
+def valid_milestone(entry, key):
+    metadata = entry["follow_up"].get(key)
+    if key not in MILESTONE_DAYS or not isinstance(metadata, dict) or parse_ts(metadata.get("due_at")) is None:
+        return False
+    if key in entry.get("captures", {}) or metadata.get("captured_at") is not None or metadata.get("record_digest") is not None:
+        return valid_capture(entry, key)
+    return True
 
 
 def save_observation(prior, record, window, protocol, excluded, now, *, policy_available):
@@ -438,7 +452,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
         corrupt_pulls, bad_captures, unverified_history = HEALTH.repository_integrity(
-            bucket, BASE.record_digest, valid_capture, parse_ts)
+            bucket, BASE.record_digest, valid_milestone)
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             counts["repositories_with_unverified_history"] += 1
@@ -534,10 +548,10 @@ def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerat
         return counts, None
 
     independent = HEALTH.collect_independent(state, protocol, now, OBS, parse_ts, enumerate_repo)
-    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_capture, parse_ts, fmt_ts)
+    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_milestone, parse_ts, fmt_ts)
     if repairs:
         counts.update(collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, repair=repairs))
-        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_capture, parse_ts, fmt_ts)
+        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_milestone, parse_ts, fmt_ts)
 
     history = state.setdefault("health", {})
     preserved = history.get(checkpoint["checkpoint"], {})
@@ -602,7 +616,7 @@ def main(argv=None):
             if args.export_records or args.export_health:
                 blockers = {}
                 for repo, bucket in state["repositories"].items():
-                    _, _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_capture, parse_ts)
+                    _, _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_milestone)
                     if damaged:
                         blockers[repo] = sorted(damaged, key=int)
                 if args.export_records:

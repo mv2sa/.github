@@ -214,7 +214,7 @@ def _record_gaps(entry, bucket, *, corrupt, bad_capture):
     return sorted(gaps)
 
 
-def repository_integrity(bucket, record_digest, validate_capture, parse):
+def repository_integrity(bucket, record_digest, validate_milestone):
     """Return currently corrupt records and historical damage that still cannot be certified."""
     corrupt = {number for number, entry in bucket["pulls"].items()
                if record_digest(entry["record"]) != entry["record"].get("record_digest")}
@@ -225,14 +225,7 @@ def repository_integrity(bucket, record_digest, validate_capture, parse):
             # There is no safe way to restore individual milestones from a broken map.
             bad_captures[number] = None
             continue
-        invalid = set()
-        for key in metadata.keys() | captures.keys():
-            milestone = metadata.get(key)
-            if not isinstance(milestone, dict) or parse(milestone.get("due_at")) is None:
-                invalid.add(key)
-            elif (key in captures or milestone.get("captured_at") is not None
-                  or milestone.get("record_digest") is not None) and not validate_capture(entry, key):
-                invalid.add(key)
+        invalid = {key for key in metadata.keys() | captures.keys() if not validate_milestone(entry, key)}
         if invalid:
             bad_captures[number] = invalid
     return corrupt, bad_captures, corrupt | bad_captures.keys() | set(bucket.get("unverified_history", []))
@@ -259,7 +252,7 @@ def _verified_refs(record, entry, outcome, cutoff, parse):
     return {(row["source"], row["id"]) for row in evidence["entries"] if row["current"] is True}
 
 
-def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs, parse):
+def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs, base, parse):
     record = entry["record"]
     normalized = obs._normalize_record(record, protocol, 0)
     start = parse(entry["start_at"])
@@ -304,7 +297,8 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs,
         counts["pair_assignment_unknown_or_not_selected"] += 1
     for key in assignments:
         counts["pairs_observed_assigned"] += 1
-        candidates = [row for row in benchmarks.get(key, []) if row.get("provenance_status") == "present"]
+        candidates = [row for row in benchmarks.get(key, [])
+                      if row.get("provenance_status") == "present" and not base.REV._is_incomplete_row(row)]
         if refs is not None and key[0] in verified_native and any((row["source"], row["id"]) in refs for row in candidates):
             counts["pairs_matched"] += 1
         elif key in failed and not candidates:
@@ -329,7 +323,7 @@ def _confirmed_exclusion(entry, at, window, base, parse):
             and parse(frozen.get("at")) == parse(at))
 
 
-def reconcile(state, protocol, independent, now, obs, base, validate_capture, parse, fmt):
+def reconcile(state, protocol, independent, now, obs, base, validate_milestone, parse, fmt):
     end = parse(state["window"]["end"])
     cutoff, inclusive = min(now, end), now < end
     blockers = {}
@@ -376,7 +370,7 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             # A record frozen before a later label/scope change need not match current metadata.
             unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
-        corrupt, bad_captures, unverified_history = repository_integrity(bucket, base.record_digest, validate_capture, parse)
+        corrupt, bad_captures, unverified_history = repository_integrity(bucket, base.record_digest, validate_milestone)
         for number, entry in bucket["pulls"].items():
             gaps = _record_gaps(entry, bucket, corrupt=number in corrupt, bad_capture=number in bad_captures)
             if number in unverified_history and number not in corrupt:
@@ -384,7 +378,7 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             if gaps:
                 digests[number] = gaps
             elif number in observed and primary:
-                _count_cohort(cohorts, entry, config, protocol, cutoff, inclusive, obs, parse)
+                _count_cohort(cohorts, entry, config, protocol, cutoff, inclusive, obs, base, parse)
         for number in unverified_history - set(bucket["pulls"]):
             digests[number] = ["unverified_history_after_digest_failure"]
         if digests:

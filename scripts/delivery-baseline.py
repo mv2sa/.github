@@ -1200,6 +1200,7 @@ def summarize_review_evidence(
             "mode": row.get("mode"),
             "trigger": row.get("trigger"),
             "benchmark": row.get("benchmark"),
+            "coverage": row.get("coverage"),
             "provenance_status": row.get("provenance"),
             "succeeded_model": _fmt_model_ref(succeeded) if (path.get("status") == "present" and succeeded) else None,
             "declared_model": declared_model,
