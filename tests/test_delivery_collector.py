@@ -1001,6 +1001,31 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
         self.assertNotIn("pairs_matched", report["cohorts"][0])
 
+    def test_interim_snapshot_cannot_extend_pair_cutoff_past_unverified_open_state(self):
+        cutoff = C.parse_ts(START) + timedelta(days=7)
+        closed_at = C.fmt_ts(cutoff + timedelta(seconds=1))
+        observed = cutoff + timedelta(seconds=3)
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
+        before = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+                  "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
+        after = dict(before, id=52, created_at=C.fmt_ts(cutoff + timedelta(seconds=2)),
+                     body=f"<!-- pr-review-attempt {json.dumps(dict(payload, head=H2))} -->")
+        for case, options in (
+            ("closed", {"state": "closed", "closed_at": closed_at}),
+            ("merged", {"state": "closed", "closed_at": closed_at, "merged_at": closed_at}),
+            ("missing reopen", {"events": [event("closed", closed_at)]}),
+            ("still open", {}),
+        ):
+            with self.subTest(case=case):
+                snapshot = record(at=observed, comments=[before, after], **options)
+                entry = self.observe(snapshot, now=observed)
+                report, _ = self.health_report([entry], cutoff, starts={"1": START})
+                self.assertEqual(report["reported_cutoff"], C.fmt_ts(cutoff))
+                cohort = report["cohorts"][0]
+                expected_assignments = 2 if case == "still open" else 1
+                self.assertEqual(cohort["pairs_observed_assigned"], expected_assignments)
+                self.assertEqual(cohort["pair_attrition"], expected_assignments)
+
     def test_health_ignores_reviews_after_a_close_followed_by_post_window_reopen(self):
         end = C.parse_ts(self.window["end"])
         closed = C.fmt_ts(end - timedelta(days=2))

@@ -275,8 +275,12 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, end, inclusive,
     # An interim open-PR measurement uses its own fresh snapshot. The fixed window
     # close still requires evidence at that instant, even when a later read agrees.
     observed = parse(normalized["collected_at"])
-    if inclusive and outcome["state"] == "open" and observed is not None and cutoff <= observed < end:
-        cutoff = observed
+    if (inclusive and outcome["state"] == "open" and normalized["state"] == "open"
+            and observed is not None and cutoff < observed < end):
+        snapshot_outcome = obs.collection_outcome_at(
+            normalized, facts, normalized["collected_at"], observed, inclusive=True)
+        if snapshot_outcome["state"] == "open":
+            cutoff = observed
     refs = _verified_refs(record, entry, outcome, cutoff, parse)
     terminal = parse(outcome["at"])
     if terminal:
