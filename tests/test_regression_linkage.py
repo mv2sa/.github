@@ -1251,6 +1251,8 @@ class RegressionLinkageTests(unittest.TestCase):
                 return ([
                     {"sha": revert_sha, "commit": {"committer": {"date": "2026-01-03T10:00:00Z"}, "message": "Revert #43\n\nReverts #43"}},
                 ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{revert_sha}/pulls") or path.startswith(f"repos/mv2sa/example/commits/{direct_fix_sha}/pulls"):
+                return ([], None)
             if path.startswith(f"repos/mv2sa/example/commits/{revert_sha}?"):
                 return ({"sha": revert_sha, "files": [{"filename": "src/auth.py"}]}, None)
             if path.startswith(f"repos/mv2sa/example/commits/{direct_fix_sha}?"):
@@ -1374,6 +1376,67 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertEqual(rec_hist["links"]["confirmed"], [])
         self.assertIn("commits:unavailable", rec_hist["missing_sources"])
         self.assertEqual(rec_hist["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 8. Round-5 fix: normal live run correlates side-branch constituent revert commit (authored Jan 5,
+        #    merged via PR #300 on Jan 20) to PR #300's delivery timestamp (d7=0, d30=1 deduplicated, never 2!),
+        #    and fails closed when a constituent commit's owning PR cannot be verified!
+        merge_m_sha = "3" * 40
+        const_c_sha = "2" * 40
+
+        def api_constituent(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": merge_m_sha, "parents": [{"sha": MERGE_SHA}, {"sha": const_c_sha}],
+                     "commit": {"committer": {"date": "2026-01-20T10:00:00Z"}, "message": "Merge pull request #300"}},
+                    {"sha": const_c_sha, "parents": [{"sha": MERGE_SHA}],
+                     "commit": {"committer": {"date": "2026-01-05T10:00:00Z"}, "message": "Revert #42\n\nReverts #42"}},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}/pulls"):
+                return ([{"number": 300, "merged_at": "2026-01-20T10:00:00Z", "base": {"ref": "main"}}], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}?"):
+                return ({"sha": const_c_sha, "files": [{"filename": "src/auth.py"}]}, None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 300, "state": "closed", "merged_at": "2026-01-20T10:00:00Z", "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-20T10:00:00Z", "merge_commit_sha": merge_m_sha, "base": {"ref": "main"},
+                    "title": "Revert #42", "body": "Reverts #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?") or path.startswith("repos/mv2sa/example/pulls/300/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_const = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-02-05T00:00:00Z",
+            api_get=api_constituent,
+            now_utc=rl.parse_ts("2026-02-05T00:00:00Z"),
+        )
+        rec_const = rl.evaluate_pr_regressions(base_earlier, snap_const, evaluated_at="2026-02-05T00:00:00Z")
+        self.assertEqual(rec_const["follow_up_escapes"], {"7d": 0, "30d": 1, "90d": None})
+        self.assertEqual(len(rec_const["links"]["confirmed"]), 1)
+        self.assertEqual(rec_const["links"]["confirmed"][0]["occurred_at"], "2026-01-20T10:00:00Z")
+
+        def api_constituent_unverified(path: str):
+            if path.startswith(f"repos/mv2sa/example/commits/{const_c_sha}/pulls"):
+                return ([], None)
+            return api_constituent(path)
+
+        snap_unv = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-02-05T00:00:00Z",
+            api_get=api_constituent_unverified,
+            now_utc=rl.parse_ts("2026-02-05T00:00:00Z"),
+        )
+        rec_unv = rl.evaluate_pr_regressions(base_earlier, snap_unv, evaluated_at="2026-02-05T00:00:00Z")
+        self.assertIn("commits:unavailable", rec_unv["missing_sources"])
+        self.assertEqual(rec_unv["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
 
 if __name__ == "__main__":

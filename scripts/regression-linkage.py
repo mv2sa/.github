@@ -121,7 +121,7 @@ DEFAULT_MAX_PAGES = 10
 API_TIMEOUT_SECONDS = 30
 API_PATH_RE = re.compile(
     r"^repos/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+/"
-    r"(?:commits(?:/[0-9a-f]{40}(?:/check-runs)?)?|pulls(?:/[1-9][0-9]{0,9}/files)?|"
+    r"(?:commits(?:/[0-9a-f]{40}(?:/(?:check-runs|pulls))?)?|pulls(?:/[1-9][0-9]{0,9}/files)?|"
     r"issues/[1-9][0-9]{0,9}/events|deployments(?:/[1-9][0-9]{0,12}/statuses)?)"
     r"(?:\?[A-Za-z0-9_=&%.:+-]+)?$"
 )
@@ -846,6 +846,9 @@ def _evaluate_revert_and_fix_candidates(
         owner_info = pr_by_merge_sha.get(csha)
         owner_pnum = owner_info[0] if owner_info is not None else None
         owner_merged_dt = owner_info[1] if owner_info is not None else None
+        if owner_pnum is None and _is_int(c.get("owning_pr_number")):
+            owner_pnum = int(c["owning_pr_number"])
+            owner_merged_dt = parse_ts(c.get("delivered_at")) or parse_ts(c.get("committed_at"))
         if owner_pnum == pr_number:
             continue
         # For commits correlated to a merged PR, use the PR's merge delivery timestamp for horizon assignment!
@@ -1934,13 +1937,15 @@ def collect_repo_followup_live(
 
     prs_out: list[dict[str, Any]] = []
     seen_pr_nums: set[int] = set()
-    verified_pr_merge_ts_by_branch_sha: dict[tuple[str, str], str] = {}
+    verified_pr_merge_by_branch_sha: dict[tuple[str, str], tuple[int, str]] = {}
+    pr_head_by_branch_sha: dict[tuple[str, str], tuple[int, str]] = {}
     for p in prs_raw:
         pnum = p.get("number")
         if not _is_int(pnum) or pnum < 1 or pnum in seen_pr_nums:
             continue
         seen_pr_nums.add(pnum)
         base_obj = p.get("base") if isinstance(p.get("base"), dict) else {}
+        head_obj = p.get("head") if isinstance(p.get("head"), dict) else {}
         p_merged_at = p.get("merged_at")
         is_merged = bool(p_merged_at)
         p_labels = [
@@ -1948,10 +1953,16 @@ def collect_repo_followup_live(
             if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
         ]
         msha_p = str(p.get("merge_commit_sha") or "").lower()
+        hsha_p = str(head_obj.get("sha") or "").lower()
         bref_p = str(base_obj.get("ref") or "").strip()
         m_dt_p = parse_ts(p_merged_at) if is_merged else None
-        if is_merged and bref_p and SHA_RE.fullmatch(msha_p) and m_dt_p is not None and m_dt_p <= eval_dt:
-            verified_pr_merge_ts_by_branch_sha[(bref_p, msha_p)] = str(p_merged_at)
+        if is_merged and bref_p and m_dt_p is not None:
+            if SHA_RE.fullmatch(msha_p):
+                verified_pr_merge_by_branch_sha[(bref_p, msha_p)] = (int(pnum), str(p_merged_at))
+            if SHA_RE.fullmatch(hsha_p):
+                prev_h = pr_head_by_branch_sha.get((bref_p, hsha_p))
+                if prev_h is None or (parse_ts(prev_h[1]) or m_dt_p) > m_dt_p:
+                    pr_head_by_branch_sha[(bref_p, hsha_p)] = (int(pnum), str(p_merged_at))
         pr_entry: dict[str, Any] = {
             "number": pnum,
             "state": "merged" if is_merged else str(p.get("state") or "open").lower(),
@@ -1987,13 +1998,14 @@ def collect_repo_followup_live(
         prs_out.append(pr_entry)
 
     # 2. Default-branch post-merge commits (deduped by (branch, sha)).
-    #    For backdated historical live runs, REST /commits lacks push/delivery timestamps and walks side-branch
-    #    parents: only admit commits with verified pre-cutoff PR merge delivery and mark commits incomplete!
+    #    Correlate constituent commits with owning PRs & verified branch-delivery timestamps via
+    #    first-parent walk (parents[0]), PR merge/head SHAs, and /commits/{sha}/pulls!
     commits_out: list[dict[str, Any]] = []
     commits_avail = bool(base_refs) and (not is_historical_live)
     commits_trunc = False
     seen_branch_shas: set[tuple[str, str]] = set()
     commit_files_cache: dict[str, list[str]] = {}
+    commit_pulls_cache: dict[str, tuple[list[dict[str, Any]] | None, bool]] = {}
     for br in base_refs:
         br_q = quote(br, safe="")
         rows, ok, tr = _paginate_list(
@@ -2005,6 +2017,22 @@ def collect_repo_followup_live(
             commits_avail = False
         if tr:
             commits_trunc = True
+        by_sha: dict[str, dict[str, Any]] = {}
+        for row_c in rows:
+            rsha = row_c.get("sha")
+            if isinstance(rsha, str) and SHA_RE.fullmatch(rsha.lower()):
+                by_sha.setdefault(rsha.lower(), row_c)
+        has_parents_graph = any(isinstance(row_c.get("parents"), list) for row_c in rows)
+        mainline_shas: set[str] = set()
+        if has_parents_graph and rows:
+            cur_s = str(rows[0].get("sha") or "").lower()
+            while cur_s and cur_s in by_sha and cur_s not in mainline_shas:
+                mainline_shas.add(cur_s)
+                plist = by_sha[cur_s].get("parents")
+                if isinstance(plist, list) and plist and isinstance(plist[0], dict):
+                    cur_s = str(plist[0].get("sha") or "").lower()
+                else:
+                    break
         for c in rows:
             sha = c.get("sha")
             if not isinstance(sha, str) or not SHA_RE.fullmatch(sha.lower()):
@@ -2018,23 +2046,60 @@ def collect_repo_followup_live(
             committer = c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
             author = c_obj.get("author") if isinstance(c_obj.get("author"), dict) else {}
             raw_committed_at = committer.get("date") or author.get("date")
-            if is_historical_live:
-                # Never admit unverified constituent/side-branch commits before their branch delivery timestamp!
-                verified_ts = verified_pr_merge_ts_by_branch_sha.get((br, sha_low))
-                if verified_ts is None:
-                    continue
-                eff_committed_at: Any = verified_ts
-            else:
-                eff_committed_at = raw_committed_at
             msg = str(c_obj.get("message") or "")
             subj, _, body = msg.partition("\n")
             body_clean = body.lstrip("\n")
+            is_constituent = has_parents_graph and (sha_low not in mainline_shas)
+            is_cand_msg = _is_candidate_fix_or_revert(subj, body_clean)
+
+            owning_pr_num: int | None = None
+            eff_committed_at: Any = raw_committed_at
+            known_owner = verified_pr_merge_by_branch_sha.get((br, sha_low)) or pr_head_by_branch_sha.get((br, sha_low))
+            if known_owner is not None:
+                owning_pr_num, eff_committed_at = known_owner
+                own_dt = parse_ts(eff_committed_at)
+                if own_dt is not None and own_dt > eval_dt:
+                    continue
+            elif is_historical_live:
+                # Historical live run: never admit unverified commits before their branch delivery timestamp!
+                continue
+            elif is_constituent or is_cand_msg:
+                # Correlate constituent or candidate commits with their owning merged PR via /commits/{sha}/pulls!
+                if sha_low not in commit_pulls_cache:
+                    pdata, perr = fetcher(f"repos/{repo}/commits/{sha_low}/pulls?per_page=100")
+                    if perr is not None or not isinstance(pdata, list):
+                        commit_pulls_cache[sha_low] = (None, False)
+                    else:
+                        commit_pulls_cache[sha_low] = ([row for row in pdata if isinstance(row, dict)], True)
+                p_list, p_ok = commit_pulls_cache[sha_low]
+                if not p_ok or p_list is None:
+                    commits_avail = False
+                    continue
+                if len(p_list) >= 100:
+                    commits_trunc = True
+                matching_merged = []
+                for pr_item in p_list:
+                    pm_at = pr_item.get("merged_at")
+                    p_base = str((pr_item.get("base") or {}).get("ref") or "").strip() if isinstance(pr_item.get("base"), dict) else ""
+                    pm_dt = parse_ts(pm_at)
+                    if pm_dt is not None and p_base == br and _is_int(pr_item.get("number")):
+                        matching_merged.append((pm_dt, int(pr_item["number"]), str(pm_at)))
+                if matching_merged:
+                    matching_merged.sort(key=lambda x: (x[0], x[1]))
+                    best_dt, owning_pr_num, eff_committed_at = matching_merged[0]
+                    if best_dt > eval_dt:
+                        continue
+                elif is_constituent:
+                    # Non-mainline constituent commit whose owning PR delivery on `br` could not be verified -> fail closed!
+                    commits_avail = False
+                    continue
+
             c_files: list[str] = []
             c_dt = parse_ts(eff_committed_at)
             if (
                 c_dt is not None
                 and earliest_merge < c_dt <= latest_cutoff
-                and _is_candidate_fix_or_revert(subj, body_clean)
+                and is_cand_msg
             ):
                 if sha_low in commit_files_cache:
                     c_files = list(commit_files_cache[sha_low])
@@ -2063,14 +2128,18 @@ def collect_repo_followup_live(
                     if cf_ok:
                         commit_files_cache[sha_low] = fetched_files
                         c_files = list(fetched_files)
-            commits_out.append({
+            commit_rec: dict[str, Any] = {
                 "sha": sha_low,
                 "committed_at": eff_committed_at,
                 "subject": subj,
                 "body": body_clean,
                 "branch": br,
                 "files": c_files,
-            })
+            }
+            if owning_pr_num is not None:
+                commit_rec["owning_pr_number"] = owning_pr_num
+                commit_rec["delivered_at"] = eff_committed_at
+            commits_out.append(commit_rec)
 
     # 3. Linked issue timelines (same-repo and cross-repo!)
     issue_candidates: set[tuple[str, int]] = set()
