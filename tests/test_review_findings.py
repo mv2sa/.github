@@ -107,6 +107,63 @@ class ReviewFindings(unittest.TestCase):
         self.assertEqual(finding["relationship"], "unknown")
         self.assertIn("present structured marker", finding["relationship_reason"])
 
+    def test_explicit_incomplete_source_coverage_blocks_clean_regression_and_keeps_findings(self):
+        fixture = load_records(FIXTURE)[0]
+        event_ids = {100, 102, 103}
+        finding_ids = {"comment:100:0", "comment:103:0", "comment:103:1"}
+        coverage_ids = {f"comment:{event_id}" for event_id in event_ids}
+        scoped = dict(
+            fixture,
+            evidence=[row for row in fixture["evidence"] if row.get("id") in event_ids],
+            findings=[row for row in fixture["findings"] if row["finding_id"] in finding_ids],
+            findingCoverage=[
+                row for row in fixture["findingCoverage"] if row["finding_id"] in coverage_ids
+            ],
+            failures=[],
+            dismissedReviews=[],
+            unresolvedWrappers=[],
+            invalid=[],
+        )
+        clean_review = next(row for row in scoped["evidence"] if row["id"] == 102)
+        clean_review["coverage"] = "INCOMPLETE"
+
+        report = analyze([scoped])
+        regression = next(row for row in report["findings"] if row["finding_id"] == "comment:103:0")
+        clean_coverage = next(
+            row for row in report["finding_coverage"] if row["finding_id"] == "comment:102"
+        )
+        self.assertEqual(regression["relationship"], "unknown")
+        self.assertEqual(clean_coverage["review_coverage"], "INCOMPLETE")
+        self.assertEqual(report["coverage"]["status"], "incomplete")
+
+        blocker_fixture = load_records(FIXTURE)[0]
+        blocker = next(row for row in blocker_fixture["findings"] if row["finding_id"] == "comment:100:0")
+        blocker_event = next(row for row in blocker_fixture["evidence"] if row.get("id") == 100)
+        blocker_event["coverage"] = "INCOMPLETE"
+        blocker_record = dict(
+            blocker_fixture,
+            evidence=[blocker_event],
+            findings=[blocker],
+            findingCoverage=[
+                row for row in blocker_fixture["findingCoverage"]
+                if row["finding_id"] == "comment:100"
+            ],
+            failures=[],
+            dismissedReviews=[],
+            unresolvedWrappers=[],
+            invalid=[],
+        )
+        blocker_report = analyze([blocker_record])
+        retained_blocker = next(
+            row for row in blocker_report["findings"] if row["finding_id"] == "comment:100:0"
+        )
+        blocker_coverage = next(
+            row for row in blocker_report["finding_coverage"] if row["finding_id"] == "comment:100"
+        )
+        self.assertEqual(retained_blocker["severity"], "P1")
+        self.assertEqual(blocker_coverage["review_coverage"], "INCOMPLETE")
+        self.assertEqual(blocker_report["coverage"]["status"], "incomplete")
+
     def test_coverage_reconciles_counts_and_event_identity_before_regression(self):
         fixture = load_records(FIXTURE)[0]
         fixture["findings"] = [

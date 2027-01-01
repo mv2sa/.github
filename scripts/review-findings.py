@@ -130,6 +130,14 @@ def _safe_verdict(value: Any) -> str | None:
     return normalized if normalized in VERDICT_VALUES else None
 
 
+def _safe_review_coverage(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.upper() in ("COMPLETE", "INCOMPLETE"):
+        return value.upper()
+    return "INCOMPLETE"
+
+
 def _safe_ref(value: Any) -> str | None:
     if (
         not isinstance(value, str)
@@ -351,6 +359,7 @@ def _review_history(record: dict[str, Any]) -> list[dict[str, Any]]:
                 state=_safe_verdict(row.get("state")) or "",
                 round=row.get("round") if _valid_int(row.get("round")) else None,
                 mode=_safe_mode(row.get("mode")),
+                review_coverage=_safe_review_coverage(row.get("coverage")),
                 scope=(_safe_ref(row.get("base")), row.get("baseSha").lower() if _valid_sha(row.get("baseSha")) else None),
             )
         )
@@ -621,6 +630,7 @@ def _relation_result(
                 or event["actor"] != finding["reviewer"]
                 or event["state"] != "approved"
                 or event["mode"] != "full"
+                or event["review_coverage"] == "INCOMPLETE"
                 or not _valid_sha(event["head"])
                 or event["head"] in (target["head"], finding["head"])
                 or not all(event["scope"])
@@ -678,6 +688,7 @@ def _coverage_event_fields(event: dict[str, Any]) -> dict[str, Any]:
         "mode": _safe_mode(event.get("mode")),
         "submitted": _safe_timestamp(event.get("submitted")),
         "verdict": _safe_verdict(event.get("state")),
+        "review_coverage": _safe_review_coverage(event.get("coverage")),
     }
 
 
@@ -700,6 +711,8 @@ def _public_coverage(
     finding_count = _safe_count(row.get("finding_count"))
     invalid_count = _safe_count(row.get("invalid_count"))
     verdict = _safe_verdict(row.get("verdict"))
+    raw_review_coverage = row.get("review_coverage")
+    review_coverage = _safe_review_coverage(raw_review_coverage)
     raw_exclusion = row.get("exclusion")
     exclusion = raw_exclusion if isinstance(raw_exclusion, str) and raw_exclusion in EXCLUSIONS else None
 
@@ -714,6 +727,13 @@ def _public_coverage(
         or (row.get("mode") is not None and mode is None)
         or (row.get("submitted") is not None and submitted is None)
         or (row.get("verdict") is not None and verdict is None)
+        or (
+            raw_review_coverage is not None
+            and not (
+                isinstance(raw_review_coverage, str)
+                and raw_review_coverage.upper() in ("COMPLETE", "INCOMPLETE")
+            )
+        )
         or (raw_exclusion is not None and exclusion is None)
         or row.get("status") not in ("present", "missing", "invalid", "excluded", "inline_only", "unknown")
     )
@@ -756,6 +776,10 @@ def _public_coverage(
             malformed = True
         if expected.get("check_verdict") and status == "present" and not expected.get("verdict_consistent"):
             malformed = True
+        expected_review_coverage = expected.get("review_coverage")
+        if raw_review_coverage is not None and review_coverage != expected_review_coverage:
+            malformed = True
+        review_coverage = expected_review_coverage
     if status == "present" and invalid_count != 0:
         malformed = True
     if status == "missing" and (finding_count != 0 or invalid_count != 0):
@@ -778,6 +802,7 @@ def _public_coverage(
         "finding_count": finding_count if finding_count is not None else 0,
         "invalid_count": invalid_count if invalid_count is not None else 1,
         "verdict": verdict,
+        "review_coverage": review_coverage,
         "exclusion": exclusion,
     }
 
@@ -1279,6 +1304,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
         or coverage_counts["inline_only"]
         or coverage_counts["unknown"]
         or any(row["invalid_count"] for row in coverage_rows)
+        or any(row["review_coverage"] == "INCOMPLETE" for row in coverage_rows)
         or invalid_findings
         or prs_without_coverage
     )

@@ -138,7 +138,8 @@ marker is invalid when its P0/P1 presence contradicts the verdict: `approved`
 requires none, while `needs-changes` requires at least one. Event timestamps are
 validated as timezone-aware instants and normalized to UTC before ordering. A
 regression also requires a known distinct intervening revision, the same
-verified base scope, and a present clean full-review marker. A later P0/P1 explicitly prefixed
+verified base scope, and a present clean full-review marker whose source coverage
+is not explicitly incomplete. A later P0/P1 explicitly prefixed
 `[Missed in earlier round — High/Critical]` is retained as a reviewer-attributed
 missed-original claim.
 Scope-dependent central relationships are retained only when both referenced
@@ -152,7 +153,9 @@ intervening full clean review, or incomplete scope remains `unknown`. Explicit
 infrastructure failures are reported separately rather than counted as
 findings. Coverage is `incomplete` when a marker is missing or invalid, or
 when evidence is inline-only; historical reviews without the marker therefore
-remain unknown rather than being treated as clean.
+remain unknown rather than being treated as clean. Explicit `coverage: INCOMPLETE`
+on a source review also makes aggregate coverage incomplete, while its observed
+findings remain available and cannot establish an intervening clean review.
 
 The 3.1 exchange count remains a revision-backed proxy and does not use these
 finding relations to claim a fix. Neither report declares a population
