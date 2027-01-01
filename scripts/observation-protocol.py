@@ -1462,12 +1462,30 @@ def _normalize_regression_linkage_inputs(
             pr_num = _require_int(entry.get("pr_number"), f"regression_records[{idx}].pr_number", min_val=1)
             rec_eval = _parse_utc_ts(entry.get("evaluated_at"), f"regression_records[{idx}].evaluated_at")
             escapes = _normalize_follow_up_escapes(entry.get("follow_up_escapes"))
-            p_counts = entry.get("probable_counts") if isinstance(entry.get("probable_counts"), dict) else {}
-            u_counts = entry.get("uncertain_counts") if isinstance(entry.get("uncertain_counts"), dict) else {}
-            probable_total = max((int(v) for v in p_counts.values() if _is_int(v) and v >= 0), default=0)
-            uncertain_total = max((int(v) for v in u_counts.values() if _is_int(v) and v >= 0), default=0)
-            incomplete_wins = list(entry.get("incomplete_windows") or [])
-            immature_wins = list(entry.get("immature_windows") or [])
+            p_counts = entry.get("probable_counts")
+            if p_counts is not None and not isinstance(p_counts, dict):
+                raise ProtocolError(f"regression_records[{idx}].probable_counts must be an object")
+            u_counts = entry.get("uncertain_counts")
+            if u_counts is not None and not isinstance(u_counts, dict):
+                raise ProtocolError(f"regression_records[{idx}].uncertain_counts must be an object")
+            raw_pt = entry.get("probable_total")
+            raw_ut = entry.get("uncertain_total")
+            if raw_pt is not None:
+                probable_total = _require_int(raw_pt, f"regression_records[{idx}].probable_total", min_val=0)
+            else:
+                probable_total = max((int(v) for v in (p_counts or {}).values() if _is_int(v) and v >= 0), default=0)
+            if raw_ut is not None:
+                uncertain_total = _require_int(raw_ut, f"regression_records[{idx}].uncertain_total", min_val=0)
+            else:
+                uncertain_total = max((int(v) for v in (u_counts or {}).values() if _is_int(v) and v >= 0), default=0)
+            raw_inc = entry.get("incomplete_windows")
+            if raw_inc is not None and not isinstance(raw_inc, list):
+                raise ProtocolError(f"regression_records[{idx}].incomplete_windows must be a list")
+            raw_imm = entry.get("immature_windows")
+            if raw_imm is not None and not isinstance(raw_imm, list):
+                raise ProtocolError(f"regression_records[{idx}].immature_windows must be a list")
+            incomplete_wins = list(raw_inc or [])
+            immature_wins = list(raw_imm or [])
             for d in REQUIRED_FOLLOW_UP_WINDOWS:
                 wkey = f"d{d}"
                 if (wkey in incomplete_wins or wkey in immature_wins) and escapes.get(f"{d}d") is not None:

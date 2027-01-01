@@ -1506,7 +1506,9 @@ class ObservationReportTests(unittest.TestCase):
                     "pr_number": 1,
                     "evaluated_at": "2027-01-31T00:00:00Z",
                     "follow_up_escapes": {"7d": 2, "30d": None, "90d": None},
-                    "probable_counts": {"7d": 1, "30d": 1, "90d": 1},
+                    "probable_total": 2,
+                    "uncertain_total": 3,
+                    "probable_counts": {"7d": 1, "30d": 1, "90d": 0},
                     "uncertain_counts": {"7d": 0, "30d": 2, "90d": 2},
                     "incomplete_windows": [],
                     "immature_windows": ["d30", "d90"],
@@ -1538,8 +1540,8 @@ class ObservationReportTests(unittest.TestCase):
         self.assertEqual(report["regression_linkage_summary"], {
             "records_supplied": 2,
             "records_matched_eligible": 2,
-            "probable_links_total": 1,
-            "uncertain_links_total": 2,
+            "probable_links_total": 2,
+            "uncertain_links_total": 3,
             "incomplete_window_prs": 0,
         })
         md = OP._render_report_markdown(report)
@@ -1638,6 +1640,18 @@ class ObservationReportTests(unittest.TestCase):
                     records=[pr1],
                     regression_records=[bad_raw],
                 )
+
+        # 5. Envelope rejects non-list incomplete_windows / immature_windows (e.g. "d7" string)!
+        bad_str_inc = json.loads(json.dumps(envelope))
+        bad_str_inc["by_pr"]["mv2sa/agent-toolkit#1"]["incomplete_windows"] = "d7"
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_report(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                evaluated_at_utc="2027-01-31T00:00:00Z",
+                records=[pr1],
+                regression_records=bad_str_inc,
+            )
 
 
 if __name__ == "__main__":

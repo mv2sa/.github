@@ -121,7 +121,7 @@ DEFAULT_MAX_PAGES = 10
 API_TIMEOUT_SECONDS = 30
 API_PATH_RE = re.compile(
     r"^repos/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+/"
-    r"(?:commits(?:/[0-9a-f]{40}/check-runs)?|pulls(?:/[1-9][0-9]{0,9}/files)?|"
+    r"(?:commits(?:/[0-9a-f]{40}(?:/check-runs)?)?|pulls(?:/[1-9][0-9]{0,9}/files)?|"
     r"issues/[1-9][0-9]{0,9}/events|deployments(?:/[1-9][0-9]{0,12}/statuses)?)"
     r"(?:\?[A-Za-z0-9_=&%.:+-]+)?$"
 )
@@ -1883,11 +1883,29 @@ def collect_repo_followup_live(
         if isinstance(default_br, str) and default_br.strip() and default_br.strip().lower() != UNKNOWN:
             base_refs = [default_br.strip()]
 
-    # 1. Default-branch post-merge commits
+    target_pr_nums = {int(b["pr"]["number"]) for b in merged_targets}
+
+    def _is_candidate_fix_or_revert(title: str, body: str, labels: list[str] | None = None) -> bool:
+        combined_hint = f"{title}\n{body}"
+        combined_lower = combined_hint.lower()
+        return bool(
+            REVERT_TITLE_RE.match(title)
+            or FIX_TITLE_RE.match(title)
+            or FIX_BODY_RE.search(combined_hint)
+            or CAUSAL_GENERAL_RE.search(combined_hint)
+            or FOLLOW_UP_FIX_RE.search(combined_hint)
+            or GITHUB_PR_URL_RE.search(combined_hint)
+            or (labels and (set(lbl.lower() for lbl in labels) & (REGRESSION_LABELS | FIX_LABELS)))
+            or any(f"#{tn}" in combined_hint for tn in target_pr_nums)
+            or any(pref in combined_lower for pref in target_sha_prefixes)
+        )
+
+    # 1. Default-branch post-merge commits (deduped by (branch, sha) so multi-branch reverts retain membership!)
     commits_out: list[dict[str, Any]] = []
     commits_avail = bool(base_refs)
     commits_trunc = False
-    seen_commit_shas: set[str] = set()
+    seen_branch_shas: set[tuple[str, str]] = set()
+    commit_files_cache: dict[str, list[str]] = {}
     for br in base_refs:
         br_q = quote(br, safe="")
         rows, ok, tr = _paginate_list(
@@ -1901,20 +1919,61 @@ def collect_repo_followup_live(
             commits_trunc = True
         for c in rows:
             sha = c.get("sha")
-            if not isinstance(sha, str) or not SHA_RE.fullmatch(sha.lower()) or sha.lower() in seen_commit_shas:
+            if not isinstance(sha, str) or not SHA_RE.fullmatch(sha.lower()):
                 continue
-            seen_commit_shas.add(sha.lower())
+            sha_low = sha.lower()
+            bkey = (br, sha_low)
+            if bkey in seen_branch_shas:
+                continue
+            seen_branch_shas.add(bkey)
             c_obj = c.get("commit") if isinstance(c.get("commit"), dict) else {}
             committer = c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
             author = c_obj.get("author") if isinstance(c_obj.get("author"), dict) else {}
             msg = str(c_obj.get("message") or "")
             subj, _, body = msg.partition("\n")
+            body_clean = body.lstrip("\n")
+            c_files: list[str] = []
+            c_dt = parse_ts(committer.get("date") or author.get("date"))
+            if (
+                sha_low not in target_merge_shas
+                and c_dt is not None
+                and earliest_merge < c_dt <= latest_cutoff
+                and _is_candidate_fix_or_revert(subj, body_clean)
+            ):
+                if sha_low in commit_files_cache:
+                    c_files = list(commit_files_cache[sha_low])
+                else:
+                    cf_max = min(max_pages, 3)
+                    fetched_files: list[str] = []
+                    cf_ok = True
+                    cf_tr = False
+                    for cf_page in range(1, cf_max + 1):
+                        cdata, cerr = fetcher(f"repos/{repo}/commits/{sha_low}?per_page=100&page={cf_page}")
+                        if cerr is not None or not isinstance(cdata, dict) or not isinstance(cdata.get("files"), list):
+                            cf_ok = False
+                            break
+                        raw_cf = cdata["files"]
+                        for fitem in raw_cf:
+                            if isinstance(fitem, dict) and isinstance(fitem.get("filename"), str):
+                                fetched_files.append(str(fitem["filename"]))
+                        if len(raw_cf) < 100:
+                            break
+                    else:
+                        cf_tr = True
+                    if not cf_ok:
+                        commits_avail = False
+                    if cf_tr:
+                        commits_trunc = True
+                    if cf_ok:
+                        commit_files_cache[sha_low] = fetched_files
+                        c_files = list(fetched_files)
             commits_out.append({
-                "sha": sha.lower(),
+                "sha": sha_low,
                 "committed_at": committer.get("date") or author.get("date"),
                 "subject": subj,
-                "body": body.lstrip("\n"),
+                "body": body_clean,
                 "branch": br,
+                "files": c_files,
             })
 
     # 2. Pull requests updated since earliest_merge - 2d (2-day buffer protects moving sort boundaries)
@@ -1925,7 +1984,6 @@ def collect_repo_followup_live(
         api_get=fetcher,
         stop_check=lambda page: bool(page) and (parse_ts(page[-1].get("updated_at")) or latest_cutoff) < pr_floor,
     )
-    target_pr_nums = {int(b["pr"]["number"]) for b in merged_targets}
     target_pr_files: dict[str, list[str]] = {}
     for pnum in sorted(target_pr_nums):
         f_rows, f_ok, f_tr = _paginate_list(
@@ -1972,17 +2030,7 @@ def collect_repo_followup_live(
         # Fetch files for candidate non-target fix/revert PRs within window when PRs are bounded.
         ev_t = parse_ts(p_merged_at) if is_merged else parse_ts(p.get("created_at"))
         if pnum not in target_pr_nums and ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
-            combined_hint = f"{pr_entry['title']}\n{pr_entry['body']}"
-            combined_lower = combined_hint.lower()
-            if (
-                REVERT_TITLE_RE.match(pr_entry["title"])
-                or FIX_TITLE_RE.match(pr_entry["title"])
-                or bool(CAUSAL_GENERAL_RE.search(combined_hint))
-                or bool(FOLLOW_UP_FIX_RE.search(combined_hint))
-                or (set(lbl.lower() for lbl in p_labels) & (REGRESSION_LABELS | FIX_LABELS))
-                or any(f"#{tn}" in combined_hint for tn in target_pr_nums)
-                or any(pref in combined_lower for pref in target_sha_prefixes)
-            ):
+            if _is_candidate_fix_or_revert(pr_entry["title"], pr_entry["body"], p_labels):
                 pf_rows, pf_ok, pf_tr = _paginate_list(
                     f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
                     max_pages=min(max_pages, 3),
@@ -2086,10 +2134,12 @@ def collect_repo_followup_live(
     for msha in sorted(target_merge_shas):
         fetched = 0
         total_reported: int | None = None
+        sha_ok = True
         for page in range(1, max_pages + 1):
             data, err = fetcher(f"repos/{repo}/commits/{msha}/check-runs?filter=all&per_page=100&page={page}")
             if err is not None or not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
                 dcr_avail = False
+                sha_ok = False
                 break
             if _is_int(data.get("total_count")):
                 total_reported = int(data["total_count"])
@@ -2112,18 +2162,23 @@ def collect_repo_followup_live(
         else:
             if total_reported is None or fetched < total_reported:
                 dcr_trunc = True
+        # Always mark truncated when pagination ends below GitHub's reported total_count (even after a short/empty page)!
+        if sha_ok and total_reported is not None and fetched < total_reported:
+            dcr_trunc = True
 
+    issue_timelines_avail = all(bool(v.get("available")) for v in issue_timelines.values())
+    issue_timelines_trunc = any(bool(v.get("truncated")) for v in issue_timelines.values())
     sources_available: dict[str, bool] = {
         "commits": commits_avail,
         "pull_requests": prs_avail,
-        "issue_timelines": True,
+        "issue_timelines": issue_timelines_avail,
         "deployments": deps_avail,
         "deploy_check_runs": dcr_avail,
     }
     truncated_map: dict[str, bool] = {
         "commits": commits_trunc,
         "pull_requests": prs_trunc,
-        "issue_timelines": False,
+        "issue_timelines": issue_timelines_trunc,
         "deployments": deps_trunc,
         "deploy_check_runs": dcr_trunc,
     }
@@ -2158,6 +2213,8 @@ def export_observation_escapes(records: list[dict[str, Any]]) -> dict[str, Any]:
             "pr_number": num,
             "evaluated_at": rec["evaluated_at"],
             "follow_up_escapes": dict(rec["follow_up_escapes"]),
+            "probable_total": len(rec["links"]["probable"]),
+            "uncertain_total": len(rec["links"]["uncertain"]),
             "probable_counts": {
                 f"{d}d": rec["windows"][f"d{d}"]["probable_count"] for d in HORIZONS_DAYS
             },
