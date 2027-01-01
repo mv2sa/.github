@@ -201,12 +201,14 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 evidence=[
                     dict(source="comment", id=1, actor="custom", head="h1", submitted="t1",
                           state="needs-changes", round=1, mode="full", base="main",
-                          baseSha="base", current=False, reviewedPaths=["src/a.py"]),
+                          baseSha="base", current=False, reviewedPaths=["src/a.py"],
+                          reviewedPathsSource="reviewer_inspection_attestation_v1"),
                     dict(source="review", id=2, actor="copilot-pull-request-reviewer[bot]", head="h1", submitted="t1",
                          state="COMMENTED", current=False),
                     dict(source="comment", id=3, actor="custom", head="h2", submitted="t2",
                           state="approved", round=2, mode="full", base="main",
-                          baseSha="base", current=True, reviewedPaths=["src/a.py"]),
+                          baseSha="base", current=True, reviewedPaths=["src/a.py"],
+                          reviewedPathsSource="reviewer_inspection_attestation_v1"),
                     dict(source="review", id=4, actor="copilot-pull-request-reviewer[bot]", head="h2", submitted="t2",
                          state="COMMENTED", current=True),
                 ],
@@ -222,9 +224,10 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     state="approved",
                     round=1 if report["head"] == "h1" else 2,
                     mode="full",
-                    base="main",
-                    baseSha="base",
-                    reviewedPaths=["src/a.py"],
+                        base="main",
+                        baseSha="base",
+                        reviewedPaths=["src/a.py"],
+                        reviewedPathsSource="reviewer_inspection_attestation_v1",
                 )
         row = analyze(snap)
         self.assertEqual(row["coverage"]["firstRound"], {
@@ -291,6 +294,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 "base": "main",
                 "baseSha": "base",
                 "reviewedPaths": ["src/a.py"],
+                "reviewedPathsSource": "reviewer_inspection_attestation_v1",
                 "current": True,
                 "submitted": "2026-12-31T12:10:00Z",
             },
@@ -315,6 +319,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     base="main",
                     baseSha="base",
                     reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
                 )
         complete = analyze(copy.deepcopy(base))
         self.assertEqual(complete["coverage"]["final"]["denominator"], 0)
@@ -348,10 +353,54 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "unknown")
         self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
 
+    def test_null_exact_inventory_cannot_vacuously_complete_scope(self):
+        snap = self.snapshot()
+        snap.pop("changedPaths", None)
+        snap.pop("changedPathsComplete", None)
+        snap["scopePathsByHead"]["h2@base@main"] = None
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_explicitly_incomplete_current_inventory_overrides_saved_paths(self):
+        snap = self.snapshot()
+        snap["changedPathsComplete"] = False
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_verified_empty_exact_inventory_remains_complete(self):
+        rows = [{
+            "reviewer": "custom",
+            "head": "h2",
+            "source": "comment",
+            "executionOnly": False,
+            "mode": "full",
+            "state": "approved",
+            "base": "main",
+            "baseSha": "base",
+            "reviewedPaths": [],
+            "reviewedPathsSource": "reviewer_inspection_attestation_v1",
+            "current": True,
+        }]
+        scope = MOD["_scope_for"](
+            "custom", "h2", "base", "main", rows, [],
+            {"h2@base@main": []}, "h2", "base", "main",
+        )
+        self.assertEqual(scope["status"], "complete")
+        self.assertEqual(scope["expectedFiles"], 0)
+
     def test_base_sync_verdict_is_retained_but_never_counts_as_full_scope(self):
         snap = self.snapshot()
         current = snap["evidence"]["evidence"][2]
-        current.update(mode="base-sync", state="needs-changes", reviewedPaths=["src/a.py"])
+        current.update(
+            mode="base-sync",
+            state="needs-changes",
+            reviewedPaths=["src/a.py"],
+            reviewedPathsSource="reviewer_inspection_attestation_v1",
+        )
         row = analyze(snap)
         custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
         self.assertTrue(custom["final"]["completed"])
@@ -371,6 +420,16 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "partial")
         self.assertEqual(custom["final"]["scope"]["coveredFiles"], 0)
         self.assertEqual(custom["final"]["scope"]["uncoveredPaths"], ["src/a.py"])
+        self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
+
+    def test_legacy_path_inventory_without_reviewer_attestation_source_is_not_scope_proof(self):
+        snap = self.snapshot()
+        for report in snap["evidence"]["evidence"]:
+            report.pop("reviewedPathsSource", None)
+        row = analyze(snap)
+        custom = next(item for item in row["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(custom["final"]["scope"]["source"], "no_exact_scope_attestation")
         self.assertFalse(row["coverage"]["sameRevisionPairCompleted"])
 
     def test_native_reviews_are_visible_but_never_head_only_completion_credit(self):
@@ -421,6 +480,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                     head="h2", submitted="t4", state="approved",
                     round=2, mode="full", base="main", baseSha=NEW_BASE,
                     current=True, reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
                 ),
             ],
         }
@@ -489,6 +549,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 source="comment", id=11, actor="custom", head="h1", submitted="t1",
                 state="approved", round=1, mode="full", base="main",
                 baseSha=base_one, current=False, reviewedPaths=["src/first.py"],
+                reviewedPathsSource="reviewer_inspection_attestation_v1",
             ),
             dict(
                 source="review", id=12, actor="copilot-pull-request-reviewer[bot]",
@@ -498,6 +559,7 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 source="comment", id=13, actor="custom", head="h1", submitted="t2",
                 state="approved", round=2, mode="full", base="main",
                 baseSha=base_two, current=True, reviewedPaths=["src/second.py"],
+                reviewedPathsSource="reviewer_inspection_attestation_v1",
             ),
         ]
         row = analyze(snap)
@@ -2093,6 +2155,7 @@ class ReadOnlyCollector(unittest.TestCase):
                 }
                 if attested_paths is not None:
                     comment_meta["reviewedPaths"] = attested_paths
+                    comment_meta["reviewedPathsSource"] = "reviewer_inspection_attestation_v1"
                 if report_coverage is not None:
                     comment_meta["coverage"] = report_coverage
                 if report_scope_status is not None:
@@ -2152,8 +2215,12 @@ class ReadOnlyCollector(unittest.TestCase):
             "evidence": [
                 dict(source="comment", id=1, actor="custom", head=report_head, submitted=report_submitted,
                      state="approved", mode="full", base="main", baseSha=BASE,
-                     round=1 if report_head == H1 else None, current=report_head == H2,
+                      round=1 if report_head == H1 else None, current=report_head == H2,
                      coverage=report_coverage, reviewedPaths=attested_paths,
+                     reviewedPathsSource=(
+                         "reviewer_inspection_attestation_v1"
+                         if attested_paths is not None else None
+                     ),
                      reviewedPathsStatus=report_scope_status),
             ],
             "commentEditStatuses": {"IC_kw_1": None},
@@ -2441,6 +2508,15 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertEqual(
             custom["final"]["scope"]["source"],
             "publisher_scope_attestation_omitted_size_limit",
+        )
+
+    def test_missing_or_invalid_inspection_attestation_is_explicitly_unknown(self):
+        result, _ = self.collect(2, report_scope_status="unknown_inspection_attestation")
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(
+            custom["final"]["scope"]["source"],
+            "publisher_scope_attestation_missing_or_invalid",
         )
 
     def test_mutable_pull_file_listing_cannot_override_pinned_compare_paths(self):
@@ -2766,6 +2842,7 @@ class ReadOnlyCollector(unittest.TestCase):
                     "baseSha": BASE,
                     "round": None,
                     "reviewedPaths": ["src/a.py", "src/b.py"],
+                    "reviewedPathsSource": "reviewer_inspection_attestation_v1",
                 }, separators=(",", ":"))
                 + " -->"
             ),

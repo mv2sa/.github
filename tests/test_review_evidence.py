@@ -185,16 +185,17 @@ class RouteEvidence(unittest.TestCase):
                 self.assertEqual(result["invalid"][0]["reason"], "malformed_review_meta")
 
     def test_size_limited_scope_attestation_is_preserved_as_unknown(self):
-        result = run_collect([
-            comment(
-                904,
-                meta(reviewedPathsStatus="unknown_size_limit"),
-                prov(),
-            )
-        ])
-        self.assertEqual(len(result["evidence"]), 1)
-        self.assertEqual(result["evidence"][0]["reviewedPathsStatus"], "unknown_size_limit")
-        self.assertIsNone(result["evidence"][0]["reviewedPaths"])
+        for marker_id, status in (
+            (904, "unknown_size_limit"),
+            (908, "unknown_inspection_attestation"),
+        ):
+            with self.subTest(status=status):
+                result = run_collect([
+                    comment(marker_id, meta(reviewedPathsStatus=status), prov())
+                ])
+                self.assertEqual(len(result["evidence"]), 1)
+                self.assertEqual(result["evidence"][0]["reviewedPathsStatus"], status)
+                self.assertIsNone(result["evidence"][0]["reviewedPaths"])
         malformed = run_collect([
             comment(
                 905,
@@ -207,6 +208,34 @@ class RouteEvidence(unittest.TestCase):
             malformed["invalid"][0]["reason"],
             "malformed_review_meta",
         )
+
+    def test_explicit_inspection_attestation_source_is_preserved(self):
+        result = run_collect([
+            comment(
+                906,
+                meta(
+                    reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="reviewer_inspection_attestation_v1",
+                ),
+                prov(),
+            )
+        ])
+        self.assertEqual(
+            result["evidence"][0]["reviewedPathsSource"],
+            "reviewer_inspection_attestation_v1",
+        )
+        malformed = run_collect([
+            comment(
+                907,
+                meta(
+                    reviewedPaths=["src/a.py"],
+                    reviewedPathsSource="untrusted_inventory_copy",
+                ),
+                prov(),
+            )
+        ])
+        self.assertEqual(malformed["evidence"], [])
+        self.assertEqual(malformed["invalid"][0]["reason"], "malformed_review_meta")
 
     def test_route_exposes_revision_binding_for_integrity_revalidation(self):
         result = route(prov(), meta())

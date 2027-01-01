@@ -48,13 +48,17 @@ never prints PR, review, annotation or check text.
 - **A submitted review is completion, not scope proof.** Review comments are linked through their
   parent review ID and that review's `commit_id`; an inline comment's own commit ID is not used to
   move the review to another revision. A current custom report with platform metadata `mode: full`
-  and verified base/head binding does not alone prove full scope. Its publisher-generated
-  `reviewedPaths` attestation must cover the complete enumerated inventory. The workflow derives
-  that list from pinned text files exposed in the read-only context and excludes omitted, oversized
-  or binary file content. If the comment-size limit requires omitting a large attestation, the
-  verdict is preserved and `reviewedPathsStatus: "unknown_size_limit"` explicitly withholds scope
-  credit. `base-sync` reports preserve their verdict and completion evidence but
-  never receive full-scope credit. For historical and current full reports, the collector compares
+  and verified base/head binding does not alone prove full scope. Its `reviewedPaths` attestation
+  must cover the complete enumerated inventory and carry
+  `reviewedPathsSource: "reviewer_inspection_attestation_v1"`. The reviewer explicitly lists files
+  whose full contents it opened and audited; the workflow validates each claim against pinned text
+  files available in the read-only context. Availability alone is not scope evidence. Legacy
+  reports without this source marker, missing or malformed attestations, and claims for omitted or
+  unreadable content cannot receive full-scope credit. If the comment-size limit requires omitting
+  a large attestation, the verdict is preserved and
+  `reviewedPathsStatus: "unknown_size_limit"` explicitly withholds scope credit. `base-sync` reports
+  preserve their verdict and completion evidence but never receive full-scope credit. For historical
+  and current full reports, the collector compares
   immutable base/head commit SHAs and independently confirms
   the exact head commit; the mutable PR file listing is never used as the scope inventory. GitHub's
   compare response does not contain `head_commit`, so the collector does not infer the tip from its
@@ -90,8 +94,12 @@ never prints PR, review, annotation or check text.
   for heads surfaced by reports, native
   failures, trusted workflow markers and head-bound timeline starts. Trusted
   `pr-review-progress` and `pr-review-attempt` comments also record central-workflow starts and
-  failed attempts when their head/base SHA/base ref tuple is well-formed; only a progress marker
-  from the last 22 minutes marks a review as currently started.
+  failed attempts when their head/base SHA/base ref tuple is well-formed, the publisher is the
+  configured dedicated review bot, and edit status is verifiably unedited. Shared Actions-account
+  comments and comments with unknown or edited status remain unverified gaps; only a progress marker
+  from the last 22 minutes marks a review as currently started. Comment-derived checkpoints and
+  failed benchmark attempts carry `collection_evidence.trust_contract_version: 2`; records without
+  that exact version retain timeline history but cannot restore or report those facts.
   Final status uses only reports and dedicated workflow markers bound to the exact final revision.
   Head-only native results remain visible even when they are the only reviewer evidence. The newest
   attributable completion, failure or active

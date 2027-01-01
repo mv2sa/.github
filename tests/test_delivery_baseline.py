@@ -475,6 +475,68 @@ def _full_snapshot(*, with_agent_spans: bool = False) -> dict:
 class DeliveryBaselineRecordTests(unittest.TestCase):
     """Item 4.1: Versioned record join by reference, privacy, deduplication, and missing data."""
 
+    def test_central_reviewer_fallback_requires_configured_status(self):
+        trusted = {"status": "configured", "login": "spell-decomposer[bot]"}
+        self.assertEqual(db._resolve_bot_login(None, trusted), "spell-decomposer[bot]")
+        for status in ("unverified", "unknown", "inactive", None):
+            with self.subTest(status=status):
+                reviewer = {"status": status, "login": "spell-decomposer[bot]"}
+                self.assertIsNone(db._resolve_bot_login(None, reviewer))
+
+    def test_technical_approval_eligibility_requires_valid_current_full_evidence(self):
+        eligible = {
+            "source": "comment",
+            "actor": "custom",
+            "head": H2,
+            "base": "main",
+            "baseSha": BASE,
+            "state": "approved",
+            "current": True,
+            "advisory": False,
+            "benchmark": False,
+            "mode": "full",
+            "coverage": "COMPLETE",
+            "provenance": "present",
+            "kind": None,
+            "route": {
+                "status": "present",
+                "revisionBinding": {"headSha": H2, "baseSha": BASE, "baseRef": "main"},
+            },
+        }
+        self.assertTrue(db._technical_approval_eligible(eligible))
+        summarized = db.summarize_review_evidence(
+            {"evidence": [dict(eligible, id=1, submitted="2026-01-01T10:00:00Z", round=2)]},
+            {"merged": False, "latest": {}},
+            {"status": "configured", "login": "spell-decomposer[bot]"},
+            include_cap_clear_eligibility=True,
+        )
+        self.assertTrue(summarized["entries"][0]["technical_approval_eligible"])
+        for case, changes in (
+            ("stale", {"current": False}),
+            ("other actor", {"actor": "copilot"}),
+            ("advisory", {"advisory": True}),
+            ("benchmark", {"benchmark": True}),
+            ("benchmark trigger", {"trigger": "benchmark"}),
+            ("incomplete", {"coverage": "INCOMPLETE"}),
+            ("missing coverage", {"coverage": None}),
+            ("delta", {"mode": "delta"}),
+            ("base sync", {"mode": "base-sync"}),
+            ("policy only", {"kind": "policy-only"}),
+            ("trust boundary", {"kind": "trust-boundary"}),
+            ("missing provenance", {"provenance": "absent", "route": {"status": "absent"}}),
+            (
+                "conflicting base",
+                {
+                    "route": {
+                        "status": "present",
+                        "revisionBinding": {"headSha": H2, "baseSha": H1, "baseRef": "main"},
+                    },
+                },
+            ),
+        ):
+            with self.subTest(case=case):
+                self.assertFalse(db._technical_approval_eligible({**eligible, **changes}))
+
     def test_shared_actions_identity_cannot_publish_review_evidence(self):
         shared = _custom_review_comment(
             5000,
@@ -970,6 +1032,10 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
 
         # Review evidence reuses review-evidence.py (Copilot stub -> failures, custom + Copilot -> entries).
         self.assertEqual(len(rec["review_evidence"]["entries"]), 3)
+        self.assertTrue(all(
+            "technical_approval_eligible" not in row
+            for row in rec["review_evidence"]["entries"]
+        ))
         self.assertEqual(len(rec["review_evidence"]["failures"]), 1)
         self.assertTrue(rec["review_evidence"]["at_merge_summary"]["approved_on_final"])
 

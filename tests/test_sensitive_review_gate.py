@@ -216,6 +216,7 @@ def make_review_body(
     tradeoff=False,
     needs_evidence=False,
     include_coverage_field=True,
+    reviewed_paths=(),
 ):
     display_verdict = {
         "approved": "APPROVED",
@@ -258,6 +259,8 @@ def make_review_body(
         "### Blockers",
         "",
         "No technical blockers in this pass.",
+        f"<!-- pr-review-inspected-paths:v1 {json.dumps(list(reviewed_paths))} -->",
+        '<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->',
         f"<!-- pr-review-meta {json.dumps(meta)} -->",
     ])
     return "\n".join(parts)
@@ -646,7 +649,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
             for index in range(2_000)
         ]
         posted = run_post_step(
-            make_review_body(verdict="approved", coverage="COMPLETE"),
+            make_review_body(verdict="approved", coverage="COMPLETE", reviewed_paths=paths),
             changed_paths=paths,
             sensitive_paths=[],
             sensitive_hit=False,
@@ -663,7 +666,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
     def test_braces_in_reviewed_paths_remain_compatible_with_metadata_readers(self):
         path = "docs/{policy}.md"
         posted = run_post_step(
-            make_review_body(verdict="approved", coverage="COMPLETE"),
+            make_review_body(verdict="approved", coverage="COMPLETE", reviewed_paths=[path]),
             changed_paths=[path],
             sensitive_paths=[],
             sensitive_hit=False,
@@ -682,6 +685,160 @@ class SensitiveReviewGateTests(unittest.TestCase):
             self.assertIsNotNone(match)
             metadata = json.loads(match.group(1))
             self.assertEqual(metadata["reviewedPaths"], [path])
+
+    def test_scope_attestation_uses_explicit_inspected_paths_not_available_inventory(self):
+        paths = ["src/a.py", "src/b.py"]
+        posted = run_post_step(
+            make_review_body(reviewed_paths=["src/a.py"]),
+            changed_paths=paths,
+            sensitive_paths=[],
+            sensitive_hit=False,
+            reviewable_paths=paths,
+        )
+        self.assertIsNone(posted["error"])
+        body = posted["comments"][0]["body"]
+        metadata = json.loads(body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0])
+        self.assertEqual(metadata["reviewedPaths"], ["src/a.py"])
+        self.assertEqual(
+            metadata["reviewedPathsSource"],
+            "reviewer_inspection_attestation_v1",
+        )
+        self.assertNotIn("pr-review-inspected-paths", body)
+        self.assertEqual(body.count("pr-review-findings:v1"), 1)
+        findings_marker = body.rsplit("<!-- pr-review-findings:v1 ", 1)[1].split(" -->", 1)[0]
+        self.assertEqual(json.loads(findings_marker)["status"], "present")
+
+        valid_marker = '<!-- pr-review-inspected-paths:v1 ["src/a.py"] -->'
+        for case, review_body in (
+            (
+                "embedded-in-prose",
+                make_review_body(reviewed_paths=["src/a.py"]).replace(
+                    valid_marker,
+                    f"Example: {valid_marker}",
+                    1,
+                ),
+            ),
+            (
+                "multiline-inspection-marker",
+                make_review_body(reviewed_paths=["src/a.py"]).replace(
+                    valid_marker,
+                    '<!-- pr-review-inspected-paths:v1\n["src/a.py"] -->',
+                    1,
+                ),
+            ),
+            (
+                "multiline-findings-marker",
+                make_review_body(reviewed_paths=["src/a.py"]).replace(
+                    '<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->',
+                    '<!-- pr-review-findings:v1\n{"schema_version":1,"status":"present","findings":[]} -->',
+                    1,
+                ),
+            ),
+            (
+                "unterminated-findings-marker",
+                make_review_body(reviewed_paths=["src/a.py"]).replace(
+                    '<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->',
+                    '<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]}',
+                    1,
+                ),
+            ),
+            (
+                "blockquote",
+                make_review_body(reviewed_paths=["src/a.py"]).replace(
+                    valid_marker,
+                    f"> {valid_marker}",
+                    1,
+                ),
+            ),
+        ):
+            with self.subTest(case=case):
+                untrusted = run_post_step(
+                    review_body,
+                    changed_paths=paths,
+                    sensitive_paths=[],
+                    sensitive_hit=False,
+                    reviewable_paths=paths,
+                )
+                untrusted_body = untrusted["comments"][0]["body"]
+                untrusted_meta = json.loads(
+                    untrusted_body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0]
+                )
+                self.assertNotIn("reviewedPaths", untrusted_meta)
+                self.assertEqual(
+                    untrusted_meta["reviewedPathsStatus"],
+                    "unknown_inspection_attestation",
+                )
+
+        unterminated_inspection = make_review_body(
+            reviewed_paths=["src/a.py"]
+        ).replace(valid_marker, '<!-- pr-review-inspected-paths:v1 ["src/a.py"]', 1)
+        untrusted = run_post_step(
+            unterminated_inspection,
+            changed_paths=paths,
+            sensitive_paths=[],
+            sensitive_hit=False,
+            reviewable_paths=paths,
+        )
+        untrusted_body = untrusted["comments"][0]["body"]
+        untrusted_meta = json.loads(
+            untrusted_body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0]
+        )
+        self.assertNotIn("reviewedPaths", untrusted_meta)
+        self.assertEqual(
+            untrusted_meta["reviewedPathsStatus"],
+            "unknown_inspection_attestation",
+        )
+
+        for case, review_body in (
+            (
+                "missing",
+                make_review_body().replace(
+                    "<!-- pr-review-inspected-paths:v1 [] -->\n",
+                    "",
+                    1,
+                ),
+            ),
+            (
+                "duplicate",
+                make_review_body(reviewed_paths=["src/a.py", "src/a.py"]),
+            ),
+        ):
+            with self.subTest(case=case):
+                unverified = run_post_step(
+                    review_body,
+                    changed_paths=paths,
+                    sensitive_paths=[],
+                    sensitive_hit=False,
+                    reviewable_paths=paths,
+                )
+                self.assertIsNone(unverified["error"])
+                unverified_body = unverified["comments"][0]["body"]
+                unverified_meta = json.loads(
+                    unverified_body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0]
+                )
+                self.assertNotIn("reviewedPaths", unverified_meta)
+                self.assertEqual(
+                    unverified_meta["reviewedPathsStatus"],
+                    "unknown_inspection_attestation",
+                )
+
+        unavailable = run_post_step(
+            make_review_body(reviewed_paths=["src/unreadable.py"]),
+            changed_paths=paths + ["src/unreadable.py"],
+            sensitive_paths=[],
+            sensitive_hit=False,
+            reviewable_paths=paths,
+        )
+        self.assertIsNone(unavailable["error"])
+        unavailable_body = unavailable["comments"][0]["body"]
+        unavailable_meta = json.loads(
+            unavailable_body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0]
+        )
+        self.assertNotIn("reviewedPaths", unavailable_meta)
+        self.assertEqual(
+            unavailable_meta["reviewedPathsStatus"],
+            "unknown_inspection_attestation",
+        )
 
     def test_pr_review_workflow_never_skips_technical_review_on_sensitive_paths(self):
         for step in REVIEW_STEPS:

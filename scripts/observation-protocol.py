@@ -51,6 +51,7 @@ INV = DR.INV
 SCHEMA_VERSION = 1
 BASELINE_KIND = "observation_baseline"
 REPORT_KIND = "observation_report"
+COLLECTION_COMMENT_EVIDENCE_TRUST_VERSION = 2
 UNKNOWN = "unknown"
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?$")
@@ -856,6 +857,10 @@ def _normalize_collection_evidence(value, path):
         key: _optional_bool(evidence.get(key), f"{path}.{key}", default=False)
         for key in ("timeline_available", "comments_available", "abandoned")
     }
+    trust_contract_version = evidence.get("trust_contract_version", 1)
+    if type(trust_contract_version) is not int or trust_contract_version < 1:
+        raise ProtocolError(f"{path}.trust_contract_version must be a positive integer")
+    normalized["trust_contract_version"] = trust_contract_version
     for key in ("lifecycle", "checkpoints", "benchmark_attempts"):
         normalized[key] = []
         for idx, raw in enumerate(_require_list(evidence.get(key, []), f"{path}.{key}")):
@@ -874,6 +879,11 @@ def _normalize_collection_evidence(value, path):
                     if not SHA_RE.fullmatch(_require_str(row.get(field), f"{name}.{field}")):
                         raise ProtocolError(f"{name}.{field} must be a 40-hex commit SHA")
             normalized[key].append(item)
+    if trust_contract_version != COLLECTION_COMMENT_EVIDENCE_TRUST_VERSION:
+        # Validate legacy and unknown-version rows above, but never let unprovable
+        # comment-derived facts influence current reports.
+        normalized["checkpoints"] = []
+        normalized["benchmark_attempts"] = []
     if evidence.get("start") is not None:
         start = _require_dict(evidence["start"], f"{path}.start")
         for key in ("at", "window_start"):

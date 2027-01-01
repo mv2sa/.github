@@ -32,6 +32,7 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 RECORD_KIND = "delivery_baseline"
+COLLECTION_EVIDENCE_TRUST_VERSION = 2
 UNKNOWN = "unknown"
 PRIOR_CHECKS_CAP = 15
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
@@ -955,7 +956,7 @@ def _resolve_bot_login(review_bot: str | None, central_reviewer: dict[str, Any] 
     configured = REV._trusted_review_bot(review_bot)
     if configured:
         return configured
-    if isinstance(central_reviewer, dict) and central_reviewer.get("status") != "inactive":
+    if isinstance(central_reviewer, dict) and central_reviewer.get("status") == "configured":
         login = REV._trusted_review_bot(central_reviewer.get("login"))
         if login:
             return login
@@ -1289,10 +1290,31 @@ def collect_review_evidence_from_payloads(
     return evidence, reconstruction
 
 
+def _technical_approval_eligible(row: dict[str, Any]) -> bool:
+    """Require a current, complete, provenance-bound full custom approval."""
+    if not isinstance(row, dict):
+        return False
+    return (
+        row.get("source") == "comment"
+        and row.get("actor") == "custom"
+        and row.get("current") is True
+        and row.get("advisory") is False
+        and row.get("benchmark") is False
+        and row.get("trigger") != "benchmark"
+        and row.get("mode") == "full"
+        and row.get("coverage") == "COMPLETE"
+        and row.get("provenance") == "present"
+        and row.get("kind") is None
+        and REV.approved(row)
+    )
+
+
 def summarize_review_evidence(
     evidence: dict[str, Any],
     reconstruction: dict[str, Any],
     central_reviewer: dict[str, Any] | None,
+    *,
+    include_cap_clear_eligibility: bool = False,
 ) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for row in sorted(evidence.get("evidence") or [], key=lambda r: (str(r.get("submitted") or ""), str(r.get("source")), r.get("id") or 0)):
@@ -1305,7 +1327,7 @@ def summarize_review_evidence(
             if isinstance(declared_raw, str) and SAFE_MODEL_TOKEN_RE.fullmatch(declared_raw) and not has_privacy_leak(declared_raw)
             else None
         )
-        entries.append({
+        entry = {
             "source": row["source"],
             "id": row["id"],
             "actor": row["actor"],
@@ -1326,7 +1348,10 @@ def summarize_review_evidence(
             "declared_model": declared_model,
             "fallback": path.get("fallback") if path else None,
             "failed_attempts": sum(1 for a in attempts if a.get("outcome") == "failed"),
-        })
+        }
+        if include_cap_clear_eligibility:
+            entry["technical_approval_eligible"] = _technical_approval_eligible(row)
+        entries.append(entry)
 
     view = (
         reconstruction.get("atMerge")
@@ -3994,7 +4019,12 @@ def build_delivery_record(
             "reason": "missing_or_invalid_head_sha",
             "detail": None,
         })
-    review_summary = summarize_review_evidence(evidence, reconstruction, central_reviewer)
+    review_summary = summarize_review_evidence(
+        evidence,
+        reconstruction,
+        central_reviewer,
+        include_cap_clear_eligibility=include_collection_evidence,
+    )
 
     # 3. Repository metadata.
     rm = repo_meta if isinstance(repo_meta, dict) else {}
@@ -4266,7 +4296,7 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
     checkpoints = []
     benchmark_attempts = []
     trusted = _trusted_review_comment_publishers(bot_login)
-    benchmark_trusted = trusted | {"github-actions[bot]"}
+    benchmark_trusted = trusted
     for comment in comments:
         if not isinstance(comment, dict):
             continue
@@ -4276,6 +4306,7 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
             isinstance(login, str)
             and login.lower() in benchmark_trusted
             and _is_int(comment.get("id"))
+            and REV._comment_is_unedited(comment)
         ):
             body = comment.get("body")
             attempt = (
@@ -4358,6 +4389,7 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
                 "base_sha": base_sha if isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha) else None,
             })
     return {
+        "trust_contract_version": COLLECTION_EVIDENCE_TRUST_VERSION,
         "timeline_available": timeline_available,
         "comments_available": comments_available,
         "lifecycle": lifecycle,

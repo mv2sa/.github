@@ -261,6 +261,7 @@ def _valid_report_metadata(meta):
     coverage = meta.get("coverage")
     reviewed_paths = meta.get("reviewedPaths")
     reviewed_paths_status = meta.get("reviewedPathsStatus")
+    reviewed_paths_source = meta.get("reviewedPathsSource")
     return (
         isinstance(meta.get("head"), str) and bool(meta["head"])
         and verdict in ("approved", "needs-changes", "incomplete")
@@ -281,8 +282,16 @@ def _valid_report_metadata(meta):
         )
         and (
             reviewed_paths_status is None
-            or reviewed_paths_status == "unknown_size_limit"
+            or reviewed_paths_status in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
             and reviewed_paths is None
+        )
+        and (
+            reviewed_paths_source is None
+            or reviewed_paths_source == "reviewer_inspection_attestation_v1"
+            and isinstance(reviewed_paths, list)
         )
         and (
             reviewed_paths is None
@@ -305,6 +314,7 @@ def _valid_report_row(row):
         round=row.get("round"),
         coverage=row.get("coverage"),
         reviewedPaths=row.get("reviewedPaths"),
+        reviewedPathsSource=row.get("reviewedPathsSource"),
         reviewedPathsStatus=row.get("reviewedPathsStatus"),
     )
     return (
@@ -320,8 +330,16 @@ def _valid_report_row(row):
         and (row.get("coverage") is None or row.get("coverage") in ("COMPLETE", "INCOMPLETE"))
         and (
             row.get("reviewedPathsStatus") is None
-            or row.get("reviewedPathsStatus") == "unknown_size_limit"
+            or row.get("reviewedPathsStatus") in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
             and row.get("reviewedPaths") is None
+        )
+        and (
+            row.get("reviewedPathsSource") is None
+            or row.get("reviewedPathsSource") == "reviewer_inspection_attestation_v1"
+            and isinstance(row.get("reviewedPaths"), list)
         )
         and (
             row.get("reviewedPaths") is None
@@ -456,6 +474,7 @@ def _report_signature(row):
         row.get("coverage"),
         row.get("kind"),
         tuple(row.get("reviewedPaths") or []),
+        row.get("reviewedPathsSource"),
         row.get("reviewedPathsStatus"),
         row.get("advisory"),
         row.get("benchmark"),
@@ -602,6 +621,7 @@ def _verified_comment_report_ids(
                 and meta.get("round") == row.get("round")
                 and coverage == row.get("coverage")
                 and meta.get("reviewedPaths") == row.get("reviewedPaths")
+                and meta.get("reviewedPathsSource") == row.get("reviewedPathsSource")
                 and meta.get("reviewedPathsStatus") == row.get("reviewedPathsStatus")
                 and _report_signature(row) == _report_signature(reparsed)
                 and _report_route_binding_matches(row)
@@ -1240,6 +1260,7 @@ def _normalized_reviews(snapshot, review_bot=None):
             coverage=row.get("coverage"),
             current=row.get("current"),
             reviewedPaths=row.get("reviewedPaths"),
+            reviewedPathsSource=row.get("reviewedPathsSource"),
             reviewedPathsStatus=row.get("reviewedPathsStatus"),
             trigger=row.get("trigger"),
             route=row.get("route"),
@@ -1253,10 +1274,20 @@ def _normalized_reviews(snapshot, review_bot=None):
 
 def _scope_paths(path_map, head, base_sha=None, base_ref=None):
     if base_sha and base_ref:
-        return path_map.get(f"{head}@{base_sha}@{base_ref}") or []
+        return path_map.get(f"{head}@{base_sha}@{base_ref}")
     if base_sha:
-        return path_map.get(f"{head}@{base_sha}") or []
-    return path_map.get(head) or []
+        return path_map.get(f"{head}@{base_sha}")
+    return path_map.get(head)
+
+
+def _validated_scope_paths(value):
+    if (
+        not isinstance(value, list)
+        or any(not isinstance(path, str) or not path for path in value)
+        or len(value) != len(set(value))
+    ):
+        return None
+    return sorted(value)
 
 
 def _scope_inventory_key(head, base_sha=None, base_ref=None):
@@ -1306,13 +1337,16 @@ def _scope_for(
         r for r in full_reports
         if not is_current_revision or r.get("current") is True
     ]
-    expected = sorted(set(_scope_paths(path_map, head, target_base_sha, target_base_ref)))
-    inventory_present = _scope_inventory_key(
-        head, target_base_sha, target_base_ref
-    ) in path_map
+    expected = _validated_scope_paths(
+        _scope_paths(path_map, head, target_base_sha, target_base_ref)
+    )
+    inventory_present = expected is not None
+    if expected is None:
+        expected = []
     attested_reports = [
         report for report in eligible_reports
         if isinstance(report.get("reviewedPaths"), list)
+        and report.get("reviewedPathsSource") == "reviewer_inspection_attestation_v1"
     ]
     complete_report = next(
         (
@@ -1329,13 +1363,23 @@ def _scope_for(
     if (
         report is None
         and any(
-            item.get("reviewedPathsStatus") == "unknown_size_limit"
+            item.get("reviewedPathsStatus") in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
             for item in eligible_reports
         )
     ):
         return dict(
             status="unknown",
-            source="publisher_scope_attestation_omitted_size_limit",
+            source=(
+                "publisher_scope_attestation_omitted_size_limit"
+                if any(
+                    item.get("reviewedPathsStatus") == "unknown_size_limit"
+                    for item in eligible_reports
+                )
+                else "publisher_scope_attestation_missing_or_invalid"
+            ),
             expectedFiles=len(expected) if inventory_present else None,
             coveredFiles=0,
             coveredPaths=[],
@@ -1573,36 +1617,47 @@ def analyze(snapshot):
             first_head_source = first_head_source or "custom_round_metadata"
     first_revision_known = bool(first_head and first_base_sha and first_base_ref)
 
-    path_map = snapshot.get("scopePathsByHead") or {}
-    supplied_final_paths = snapshot.get("changedPaths")
+    raw_path_map = snapshot.get("scopePathsByHead")
+    path_map = {
+        key: validated
+        for key, value in (raw_path_map.items() if isinstance(raw_path_map, dict) else [])
+        if isinstance(key, str)
+        and (validated := _validated_scope_paths(value)) is not None
+    }
+    supplied_final_paths = _validated_scope_paths(snapshot.get("changedPaths"))
     final_inventory_key = (
         _scope_inventory_key(head, base_sha, base_ref)
         if isinstance(head, str) and isinstance(base_sha, str) and isinstance(base_ref, str)
         else None
     )
-    exact_mapped_paths = (
+    exact_mapped_paths = _validated_scope_paths(
         path_map.get(final_inventory_key)
         if final_inventory_key is not None else None
     )
-    exact_mapped_inventory = (
-        final_inventory_key is not None
-        and final_inventory_key in path_map
-        and isinstance(exact_mapped_paths, list)
-    )
+    exact_mapped_inventory = exact_mapped_paths is not None
     final_paths = (
         supplied_final_paths
-        if isinstance(supplied_final_paths, list)
-        else exact_mapped_paths if exact_mapped_inventory else None
+        if supplied_final_paths is not None
+        else exact_mapped_paths
     )
     inventory_complete = snapshot.get("changedPathsComplete")
     if inventory_complete is None:
         inventory_complete = (
-            isinstance(supplied_final_paths, list)
+            supplied_final_paths is not None
             or exact_mapped_inventory
         )
-    if head and base_sha and base_ref and inventory_complete is True and final_paths is not None:
-        path_map.setdefault(head, final_paths)
-        path_map.setdefault(f"{head}@{base_sha}@{base_ref}", final_paths)
+    inventory_complete = inventory_complete is True
+    if final_inventory_key is not None:
+        if inventory_complete and final_paths is not None:
+            path_map[final_inventory_key] = final_paths
+            if isinstance(head, str) and head:
+                path_map.setdefault(head, final_paths)
+                if isinstance(base_sha, str) and base_sha:
+                    path_map.setdefault(f"{head}@{base_sha}", final_paths)
+        else:
+            # A saved path list cannot override an explicitly incomplete current
+            # collection, even when it was keyed to the same current revision.
+            path_map.pop(final_inventory_key, None)
 
     requests = []
     for event in events:

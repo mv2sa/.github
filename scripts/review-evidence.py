@@ -778,7 +778,10 @@ def _matches_inline_wrapper(review):
 def _valid_review_meta(meta):
     if not isinstance(meta, dict):
         return False
-    optional_text = ("base", "baseSha", "succeededModel", "kind", "reviewedPathsStatus")
+    optional_text = (
+        "base", "baseSha", "succeededModel", "kind", "reviewedPathsStatus",
+        "reviewedPathsSource",
+    )
     optional_fields_valid = all(
         meta.get(key) is None
         or isinstance(meta.get(key), str) and bool(meta.get(key))
@@ -791,6 +794,7 @@ def _valid_review_meta(meta):
     coverage = meta.get("coverage")
     reviewed_paths = meta.get("reviewedPaths")
     reviewed_paths_status = meta.get("reviewedPathsStatus")
+    reviewed_paths_source = meta.get("reviewedPathsSource")
     return (
         isinstance(meta.get("head"), str) and bool(meta["head"])
         and meta.get("verdict") in ("approved", "needs-changes", "incomplete")
@@ -814,8 +818,16 @@ def _valid_review_meta(meta):
         )
         and (
             reviewed_paths_status is None
-            or reviewed_paths_status == "unknown_size_limit"
+            or reviewed_paths_status in (
+                "unknown_size_limit",
+                "unknown_inspection_attestation",
+            )
             and reviewed_paths is None
+        )
+        and (
+            reviewed_paths_source is None
+            or reviewed_paths_source == "reviewer_inspection_attestation_v1"
+            and isinstance(reviewed_paths, list)
         )
         and (
             reviewed_paths is None
@@ -1113,6 +1125,7 @@ def collect(repo, number, review_bot=None):
                     submitted=comment["created_at"], model=meta.get("succeededModel"),
                     state=verdict, round=meta.get("round"), mode=meta.get("mode"),
                     reviewedPaths=meta.get("reviewedPaths"),
+                    reviewedPathsSource=meta.get("reviewedPathsSource"),
                     reviewedPathsStatus=meta.get("reviewedPathsStatus"),
                     kind=meta.get("kind"),
                     benchmark=True if meta.get("benchmark") or trigger == "benchmark"

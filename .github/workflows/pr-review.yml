@@ -2540,7 +2540,7 @@ jobs:
           - \`pr.md\` and \`pr.json\`: PR metadata, description, comments, and prior reviews
           - \`prior-reviews.json\` and \`commenter-permissions.json\`: structured JSON records of prior \`/review\` rounds, follow-up comments (each with workflow-verified \`verifiedMaintainer\` boolean and \`verifiedRole\`), and verified repository permission status per commenter login
           - \`pr.patch\` and \`changed-paths.txt\`: immutable cumulative diff and changed paths for HEAD \`${REVIEW_HEAD_SHA}\`
-          - \`reviewable-paths.json\`: changed paths whose pinned text content is available in the read-only review context
+          - \`reviewable-paths.json\`: changed paths whose pinned text content is available in the read-only review context; availability alone is not scope evidence
           - \`delta.patch\` and \`delta-paths.txt\`: author changes since prior reviewed HEAD \`${PRIOR_HEAD_SHA:-none}\` (excludes unrelated base-branch commits)
           - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base whenever the base branch advanced (populated for both \`base-sync\` and \`delta\` passes when \`baseAdvanced\` is true)
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
@@ -2553,7 +2553,7 @@ jobs:
           1. Read \`AGENTS.md\`, \`CONTRIBUTING.md\`, \`.github/PULL_REQUEST_TEMPLATE.md\`, \`docs/agent/review-planning-guide.md\`, \`docs/agent/review-convergence.md\`, \`.github/skills/code-review/SKILL.md\`, and matching \`.github/instructions/*.instructions.md\` from the base checkout (whichever exist). Honor each instruction file's declared path and capability scope—never apply domain rules (such as live-device leak canaries) outside their declared trust boundary.
            2. Read \`.review-context/review-state.json\`, \`sensitive-paths.json\`, \`pr.md\`, \`prior-reviews.json\`, \`commenter-permissions.json\`, \`review-comments.json\`, and the diff/files matching your active mode:
               - **Sensitive/trust-boundary paths (\`sensitive_hit=${SENSITIVE_HIT}\`):** Always audit matching policy, workflow, and trust-boundary paths substantively alongside the rest of the diff. A sensitive-path match is **never** a technical finding or blocker by itself: the workflow separately enforces a mandatory human approval gate (\`human:tradeoff-review\`). Reserve \`verdict: "needs-changes"\` strictly for concrete P0/P1 technical defects.
-              - **If mode is \`full\`:** Systematically audit every path in \`reviewable-paths.json\` plus the complete \`pr.patch\` and every entry in \`changed-paths.txt\`; use the patch to inspect changes for paths omitted from the reviewable list, but do not claim full-file coverage for omitted or unreadable content. **Do NOT stop at the first blocking defect.** Report **all** concrete blocking defects in this single pass, grouping repeated patterns by **defect class** and listing every affected sibling \`path:line\` so the author can resolve the entire class in one commit.
+              - **If mode is \`full\`:** Systematically audit every path in \`reviewable-paths.json\` plus the complete \`pr.patch\` and every entry in \`changed-paths.txt\`; use the patch to inspect changes for paths omitted from the reviewable list, but do not claim full-file coverage for omitted or unreadable content. At the end, explicitly attest only the paths whose full file contents you actually opened and audited; do not copy the available-path list. **Do NOT stop at the first blocking defect.** Report **all** concrete blocking defects in this single pass, grouping repeated patterns by **defect class** and listing every affected sibling \`path:line\` so the author can resolve the entire class in one commit.
              - **If mode is \`delta\`:** Focus strictly on (a) verifying every previously reported blocking finding in \`prior-reviews.json\` and \`review-comments.json\` is fixed with regression coverage, (b) auditing \`delta.patch\` (\`delta-paths.txt\`) plus its directly affected callers/callees for regressions or incomplete class fixes, and (c) if \`review-state.json\` shows \`baseAdvanced: true\` (\`base-sync-base.patch\` is non-empty), checking all PR changed files for compatibility regressions against those newly merged base commits (e.g., renamed/removed APIs or changed contracts), even on lines not edited in \`delta.patch\`. **Convergence gate:** do NOT raise new Medium or Low issues on lines unchanged since \`${PRIOR_HEAD_SHA:-none}\` (other than new base-compatibility breakages). Report or escalate any genuinely discovered **Critical or High** security, silent data-loss, safety/welfare, or corruption blocker on an untouched line—and prefix that finding with \`[Missed in earlier round — High/Critical]\`.
              - **If mode is \`base-sync\`:** Prior HEAD \`${PRIOR_HEAD_SHA:-none}\` was already approved and \`${REVIEW_HEAD_SHA}\` is a verified clean sync with \`${BASE_REF}\` with zero author edits outside base. Inspect the complete base diff in \`base-sync-base.patch\` (and affected dependencies in the base checkout) strictly for incompatibilities with the PR's changed files (renamed/removed symbols, changed contracts). Do not re-audit unchanged approved PR logic.
           3. **Strict NO-NITS policy & anti-hallucination verification:**
@@ -2583,7 +2583,10 @@ jobs:
           10. **Optional inline diff annotations (for P0/P1 blockers on added/modified diff lines):** When there are P0/P1 blockers on lines present in \`pr.patch\`, you may emit a single-line HTML comment immediately BEFORE the final \`<!-- pr-review-meta ... -->\` line:
              \`<!-- pr-review-inline [{"path":"src/file.ts","line":42,"severity":"P1","title":"Short title","body":"Concise failure mode and fix.","suggestion":"optional 1-5 line exact replacement for line 42"}] -->\`
              Include at most 8 blocker items. Only include \`"suggestion"\` when you verified the exact replacement lines from \`.review-context/head/<path>\` (add \`"start_line":N\` if replacing a multi-line range \`N..line\` in the same hunk). The workflow strips this comment from the summary and posts verified diff-line threads via GitHub's Pull Request Review API.
-          11. **Structured finding evidence (required for every pass):** Immediately before the final \`<!-- pr-review-meta ... -->\` line, emit exactly one single-line JSON marker:
+          11. **Full-file inspection attestation (required for full mode):** Immediately before the structured finding marker, emit exactly one single-line JSON marker listing only paths from \`reviewable-paths.json\` whose full contents you actually opened and audited:
+             \`<!-- pr-review-inspected-paths:v1 ["src/file.ts","tests/test_file.ts"] -->\`
+             Use exact repository-relative path strings. Omit files you only saw in the patch, filenames, summaries, or other reviewers' comments. Emit \`[]\` if you inspected no full files. The workflow validates these claims against the immutable available-path inventory; missing, malformed, duplicate, or unavailable paths cannot receive full-scope credit.
+          12. **Structured finding evidence (required for every pass):** Immediately before the final \`<!-- pr-review-meta ... -->\` line, emit exactly one single-line JSON marker:
              \`<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[{"path":"src/file.ts","start_line":40,"line":42,"severity":"P1","category":"correctness","title":"Short title","evidence":"Concise verified failure mode","suggestion":"optional fix","related_finding":"comment:123456:0","relationship":"incomplete_fix"}]} -->\`
              Include every P0, P1, and P2 finding already listed in the expanded \`### Blockers\` / P2 section; emit \`"findings":[]\` when there are none. Use exact 1-based file locations and categories from \`correctness\`, \`security\`, \`reliability\`, \`data_integrity\`, \`compatibility\`, \`performance\`, \`test_coverage\`, \`other\`, or \`unknown\`. Keep \`title\` and \`evidence\` concise and factual. Omit absent \`start_line\` and \`suggestion\`.
              For a cross-round relationship, set \`related_finding\` to an exact \`finding_id\` from \`prior-reviews.json\`, or \`review-comment:<id>\` from a prior bot-authored inline entry in \`review-comments.json\`, and choose exactly one \`relationship\`: \`incomplete_fix\` (same defect remains after a fix attempt), \`sibling_instance\` (same defect class at a distinct location), \`regression\` (explicitly verified fixed/absent in an intervening full review, then reintroduced), \`contradictory_advice\` (conflicting advice for the same code/revision), or \`scope_change\` (the review/base scope changed). Use \`missed_original\` only for a newly reported P0/P1 on previously reviewed unchanged code, and prefix its title with the existing exact \`[Missed in earlier round — High/Critical]\` wording; it has no related finding ID. If the relationship is not supported by the available evidence, omit it or set \`"relationship":"unknown"\`. Never invent finding IDs or infer a fix, regression, contradiction, or scope transition from a changed line number alone. The relationship is reviewer-attributed evidence, not an independently verified ground-truth label.
@@ -2630,6 +2633,7 @@ jobs:
           1. 🟡 **NON-BLOCKING · P2** — **<Short title>** (\`<path>:<line>\`) — <concise verified note>
           </details>
 
+          <!-- pr-review-inspected-paths:v1 ["src/file.ts","tests/test_file.ts"] -->
           <!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->
           <!-- pr-review-meta {"head":"${REVIEW_HEAD_SHA}","base":"${BASE_REF}","verdict":"approved","coverage":"COMPLETE","tradeoff":false,"needsEvidence":false,"round":${REVIEW_ROUND},"mode":"${REVIEW_MODE}"} -->
           EOF
@@ -3380,13 +3384,48 @@ jobs:
               }
               return markers;
             };
-            const removeReviewFindingMarkers = (source, markers) => {
+            const findReviewInspectionMarkers = (source) => {
+              const visible = maskReviewCode(source);
+              const markers = [];
+              let cursor = 0;
+              while (cursor < visible.length) {
+                const start = visible.indexOf("<!--", cursor);
+                if (start < 0) break;
+                const end = visible.indexOf("-->", start + 4);
+                const contentEnd = end < 0 ? visible.length : end;
+                const content = visible.slice(start + 4, contentEnd);
+                const declaration = content.trimStart();
+                const prefix = "pr-review-inspected-paths:v1";
+                if (declaration.startsWith(prefix)) {
+                  const payloadStart = start + 4 + content.length - declaration.length + prefix.length;
+                  markers.push({
+                    start,
+                    end: end < 0 ? source.length : end + 3,
+                    payload: end < 0 ? null : source.slice(payloadStart, contentEnd).trim(),
+                  });
+                }
+                if (end < 0) break;
+                cursor = end + 3;
+              }
+              return markers;
+            };
+            const removeReviewEvidenceMarkers = (source, markers) => {
               let cleaned = source;
-              for (const marker of [...markers].reverse()) {
+              for (const marker of [...markers].sort((a, b) => b.start - a.start)) {
                 cleaned = cleaned.slice(0, marker.start) + cleaned.slice(marker.end);
               }
               return cleaned;
             };
+            const isStandaloneMarker = (source, marker) => {
+              const lineStart = source.lastIndexOf("\n", marker.start - 1) + 1;
+              const lineEnd = source.indexOf("\n", marker.end);
+              return source.slice(lineStart, marker.start).trim() === "" &&
+                (lineEnd < 0 || source.slice(marker.end, lineEnd).trim() === "");
+            };
+            const isStandaloneSingleLineMarker = (source, marker) =>
+              marker.payload !== null &&
+              !/[\r\n]/.test(source.slice(marker.start, marker.end)) &&
+              isStandaloneMarker(source, marker);
             const normalizeReviewFindings = (payload, verdict = null) => {
               if (!payload || typeof payload !== "object" || payload.schema_version !== 1) {
                 return { status: "invalid", findings: [] };
@@ -3461,6 +3500,35 @@ jobs:
               let findingStatus = "missing";
               let reviewFindings = [];
               const findingMarkers = findReviewFindingMarkers(source);
+              const inspectionMarkers = findReviewInspectionMarkers(source);
+              let reviewedPaths = null;
+              let reviewedPathsStatus = "unknown_inspection_attestation";
+              const inspectionFooterValid =
+                inspectionMarkers.length === 1 &&
+                findingMarkers.length === 1 &&
+                inspectionMarkers[0].end <= findingMarkers[0].start &&
+                isStandaloneSingleLineMarker(source, inspectionMarkers[0]) &&
+                isStandaloneSingleLineMarker(source, findingMarkers[0]) &&
+                source.slice(inspectionMarkers[0].end, findingMarkers[0].start).trim() === "" &&
+                source.slice(findingMarkers[0].end).trim() === "";
+              if (inspectionFooterValid) {
+                try {
+                  const declaration = inspectionMarkers[0];
+                  if (declaration.payload === null) throw new Error("Unterminated inspected-paths marker.");
+                  const parsed = JSON.parse(declaration.payload);
+                  if (
+                    !Array.isArray(parsed) ||
+                    parsed.some((item) => typeof item !== "string" || !item || item.length > 512) ||
+                    new Set(parsed).size !== parsed.length
+                  ) {
+                    throw new Error("Invalid inspected-paths list.");
+                  }
+                  reviewedPaths = parsed;
+                  reviewedPathsStatus = null;
+                } catch {
+                  reviewedPaths = null;
+                }
+              }
               if (findingMarkers.length === 1) {
                 try {
                   const declaration = findingMarkers[0];
@@ -3475,7 +3543,7 @@ jobs:
               } else if (findingMarkers.length > 1) {
                 findingStatus = "invalid";
               }
-              const cleaned = removeReviewFindingMarkers(source, findingMarkers)
+              const cleaned = removeReviewEvidenceMarkers(source, [...findingMarkers, ...inspectionMarkers])
                 .replace(/^[ \t]*<!-- pr-review-inline (\[[^\n]*\]) -->[ \t]*$/gm, (_m, jsonText) => {
                   try {
                     const parsed = JSON.parse(jsonText);
@@ -3488,7 +3556,14 @@ jobs:
                 .replace(/<!-- pr-review-inline[\s\S]*?-->/g, "")
                 .replace(/\n{3,}/g, "\n\n")
                 .trimEnd();
-              return { body: cleaned, inlineAnnotations: collected, findingStatus, reviewFindings };
+              return {
+                body: cleaned,
+                inlineAnnotations: collected,
+                findingStatus,
+                reviewFindings,
+                reviewedPaths,
+                reviewedPathsStatus,
+              };
             };
 
             const parseDiffRightHunks = (patchText) => {
@@ -3727,6 +3802,7 @@ jobs:
               rotationMode = false,
               handledCommentId = 0,
               reviewedPaths = null,
+              reviewedPathsStatus = "unknown_inspection_attestation",
             }) => {
               const s = provenance?.succeeded;
               if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
@@ -3860,10 +3936,16 @@ jobs:
                 round: reviewRound,
                 mode: reviewMode,
                 ...(includeReviewedPaths && reviewMode === "full" && Array.isArray(reviewedPaths)
-                  ? { reviewedPaths }
+                  ? {
+                      reviewedPaths,
+                      reviewedPathsSource: "reviewer_inspection_attestation_v1",
+                    }
                   : {}),
                 ...(reviewMode === "full" && !includeReviewedPaths
                   ? { reviewedPathsStatus: "unknown_size_limit" }
+                  : {}),
+                ...(reviewMode === "full" && includeReviewedPaths && !Array.isArray(reviewedPaths)
+                  ? { reviewedPathsStatus }
                   : {}),
                 succeededModel: `${s.provider}/${s.model}`,
               });
@@ -3909,14 +3991,17 @@ jobs:
             const provenance = JSON.parse(
               fs.readFileSync(path.join(process.env.RUNNER_TEMP, "review-provenance.json"), "utf8"),
             );
-            const {
-              body: bodyNoInline,
-              inlineAnnotations,
-              findingStatus,
-              reviewFindings,
+              const {
+                body: bodyNoInline,
+                inlineAnnotations,
+                findingStatus,
+                reviewFindings,
+                reviewedPaths: declaredReviewedPaths,
+                reviewedPathsStatus,
               } = extractInlineAnnotations(bodyWithoutMarker, meta.verdict);
             let changedPathsSet = new Set();
             let reviewedPaths = null;
+            let inspectionStatus = reviewedPathsStatus;
             try {
               const rawPaths = JSON.parse(fs.readFileSync(".review-context/changed-paths.json", "utf8"));
               if (Array.isArray(rawPaths)) changedPathsSet = new Set(rawPaths);
@@ -3925,16 +4010,24 @@ jobs:
             }
             if (reviewMode === "full") {
               try {
-                const rawReviewedPaths = JSON.parse(
+                const rawReviewablePaths = JSON.parse(
                   fs.readFileSync(".review-context/reviewable-paths.json", "utf8"),
                 );
-                if (Array.isArray(rawReviewedPaths)) {
-                  reviewedPaths = [...new Set(rawReviewedPaths.filter(
-                    (filePath) => typeof filePath === "string" && changedPathsSet.has(filePath),
-                  ))].sort();
+                if (Array.isArray(rawReviewablePaths) && Array.isArray(declaredReviewedPaths)) {
+                  const reviewablePathsSet = new Set(rawReviewablePaths);
+                  if (declaredReviewedPaths.every(
+                    (filePath) => changedPathsSet.has(filePath) && reviewablePathsSet.has(filePath),
+                  )) {
+                    reviewedPaths = [...declaredReviewedPaths].sort();
+                  } else {
+                    inspectionStatus = "unknown_inspection_attestation";
+                  }
+                } else {
+                  inspectionStatus = "unknown_inspection_attestation";
                 }
               } catch {
-                reviewedPaths = [];
+                reviewedPaths = null;
+                inspectionStatus = "unknown_inspection_attestation";
               }
             }
             const linkedBody = linkifyFileLineCitations(bodyNoInline, {
@@ -3965,9 +4058,12 @@ jobs:
               copilotFallback: process.env.COPILOT_FALLBACK === "true",
                benchmarkMode: process.env.BENCHMARK_MODE === "true",
                rotationMode: process.env.ROTATE === "true",
-              handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
-              reviewedPaths,
-            });
+               handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
+                reviewedPaths,
+                reviewedPathsStatus: reviewedPaths === null
+                  ? inspectionStatus
+                  : null,
+             });
 
             // Keep clean rotation and blind-benchmark results advisory so intake never infers owner approval
             // or overrides Copilot on the merge gate.
