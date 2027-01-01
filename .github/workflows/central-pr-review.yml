@@ -792,13 +792,14 @@ jobs:
       enable-review-gate: ${{ matrix.target.enable_review_gate }}
       sensitive-path-regex: "(^|/)AGENTS\\.md$|(^|/)CLAUDE\\.md$|^(CONTRIBUTING\\.md$|\\.github/workflows/|\\.github/PULL_REQUEST_TEMPLATE\\.md$|\\.github/copilot-instructions\\.md$|\\.github/instructions/|\\.github/skills/|\\.github/local-merge-policy\\.json$|\\.opencode/agent/|docs/agent/review-planning-guide\\.md$|docs/agent/review-convergence\\.md$|docs/agent/label-workflow\\.md$|scripts/check-local-ci-parity\\.js$|scripts/local-ci/public-pr-workflow-guard\\.js$|tools/check_pr\\.py$|test_governance\\.py$)"
     secrets:
-      # Compatibility for the existing lane during credential migration only.
-      # Rotation requires the completed environment-only cutover.
-      CENTRAL_REVIEW_APP_PRIVATE_KEY: ${{ vars.CENTRAL_REVIEW_PROTECTED != 'true' && secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY || '' }}
-      OPENCODE_API_KEY: ${{ vars.CENTRAL_REVIEW_PROTECTED != 'true' && secrets.OPENCODE_API_KEY || '' }}
-      AZURE_API_KEY: ${{ vars.CENTRAL_REVIEW_PROTECTED != 'true' && secrets.AZURE_API_KEY || '' }}
-      AZURE_RESOURCE_NAME: ${{ vars.CENTRAL_REVIEW_PROTECTED != 'true' && secrets.AZURE_RESOURCE_NAME || '' }}
-      OPENAI_API_KEY: ${{ vars.CENTRAL_REVIEW_PROTECTED != 'true' && secrets.OPENAI_API_KEY || '' }}
+      # GitHub binds these names to the environment secrets in the reusable jobs.
+      # Keep the credential values in central-review after the cutover.
+      CENTRAL_REVIEW_APP_PRIVATE_KEY: ${{ secrets.CENTRAL_REVIEW_APP_PRIVATE_KEY }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+      AZURE_RESOURCE_NAME: ${{ secrets.AZURE_RESOURCE_NAME }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
     permissions:
       contents: read
       issues: read

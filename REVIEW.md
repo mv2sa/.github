@@ -117,15 +117,17 @@ Create `central-review` in `mv2sa/.github` with a selected deployment **branch**
 rule for `main` only and no allowed tags. Keep `main` protected. Put
 `CENTRAL_REVIEW_APP_PRIVATE_KEY` and the central inference credentials in this
 environment. Use the same secret names. The protected central workflow is the
-only reusable caller allowed to request central credentials.
+only reusable caller allowed to request central credentials. It passes each
+secret by name so [GitHub resolves the environment value in the reusable job](https://docs.github.com/en/actions/sharing-automations/reusing-workflows#using-inputs-and-secrets-in-a-reusable-workflow).
 
 While migrating an existing deployment, leave rotation unset. Verify a
-default-branch run can authenticate using the environment secrets, verify the
-branch restriction, and remove repository- and organization-scoped copies used
-by the central workflow after checking other consumers. Only then set the
-repository variable `CENTRAL_REVIEW_PROTECTED=true`. The old credential forwarding
-exists for the legacy lane during migration; it is off after this attestation.
-For rollback, leave credentials in the protected environment.
+default-branch run can authenticate in discovery and in the reusable legacy
+review jobs, and verify the branch restriction. A probe against a closed PR
+only exercises discovery. After checking other consumers, remove repository-
+and organization-scoped copies and set `CENTRAL_REVIEW_PROTECTED=true`.
+Confirm an authorized legacy review can still authenticate with only the
+environment copies before enrolling a cohort. For rollback, leave credentials
+in the protected environment.
 
 ### Admit an advisory cohort
 
