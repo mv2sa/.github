@@ -410,16 +410,20 @@ class ComparisonTests(unittest.TestCase):
         revision = dict(workflow="pr-review.yml", affected_repositories=["mv2sa/example"],
                         affected_cohorts=["policy:infrastructure"])
         unrelated = dict(revision, affected_repositories=["mv2sa/unrelated"])
-        sample = bundle(case(1, 1), case(2, 2), case(3, 3))
+        validate = dict(revision, workflow="validate.yml")
+        sample = bundle(case(1, 1), case(2, 2), case(3, 3), case(4, 4))
         sample["intervention_history"] = history["build_intervention_history"](workflow_revisions=[
-            dict(revision, timestamp_utc=utc(1), prompt_digest="before"),
-            dict(revision, timestamp_utc=utc(2, 2), prompt_digest="after"),
+            dict(revision, timestamp_utc=utc(1), prompt_digest="before", commit_sha="a" * 40),
+            dict(revision, timestamp_utc=utc(2, 2), prompt_digest="after", commit_sha="a" * 40),
             dict(revision, timestamp_utc=utc(3, 2), prompt_digest="after", commit_sha="f" * 40),
+            dict(validate, timestamp_utc=utc(1), commit_sha="a" * 40),
+            dict(validate, timestamp_utc=utc(4, 2), commit_sha="b" * 40),
             dict(unrelated, timestamp_utc=utc(1), prompt_digest="before"),
-            dict(unrelated, timestamp_utc=utc(3, 2), prompt_digest="unrelated"),
+            dict(unrelated, timestamp_utc=utc(4, 2), prompt_digest="unrelated"),
         ])
         result = analyze(sample)["cohorts"]["baseline"]
-        self.assertEqual([p["status"] for p in result["pairs"]], ["matched", "uncertain_intervention", "matched"])
+        self.assertEqual([p["status"] for p in result["pairs"]],
+                         ["matched", "uncertain_intervention", "uncertain_intervention", "matched"])
         self.assertEqual(len(result["matched_by_treatment"]), 2)
 
     def test_platform_uncertainty_uses_pr_and_reviewer_scopes(self):
@@ -513,6 +517,8 @@ class ComparisonTests(unittest.TestCase):
             {"required_checks": [], "copilot": None},
             {"required_checks": [], "workflow_pins": None},
             {"required_checks": [None], "copilot": False},
+            {"review_policy": {"nested": {"required_checks": None}}, "copilot": False},
+            {"required_checks": {"status": "known", "contexts": None}, "copilot": False},
         ):
             with self.subTest(policy=policy):
                 sample["intervention_history"] = history(evidence["repo"], {

@@ -358,13 +358,22 @@ def intervention_regime(history, subject, spec, arms):
         return any(item.lower() in (repo, "*") for item in repos)
 
     reviewers = set(spec["reviewers"])
+    history_code = evidence_module("intervention-history.py")
     relevant = []
     for change in history["interventions"]:
         scoped = {reviewer_product(name.removeprefix("reviewer:")) for name in change["affected_cohorts"]
                   if name.startswith("reviewer:")}
+        categories = change["change_categories"]
+        pin_changed = False
+        if "workflow_pin" in categories:
+            if change["source"] == "policy_snapshot":
+                pins = history_code["reviewer_pins"]
+                pin_changed = pins(change["before"].get("workflow_pins", {})) != pins(change["after"].get("workflow_pins", {}))
+            else:
+                pin_changed = history_code["is_reviewer_workflow"](change.get("workflow"))
         if (change["splits_window"] and affected(change["affected_repositories"])
                 and (not scoped or scoped & reviewers)
-                and MATERIAL_CHANGES.intersection(change["change_categories"])):
+                and (MATERIAL_CHANGES.intersection(categories) or pin_changed)):
             relevant.append(change)
     def applies(gap):
         if not affected(gap["affected_repositories"]) or gap.get("pr_number") not in (None, subject["number"]):

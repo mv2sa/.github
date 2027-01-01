@@ -55,7 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
-POLICY_COVERAGE_VERSION = 3
+POLICY_COVERAGE_VERSION = 4
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -97,6 +97,11 @@ EXPECTED_UNKNOWN_FIELDS = frozenset({
     ("workflows", "actions_permissions", "pull_request_target_event_policy"),
 })
 ROUTING_FIELDS = ("routing", "model", "effort", "prompt_digest", "severity_policy")
+MATERIAL_POLICY_FIELDS = {
+    "required_checks", "checks", "contexts", "strict_policy", "enabled", "protected", "mode", "effective_mode", "status",
+    "requires_review_gate", "requires_pr_provenance",
+}
+REVIEW_WORKFLOWS = {"pr-review.yml", "central-pr-review.yml"}
 
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,79}$")
 SAFE_DIGEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
@@ -248,15 +253,18 @@ def _sanitize_value(value: Any, path: str, *, depth: int = 0) -> Any:
 
 def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
     """Keep the inventory's expected omissions tied to their specific fields."""
-    if value == UNKNOWN or (value is None and (len(path) == 1 or path[0] in ROUTING_FIELDS)):
+    if value == UNKNOWN:
         return True
+    if value is None:
+        return (len(path) == 1 or path[0] == "review_policy" or path[-1] in MATERIAL_POLICY_FIELDS
+                or any(component in ROUTING_FIELDS for component in path))
     if isinstance(value, list):
         return any(item is None or _contains_unknown(item, (*path, str(index))) for index, item in enumerate(value))
     if isinstance(value, dict):
         if value.get("complete") is False:
             return True
         if value.get("status") == UNKNOWN:
-            return path not in EXPECTED_UNKNOWN_FIELDS or value.get("reason") != "not_exposed_by_api"
+            return path not in EXPECTED_UNKNOWN_FIELDS or value != {"status": UNKNOWN, "reason": "not_exposed_by_api"}
         return any(_contains_unknown(item, (*path, key)) for key, item in value.items())
     return False
 
@@ -315,6 +323,28 @@ def _extract_affected_repos(obj: dict[str, Any], path: str) -> list[str]:
     if "repo" in obj:
         return [_require_repo_or_wildcard(obj["repo"], f"{path}.repo")]
     return ["*"]
+
+
+def is_reviewer_workflow(name: Any) -> bool:
+    return isinstance(name, str) and name.rsplit("/", 1)[-1] in REVIEW_WORKFLOWS
+
+
+def reviewer_pins(pins: dict[str, Any]) -> dict[str, Any]:
+    """Project only review implementation pins, not repo-wide workflow drift."""
+    relevant = {}
+    for field in ("workflow_pins", "pins"):
+        mapping = pins.get(field)
+        if isinstance(mapping, dict):
+            relevant.update({f"{field}:{key}": value for key, value in mapping.items() if is_reviewer_workflow(key)})
+    inventory = pins.get("workflows")
+    callers = inventory.get("reusable_callers", []) if isinstance(inventory, dict) else []
+    if isinstance(callers, list):
+        refs = [{key: row.get(key) for key in ("caller_file", "job", "target_workflow", "uses", "ref")}
+                for row in callers if isinstance(row, dict) and row.get("job_disabled") is not True
+                and is_reviewer_workflow(row.get("target_workflow"))]
+        if refs:
+            relevant["reusable_callers"] = sorted(refs, key=lambda row: json.dumps(row, sort_keys=True))
+    return relevant
 
 
 def _parse_succeeded_model_str(spec: str) -> tuple[str, str, str]:
@@ -478,8 +508,14 @@ def _derive_policy_snapshot_interventions(
         missing_fields = set()
         duplicates = set()
         for _, observed_repos, missing in snapshots_at_time:
-            duplicates.update(repo_states.keys() & observed_repos.keys())
-            repo_states.update(observed_repos)
+            for slug, state in observed_repos.items():
+                previous = repo_states.get(slug)
+                if previous is None:
+                    repo_states[slug] = state
+                elif json.dumps(dict(previous, slug=slug), sort_keys=True) != json.dumps(dict(state, slug=slug), sort_keys=True):
+                    duplicates.add(slug)
+                elif state["slug"] < previous["slug"]:
+                    repo_states[slug] = state
             missing_fields.update(missing)
         for slug in duplicates:
             del repo_states[slug]
@@ -495,7 +531,8 @@ def _derive_policy_snapshot_interventions(
                 policy = {key: value for key, value in state.get("review_policy", {}).items() if key != "category"}
                 usable = bool(policy) and "*" not in missing_repos and slug not in missing_repos
                 policy_samples.setdefault(slug, {})[ts] = (
-                    json.dumps([policy, state["routing_cfg"]], sort_keys=True) if usable else None
+                    json.dumps([policy, state["routing_cfg"], reviewer_pins(state["workflow_pins"])], sort_keys=True)
+                    if usable else None
                 )
 
         if missing_fields:
@@ -1648,7 +1685,7 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     window = _require_dict(mapping.get("window"), "history.window")
     if "policy_coverage_version" in mapping and (
             not _is_int(mapping["policy_coverage_version"])
-            or mapping["policy_coverage_version"] not in (2, POLICY_COVERAGE_VERSION)
+            or mapping["policy_coverage_version"] not in (2, 3, POLICY_COVERAGE_VERSION)
             or "policy_coverage" not in mapping):
         raise HistoryError("Unsupported policy coverage version")
     coverage = _require_dict(mapping.get("policy_coverage", {}), "history.policy_coverage")

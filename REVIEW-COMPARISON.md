@@ -109,8 +109,9 @@ any intervening observations. An optional `intervention_history` manifest from
 routing and effort changes. Prospective pairs need policy coverage for their
 repository across the review interval from a manifest for the same window.
 Pairs spanning a material change or applicable telemetry
-gap stay uncertain. Unrelated revisions, PRs and reviewers do not split the
-treatment.
+gap stay uncertain. Observed reviewer workflow pin changes split treatments
+even when the exact implementation is undisclosed. Unrelated workflow
+revisions, PRs and reviewers do not split the treatment.
 
 Finding counts use 3.2's coverage and event IDs; excluded or missing markers
 remain unknown. Product-level convergence can link 3.1 PR/reviewer histories

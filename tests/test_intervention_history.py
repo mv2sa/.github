@@ -391,6 +391,37 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertEqual(after_window_only["policy_coverage"], {})
         self.assertIn("missing_policy_snapshots", {gap["reason"] for gap in after_window_only["uncertain_intervals"]})
 
+    def test_exact_snapshot_replays_preserve_coverage_but_conflicts_do_not(self) -> None:
+        repo = "mv2sa/example"
+        start, repeat, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 8, 10))
+        known = {"copilot": False, "required_checks": {"contexts": [], "do_not_enforce_on_create": None}}
+        snapshot = {"timestamp_utc": start, "repositories": {repo: known}}
+        again = {"timestamp_utc": repeat, "repositories": {repo: known}}
+        for extra, expected_start in ((copy.deepcopy(snapshot), start), ({
+                "timestamp_utc": start, "repositories": {repo: {**known, "copilot": True}},
+        }, repeat)):
+            with self.subTest(extra=extra):
+                result = IH.build_intervention_history(
+                    policy_snapshots=[snapshot, extra, again], window_start_utc=start, window_end_utc=end,
+                )
+                self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": expected_start, "end_utc": end}]})
+
+    def test_reviewer_pins_only_affect_the_reviewer_policy_interval(self) -> None:
+        repo = "mv2sa/example"
+        start, changed, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 3, 8))
+        for workflow, expected_start in (("pr-review.yml", changed), ("validate.yml", start)):
+            for form in ("workflow_pins", "workflows"):
+                with self.subTest(workflow=workflow, form=form):
+                    snapshots = []
+                    for when, sha in ((start, "a" * 40), (changed, "b" * 40)):
+                        pins = {workflow: sha} if form == "workflow_pins" else {"reusable_callers": [
+                            {"caller_file": ".github/workflows/ci.yml", "job": "review", "target_workflow": workflow,
+                             "uses": f"mv2sa/.github/.github/workflows/{workflow}@{sha}", "ref": sha},
+                        ]}
+                        snapshots.append({"timestamp_utc": when, "repositories": {repo: {"copilot": False, form: pins}}})
+                    result = IH.build_intervention_history(policy_snapshots=snapshots, window_start_utc=start, window_end_utc=end)
+                    self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": expected_start, "end_utc": end}]})
+
     def test_validate_rejects_semantically_inconsistent_digested_manifests(self) -> None:
         fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
         base_hist = IH.build_intervention_history(
