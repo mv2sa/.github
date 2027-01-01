@@ -39,7 +39,7 @@ Each `delivery_baseline` record has a canonical `record_id` (`delivery:v1:<owner
 | `verification` | `platform_verified` | Deduplicated check-run and commit-status references distinguishing pre-merge vs post-merge results and required-check coverage. |
 | `merge` | `platform_verified` | Merge state, timestamps, merge commit, verified `merge_base_sha`, at-merge approval/gate/provenance statuses, post-merge event count. |
 | `follow_up` | `platform_verified` | Linked issue keywords and timeline cross-references; 7/30/90-day regression windows are evaluated separately by `scripts/regression-linkage.py` (see [`REGRESSIONS.md`](REGRESSIONS.md)). |
-| `cost` | deferred | Explicit placeholder `{ "status": "deferred", "deferred_item": "4.3" }`. |
+| `cost` | evaluated separately | Computed offline with strict four-plane separation and `0600`/`0700` private billing isolation by `scripts/delivery-cost.py` (see [`COST.md`](COST.md)). |
 | `timing` | `platform_verified` (+ optional telemetry) | Disjoint timeline partition, raw category totals, parallel overlap, unknown accounting, owner interruptions, and per-review overhead. |
 | `deduplication` | — | Counts of duplicate reviews, comments, statuses, check runs, commits, and timeline/issue events removed. |
 | `missing_data` / `incomplete` | — | Explicit structured gaps (`{ section, field, reason, detail }`); inaccessible data stays `unknown`, never `0`/`false`. |
