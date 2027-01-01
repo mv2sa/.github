@@ -267,7 +267,7 @@ def preserve_history(previous, record, *, recovering=False):
     latest["source_watermark"] = list(BASE._raw_source_watermark(record))
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
-    REVIEW_EVIDENCE.retain_history(old.get("review_exchange"), new.get("review_exchange"))
+    REVIEW_EVIDENCE.retain_history(old.get("review_exchange"), new.get("review_exchange"), recovering=recovering)
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         prior_rows = old.get(field, [])

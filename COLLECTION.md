@@ -92,10 +92,14 @@ New captures retain a versioned `collection_evidence.review_exchange` projection
 attempt references, revision and verdict metadata, and exact file-scope verification when available.
 The projection contains neither review text nor paths. Advisory and benchmark evidence stays
 separate from production scoring; distinct platform identities stay separate even if their numeric
-IDs match. An invalid report is one unresolved observation. A verified re-read can recover
-unavailable edit-status metadata, but cannot clear a known edit or a conflicting observation.
+IDs match. An opaque fingerprint distinguishes reported route identities without storing the
+configured or attempted models. An invalid report is one unresolved observation. A verified
+re-read can recover unavailable edit-status metadata, but cannot clear a known edit or conflict.
 An unavailable comparison keeps earlier verified scope only for the same unedited attestation
-and immutable revision. A conflicting claim or a completed negative comparison cannot recover it.
+and immutable revision. A scope proof from a complete read survives a later source gap, but scope
+is not credited until the source is complete again. A conflicting claim or a completed negative
+comparison cannot inherit that proof. Ledger repair from saved captures requires a fresh scope
+comparison because the repair can replay older captures out of order.
 Older records without the projection are still readable and cannot supply missing review evidence.
 
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the

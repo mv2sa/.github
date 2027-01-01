@@ -56,6 +56,8 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 "scope_verified": scope is True,
                 **({"scope_lookup_unavailable": True} if scope is None else {}),
                 "route": _project_route(route),
+                **({"route_identity_digest": _route_identity_digest(route, has_privacy_leak)}
+                   if route.get("status") == "present" else {}),
                 "model_cohort": (safe_text(_model_name(route.get("succeeded")), 100)
                                  if route.get("status") == "present" else "unknown"),
             })
@@ -87,8 +89,7 @@ def rows_from(projection):
 def production_rows(rows):
     """Omit known advisory/benchmark events, retaining inconsistent copies as unresolved."""
     shapes = _signatures(rows)
-    quarantined = {_source_id(row) for row in rows
-                   if row.get("retained_conflict") is True and _positive_id(row.get("id")) is not None}
+    quarantined = _quarantined_ids(rows)
     result = []
     for row in rows:
         identity = _source_id(row)
@@ -99,13 +100,15 @@ def production_rows(rows):
     return result
 
 
-def retain_history(previous, fresh):
+def retain_history(previous, fresh, *, recovering=False):
     """Keep missing or contradictory observations unresolved across snapshots."""
     old_rows, new_rows = rows_from(previous), rows_from(fresh)
     if old_rows is None or new_rows is None:
         return
+    fresh_complete = fresh.get("source_complete") is True
     prior_signatures = _signatures(old_rows)
     fresh_signatures = _signatures(new_rows)
+    quarantined = _quarantined_ids(old_rows + new_rows)
     fresh_by_id = defaultdict(list)
     for row in new_rows:
         if _positive_id(row.get("id")) is not None:
@@ -123,19 +126,30 @@ def retain_history(previous, fresh):
         old = prior_signatures.get(identity, set())
         fresh_shapes = fresh_signatures.get(identity, set())
         fresh_copies = fresh_by_id.get(identity, ())
+        # A ledger repair can replay captures out of order. Require a fresh comparison there.
+        prior_scope = (not recovering and identity not in quarantined and row["source"] == "comment"
+                       and row.get("attestation_digest")
+                       and (row.get("scope_verified_before_gap") is True
+                            or previous.get("source_complete") is True and row.get("scope_verified") is True))
         if row.get("retained_conflict") is True or len(old) > 1:
             retain(dict(row, retained_conflict=True, scope_verified=False))
         elif not fresh_copies:
-            retain(dict(row, missing_on_read=True, scope_verified=False))
+            missing = dict(row, missing_on_read=True, scope_verified=False)
+            if prior_scope and not fresh_complete:
+                missing["scope_verified_before_gap"] = True
+            else:
+                missing.pop("scope_verified_before_gap", None)
+            retain(missing)
         elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
             retain(dict(row, retained_conflict=True, scope_verified=False))
-        elif (len(old) == 1 and old == fresh_shapes and previous.get("source_complete") is True
-              and row.get("scope_verified") is True and row.get("attestation_digest")
-              and all(copy.get("scope_lookup_unavailable") is True and not copy.get("retained_conflict")
-                      and not copy.get("missing_on_read") for copy in fresh_copies)):
-            # The same unedited attestation and immutable revision still have their prior verified scope.
+        elif (len(old) == 1 and old == fresh_shapes and prior_scope
+              and all(copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified") is True
+                      for copy in fresh_copies)):
             for copy in fresh_copies:
-                copy["scope_verified"] = True
+                copy["scope_verified"] = fresh_complete
+                if not fresh_complete:
+                    # Preserve the earlier complete read as evidence, without scoring the gap.
+                    copy["scope_verified_before_gap"] = True
     new_rows.sort(key=_row_order)
 
 
@@ -153,6 +167,10 @@ def _superseded(prior, fresh, shapes):
         # A newly non-production classification must not erase a possibly production assessment.
         return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True)
                    for lane in ("advisory", "benchmark"))
+    if transition == ("comment", "comment") and "route_identity_digest" not in prior and "route_identity_digest" in current:
+        # A pre-fingerprint projection must be refreshed, not mistaken for a conflicting route.
+        return _signature(prior) == _signature({key: value for key, value in current.items()
+                                                if key != "route_identity_digest"})
     # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
             and current["source"] == "comment")
@@ -167,6 +185,11 @@ def platform_source(row):
 
 def _source_id(row):
     return platform_source(row), row.get("id")
+
+
+def _quarantined_ids(rows):
+    return {_source_id(row) for row in rows
+            if row.get("retained_conflict") is True and _positive_id(row.get("id")) is not None}
 
 
 def _positive_id(value):
@@ -188,8 +211,25 @@ def _attestation_digest(row):
     if not all(isinstance(path, str) and bool(path) for path in paths):
         return None
     # Keep agreement about the claimed paths, separately from a transient comparison lookup.
-    canonical = json.dumps(sorted(paths), separators=(",", ":")).encode("ascii")
+    return _digest(sorted(paths))
+
+
+def _digest(value):
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _route_identity_digest(route, has_privacy_leak):
+    def identity(model):
+        return tuple(value if isinstance(value, str) and MODEL_COHORT.fullmatch(value)
+                     and not has_privacy_leak(value) else None
+                     for value in (model.get(key) for key in ("provider", "model", "effort")))
+
+    return _digest({
+        "configured": [identity(model) for model in route.get("configured", [])],
+        "attempted": [identity(attempt) for attempt in route.get("attempts", [])],
+        "succeeded": identity(route["succeeded"]) if isinstance(route.get("succeeded"), dict) else None,
+    })
 
 
 def _project_route(route):
@@ -212,7 +252,7 @@ def _signatures(rows):
 def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
                                                     if key not in ("scope_verified", "scope_lookup_unavailable",
-                                                                   "missing_on_read")}
+                                                                   "scope_verified_before_gap", "missing_on_read")}
     return json.dumps(value, sort_keys=True)
 
 
