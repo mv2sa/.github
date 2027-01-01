@@ -656,7 +656,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["repair_attempted"], {REPO: ["2"]})
         self.assertEqual(set(saved[-1]["repositories"][REPO]["pulls"]), {"1", "2"})
         self.assertEqual(fetches.count(2), 1)
-        self.assertEqual(saved[-1]["health"]["day_zero"]["independent_primary_starts"], 2)
+        self.assertTrue(saved[-1]["health"]["day_zero"]["sample_size_risk"])
         _, repeat = C.collect_with_health(*arguments, enumerate_repo=Mock(side_effect=AssertionError("already checked")))
         self.assertIsNone(repeat)
 
@@ -678,7 +678,7 @@ class CollectorTests(unittest.TestCase):
         _, recovered = C.collect_with_health(*args, enumerate_repo=lambda *_: {"starts": {}, "unknown": set()})
         self.assertEqual(recovered["status"], "complete")
         self.assertEqual(recovered["first_evaluated_at"], blocked["first_evaluated_at"])
-        self.assertEqual(recovered["independent_primary_starts"], 0)
+        self.assertTrue(recovered["sample_size_risk"])
         self.assertEqual(recovered["stale_before_recovery"], [REPO])
 
     def test_weekly_health_retries_a_persistent_silent_drop_until_recovered(self):
@@ -782,13 +782,22 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["blockers"], {})
         self.assertEqual(repairs, {})
 
-    def test_health_reports_digests_and_missing_repositories(self):
+    def test_health_reports_digests_missing_repositories_and_cohort_attrition(self):
         state = C.new_state(self.window, [REPO])
         other = "mv2sa/other-fixture"
         self.protocol["enrolled_repositories"]["repositories"][other] = self.config
         paired = self.observe(record(1))
         lost_pair = self.observe(record(2))
         corrupt = self.observe(record(3))
+        for entry in (paired, lost_pair):
+            reviews = entry["record"]["review_evidence"]["entries"]
+            reviews.append({"source": "comment", "id": 91, "actor": "custom", "head": H1, "submitted": READY,
+                            "current": True, "benchmark": True, "provenance_status": "present",
+                            "succeeded_model": "fixture/model"})
+            if entry is paired:
+                reviews.append({"source": "review", "id": 92, "actor": "copilot-pull-request-reviewer[bot]",
+                                "head": H1, "submitted": READY, "current": True})
+            entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
         corrupt["record"]["record_digest"] = "000000000000"
         state["repositories"][REPO]["pulls"] = {"1": paired, "2": lost_pair, "3": corrupt}
         independent = {REPO: {"starts": {"1": START, "2": START, "3": START}, "unknown": {"4"}},
@@ -799,6 +808,10 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["blockers"][REPO]["digest_discrepancies"], {"3": ["record_digest"]})
         self.assertEqual(report["blockers"][other], {"collector_missing": True})
         self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
+        cohort = report["cohorts"][0]
+        self.assertEqual((cohort["starts"], cohort["pairs_observed_assigned"], cohort["pairs_matched"],
+                          cohort["pair_attrition"]), (2, 2, 1, 1))
+        self.assertTrue(cohort["sample_size_risk"])
 
     def health_report(self, entries, now=NOW, **independent):
         state = C.new_state(self.window, [REPO])
@@ -816,6 +829,8 @@ class CollectorTests(unittest.TestCase):
         )
         self.assertEqual(report["checkpoint"], "preflight")
         self.assertEqual(report["status"], "complete")
+        self.assertIsNone(report["sample_size_risk"])
+        self.assertEqual(report["cohorts"], [])
         self.assertIsNone(state["repositories"][REPO]["scanned_through"])
         self.assertEqual(C.HEALTH.due_checkpoint(self.window, state["health"], NOW,
                                                  C.parse_ts, C.fmt_ts)["checkpoint"], "day_zero")
@@ -834,7 +849,198 @@ class CollectorTests(unittest.TestCase):
         self.window = C._window(self.protocol, START)
         eligible = self.observe(record(events=[event("ready_for_review")]))
         report, _ = self.health_report([eligible], C.parse_ts(START) + timedelta(minutes=10), starts={})
-        self.assertEqual(report["expected_unknowns"]["collector_starts_not_confirmed_independently"], 0)
+        self.assertEqual(report["cohorts"], [])
+
+    def test_historical_pair_requires_the_verified_benchmark_row(self):
+        after = NOW + timedelta(days=2)
+        merged = self.observe(record(at=after, state="closed", closed_at=READY, merged_at=READY), now=after)
+        evidence = merged["record"]["review_evidence"]
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "current": False, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"}
+        ordinary = dict(benchmark, id=92, current=True, benchmark=False)
+        native = dict(benchmark, id=93, source="review", actor="copilot-pull-request-reviewer[bot]")
+        evidence["entries"] = [benchmark, ordinary, native]
+        for result in ("unknown", "matched"):
+            verified = ordinary if result == "unknown" else benchmark
+            evidence["at_merge_summary"]["final_revision_refs"] = [dict(row, current=True) for row in (verified, native)]
+            merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+            report, _ = self.health_report([merged], after, starts={"1": START})
+            self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), int(result == "matched"))
+            self.assertEqual(report["cohorts"][0].get("pair_coverage_unknown", 0), int(result == "unknown"))
+        evidence["entries"] = [benchmark]
+        evidence["dismissed_refs"] = [native]
+        merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+        report, _ = self.health_report([merged], after, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+        evidence["at_merge_summary"]["final_revision_refs"] = [dict(benchmark, current=True)]
+        merged["record"]["record_digest"] = C.BASE.record_digest(merged["record"])
+        report, _ = self.health_report([merged], after, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+
+    def test_trusted_failed_benchmark_attempt_counts_once_and_survives_replay(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
+        comment = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+                   "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
+        forged = dict(comment, id=52, user={"login": "fixture-human"})
+        original = self.observe(record(comments=[comment, comment, forged]))
+        replay = self.observe(record(), previous=original)
+        attempts = replay["record"]["collection_evidence"]["benchmark_attempts"]
+        self.assertEqual([row["id"] for row in attempts], [51])
+        report, _ = self.health_report([replay], starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
+        self.assertEqual(report["cohorts"][0]["pair_attrition"], 1)
+        replay["record"]["review_evidence"]["entries"] = [
+            {"id": 91, "source": "comment", "actor": "custom", "head": H1, "base_ref": "main", "base_sha": BASE,
+             "submitted": READY, "current": True, "benchmark": True, "provenance_status": "present",
+             "succeeded_model": "fixture/model"},
+            {"id": 92, "source": "review", "actor": "copilot-pull-request-reviewer[bot]", "head": H1,
+             "submitted": READY, "current": True},
+        ]
+        replay["record"]["record_digest"] = C.BASE.record_digest(replay["record"])
+        report, _ = self.health_report([replay], starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pairs_observed_assigned"], 1)
+        self.assertEqual(report["cohorts"][0]["pairs_matched"], 1)
+
+    def test_incomplete_benchmark_cannot_match_native_review_on_open_or_merged_pr(self):
+        for merged in (False, True):
+            entry = self.observe(record(state="closed", closed_at=READY, merged_at=READY) if merged else record())
+            for coverage in ("COMPLETE", "INCOMPLETE"):
+                with self.subTest(merged=merged, coverage=coverage):
+                    benchmark = {
+                        "id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                        "base": "main", "baseSha": BASE, "current": True, "benchmark": True,
+                        "state": "approved", "provenance": "present", "coverage": coverage,
+                    }
+                    native = {
+                        "id": 92, "source": "review", "actor": "copilot-pull-request-reviewer[bot]",
+                        "head": H1, "submitted": READY, "current": True, "state": "commented",
+                    }
+                    summary = C.BASE.summarize_review_evidence(
+                        {"evidence": [benchmark, native]},
+                        {"merged": merged, "atMerge": {"finalRevision": [benchmark, native]}}, None,
+                    )
+                    self.assertEqual(summary["entries"][0]["coverage"], coverage)
+                    entry["record"]["review_evidence"] = summary
+                    entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+                    report, _ = self.health_report([entry], starts={"1": START})
+                    cohort = report["cohorts"][0]
+                    self.assertEqual(cohort["pairs_observed_assigned"], 1)
+                    self.assertEqual(cohort.get("pairs_matched", 0), int(coverage == "COMPLETE"))
+                    self.assertEqual(cohort.get("pair_coverage_unknown", 0), int(coverage == "INCOMPLETE"))
+
+    def test_post_cutoff_revision_change_cannot_confirm_a_historical_pair(self):
+        end = C.parse_ts(self.window["end"])
+        later = end + timedelta(days=2)
+        prior = self.observe(record())
+        changed = self.observe(record(at=later, head=H2), previous=prior, now=later)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H2, "submitted": READY,
+                     "current": True, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"}
+        native = dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]")
+        changed["record"]["review_evidence"]["entries"] = [benchmark, native]
+        changed["record"]["record_digest"] = C.BASE.record_digest(changed["record"])
+        report, _ = self.health_report([changed], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), 0)
+
+    def test_same_revision_on_both_sides_does_not_verify_window_close(self):
+        end = C.parse_ts(self.window["end"])
+        later = end + timedelta(days=2)
+        before = self.observe(record())
+        after = self.observe(record(at=later), previous=before, now=later)
+        self.assertEqual(len(after["observations"]), 1)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "current": True, "benchmark": True, "provenance_status": "present"}
+        after["record"]["review_evidence"]["entries"] = [
+            benchmark, dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]"),
+        ]
+        after["record"]["record_digest"] = C.BASE.record_digest(after["record"])
+        report, _ = self.health_report([after], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertNotIn("pairs_matched", report["cohorts"][0])
+
+    def test_scheduled_open_pair_uses_live_snapshot_time_before_but_not_across_window_end(self):
+        end = C.parse_ts(self.window["end"])
+        week = C.parse_ts(START) + timedelta(days=7)
+        for now, matched in ((week, True), (end - timedelta(seconds=1), False)):
+            with self.subTest(matched=matched):
+                observed = now + timedelta(seconds=2, microseconds=147)
+                snapshot = record(at=observed)
+                benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                             "current": True, "benchmark": True, "provenance_status": "present",
+                             "state": "approved", "advisory": False}
+                snapshot["review_evidence"]["entries"] = [
+                    benchmark, dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]"),
+                ]
+                state = C.new_state(self.window, [REPO])
+                _, report = C.collect_with_health(
+                    state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                    lambda *_: {"1": {}}, lambda _: None,
+                    enumerate_repo=lambda *_: {"starts": {"1": START}, "unknown": set()},
+                )
+                self.assertEqual(report["reported_cutoff"], C.fmt_ts(now))
+                cohort = report["cohorts"][0]
+                self.assertEqual(cohort.get("pairs_matched", 0), int(matched))
+                self.assertEqual(cohort.get("pair_coverage_unknown", 0), int(not matched))
+
+    def test_closed_unmerged_pair_cannot_use_base_read_after_close(self):
+        close = NOW + timedelta(days=2)
+        later = close + timedelta(days=1)
+        entry = self.observe(record(
+            at=later, state="closed", closed_at=C.fmt_ts(close), base={"ref": "main", "sha": H2},
+        ), now=later)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "base_ref": "main", "base_sha": H2, "benchmark": True, "provenance_status": "present",
+                     "current": True}
+        native = dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]")
+        evidence = entry["record"]["review_evidence"]
+        evidence["entries"] = [benchmark, native]
+        self.assertEqual(evidence["at_merge_summary"]["scope"], "at_close")
+        evidence["at_merge_summary"]["final_revision_refs"] = [benchmark, native]
+        entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+        report, _ = self.health_report([entry], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertNotIn("pairs_matched", report["cohorts"][0])
+
+    def test_interim_snapshot_cannot_extend_pair_cutoff_past_unverified_open_state(self):
+        cutoff = C.parse_ts(START) + timedelta(days=7)
+        closed_at = C.fmt_ts(cutoff + timedelta(seconds=1))
+        observed = cutoff + timedelta(seconds=3)
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "trigger": "benchmark", "outcome": "failed"}
+        before = {"id": 51, "created_at": READY, "user": {"login": "github-actions[bot]"},
+                  "body": f"<!-- pr-review-attempt {json.dumps(payload)} -->"}
+        after = dict(before, id=52, created_at=C.fmt_ts(cutoff + timedelta(seconds=2)),
+                     body=f"<!-- pr-review-attempt {json.dumps(dict(payload, head=H2))} -->")
+        for case, options in (
+            ("closed", {"state": "closed", "closed_at": closed_at}),
+            ("merged", {"state": "closed", "closed_at": closed_at, "merged_at": closed_at}),
+            ("missing reopen", {"events": [event("closed", closed_at)]}),
+            ("still open", {}),
+        ):
+            with self.subTest(case=case):
+                snapshot = record(at=observed, comments=[before, after], **options)
+                entry = self.observe(snapshot, now=observed)
+                report, _ = self.health_report([entry], cutoff, starts={"1": START})
+                self.assertEqual(report["reported_cutoff"], C.fmt_ts(cutoff))
+                cohort = report["cohorts"][0]
+                expected_assignments = 2 if case == "still open" else 1
+                self.assertEqual(cohort["pairs_observed_assigned"], expected_assignments)
+                self.assertEqual(cohort["pair_attrition"], expected_assignments)
+
+    def test_health_ignores_reviews_after_a_close_followed_by_post_window_reopen(self):
+        end = C.parse_ts(self.window["end"])
+        closed = C.fmt_ts(end - timedelta(days=2))
+        submitted = C.fmt_ts(end - timedelta(days=1))
+        later = end + timedelta(days=2)
+        reopened = self.observe(record(at=later, events=[event("closed", closed), event("reopened", C.fmt_ts(later), 6)]),
+                                now=later)
+        reopened["record"]["review_evidence"]["entries"] = [
+            {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": submitted,
+             "current": True, "benchmark": True, "provenance_status": "present", "succeeded_model": "fixture/model"},
+        ]
+        reopened["record"]["record_digest"] = C.BASE.record_digest(reopened["record"])
+        report, _ = self.health_report([reopened], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["attribution_unknown"], 1)
+        self.assertEqual(report["cohorts"][0].get("pairs_observed_assigned", 0), 0)
 
     def test_refresh_cannot_reseal_corrupted_historical_references(self):
         state = C.new_state(self.window, [REPO])

@@ -1190,6 +1190,8 @@ def summarize_review_evidence(
             "id": row["id"],
             "actor": row["actor"],
             "head": row["head"],
+            "base_ref": row.get("base") if isinstance(row.get("base"), str) else None,
+            "base_sha": row.get("baseSha") if isinstance(row.get("baseSha"), str) and SHA_RE.fullmatch(row["baseSha"]) else None,
             "submitted": row["submitted"],
             "state": row["state"],
             "current": row.get("current"),
@@ -1198,6 +1200,7 @@ def summarize_review_evidence(
             "mode": row.get("mode"),
             "trigger": row.get("trigger"),
             "benchmark": row.get("benchmark"),
+            "coverage": row.get("coverage"),
             "provenance_status": row.get("provenance"),
             "succeeded_model": _fmt_model_ref(succeeded) if (path.get("status") == "present" and succeeded) else None,
             "declared_model": declared_model,
@@ -4126,8 +4129,23 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
         })
 
     checkpoints = []
+    benchmark_attempts = []
     trusted = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
     for comment in comments:
+        if (comment.get("user") or {}).get("login") in trusted and _is_int(comment.get("id")):
+            attempt = re.search(r"<!-- pr-review-attempt (\{[^\n]*\}) -->\s*$", comment.get("body") or "")
+            if attempt:
+                try:
+                    payload = json.loads(attempt[1])
+                except json.JSONDecodeError:
+                    payload = {}
+                head, base_sha, base_ref = payload.get("head"), payload.get("baseSha"), payload.get("base")
+                if (payload.get("trigger") == "benchmark" and payload.get("outcome") == "failed"
+                        and isinstance(head, str) and SHA_RE.fullmatch(head)
+                        and isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha)
+                        and isinstance(base_ref, str) and base_ref):
+                    benchmark_attempts.append({"id": comment["id"], "head": head, "base_sha": base_sha, "base_ref": base_ref,
+                                               "at": fmt_ts(parse_ts(comment.get("created_at")))})
         status, marker, meta, body = _parse_trusted_review_comment_meta(comment, trusted)
         if status == "ok" and marker == "meta" and meta["verdict"] == "needs-changes" and meta.get("tradeoff") is True:
             # Only the trusted hosted marker and its matching checkpoint heading count.
@@ -4147,6 +4165,7 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
         "comments_available": comments_available,
         "lifecycle": lifecycle,
         "checkpoints": checkpoints,
+        "benchmark_attempts": benchmark_attempts,
         "abandoned": pr.get("state_reason") == "not_planned",
     }
 

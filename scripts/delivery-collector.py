@@ -261,7 +261,7 @@ def preserve_history(previous, record, *, recovering=False):
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
     # No title, text, or arbitrary GitHub payload becomes a historical key.
-    for field in ("lifecycle", "checkpoints"):
+    for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         unique = {json.dumps(item, sort_keys=True): item for item in old.get(field, []) + new.get(field, [])}
         new[field] = sorted(unique.values(), key=lambda item: (item["at"] or "", item["id"] or 0))
     current_refs = {(row["source"], row["id"], row["head"]) for row in record["review_evidence"]["entries"]}
@@ -366,6 +366,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         else ("capped" if capped else "open") if pr["state"] == "open" else pr["state"],
         "head_sha": pr["head_sha"],
         "base_sha": pr["base_sha"],
+        "base_ref": pr["base_ref"],
         "draft": pr["draft"],
     }
     record["observation"] = {"convergence_cap_reached": bool(checkpoints)}
