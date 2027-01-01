@@ -140,3 +140,14 @@ direct decision tests and the same scan scenarios used before extraction. The
 scan harness runs the actual workflow step against simulated GitHub data and
 checks the resulting targets, exclusions and model order. The 5.3 suite covers
 the subsequent ordered handoffs and approval boundaries.
+
+### Reusable worker context decisions (5.1)
+
+`scripts/review-context-decisions.py` owns review focus, convergence-cap
+parsing, prior comment selection, and incomplete-coverage classification.
+The worker still fetches PR data, applies blind-context filtering, computes
+Git diffs and writes context files. Run
+`python3 -B -m unittest discover -s tests -p test_sensitive_review_gate.py`
+for real context-step replay, helper loading failures, and direct decisions.
+The offline loader test substitutes only the HTTP response; it never
+contacts GitHub or exercises production credential binding.
