@@ -2823,6 +2823,22 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertNotIn("custom", result["routes"]["successfulFinal"])
         self.assertIn("invalid_publisher_comment_evidence", result["unknowns"])
 
+        headingless_approval = raw_report(3, "approved", blocker_time)
+        headingless_approval["body"] = headingless_approval["body"].replace(
+            "<h3>Code Review Summary</h3>\n", ""
+        )
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, headingless_approval],
+        )
+        self.assertNotIn(
+            "custom",
+            [item["reviewer"] for item in result["reviewers"]],
+        )
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+
     def test_intermediate_edited_dispatch_receipt_is_not_a_review_blocker(self):
         submitted = "2026-12-31T12:00:00Z"
         approval = {

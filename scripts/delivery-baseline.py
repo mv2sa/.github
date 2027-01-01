@@ -1199,14 +1199,9 @@ def collect_review_evidence_from_payloads(
             provenance=path["status"],
             route=path,
         )
-        complete_metadata_revision = all(
-            isinstance(value, str) and value
-            for value in (row.get("head"), row.get("baseSha"), row.get("base"))
-        )
         invalid_route = path["status"] not in ("absent", "present")
         unbound_route = (
             path["status"] == "present"
-            and complete_metadata_revision
             and not REV._positive_decision_route_valid(row)
         )
         if invalid_route or unbound_route:

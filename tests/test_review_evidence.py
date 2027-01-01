@@ -982,7 +982,14 @@ class MergeReconstruction(unittest.TestCase):
     def test_missing_evidence_vs_absent_gates_are_separated(self):
         row = comment(1, {k: v for k, v in meta().items() if k != "baseSha"}, prov())
         rec = reconstruct(self.evidence([row, comment(9, "{bad}", None)]), [], [])
-        self.assertEqual(rec["missing"], ["custom_review_base_unverified", "unparsed_review_9"])
+        self.assertEqual(
+            rec["missing"],
+            [
+                "custom_review_base_unverified",
+                "unparsed_review_1",
+                "unparsed_review_9",
+            ],
+        )
         self.assertEqual(rec["absentGates"], ["review_gate_status_at_merge", "provenance_status_at_merge"])
         # When a gate status exists post-merge, the gate WAS configured, so its absence at merge is in missing
         rec_late = reconstruct(self.evidence([row]), [status(MOD["GATE_CONTEXT"], "success", AFTER)], [])
@@ -1007,6 +1014,43 @@ class MergeReconstruction(unittest.TestCase):
                             comment(2, meta(baseSha="a" * 40), prov())])
         self.assertFalse(reconstruct(ev, [], [])["atMerge"]["approvedOnFinal"])
         self.assertEqual(reconstruct(ev, [], [])["atMerge"]["staleApprovals"], [dict(source="comment", id=2)])
+
+    def test_later_unbound_blocker_withholds_older_approval(self):
+        approval_time = "2026-01-01T10:00:00Z"
+        blocker_time = "2026-01-01T11:00:00Z"
+        unbound_meta = meta(verdict="needs-changes")
+        unbound_meta.pop("baseSha")
+        comments = [
+            comment(1, meta(), prov(), created=approval_time),
+            comment(
+                2,
+                unbound_meta,
+                prov(verdict="needs-changes"),
+                created=blocker_time,
+            ),
+        ]
+
+        evidence = self.evidence(comments)
+        result = reconstruct(evidence, [], [])
+        self.assertFalse(result["atMerge"]["approvedOnFinal"])
+        self.assertFalse(result["latest"]["approvedOnFinal"])
+        self.assertEqual(
+            result["latest"]["invalidPublisherComments"],
+            [{
+                "id": 2,
+                "reason": "unbound_review_provenance",
+                "submitted": blocker_time,
+            }],
+        )
+
+        later_approval = comment(
+            3,
+            meta(),
+            prov(),
+            created="2026-01-01T12:00:00Z",
+        )
+        recovered = reconstruct(self.evidence(comments + [later_approval]), [], [])
+        self.assertTrue(recovered["atMerge"]["approvedOnFinal"])
 
 
 class BlockerRegressions(unittest.TestCase):

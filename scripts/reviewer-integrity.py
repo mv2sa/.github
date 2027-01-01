@@ -692,7 +692,10 @@ def _verified_comment_report_ids(
                 continue
             unverified.add(report_id)
             observed_at = _timestamp(edit_time) or _timestamp(comment.get("created_at"))
-            if edited or parsed is None:
+            has_canonical_summary_heading = body.startswith(
+                "<h3>Code Review Summary</h3>"
+            )
+            if edited or parsed is None or not has_canonical_summary_heading:
                 raw_invalid_observations.append((None, observed_at))
                 continue
             marker, meta = parsed
