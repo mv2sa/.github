@@ -585,6 +585,138 @@ def _resolve_workflow_input(
     return {"value": str(raw), "source": "explicit"}
 
 
+def _normalize_caller_with(with_map: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(with_map, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_key in sorted(str(k) for k in with_map if isinstance(k, str) and k):
+        raw = with_map[raw_key]
+        if isinstance(raw, str) and EXPR_RE.search(raw):
+            normalized[raw_key] = {
+                "kind": "expression",
+                "expression": sanitize_detail(raw, max_len=240) or "",
+            }
+        elif raw is None or isinstance(raw, bool):
+            normalized[raw_key] = {"kind": "literal", "value": raw}
+        elif isinstance(raw, int):
+            normalized[raw_key] = {"kind": "literal", "value": raw}
+        elif isinstance(raw, float):
+            if math.isfinite(raw):
+                normalized[raw_key] = {"kind": "literal", "value": raw}
+            else:
+                normalized[raw_key] = {"kind": "complex"}
+        elif isinstance(raw, str):
+            normalized[raw_key] = {
+                "kind": "literal",
+                "value": sanitize_detail(raw, max_len=512) or "",
+            }
+        elif isinstance(raw, (list, dict)):
+            normalized[raw_key] = {"kind": "complex"}
+        else:
+            normalized[raw_key] = {
+                "kind": "literal",
+                "value": sanitize_detail(str(raw), max_len=240) or "",
+            }
+    return normalized
+
+
+def _normalize_caller_secrets(raw_secrets: Any) -> dict[str, Any]:
+    if isinstance(raw_secrets, str) and raw_secrets.strip().lower() == "inherit":
+        return {"mode": "inherit"}
+    if isinstance(raw_secrets, dict):
+        names = sorted(str(k) for k in raw_secrets if isinstance(k, str) and k)
+        return {"mode": "explicit" if names else "none", "names": names}
+    if raw_secrets is None:
+        return {"mode": "none", "names": []}
+    return {"mode": "unknown"}
+
+
+def _normalize_caller_permissions(doc: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    if "permissions" in job:
+        raw = job.get("permissions")
+    elif "permissions" in doc:
+        raw = doc.get("permissions")
+    else:
+        return {"mode": "default"}
+
+    if raw is None:
+        return {"mode": "unknown"}
+    if isinstance(raw, str):
+        token = raw.strip().lower()
+        if token in ("read-all", "write-all"):
+            return {"mode": token}
+        return {"mode": "unknown"}
+    if isinstance(raw, dict):
+        scopes: dict[str, str] = {}
+        for k, v in sorted(raw.items(), key=lambda item: str(item[0])):
+            if isinstance(k, str) and k and isinstance(v, str) and v.strip():
+                scopes[k.strip().lower()] = v.strip().lower()
+        return {"mode": "explicit", "scopes": scopes}
+    return {"mode": "unknown"}
+
+
+def _normalize_caller_triggers(doc: dict[str, Any]) -> dict[str, list[str]]:
+    raw_on = doc["on"] if "on" in doc else doc.get(True)
+    triggers: dict[str, list[str]] = {}
+    if isinstance(raw_on, str) and raw_on.strip():
+        triggers[raw_on.strip()] = []
+    elif isinstance(raw_on, list):
+        for item in raw_on:
+            if isinstance(item, str) and item.strip():
+                triggers[item.strip()] = []
+    elif isinstance(raw_on, dict):
+        for ev, cfg in sorted(raw_on.items(), key=lambda item: str(item[0])):
+            if not isinstance(ev, str) or not ev.strip():
+                continue
+            types: list[str] = []
+            if isinstance(cfg, dict):
+                raw_types = cfg.get("types")
+                if isinstance(raw_types, str) and raw_types.strip():
+                    types = [raw_types.strip()]
+                elif isinstance(raw_types, list):
+                    types = sorted({str(t).strip() for t in raw_types if isinstance(t, str) and t.strip()})
+            triggers[ev.strip()] = types
+    return dict(sorted(triggers.items()))
+
+
+def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> list[str]:
+    pattern = re.compile(rf"\bneeds\.{re.escape(target_job_id)}\.outputs\.([A-Za-z0-9_-]+)\b")
+    found: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            for match in pattern.finditer(node):
+                found.add(match.group(1))
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            for val in node.values():
+                _walk(val)
+
+    for other_id, other_job in jobs.items():
+        if str(other_id) == target_job_id:
+            continue
+        _walk(other_job)
+    return sorted(found)
+
+
+def _extract_caller_interface(
+    doc: dict[str, Any],
+    jobs: dict[str, Any],
+    job_id: str,
+    job: dict[str, Any],
+    triggers: dict[str, list[str]],
+) -> dict[str, Any]:
+    return {
+        "with": _normalize_caller_with(job.get("with")),
+        "secrets": _normalize_caller_secrets(job.get("secrets")),
+        "permissions": _normalize_caller_permissions(doc, job),
+        "triggers": dict(triggers),
+        "referenced_outputs": _collect_referenced_outputs(jobs, job_id),
+    }
+
+
 def _is_job_statically_disabled(job: dict[str, Any]) -> bool:
     cond = job.get("if")
     if cond is False:
@@ -835,6 +967,7 @@ def _inspect_workflows(
         jobs = doc.get("jobs")
         if not isinstance(jobs, dict):
             continue
+        wf_triggers = _normalize_caller_triggers(doc)
         if is_watcher and any(
             isinstance(j, dict) and not _is_job_statically_disabled(j) for j in jobs.values()
         ):
@@ -856,6 +989,9 @@ def _inspect_workflows(
                     "ref": parsed_uses["ref"],
                     "pin_status": pin_status,
                     "job_disabled": job_disabled,
+                    "caller_interface": _extract_caller_interface(
+                        doc, jobs, str(job_id), job, wf_triggers
+                    ),
                 }
                 reusable_callers.append(caller_entry)
 
@@ -980,6 +1116,8 @@ def _annotate_caller_activation(
     workflow_states_status: str,
     workflow_states: dict[str, str],
     unknowns: list[dict[str, Any]],
+    *,
+    record_unknowns: bool = True,
 ) -> None:
     for caller in callers:
         fpath = caller["caller_file"].strip("/")
@@ -1003,12 +1141,13 @@ def _annotate_caller_activation(
                 else ("workflow_states_unknown" if workflow_states_status != "known" else "workflow_not_registered")
             )
             caller["inactive_reason"] = reason
-            _add_unknown(
-                unknowns,
-                f"workflows.activation.{fpath}",
-                reason,
-                f"Could not confirm executable activation state for {fpath}.",
-            )
+            if record_unknowns:
+                _add_unknown(
+                    unknowns,
+                    f"workflows.activation.{fpath}",
+                    reason,
+                    f"Could not confirm executable activation state for {fpath}.",
+                )
         else:
             caller["executable"] = True
             caller["inactive_reason"] = None
@@ -1847,6 +1986,14 @@ def inventory_repository(
     repo_review_vars = _collect_repo_review_vars(client, slug, unknowns)
 
     actions_enabled = actions_perms.get("enabled", "unknown")
+    _annotate_caller_activation(
+        workflow_info["reusable_callers"],
+        actions_enabled,
+        wf_states_status,
+        wf_states,
+        unknowns,
+        record_unknowns=False,
+    )
     _annotate_caller_activation(
         workflow_info["intake_callers"], actions_enabled, wf_states_status, wf_states, unknowns
     )

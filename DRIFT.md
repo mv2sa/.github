@@ -186,3 +186,180 @@ modes, and the absence of mutation or alerting behavior.
   in the underlying inventory, so central-review expectations compare policy
   eligibility rather than installation.
 - Reporting does not remediate drift, apply rulesets, or open issues/alerts.
+
+## Workflow Revision Compatibility (5.4)
+
+Read-only workflow revision compatibility and migration reporting for
+`mv2sa/.github#48` item 5.4.
+
+`scripts/workflow-compatibility.py` reuses `scripts/inventory-rules.py`,
+`scripts/resolve-policy.py`, and `scripts/report-drift.py` (and can also be
+attached directly to `scripts/report-drift.py` via `--workflow-compatibility`).
+It never moves workflow pins, opens migration PRs, mutates repository settings,
+or dispatches live workflows.
+
+### Usage
+
+```sh
+# Validate sparse compatibility catalog schema and Git commit references
+python3 scripts/workflow-compatibility.py \
+  --validate-only \
+  --compatibility policy/workflow-compatibility.json
+
+# Standalone live read-only public compatibility report with catalog categories
+python3 scripts/workflow-compatibility.py \
+  --catalog policy/catalog.json \
+  --compatibility policy/workflow-compatibility.json \
+  --scope public-participating \
+  --format markdown
+
+# Offline compatibility report from a saved inventory-rules.py snapshot
+python3 scripts/workflow-compatibility.py \
+  --catalog policy/catalog.json \
+  --compatibility policy/workflow-compatibility.json \
+  --inventory inventory.json \
+  --format json
+
+# Combined drift + workflow compatibility report (existing drift is never suppressed)
+policy_file="$(mktemp)"
+trap 'rm -f "$policy_file"' EXIT
+python3 scripts/resolve-policy.py --catalog policy/catalog.json > "$policy_file"
+python3 scripts/report-drift.py \
+  --policy "$policy_file" \
+  --inventory inventory.json \
+  --workflow-compatibility policy/workflow-compatibility.json \
+  --format markdown
+```
+
+Use `--scope public-participating` whenever sharing output publicly so private
+repository identifiers stay local or redacted. Offline tests and historical
+replays may also supply `--revision-snapshot <json>` instead of inspecting a
+local Git checkout (`--repo-root`). Report metadata explicitly classifies the
+input source as `observed_deployed_state`, `provided_snapshot`, or
+`synthetic_fixture`, and lists inaccessible or partial repositories separately
+under `sections.unavailable_or_inaccessible`.
+
+### Freshness, Policy Approval, and Compatibility
+
+Each caller record keeps these dimensions separate:
+
+- **Reference immutability (`reference_immutability`):** `immutable` (40-char
+  commit SHA), `mutable` (branch or tag), `local`, or `unknown`.
+- **Revision freshness (`effective_pin_status` vs `revision_freshness`):**
+  `inventory-rules.py` classifies `pin_status` against the repository-wide
+  central HEAD (`current`, `stale`, `unpinned`, `local`, `unknown`).
+  `revision_freshness` distinguishes `current`, `repo_stale_workflow_current`
+  (central repository advanced without changing the workflow or its declared
+  dependencies), `workflow_stale`, `dependency_changed`, `unpinned`, `local`,
+  `ahead`, `diverged`, and `unknown`.
+- **Explicit policy approval (`policy_approval_status` and `policy_drift_status`):**
+  `approved_workflow_revisions` in `policy/catalog.json` suppresses pin drift in
+  `report-drift.py`, but policy approval does not prove behavioral equivalence.
+  Likewise, a favorable compatibility assessment (`keep_pin`) never silently
+  suppresses existing `report-drift.py` pin drift.
+- **Compatibility (`compatibility`) and differences (`interface_differences`,
+  `relevant_behavior_changes`):** Derived from structural `on.workflow_call`
+  contract analysis (inputs, requiredness, types, defaults, secrets, permission
+  ceilings, outputs, job environments, trigger assumptions) combined with sparse
+  reviewed declarations in `policy/workflow-compatibility.json`.
+
+### Interpreting Recommendations
+
+| Recommendation | Meaning |
+| --- | --- |
+| `keep_pin` | Current pin, byte-identical workflow and dependencies (`compatible_unchanged`), or an intentionally supported older revision with no applicable material changes. |
+| `optional_upgrade` | Older pin remains compatible (`compatible_missing_optional` or `deprecated`); target adds optional features or non-mandatory improvements. |
+| `migration_required` | Older pin is missing a required fix or behavior (`incompatible_missing_required`), uses a mutable reference, or violates an explicit `allow_local: false` policy, and target has no unverified breaking caller prerequisites. |
+| `review_required_before_migration` | Target introduces a breaking caller requirement (`incompatible_caller_requirements`), changes a default on an omitted input or material behavior (`compatible_with_behavior_differences`), is ahead/diverged, has contradictory declarations, or combines a required fix with unassessed commits or unobserved caller interface deltas. |
+| `unknown_insufficient_evidence` | Compatibility cannot be established from available evidence (missing/deleted commits, unassessed workflow or dependency commits, missing compatibility or dependency declarations, or malformed caller observations). |
+| `not_applicable` | Permitted local workflow inside the central repository, retired/archived repository (`retired_repositories`), or inactive/disabled caller job (`job_disabled: true` or `executable: false`; factual pin and compatibility fields are still retained for auditability). |
+
+### Maintaining `policy/workflow-compatibility.json`
+
+`policy/workflow-compatibility.json` (`schema_version: 1`, owner `mv2sa`) holds
+sparse compatibility evidence for reusable workflows:
+
+- **`dependencies`:** Explicit repository-relative paths outside the workflow
+  file whose changes affect runtime behavior (`[]` for self-contained workflows).
+  Declaring `dependencies` lets the reporter verify unchanged workflows across
+  unrelated central repository commits without manual entries per commit, while
+  detecting shared script or policy changes even when the workflow file itself is
+  byte-identical.
+- **`assessed_through`:** Latest reviewed commit SHA covering the workflow and
+  its declared dependencies. Unrelated commits to docs, tests, scripts, or other
+  workflows require no catalog update. When a reusable workflow (or a declared
+  dependency) changes in a future PR, CI does not force an immediate catalog edit;
+  instead, the reporter runs structural interface diffing and surfaces the new
+  commit under `uncertainty` (`unassessed_workflow_changes` or
+  `unassessed_dependency_changes`) until an owner reviews it, adds a `changes`
+  entry if caller-facing behavior changed, and updates `assessed_through`.
+- **`changes`:** Sparse list of meaningful behavioral milestones (`impact`,
+  `migration_necessity`, `compatibility_of_older_revisions`, optional
+  `applies_when` input matcher, optional `required_triggers`, `prerequisites`,
+  and reviewable `evidence` references such as PRs, docs, and offline replay
+  tests in `tests/test_review_replay.py`).
+- **`supported_revisions`:** Optional list of intentionally `supported`,
+  `deprecated`, or `unsupported` historical revisions with `rationale`,
+  `evidence`, and optional `applies_when`.
+- **Validation:** Run `python3 scripts/workflow-compatibility.py --validate-only
+  --compatibility policy/workflow-compatibility.json`. Validation fails closed
+  on unsupported future schema versions, duplicate JSON keys, unknown keys,
+  unsafe paths, schema-level contradictions, and missing commit SHAs; evaluation
+  also flags history-level contradictions when a `supported` revision conflicts
+  with a subsequent applicable `required_fix`.
+
+### Unknown and Incomplete Evidence
+
+Incomplete evidence is never coerced into compatibility or approval, and remains
+distinct from an observed incompatibility:
+
+- Missing or unavailable revisions emit `missing_target_revision`,
+  `target_revision_unavailable`, or `pinned_revision_unavailable`.
+- Older inventory snapshots without `caller_interface` emit
+  `caller_interface_unobserved`; potentially breaking workflow contract changes
+  stay `compatibility: "unknown"` with `review_required_before_migration`.
+- Dynamic expressions (`${{ ... }}`) on inputs used by `applies_when` fail closed:
+  changes remain conservatively included (`dynamic_or_unobserved_input_for_change`)
+  while conditional `supported_revisions` exemptions do not match
+  (`support_condition_unverified`).
+- Undeclared workflows with central-repository tree changes emit
+  `missing_dependency_declaration` instead of assuming zero external dependencies.
+
+### Authorized Future Migration and Rollback Procedure
+
+Reporting never moves pins. When an operator authorizes a downstream migration:
+
+1. Identify the caller's current immutable 40-character commit SHA from the report.
+2. Establish the proposed target immutable SHA (`relevant_source_revision` or
+   central `main` HEAD).
+3. Review all `interface_differences` and `relevant_behavior_changes` between
+   the current and target revisions.
+4. Verify all `known_prerequisites` (caller `with` inputs, `secrets`,
+   `permissions`, `on:` triggers, GitHub Actions environments, canonical labels,
+   and repository Actions event policies).
+5. Validate relevant behavioral contracts against the existing offline replay
+   suite (`python3 -B -m unittest discover -s tests -p test_review_replay.py`;
+   see [`REVIEW-REPLAY.md`](REVIEW-REPLAY.md)).
+6. Apply the pin and any caller prerequisite updates through a reviewable pull
+   request in the consumer repository.
+7. Verify deployed workflow execution and required status checks on the PR and
+   default branch after merge.
+8. Retain the previous immutable commit SHA in the PR description for immediate
+   revert-PR rollback if deployed behavior regresses.
+
+### Limitations Requiring Independent Verification
+
+- Static YAML and Git analysis cannot observe live GitHub platform behavior,
+  UI-only Actions `pull_request_target` event policies, external vendor settings,
+  or runtime values of dynamic `${{ ... }}` expressions.
+- Semantic equivalence across arbitrary source diffs is never inferred
+  automatically; commits after `assessed_through` require explicit owner review.
+- Private repository configurations must be evaluated locally using private
+  catalog copies and never committed to public reports.
+
+### Compatibility Verification
+
+```sh
+python3 -B -m unittest discover -s tests -p 'test_workflow_compatibility.py' -v
+python3 -B -m unittest discover -s tests
+```

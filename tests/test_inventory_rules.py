@@ -1232,6 +1232,91 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(dw["reviewers"]["per_repo_review"]["active_watcher_workflows"], [])
         self.assertEqual(dw["reviewers"]["per_repo_review"]["mode"], "disabled")
 
+    def test_reusable_caller_interface_metadata_and_activation_preserved(self):
+        snap = _sanitized_snapshot()
+        snap["repos"]["acme/iface-demo"] = {
+            "meta": _make_repo_meta("iface-demo"),
+            "branch_rules": [],
+            "rulesets": [],
+            "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+            "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True},
+            "actions_workflow_permissions": {
+                "default_workflow_permissions": "read",
+                "can_approve_pull_request_reviews": False,
+            },
+            "actions_workflows": [
+                {"path": ".github/workflows/intake.yml", "state": "active"},
+                {"path": ".github/workflows/review.yml", "state": "disabled_manually"},
+            ],
+            "actions_variables": [],
+            "files": {
+                ".github/workflows/intake.yml": (
+                    "name: Intake\n"
+                    "on:\n"
+                    "  pull_request_target:\n"
+                    "    types: [opened, synchronize, closed]\n"
+                    "  workflow_dispatch:\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  call-intake:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                    "    with:\n"
+                    "      pr-number: ${{ github.event.pull_request.number }}\n"
+                    "      provenance-only: true\n"
+                    "      soft-size-limit: 4000\n"
+                    "      allowed-media-prefixes: /home/user/local-leak\n"
+                    "    secrets:\n"
+                    "      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n"
+                    "    permissions:\n"
+                    "      contents: read\n"
+                    "      statuses: write\n"
+                    "  downstream:\n"
+                    "    needs: call-intake\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - run: echo ${{ needs.call-intake.outputs.verdict }}\n"
+                ),
+                ".github/workflows/review.yml": (
+                    "name: Review\n"
+                    "on: [issue_comment]\n"
+                    "permissions: read-all\n"
+                    "jobs:\n"
+                    "  review:\n"
+                    f"    uses: acme/.github/.github/workflows/pr-review.yml@{OLD_SHA}\n"
+                    "    secrets: inherit\n"
+                ),
+            },
+        }
+        res = inv.collect_inventory(inv.SnapshotClient(snap), owner="acme", repos=["acme/iface-demo"])
+        rec = res["repositories"][0]
+        by_job = {c["job"]: c for c in rec["workflows"]["reusable_callers"]}
+
+        ci_intake = by_job["call-intake"]["caller_interface"]
+        self.assertEqual(ci_intake["with"]["pr-number"]["kind"], "expression")
+        self.assertEqual(ci_intake["with"]["provenance-only"], {"kind": "literal", "value": True})
+        self.assertEqual(ci_intake["with"]["soft-size-limit"], {"kind": "literal", "value": 4000})
+        self.assertNotIn("/home/user", str(ci_intake["with"]["allowed-media-prefixes"]))
+        self.assertEqual(ci_intake["secrets"], {"mode": "explicit", "names": ["OPENAI_API_KEY"]})
+        self.assertNotIn("secrets.OPENAI_API_KEY", json.dumps(ci_intake["secrets"]))
+        self.assertEqual(
+            ci_intake["permissions"],
+            {"mode": "explicit", "scopes": {"contents": "read", "statuses": "write"}},
+        )
+        self.assertEqual(
+            ci_intake["triggers"],
+            {"pull_request_target": ["closed", "opened", "synchronize"], "workflow_dispatch": []},
+        )
+        self.assertEqual(ci_intake["referenced_outputs"], ["verdict"])
+        self.assertIs(by_job["call-intake"]["executable"], True)
+
+        ci_review = by_job["review"]["caller_interface"]
+        self.assertEqual(ci_review["secrets"], {"mode": "inherit"})
+        self.assertEqual(ci_review["permissions"], {"mode": "read-all"})
+        self.assertEqual(ci_review["triggers"], {"issue_comment": []})
+        self.assertIs(by_job["review"]["executable"], False)
+        self.assertEqual(by_job["review"]["inactive_reason"], "workflow_disabled_manually")
+
 
 if __name__ == "__main__":
     unittest.main()

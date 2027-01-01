@@ -1089,6 +1089,21 @@ def _fmt_value(value: Any) -> str:
     return rendered
 
 
+def _load_workflow_compatibility_module():
+    mod_name = "_mv2sa_workflow_compatibility_for_drift"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    script_path = Path(__file__).resolve().parent / "workflow-compatibility.py"
+    spec = importlib.util.spec_from_file_location(mod_name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load sibling module {script_path.name}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def format_markdown(report: dict[str, Any]) -> str:
     summary = report["summary"]
     by_area = summary["drift_counts_by_area"]
@@ -1152,6 +1167,12 @@ def format_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- `{repo}`")
         lines.append("")
 
+    if isinstance(report.get("workflow_compatibility"), dict):
+        wc = _load_workflow_compatibility_module()
+        lines.append("")
+        lines.append(wc.format_markdown(report["workflow_compatibility"], heading_level=2).rstrip())
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1196,6 +1217,8 @@ def _validate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
             parser.error("Invalid --repo value: expected <owner>/<repo>")
     if args.inventory and args.stdin_snapshot:
         parser.error("--inventory and --stdin-snapshot are mutually exclusive")
+    if (args.revision_snapshot or args.repo_root or args.target_rev) and not args.workflow_compatibility:
+        parser.error("--revision-snapshot, --repo-root, and --target-rev require --workflow-compatibility")
 
 
 def _validate_inventory_scope(inventory: dict[str, Any], requested_scope: str) -> None:
@@ -1240,6 +1263,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Return exit status 1 when drift is detected (default: 0 after reporting)",
     )
+    parser.add_argument(
+        "--workflow-compatibility",
+        default=None,
+        help="Optional path to workflow compatibility catalog JSON (appends read-only compatibility report)",
+    )
+    parser.add_argument(
+        "--revision-snapshot",
+        default=None,
+        help="Optional offline revision DAG snapshot JSON (used with --workflow-compatibility)",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Optional local central-repository checkout path (used with --workflow-compatibility)",
+    )
+    parser.add_argument(
+        "--target-rev",
+        default=None,
+        help="Optional target central-repository revision SHA/ref (used with --workflow-compatibility)",
+    )
     args = parser.parse_args(argv)
     _validate_cli(args, parser)
 
@@ -1257,6 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.inventory:
             inventory = _decode_json_no_duplicates(_read_input_text(args.inventory), label="inventory")
+            source_kind = "provided_snapshot"
         elif args.stdin_snapshot:
             snapshot = _decode_json_no_duplicates(sys.stdin.read(), label="snapshot")
             if not isinstance(snapshot, dict):
@@ -1268,6 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
                 repos=args.repo or None,
                 scope=args.scope,
             )
+            source_kind = "synthetic_fixture"
         else:
             client = INV.GhApiClient()
             inventory = INV.collect_inventory(
@@ -1276,10 +1321,33 @@ def main(argv: list[str] | None = None) -> int:
                 repos=args.repo or None,
                 scope=args.scope,
             )
+            source_kind = "observed_deployed_state"
         if not isinstance(inventory, dict):
             raise ValueError("inventory must be a JSON object")
         _validate_inventory_scope(inventory, args.scope)
         report = evaluate_drift(inventory, policy)
+        if args.workflow_compatibility:
+            wc = _load_workflow_compatibility_module()
+            compat_raw = _decode_json_no_duplicates(
+                _read_input_text(args.workflow_compatibility), label="compatibility catalog"
+            )
+            if args.revision_snapshot:
+                rev_snap = _decode_json_no_duplicates(
+                    _read_input_text(args.revision_snapshot), label="revision snapshot"
+                )
+                rev_source: Any = wc.SnapshotRevisionSource(rev_snap)
+            else:
+                rev_source = wc.GitRevisionSource(wc._resolve_repo_root(args.repo_root))
+            report["workflow_compatibility"] = wc.evaluate_workflow_compatibility(
+                inventory,
+                compatibility_catalog=compat_raw,
+                policy=policy,
+                drift_report=report,
+                rev_source=rev_source,
+                target_rev=args.target_rev,
+                inventory_source=source_kind,
+                evaluated_at=report["evaluated_at"],
+            )
     except DuplicateKeyError as exc:
         detail = INV.sanitize_detail(str(exc)) or "duplicate JSON key"
         sys.stderr.write(f"ERROR: {detail}\n")

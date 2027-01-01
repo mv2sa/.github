@@ -2138,6 +2138,175 @@ class ReportDriftTests(unittest.TestCase):
         self.assertNotIn("workflow_dispatch", source)
         self.assertNotIn("schedule:", source)
 
+    def test_cli_workflow_compatibility_extension_preserves_pin_drift(self):
+        base_wf = (
+            "name: Reusable\n"
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      pr-number:\n"
+            "        required: true\n"
+            "        type: number\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  run:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps: []\n"
+        )
+        rev_snapshot = {
+            "schema_version": 1,
+            "commits": {
+                STALE_SHA: {
+                    "parents": [],
+                    "files": {".github/workflows/pr-intake.yml": base_wf, "README.md": "v1\n"},
+                },
+                HEAD_SHA: {
+                    "parents": [STALE_SHA],
+                    "files": {".github/workflows/pr-intake.yml": base_wf, "README.md": "v2\n"},
+                },
+            },
+        }
+        compat_catalog = {
+            "schema_version": 1,
+            "catalog_id": "test-compat",
+            "owner": "acme",
+            "source_repo": "acme/.github",
+            "workflows": {
+                "pr-intake.yml": {
+                    "path": ".github/workflows/pr-intake.yml",
+                    "dependencies": [],
+                    "assessed_through": HEAD_SHA,
+                    "supported_revisions": [],
+                    "changes": [],
+                }
+            },
+        }
+        inventory = {
+            "schema_version": 1,
+            "generated_at": "2027-01-01T00:00:00Z",
+            "owner": "acme",
+            "scope": "public-participating",
+            "central_review": {"source_repo": "acme/.github", "head_sha": HEAD_SHA, "unknowns": []},
+            "repositories": [
+                {
+                    "repo": "acme/app",
+                    "visibility": "public",
+                    "workflows": {
+                        "complete": True,
+                        "files_status": "known",
+                        "reusable_callers": [
+                            {
+                                "caller_file": ".github/workflows/pr-intake.yml",
+                                "job": "intake",
+                                "target_workflow": "pr-intake.yml",
+                                "uses": f"acme/.github/.github/workflows/pr-intake.yml@{STALE_SHA}",
+                                "ref_kind": "sha",
+                                "ref": STALE_SHA,
+                                "pin_status": "stale",
+                                "job_disabled": False,
+                                "executable": True,
+                                "caller_interface": {
+                                    "with": {"pr-number": {"kind": "literal", "value": 1}},
+                                    "secrets": {"mode": "none", "names": []},
+                                    "permissions": {"mode": "explicit", "scopes": {"contents": "read"}},
+                                    "triggers": {"pull_request_target": ["opened", "synchronize"]},
+                                    "referenced_outputs": [],
+                                },
+                            }
+                        ],
+                        "step_actions_unpinned": 0,
+                        "actions_permissions": {"sha_pinning_required": True, "default_workflow_permissions": "read"},
+                    },
+                    "unknowns": [],
+                }
+            ],
+            "discovery_unknowns": [],
+        }
+        policy = {
+            "schema_version": 1,
+            "policy_id": "test-policy",
+            "repositories": {
+                "acme/app": {
+                    "pins": {
+                        "required_workflows": ["pr-intake.yml"],
+                        "allow_local": False,
+                        "require_step_action_pins": True,
+                        "sha_pinning_required": True,
+                    }
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            p_file = tmp_path / "policy.json"
+            i_file = tmp_path / "inventory.json"
+            c_file = tmp_path / "compat.json"
+            r_file = tmp_path / "revs.json"
+            p_file.write_text(json.dumps(policy), encoding="utf-8")
+            i_file.write_text(json.dumps(inventory), encoding="utf-8")
+            c_file.write_text(json.dumps(compat_catalog), encoding="utf-8")
+            r_file.write_text(json.dumps(rev_snapshot), encoding="utf-8")
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                rc = dr.main(
+                    [
+                        "--policy",
+                        str(p_file),
+                        "--inventory",
+                        str(i_file),
+                        "--scope",
+                        "public-participating",
+                        "--workflow-compatibility",
+                        str(c_file),
+                        "--revision-snapshot",
+                        str(r_file),
+                        "--fail-on-drift",
+                    ]
+                )
+            # Existing stale pin drift must NOT be suppressed even though compatibility is keep_pin!
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "drift")
+            self.assertEqual(payload["summary"]["drift_count"], 1)
+            wc_section = payload["workflow_compatibility"]
+            self.assertEqual(wc_section["status"], "clean")
+            self.assertEqual(wc_section["callers"][0]["revision_freshness"], "repo_stale_workflow_current")
+            self.assertEqual(wc_section["callers"][0]["compatibility"], "compatible_unchanged")
+            self.assertEqual(wc_section["callers"][0]["migration_recommendation"], "keep_pin")
+            self.assertEqual(wc_section["callers"][0]["policy_drift_status"], "drift")
+
+            stdout_md = io.StringIO()
+            with contextlib.redirect_stdout(stdout_md):
+                rc_md = dr.main(
+                    [
+                        "--policy",
+                        str(p_file),
+                        "--inventory",
+                        str(i_file),
+                        "--scope",
+                        "public-participating",
+                        "--workflow-compatibility",
+                        str(c_file),
+                        "--revision-snapshot",
+                        str(r_file),
+                        "--format",
+                        "markdown",
+                    ]
+                )
+            self.assertEqual(rc_md, 0)
+            md = stdout_md.getvalue()
+            self.assertIn("# Repository Rules Drift Report", md)
+            self.assertIn("## Workflow Revision Compatibility Report", md)
+            self.assertIn("`keep_pin`", md)
+
+            # Passing --target-rev without --workflow-compatibility must fail CLI validation.
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    dr.main(["--policy", str(p_file), "--inventory", str(i_file), "--target-rev", HEAD_SHA])
+            self.assertNotEqual(ctx.exception.code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

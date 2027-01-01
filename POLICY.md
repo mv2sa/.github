@@ -115,8 +115,11 @@ unlisted repositories stay unmanaged.
 ## Known Limits
 
 - Category defaults are a prospective policy declaration. Existing repository
-  drift is reported by `scripts/report-drift.py` and reviewer-mode
-  reconciliation, replay, and observation-window checks live in
+  drift is reported by `scripts/report-drift.py`, workflow revision
+  compatibility and sparse behavior-change evidence live in
+  `policy/workflow-compatibility.json` and `scripts/workflow-compatibility.py`
+  (see [`DRIFT.md`](DRIFT.md#workflow-revision-compatibility-54)), and
+  reviewer-mode reconciliation, replay, and observation-window checks live in
   [`RECONCILE.md`](RECONCILE.md). Extensions retain a disabled review gate
   default until their workflow callers demonstrate reliable status delivery.
 - Central GitHub App installation state remains `unknown` under a user token, so
