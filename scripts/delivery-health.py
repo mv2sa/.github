@@ -1,6 +1,6 @@
 """Independent, read-only checks for the prospective delivery collector."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import timedelta
 import json
 import subprocess
@@ -215,6 +215,89 @@ def _record_gaps(entry, bucket, *, record_failure, bad_capture):
     return sorted(gaps)
 
 
+def _verified_refs(record, entry, outcome, cutoff, parse):
+    evidence = record["review_evidence"]
+    observed = parse(record["collected_at"])
+    if entry.get("source_failed"):
+        return None
+    if outcome["state"] in {"closed", "merged"}:
+        scope, field = ("at_merge", "merged_at") if outcome["state"] == "merged" else ("at_close", "closed_at")
+        terminal = parse(outcome["at"])
+        # A close without a merge commit has no independent historical base SHA.
+        if terminal is None or (scope == "at_close" and observed != terminal):
+            return None
+        summary = evidence["at_merge_summary"]
+        if summary["scope"] == scope and parse(record["pr"][field]) == terminal:
+            return {(row["source"], row["id"]) for row in summary["final_revision_refs"] if row["current"] is True}
+        return None
+    # Matching revisions on either side of a cutoff do not establish its revision.
+    if outcome["state"] != "open" or record["pr"]["state"] != "open" or observed != cutoff:
+        return None
+    return {(row["source"], row["id"]) for row in evidence["entries"] if row["current"] is True}
+
+
+def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, end, inclusive, obs, base, parse):
+    record = entry["record"]
+    normalized = obs._normalize_record(record, protocol, 0)
+    start = parse(entry["start_at"])
+    if protocol["eligible_starts"]["require_non_draft_start_in_window"] and normalized["non_draft_at"]:
+        start = max(start, parse(normalized["non_draft_at"]))
+    facts = normalized["collection_evidence"]
+    outcome = obs.collection_outcome_at(normalized, facts, normalized["collected_at"], cutoff, inclusive=inclusive)
+    # An interim open-PR measurement uses its own fresh snapshot. The fixed window
+    # close still requires evidence at that instant, even when a later read agrees.
+    observed = parse(normalized["collected_at"])
+    if inclusive and outcome["state"] == "open" and observed is not None and cutoff <= observed < end:
+        cutoff = observed
+    refs = _verified_refs(record, entry, outcome, cutoff, parse)
+    terminal = parse(outcome["at"])
+    if terminal:
+        cutoff, inclusive = terminal, True
+
+    def in_scope(at):
+        return at and start <= at and (at < cutoff or (inclusive and at == cutoff))
+
+    reviews = [row for row in record["review_evidence"]["entries"] if in_scope(parse(row["submitted"]))]
+    historical_native = []
+    if outcome["state"] in {"closed", "merged"}:
+        historical_native = [
+            dict(row, source="review") for row in record["review_evidence"].get("dismissed_refs", [])
+            if row["actor"] == "copilot-pull-request-reviewer[bot]" and in_scope(parse(row["submitted"]))
+        ]
+    candidate_model = sorted({row["succeeded_model"] for row in reviews if row.get("succeeded_model")})
+    model = candidate_model[0] if len(candidate_model) == 1 else "unknown"
+    key = (repo_config["category"], normalized["scope_bucket"], normalized["risk_tier"], model)
+    counts = cohorts[key]
+    counts["starts"] += 1
+    native = [row for row in reviews if row["actor"] == "copilot-pull-request-reviewer[bot]"] + historical_native
+    verified_native = {row["head"] for row in native if refs is not None and (row["source"], row["id"]) in refs}
+    if not verified_native and not any(in_scope(at) for at in normalized["attributed_review_times"]):
+        counts["attribution_unknown"] += 1
+    def revision(row):
+        return row["head"], row.get("base_ref"), row.get("base_sha")
+
+    benchmarks = defaultdict(list)
+    for row in reviews:
+        if row["actor"] == "custom" and row.get("benchmark") is True and row["head"]:
+            benchmarks[revision(row)].append(row)
+    failed = {revision(row) for row in facts["benchmark_attempts"] if in_scope(parse(row["at"]))}
+    assignments = set(benchmarks) | failed
+    if not assignments:
+        counts["pair_assignment_unknown_or_not_selected"] += 1
+    for key in assignments:
+        counts["pairs_observed_assigned"] += 1
+        candidates = [row for row in benchmarks.get(key, [])
+                      if row.get("provenance_status") == "present" and not base.REV._is_incomplete_row(row)]
+        if refs is not None and key[0] in verified_native and any((row["source"], row["id"]) in refs for row in candidates):
+            counts["pairs_matched"] += 1
+        elif key in failed and not candidates:
+            counts["pair_attrition"] += 1
+        elif refs is None or any(row["head"] == key[0] for row in native) or entry.get("source_failed"):
+            counts["pair_coverage_unknown"] += 1
+        else:
+            counts["pair_attrition"] += 1
+
+
 def _confirmed_exclusion(entry, at, window, parse):
     if entry is None or entry["eligibility"] not in {
         "bot_authored", "non_default_base", "pilot_or_synthetic", "trivial_zero_diff",
@@ -233,6 +316,7 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
     cutoff, inclusive = min(now, end), now < end
     blockers = {}
     unknown = Counter()
+    cohorts = defaultdict(Counter)
     repair = {}
     independent_total = 0
     enrolled = protocol["enrolled_repositories"]["repositories"]
@@ -285,6 +369,8 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
                 gaps.append("unverified_history_after_digest_failure")
             if gaps:
                 digests[number] = gaps
+            elif number in observed and primary:
+                _count_cohort(cohorts, entry, config, protocol, cutoff, end, inclusive, obs, base, parse)
         for number in unverified_history - set(bucket["pulls"]):
             digests[number] = ["unverified_history_after_digest_failure"]
         if digests:
@@ -292,6 +378,12 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         if defects:
             blockers[repo] = defects
 
+    minimums = protocol["completeness_and_sample_size"]
+    cohort_report = [
+        {"policy_cohort": key[0], "scope_bucket": key[1], "risk_tier": key[2], "model_cohort": key[3],
+         **counts, "sample_size_risk": counts["starts"] < minimums["min_eligible_starts_per_cohort"]}
+        for key, counts in sorted(cohorts.items())
+    ]
     return {
         "status": "blocked" if blockers else "complete",
         "evaluated_at": fmt(now),
@@ -301,4 +393,6 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         "independent_primary_starts": independent_total,
         "independent_total_is_lower_bound": bool(unknown["frozen_eligibility_conflicts"]) or
         any(source is None or source["unknown"] for source in independent.values()),
+        "sample_size_risk": independent_total < minimums["min_eligible_starts_total"] if now >= parse(state["window"]["start"]) else None,
+        "cohorts": cohort_report,
     }, repair

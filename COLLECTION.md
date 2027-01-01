@@ -86,7 +86,8 @@ routine collection.
 
 The same scheduled process verifies repository visibility and collector readiness before day zero,
 then checks day zero, UTC days 7/14/21/28, and window close. Preflight does not certify prospective
-starts. A missed checkpoint is recorded with the actual check time; a later result does not stand in for a
+starts or sample size. A missed
+checkpoint is recorded with the actual check time; a later result does not stand in for a
 measurement on the missed date. A failed check retries on the next scheduled run until it
 passes or the next checkpoint becomes due.
 
@@ -98,8 +99,17 @@ recorded with a different time. A still-missing or mismatched start, inaccessibl
 stale collector, or digest discrepancy remains an actionable blocker. The command exits `2`
 and prints aggregate counts; repository details stay in the private ledger.
 
+The report also retains unknown eligibility, reviewer attribution, evidenced benchmark pair
+attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair attrition uses only
+assignments with a benchmark evidence marker. A missing marker or an unverified head or base
+never proves coverage. Agreement between reads on either side of a cutoff cannot verify an open
+PR's revision at the cutoff, and a later read cannot verify a closed PR's close-time base.
+Interim checks can assess an open PR's pair at the time of its fresh snapshot, before window close.
 Current GitHub metadata cannot always confirm eligibility frozen before a
-retarget or label change. The report records those as unknowns, separate from actionable failures.
+retarget or label change, so those cases stay unknown rather than becoming false missing starts.
+Recorded benchmark failures without a matching successful retry count toward attrition. A new
+snapshot cannot re-certify historical references from a digest-invalid record.
+Sample risk and expected unknowns are reported without failing the run.
 
 `--export-health` emits checkpoint reports for private inspection. The report data shares the
 ledger's existing expiry. Every collector run checks retained digests, even after the final

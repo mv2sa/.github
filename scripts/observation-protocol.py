@@ -856,7 +856,7 @@ def _normalize_collection_evidence(value, path):
         key: _optional_bool(evidence.get(key), f"{path}.{key}", default=False)
         for key in ("timeline_available", "comments_available", "abandoned")
     }
-    for key in ("lifecycle", "checkpoints"):
+    for key in ("lifecycle", "checkpoints", "benchmark_attempts"):
         normalized[key] = []
         for idx, raw in enumerate(_require_list(evidence.get(key, []), f"{path}.{key}")):
             name = f"{path}.{key}[{idx}]"
@@ -867,6 +867,12 @@ def _normalize_collection_evidence(value, path):
                 item["kind"] = _require_safe_token(row.get("kind"), f"{name}.kind")
                 item["id"] = _optional_non_neg_int(row.get("id"), f"{name}.id")
                 item["abandoned"] = _optional_bool(row.get("abandoned"), f"{name}.abandoned", default=False)
+            if key == "benchmark_attempts":
+                item["id"] = _require_int(row.get("id"), f"{name}.id", min_val=1)
+                item["base_ref"] = _require_str(row.get("base_ref"), f"{name}.base_ref")
+                for field in ("head", "base_sha"):
+                    if not SHA_RE.fullmatch(_require_str(row.get(field), f"{name}.{field}")):
+                        raise ProtocolError(f"{name}.{field} must be a 40-hex commit SHA")
             normalized[key].append(item)
     if evidence.get("start") is not None:
         start = _require_dict(evidence["start"], f"{path}.start")
