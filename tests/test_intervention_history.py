@@ -406,6 +406,35 @@ class InterventionHistoryTests(unittest.TestCase):
                 )
                 self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": expected_start, "end_utc": end}]})
 
+    def test_reviewer_caller_inputs_and_null_pins_are_coverage_evidence(self) -> None:
+        repo = "mv2sa/example"
+        start, changed, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 3, 8))
+        caller = {"caller_file": ".github/workflows/central-pr-review.yml", "job": "review",
+                  "target_workflow": "pr-review.yml", "uses": "./.github/workflows/pr-review.yml",
+                  "ref_kind": "local", "ref": None}
+
+        def workflows(model):
+            return {"workflows": {"reusable_callers": [dict(caller, caller_interface={
+                "with": {"models": {"kind": "literal", "value": model}},
+            })]}}
+
+        def coverage(first, second):
+            snapshots = [{"timestamp_utc": when, "repositories": {repo: {"copilot": False, **pins}}}
+                         for when, pins in ((start, first), (changed, second))]
+            result = IH.build_intervention_history(policy_snapshots=snapshots, window_start_utc=start, window_end_utc=end)
+            return result["policy_coverage"]
+
+        full_coverage = {repo: [{"start_utc": start, "end_utc": end}]}
+        after_change = {repo: [{"start_utc": changed, "end_utc": end}]}
+        for before, after, expected in (
+            (workflows("model-a"), workflows("model-a"), full_coverage),
+            (workflows("model-a"), workflows("model-b"), after_change),
+            (workflows(None), workflows("model-a"), after_change),
+            ({"workflow_pins": {"pr-review.yml": None}}, {"workflow_pins": {"pr-review.yml": None}}, {}),
+        ):
+            with self.subTest(before=before, after=after):
+                self.assertEqual(coverage(before, after), expected)
+
     def test_reviewer_pins_only_affect_the_reviewer_policy_interval(self) -> None:
         repo = "mv2sa/example"
         start, changed, end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 3, 8))

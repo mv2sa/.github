@@ -426,6 +426,20 @@ class ComparisonTests(unittest.TestCase):
                          ["matched", "uncertain_intervention", "uncertain_intervention", "matched"])
         self.assertEqual(len(result["matched_by_treatment"]), 2)
 
+    def test_caller_input_change_splits_regime_without_pin_change(self):
+        history = COMPARE["evidence_module"]("intervention-history.py")["build_intervention_history"]
+        caller = dict(target_workflow="pr-review.yml", ref="a" * 40)
+        snapshots = [dict(timestamp_utc=at, repositories={"mv2sa/example": {
+            "copilot": False, "workflows": {"reusable_callers": [dict(caller, caller_interface={
+                "with": {"opencode-version": {"kind": "literal", "value": version}},
+            })]},
+        }}) for at, version in ((utc(1), "v1"), (utc(2, 2), "v2"))]
+        sample = bundle(case(1, 1), case(2, 2), case(3, 3))
+        sample["intervention_history"] = history(policy_snapshots=snapshots)
+        cohort = analyze(sample)["cohorts"]["baseline"]
+        self.assertEqual([pair["status"] for pair in cohort["pairs"]], ["matched", "uncertain_intervention", "matched"])
+        self.assertEqual(len(cohort["matched_by_treatment"]), 2)
+
     def test_platform_uncertainty_uses_pr_and_reviewer_scopes(self):
         history = COMPARE["evidence_module"]("intervention-history.py")["build_intervention_history"]
         sample = bundle(case())

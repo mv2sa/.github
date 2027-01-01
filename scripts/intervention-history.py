@@ -55,7 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
-POLICY_COVERAGE_VERSION = 4
+POLICY_COVERAGE_VERSION = 5
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -99,7 +99,7 @@ EXPECTED_UNKNOWN_FIELDS = frozenset({
 ROUTING_FIELDS = ("routing", "model", "effort", "prompt_digest", "severity_policy")
 MATERIAL_POLICY_FIELDS = {
     "required_checks", "checks", "contexts", "strict_policy", "enabled", "protected", "mode", "effective_mode", "status",
-    "requires_review_gate", "requires_pr_provenance",
+    "requires_review_gate", "requires_pr_provenance", "caller_interface", "with",
 }
 REVIEW_WORKFLOWS = {"pr-review.yml", "central-pr-review.yml"}
 
@@ -256,8 +256,9 @@ def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
     if value == UNKNOWN:
         return True
     if value is None:
-        return (len(path) == 1 or path[0] == "review_policy" or path[-1] in MATERIAL_POLICY_FIELDS
-                or any(component in ROUTING_FIELDS for component in path))
+        reviewer_pin = len(path) > 1 and path[0] in ("workflow_pins", "pins") and is_reviewer_workflow(path[1])
+        return (len(path) == 1 or path[0] in ("review_policy", "reviewer_inputs") or path[-1] in MATERIAL_POLICY_FIELDS
+                or reviewer_pin or any(component in ROUTING_FIELDS for component in path))
     if isinstance(value, list):
         return any(item is None or _contains_unknown(item, (*path, str(index))) for index, item in enumerate(value))
     if isinstance(value, dict):
@@ -265,6 +266,18 @@ def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
             return True
         if value.get("status") == UNKNOWN:
             return path not in EXPECTED_UNKNOWN_FIELDS or value != {"status": UNKNOWN, "reason": "not_exposed_by_api"}
+        if path[0] == "reviewer_inputs" and value.get("kind") in ("complex", "redacted_literal"):
+            return True
+        if len(path) == 3 and path[:2] == ("workflows", "reusable_callers") and is_reviewer_workflow(value.get("target_workflow")):
+            if value.get("job_disabled") is True:
+                return False
+            local = (value.get("ref_kind") == "local"
+                     and value.get("uses") == f"./.github/workflows/{value['target_workflow']}")
+            if value.get("ref") is None and not local:
+                return True
+            interface = value.get("caller_interface", {})
+            if not isinstance(interface, dict) or _contains_unknown(interface.get("with", {}), ("reviewer_inputs",)):
+                return True
         return any(_contains_unknown(item, (*path, key)) for key, item in value.items())
     return False
 
@@ -330,7 +343,7 @@ def is_reviewer_workflow(name: Any) -> bool:
 
 
 def reviewer_pins(pins: dict[str, Any]) -> dict[str, Any]:
-    """Project only review implementation pins, not repo-wide workflow drift."""
+    """Project reviewer implementations and configured callers, not unrelated workflow drift."""
     relevant = {}
     for field in ("workflow_pins", "pins"):
         mapping = pins.get(field)
@@ -339,7 +352,8 @@ def reviewer_pins(pins: dict[str, Any]) -> dict[str, Any]:
     inventory = pins.get("workflows")
     callers = inventory.get("reusable_callers", []) if isinstance(inventory, dict) else []
     if isinstance(callers, list):
-        refs = [{key: row.get(key) for key in ("caller_file", "job", "target_workflow", "uses", "ref")}
+        keys = ("caller_file", "job", "target_workflow", "uses", "ref", "ref_kind", "caller_interface")
+        refs = [{key: row.get(key) for key in keys}
                 for row in callers if isinstance(row, dict) and row.get("job_disabled") is not True
                 and is_reviewer_workflow(row.get("target_workflow"))]
         if refs:
@@ -1685,7 +1699,7 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     window = _require_dict(mapping.get("window"), "history.window")
     if "policy_coverage_version" in mapping and (
             not _is_int(mapping["policy_coverage_version"])
-            or mapping["policy_coverage_version"] not in (2, 3, POLICY_COVERAGE_VERSION)
+            or not 2 <= mapping["policy_coverage_version"] <= POLICY_COVERAGE_VERSION
             or "policy_coverage" not in mapping):
         raise HistoryError("Unsupported policy coverage version")
     coverage = _require_dict(mapping.get("policy_coverage", {}), "history.policy_coverage")
