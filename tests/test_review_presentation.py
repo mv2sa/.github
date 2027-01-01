@@ -210,6 +210,32 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertEqual(out["findingStatus"], "present")
         self.assertEqual(out["reviewFindings"], [finding])
 
+    def test_inline_html_comment_text_does_not_hide_later_findings_marker(self):
+        finding = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P2",
+            "category": "correctness",
+            "title": "Documented non-blocking issue",
+            "evidence": "The check needs clarification.",
+        }
+        marker = {
+            "schema_version": 1,
+            "status": "present",
+            "findings": [finding],
+        }
+        body = (
+            "<h3>Code Review Summary</h3>\n"
+            "Example `<!--`.\n"
+            "<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
+        )
+        out = run_js(
+            "extractInlineAnnotations(payload.body, 'approved')",
+            {"body": body},
+        )
+        self.assertEqual(out["findingStatus"], "present")
+        self.assertEqual(out["reviewFindings"], [finding])
+
     def test_unpaired_surrogate_in_finding_text_is_invalid(self):
         finding = {
             "path": "src/app.ts",

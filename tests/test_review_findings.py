@@ -193,6 +193,94 @@ class ReviewFindings(unittest.TestCase):
                         )
                     )
 
+    def test_sparse_marker_indexes_invalidate_coverage(self):
+        fixture = load_records(FIXTURE)[0]
+        original = next(row for row in fixture["findings"] if row["finding_id"] == "comment:100:0")
+        sparse = dict(original, finding_id="comment:100:1", index=1)
+        fixture["findings"] = [
+            row for row in fixture["findings"] if row["finding_id"] != "comment:100:0"
+        ]
+        fixture["findings"].append(sparse)
+
+        report = analyze([fixture])
+        coverage = next(row for row in report["finding_coverage"] if row["finding_id"] == "comment:100")
+        relationship = next(row for row in report["findings"] if row["finding_id"] == "comment:101:0")
+        self.assertEqual(coverage["status"], "invalid")
+        self.assertTrue(report["incomplete"])
+        self.assertEqual(relationship["relationship"], "unknown")
+
+    def test_dismissed_reviews_are_excluded_and_unresolved_wrappers_are_unknown(self):
+        fixture = load_records(FIXTURE)[0]
+        event = next(row for row in fixture["evidence"] if row.get("source") == "comment" and row["id"] == 100)
+        finding = next(row for row in fixture["findings"] if row["finding_id"] == "comment:100:0")
+        coverage = next(row for row in fixture["findingCoverage"] if row["finding_id"] == "comment:100")
+        minimal = {
+            **fixture,
+            "evidence": [event],
+            "findings": [finding],
+            "findingCoverage": [coverage],
+            "failures": [],
+            "invalid": [],
+            "dismissedReviews": [{
+                "actor": "reviewer[bot]",
+                "head": "9" * 40,
+                "id": 901,
+                "submitted": "2026-03-09T10:00:00Z",
+                "state": "DISMISSED",
+            }],
+            "unresolvedWrappers": [],
+        }
+        dismissed_report = analyze([minimal])
+        dismissed = next(
+            row for row in dismissed_report["finding_coverage"]
+            if row["finding_id"] == "review:901"
+        )
+        self.assertEqual((dismissed["status"], dismissed["exclusion"]), ("excluded", "dismissed"))
+        self.assertEqual(dismissed_report["coverage"]["status"], "complete")
+
+        unresolved = dict(
+            minimal,
+            dismissedReviews=[],
+            unresolvedWrappers=[{
+                "actor": "unknown-reviewer[bot]",
+                "head": "8" * 40,
+                "id": 902,
+                "submitted": "2026-03-10T10:00:00Z",
+            }],
+        )
+        unresolved_report = analyze([unresolved])
+        wrapper = next(
+            row for row in unresolved_report["finding_coverage"]
+            if row["finding_id"] == "review:902"
+        )
+        self.assertEqual(wrapper["status"], "unknown")
+        self.assertEqual(unresolved_report["coverage"]["status"], "incomplete")
+
+    def test_scope_dependent_relationships_require_known_base_scope(self):
+        fixture = load_records(FIXTURE)[0]
+        for event in fixture["evidence"]:
+            if event.get("source") == "comment" and event.get("id") in (100, 101):
+                event.pop("base", None)
+                event.pop("baseSha", None)
+        for finding in fixture["findings"]:
+            if finding["source"] == "comment" and finding["source_id"] in (100, 101):
+                finding["base_ref"] = None
+                finding["base_sha"] = None
+
+        report = analyze([fixture])
+        by_id = {row["finding_id"]: row for row in report["findings"]}
+        for finding_id in ("comment:101:0", "comment:101:1"):
+            self.assertEqual(by_id[finding_id]["relationship"], "unknown")
+            self.assertIn("scopes must be known", by_id[finding_id]["relationship_reason"])
+
+        baseline = analyze([load_records(FIXTURE)[0]])
+        contradiction = next(
+            row for row in baseline["findings"]
+            if row["finding_id"] == "comment:103:1"
+        )
+        self.assertEqual(contradiction["relationship"], "unknown")
+        self.assertIn("scopes must be known", contradiction["relationship_reason"])
+
     def test_unknown_revision_cannot_form_a_finding_or_duplicate_cluster(self):
         fixture = load_records(FIXTURE)[0]
         for event_id in (100, 101):
@@ -402,6 +490,40 @@ class ReviewFindings(unittest.TestCase):
         )
         later_finding = next(row for row in report["findings"] if row["finding_id"] == "comment:108:0")
         self.assertEqual(later_finding["duplicate_of"], "comment:105:0")
+
+    def test_duplicate_items_use_numeric_marker_index_for_equal_timestamps(self):
+        fixture = load_records(FIXTURE)[0]
+        source = next(row for row in fixture["findings"] if row["finding_id"] == "comment:101:0")
+        for index in range(3, 10):
+            filler = dict(source)
+            filler.update(
+                finding_id=f"comment:101:{index}",
+                index=index,
+                path=f"src/filler-{index}.py",
+                relationship=None,
+                related_finding=None,
+            )
+            fixture["findings"].append(filler)
+        later_item = dict(source)
+        later_item.update(
+            finding_id="comment:101:10",
+            index=10,
+            relationship=None,
+            related_finding=None,
+        )
+        fixture["findings"].append(later_item)
+        coverage = next(row for row in fixture["findingCoverage"] if row["finding_id"] == "comment:101")
+        coverage["finding_count"] = 11
+
+        report = analyze([fixture])
+        cluster = next(
+            cluster for cluster in report["duplicate_clusters"]
+            if any(member["finding_id"] == "comment:101:10" for member in cluster["members"])
+        )
+        self.assertEqual(
+            [member["finding_id"] for member in cluster["members"]],
+            ["comment:101:0", "comment:101:2", "comment:101:10"],
+        )
 
     def test_regression_rejects_unknown_or_changed_intervening_scope(self):
         for change in ("head", "scope"):

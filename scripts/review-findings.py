@@ -73,7 +73,7 @@ FAILURE_CATEGORIES = {
     "content-filter",
 }
 FAILURE_KINDS = {"unknown", "unable_to_review", "provider_attempt_failed", "quota"}
-EXCLUSIONS = {"advisory", "benchmark"}
+EXCLUSIONS = {"advisory", "benchmark", "dismissed"}
 
 
 def _valid_int(value: Any) -> bool:
@@ -259,6 +259,9 @@ def _validate_record(record: Any) -> dict[str, Any]:
         raise ValueError(f"{repo}#{number} field failures must be a list.")
     if "invalid" in record and not isinstance(record["invalid"], list):
         raise ValueError(f"{repo}#{number} field invalid must be a list.")
+    for field in ("dismissedReviews", "unresolvedWrappers"):
+        if field in record and not isinstance(record[field], list):
+            raise ValueError(f"{repo}#{number} field {field} must be a list.")
     return record
 
 
@@ -559,6 +562,10 @@ def _relation_result(
         return "unknown", "unknown", "The referenced finding is not from this PR."
     if not _coverage_eligible(target, coverage):
         return "unknown", "unknown", "The referenced finding's source coverage is missing, invalid, or inconsistent."
+    if claim in ("incomplete_fix", "sibling_instance", "contradictory_advice") and not (
+        all(_scope(target)) and all(_scope(finding))
+    ):
+        return "unknown", "unknown", "Both review scopes must be known for this relationship."
     if claim != "contradictory_advice" and target["reviewer"] != finding["reviewer"]:
         return "unknown", "unknown", "The referenced finding is not from this PR and reviewer."
     if not _earlier(target, finding):
@@ -726,6 +733,8 @@ def _public_coverage(
         expected_count = expected.get("finding_count")
         if finding_count != expected_count:
             malformed = True
+        if expected.get("indexes_contiguous") is False:
+            malformed = True
         if exclusion != expected.get("exclusion"):
             malformed = True
         allowed_statuses = expected.get("statuses")
@@ -827,6 +836,8 @@ def _reconcile_coverage(
                 "finding_id": finding_id,
                 **fields,
                 "finding_count": expected_count,
+                "indexes_contiguous": sorted(finding["index"] for finding in matching)
+                == list(range(len(matching))),
                 "exclusion": exclusion,
                 "statuses": allowed_statuses,
                 "require_head": True,
@@ -838,6 +849,33 @@ def _reconcile_coverage(
         match = re.fullmatch(r"review:([1-9][0-9]{0,19})", finding_id)
         if match:
             event_rows = events.get(("review", match[1]), [])
+            special_rows = [
+                ("dismissedReviews", row)
+                for row in record.get("dismissedReviews") or []
+                if isinstance(row, dict) and str(_safe_id(row.get("id"))) == match[1]
+            ]
+            special_rows.extend(
+                ("unresolvedWrappers", row)
+                for row in record.get("unresolvedWrappers") or []
+                if isinstance(row, dict) and str(_safe_id(row.get("id"))) == match[1]
+            )
+            if special_rows:
+                if event_rows or len(special_rows) != 1:
+                    return None
+                collection, special = special_rows[0]
+                fields = _coverage_event_fields(special)
+                dismissed = (
+                    collection == "dismissedReviews"
+                    and special.get("state") == "DISMISSED"
+                    and all(fields[name] is not None for name in ("reviewer", "head", "submitted"))
+                )
+                return {
+                    "finding_id": finding_id,
+                    **fields,
+                    "finding_count": 0,
+                    "exclusion": "dismissed" if dismissed else None,
+                    "statuses": {"excluded"} if dismissed else {"unknown"},
+                }
             if len(event_rows) != 1 or event_rows[0].get("actor") == "custom":
                 return None
             event = event_rows[0]
@@ -939,6 +977,34 @@ def _reconcile_coverage(
                 "status": "inline_only",
                 "finding_count": count,
                 "invalid_count": 0,
+            }, repo, number, expected_for(finding_id)))
+            seen.add(finding_id)
+
+    for collection in ("dismissedReviews", "unresolvedWrappers"):
+        for special in record.get(collection) or []:
+            if not isinstance(special, dict):
+                rows.append(_public_coverage({}, repo, number))
+                continue
+            source_id = _safe_id(special.get("id"))
+            if source_id is None:
+                rows.append(_public_coverage({}, repo, number))
+                continue
+            finding_id = f"review:{source_id}"
+            if finding_id in seen:
+                continue
+            fields = _coverage_event_fields(special)
+            dismissed = (
+                collection == "dismissedReviews"
+                and special.get("state") == "DISMISSED"
+                and all(fields[name] is not None for name in ("reviewer", "head", "submitted"))
+            )
+            rows.append(_public_coverage({
+                "finding_id": finding_id,
+                **fields,
+                "status": "excluded" if dismissed else "unknown",
+                "finding_count": 0,
+                "invalid_count": 0,
+                "exclusion": "dismissed" if dismissed else None,
             }, repo, number, expected_for(finding_id)))
             seen.add(finding_id)
 

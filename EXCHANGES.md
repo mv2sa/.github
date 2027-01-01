@@ -141,6 +141,10 @@ regression also requires a known distinct intervening revision, the same
 verified base scope, and a present clean full-review marker. A later P0/P1 explicitly prefixed
 `[Missed in earlier round — High/Critical]` is retained as a reviewer-attributed
 missed-original claim.
+Scope-dependent central relationships are retained only when both referenced
+reviews include a verified base ref and base SHA.
+Marker indexes must be contiguous from zero; dismissed native reviews are
+explicitly excluded, while unresolved native wrappers leave coverage unknown.
 
 These relation labels are reviewer-attributed evidence, not adjudicated
 ground truth. A structurally invalid reference, absent prior finding, missing

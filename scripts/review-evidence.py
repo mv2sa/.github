@@ -256,7 +256,8 @@ def _finding_digest(item):
 
 
 def _mask_inline_code(text):
-    runs, cursor = [], 0
+    masked = list(text)
+    cursor = 0
     while cursor < len(text):
         if text.startswith("<!--", cursor):
             comment_end = text.find("-->", cursor + 4)
@@ -270,36 +271,27 @@ def _mask_inline_code(text):
         run_end = cursor + 1
         while run_end < len(text) and text[run_end] == "`":
             run_end += 1
-        runs.append((cursor, run_end, run_end - cursor))
-        cursor = run_end
-    run_by_start = {start: (end, length) for start, end, length in runs}
-    next_run, last_by_length = {}, {}
-    for start, _end, length in reversed(runs):
-        next_run[start] = last_by_length.get(length)
-        last_by_length[length] = start
-
-    masked = list(text)
-    cursor = 0
-    while cursor < len(text):
-        if text.startswith("<!--", cursor):
-            comment_end = text.find("-->", cursor + 4)
-            if comment_end < 0:
+        run_length = run_end - cursor
+        search = run_end
+        closing = None
+        while search < len(text):
+            if text[search] != "`":
+                search += 1
+                continue
+            candidate_end = search + 1
+            while candidate_end < len(text) and text[candidate_end] == "`":
+                candidate_end += 1
+            if candidate_end - search == run_length:
+                closing = candidate_end
                 break
-            cursor = comment_end + 3
-            continue
-        if text[cursor] != "`":
-            cursor += 1
-            continue
-        run_end, _run_length = run_by_start[cursor]
-        closing = next_run[cursor]
+            search = candidate_end
         if closing is None:
             cursor = run_end
             continue
-        close_end = run_by_start[closing][0]
-        for index in range(cursor, close_end):
+        for index in range(cursor, closing):
             if masked[index] not in "\r\n":
                 masked[index] = " "
-        cursor = close_end
+        cursor = closing
     return "".join(masked)
 
 

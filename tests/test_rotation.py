@@ -247,6 +247,10 @@ class Rotation(unittest.TestCase):
         findings = scope["prior_findings"](item)
         self.assertEqual(findings[0]["finding_id"], "comment:42:0")
         self.assertEqual((findings[0]["path"], findings[0]["line"]), ("src/auth.py", 10))
+        marker = item["body"]
+        item["body"] = "Example `<!--`.\n" + marker
+        self.assertEqual(len(scope["prior_findings"](item)), 1)
+        item["body"] = marker
         self.assertEqual(findings[0]["evidence_digest"], hashlib.sha256(
             json.dumps({
                 "title": "Access bypass",
@@ -300,6 +304,7 @@ class Rotation(unittest.TestCase):
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
         self.assertEqual(scope["prior_findings"](item), [])
 
+        payload["findings"][0]["evidence"] = "Guard is skipped."
         payload["findings"][0]["path"] = "../outside"
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
         self.assertEqual(scope["prior_findings"](item), [])

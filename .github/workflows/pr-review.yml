@@ -1934,7 +1934,7 @@ jobs:
                       continue
                   masked_lines.append(line)
               body = "".join(masked_lines)
-              runs = []
+              masked = list(body)
               cursor = 0
               while cursor < len(body):
                   if body.startswith("<!--", cursor):
@@ -1949,36 +1949,27 @@ jobs:
                   run_end = cursor + 1
                   while run_end < len(body) and body[run_end] == "`":
                       run_end += 1
-                  runs.append([cursor, run_end, run_end - cursor])
-                  cursor = run_end
-              run_by_start = {start: (end, length) for start, end, length in runs}
-              next_run = {}
-              last_by_length = {}
-              for start, _end, length in reversed(runs):
-                  next_run[start] = last_by_length.get(length)
-                  last_by_length[length] = start
-              masked = list(body)
-              cursor = 0
-              while cursor < len(body):
-                  if body.startswith("<!--", cursor):
-                      comment_end = body.find("-->", cursor + 4)
-                      if comment_end < 0:
+                  run_length = run_end - cursor
+                  search = run_end
+                  closing = None
+                  while search < len(body):
+                      if body[search] != "`":
+                          search += 1
+                          continue
+                      candidate_end = search + 1
+                      while candidate_end < len(body) and body[candidate_end] == "`":
+                          candidate_end += 1
+                      if candidate_end - search == run_length:
+                          closing = candidate_end
                           break
-                      cursor = comment_end + 3
-                      continue
-                  if body[cursor] != "`":
-                      cursor += 1
-                      continue
-                  run_end, _run_length = run_by_start[cursor]
-                  closing = next_run[cursor]
+                      search = candidate_end
                   if closing is None:
                       cursor = run_end
                       continue
-                  close_end = run_by_start[closing][0]
-                  for index in range(cursor, close_end):
+                  for index in range(cursor, closing):
                       if masked[index] not in "\r\n":
                           masked[index] = " "
-                  cursor = close_end
+                  cursor = closing
               visible = "".join(masked)
               payloads = []
               cursor = 0
@@ -2810,7 +2801,7 @@ jobs:
                 }
                   return line;
                 }).join("");
-              const runs = [];
+              const masked = fenced.split("");
               let cursor = 0;
               while (cursor < fenced.length) {
                 if (fenced.startsWith("<!--", cursor)) {
@@ -2825,40 +2816,30 @@ jobs:
                 }
                 let runEnd = cursor + 1;
                 while (runEnd < fenced.length && fenced[runEnd] === "`") runEnd += 1;
-                runs.push([cursor, runEnd, runEnd - cursor]);
-                cursor = runEnd;
-              }
-              const runByStart = new Map(runs.map(([start, end, length]) => [start, [end, length]]));
-              const nextRun = new Map();
-              const lastByLength = new Map();
-              for (const [start, _end, length] of [...runs].reverse()) {
-                nextRun.set(start, lastByLength.get(length) ?? null);
-                lastByLength.set(length, start);
-              }
-              const masked = fenced.split("");
-              cursor = 0;
-              while (cursor < fenced.length) {
-                if (fenced.startsWith("<!--", cursor)) {
-                  const commentEnd = fenced.indexOf("-->", cursor + 4);
-                  if (commentEnd < 0) break;
-                  cursor = commentEnd + 3;
-                  continue;
+                const runLength = runEnd - cursor;
+                let search = runEnd;
+                let closing = null;
+                while (search < fenced.length) {
+                  if (fenced[search] !== "`") {
+                    search += 1;
+                    continue;
+                  }
+                  let candidateEnd = search + 1;
+                  while (candidateEnd < fenced.length && fenced[candidateEnd] === "`") candidateEnd += 1;
+                  if (candidateEnd - search === runLength) {
+                    closing = candidateEnd;
+                    break;
+                  }
+                  search = candidateEnd;
                 }
-                if (fenced[cursor] !== "`") {
-                  cursor += 1;
-                  continue;
-                }
-                const [runEnd] = runByStart.get(cursor);
-                const closing = nextRun.get(cursor);
                 if (closing === null) {
                   cursor = runEnd;
                   continue;
                 }
-                const [closeEnd] = runByStart.get(closing);
-                for (let index = cursor; index < closeEnd; index += 1) {
+                for (let index = cursor; index < closing; index += 1) {
                   if (masked[index] !== "\r" && masked[index] !== "\n") masked[index] = " ";
                 }
-                cursor = closeEnd;
+                cursor = closing;
               }
               return masked.join("");
             };

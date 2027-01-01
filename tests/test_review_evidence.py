@@ -303,6 +303,27 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(result["findingCoverage"][0]["status"], "present")
         self.assertEqual(result["findings"][0]["evidence_digest"], MOD["_finding_digest"](finding))
 
+    def test_inline_html_comment_text_does_not_hide_later_findings_marker(self):
+        row = comment(90, meta(verdict="approved"), None)
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P2",
+            category="security",
+            title="Documented non-blocking issue",
+            evidence="The check needs clarification.",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        row["body"] = row["body"].replace(
+            "<!-- pr-review-meta ",
+            "Example `<!--`.\n" + marker + "\n<!-- pr-review-meta ",
+        )
+        result = run_collect([row])
+        self.assertEqual(result["findingCoverage"][0]["status"], "present")
+        self.assertEqual(len(result["findings"]), 1)
+
     def test_unpaired_surrogate_in_finding_text_is_invalid_not_fatal(self):
         row = comment(89, meta(verdict="needs-changes"), None)
         finding = dict(
