@@ -90,7 +90,11 @@ OUTAGE_CATEGORIES = frozenset(
     }
 )
 UNCERTAIN_ROUTE_STATUSES = frozenset({"absent", "malformed", "unbound", "head_mismatch", "conflict", UNKNOWN})
-EXPECTED_UNKNOWN_REASONS = frozenset({"not_exposed_by_api"})
+EXPECTED_UNKNOWN_FIELDS = frozenset({
+    ("copilot", "account_allowance"),
+    ("workflows", "actions_permissions", "pull_request_target_event_policy"),
+})
+ROUTING_FIELDS = ("routing", "model", "effort", "prompt_digest", "severity_policy")
 
 SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{0,79}$")
 SAFE_DIGEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
@@ -240,26 +244,27 @@ def _sanitize_value(value: Any, path: str, *, depth: int = 0) -> Any:
     raise HistoryError(f"{path} has unsupported value type")
 
 
-def _contains_unknown(value: Any) -> bool:
-    """Recursively check whether a sanitized structure contains unexpected 'unknown' values or statuses."""
-    if value == UNKNOWN:
+def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
+    """Keep the inventory's expected omissions tied to their specific fields."""
+    if value == UNKNOWN or (value is None and (len(path) == 1 or path[0] in ROUTING_FIELDS)):
         return True
     if isinstance(value, list):
-        return any(_contains_unknown(item) for item in value)
+        return any(item is None or _contains_unknown(item, (*path, str(index))) for index, item in enumerate(value))
     if isinstance(value, dict):
-        if value.get("status") == UNKNOWN:
-            return value.get("reason") not in EXPECTED_UNKNOWN_REASONS
         if value.get("complete") is False:
             return True
-        return any(_contains_unknown(v) for v in value.values())
+        if value.get("status") == UNKNOWN:
+            return path not in EXPECTED_UNKNOWN_FIELDS or value.get("reason") != "not_exposed_by_api"
+        return any(_contains_unknown(item, (*path, key)) for key, item in value.items())
     return False
 
 
 def _has_unexpected_unknown_entries(entries: list[Any], path: str) -> bool:
     for idx, item in enumerate(entries):
         if isinstance(item, dict):
-            reason = item.get("reason")
-            if isinstance(reason, str) and reason in EXPECTED_UNKNOWN_REASONS:
+            field = item.get("field")
+            if (isinstance(field, str) and tuple(field.split(".")) in EXPECTED_UNKNOWN_FIELDS
+                    and item.get("reason") == "not_exposed_by_api"):
                 continue
             return True
         if isinstance(item, str):
@@ -399,14 +404,14 @@ def _extract_policy_snapshot_repos(
             if key in obj:
                 val = _sanitize_value(obj[key], f"policy_snapshots[{idx}].{key}")
                 review_policy[key] = val
-                if _contains_unknown(val):
+                if _contains_unknown(val, (key,)):
                     missing_fields.append(f"{slug}:{key}")
 
         for pin_key in ("workflow_pins", "pins", "workflows"):
             if pin_key in obj:
                 val = _sanitize_value(obj[pin_key], f"policy_snapshots[{idx}].{pin_key}")
                 workflow_pins[pin_key] = val
-                if _contains_unknown(val):
+                if _contains_unknown(val, (pin_key,)):
                     missing_fields.append(f"{slug}:{pin_key}")
 
         repo_unknowns = obj.get("unknowns")
@@ -416,11 +421,11 @@ def _extract_policy_snapshot_repos(
             if _has_unexpected_unknown_entries(repo_unknowns, f"policy_snapshots[{idx}].repositories.unknowns"):
                 missing_fields.append(f"{slug}:unknowns")
 
-        for r_key in ("routing", "model", "effort", "prompt_digest", "severity_policy"):
+        for r_key in ROUTING_FIELDS:
             if r_key in obj:
                 value = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
                 routing_cfg[r_key] = value
-                if value is None or _contains_unknown(value):
+                if _contains_unknown(value, (r_key,)):
                     missing_fields.append(f"{slug}:{r_key}")
 
         cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"policy_snapshots[{idx}].affected_cohorts")
@@ -477,7 +482,7 @@ def _derive_policy_snapshot_interventions(
                     continue
                 values = [value for key, value in repo_states.get(slug, {}).get("review_policy", {}).items()
                           if key != "category"]
-                usable = (any(value is not None for value in values) and not any(map(_contains_unknown, values))
+                usable = (any(value is not None for value in values)
                           and sample_counts[ts, slug] == 1
                           and "*" not in missing_repos and slug not in missing_repos)
                 samples = policy_samples.setdefault(slug, {})

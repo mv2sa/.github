@@ -504,6 +504,20 @@ class ComparisonTests(unittest.TestCase):
                     1: {"copilot": False}, 2: {"copilot": False, field: "unknown"}, 3: {"copilot": False},
                 })
                 self.assertEqual(outcome()["status"], "uncertain_intervention")
+        api_unknown = {"status": "unknown", "reason": "not_exposed_by_api"}
+        for policy in (
+            {"copilot": False, "routing": api_unknown},
+            {"copilot": False, "routing": {"prompt": None}},
+            {"copilot": False, "unknowns": [{"field": "routing", "reason": "not_exposed_by_api"}]},
+            {"required_checks": [], "copilot": None},
+            {"required_checks": [], "workflow_pins": None},
+            {"required_checks": [None], "copilot": False},
+        ):
+            with self.subTest(policy=policy):
+                sample["intervention_history"] = history(evidence["repo"], {
+                    day: policy for day in (1, 8, 15, 22, 29)
+                })
+                self.assertEqual(outcome()["status"], "uncertain_intervention")
         sample["intervention_history"] = history(evidence["repo"].upper(), {
             1: {"copilot": False}, 2: {"copilot": False, "unknowns": ["branch_rules"]}, 3: {"copilot": False},
         })
