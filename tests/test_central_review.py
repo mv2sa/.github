@@ -542,7 +542,9 @@ class CentralReviewTests(unittest.TestCase):
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
-        with patch("subprocess.check_output", side_effect=[json.dumps(pr), "[]", json.dumps([[comment]])]):
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr), "[]", "[]", json.dumps([[comment]])
+        ]):
             rows = collect("mv2sa/example", 1, review_bot="mv2sa-pr-reviewer[bot]")["evidence"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["actor"], "custom")

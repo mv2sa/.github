@@ -1,0 +1,31 @@
+{
+  "finding_observations": 10,
+  "exact_duplicate_observations": 1,
+  "duplicate_clusters": 1,
+  "unknown_relationships": 2,
+  "infrastructure_failures": 2,
+  "coverage": "incomplete",
+  "relationships": {
+    "comment:100:0": "new",
+    "comment:101:0": "incomplete_fix",
+    "comment:101:1": "sibling_instance",
+    "comment:101:2": "duplicate",
+    "comment:103:0": "regression",
+    "comment:103:1": "contradictory_advice",
+    "comment:105:0": "scope_change",
+    "comment:106:0": "missed_original",
+    "comment:107:0": "unknown",
+    "review-comment:300": "unknown"
+  },
+  "relationship_statuses": {
+    "comment:101:0": "structurally_consistent",
+    "comment:101:1": "structurally_consistent",
+    "comment:101:2": "deterministic",
+    "comment:103:0": "structurally_consistent",
+    "comment:103:1": "structurally_consistent",
+    "comment:105:0": "structurally_consistent",
+    "comment:106:0": "reviewer_attributed",
+    "comment:107:0": "unknown",
+    "review-comment:300": "unknown"
+  }
+}

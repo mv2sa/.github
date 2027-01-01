@@ -1547,7 +1547,7 @@ jobs:
           RESOLVED_DELTA_MODELS: ${{ needs.gate.outputs.resolved-delta-models }}
         run: |
           python3 - <<'PY'
-          import base64, json, math, os, pathlib, re, subprocess, urllib.parse
+          import base64, hashlib, json, math, os, pathlib, re, subprocess, urllib.parse
 
           ctx = pathlib.Path(".review-context")
           base_sha = os.environ["BASE_SHA"]
@@ -1902,6 +1902,90 @@ jobs:
               u = rc.get("user") or {}
               resolve_commenter_perm(u.get("login", ""), rc.get("author_association") or "", u.get("type") or "User")
 
+          def prior_findings(item):
+              matches = re.findall(r"<!-- pr-review-findings:v1 (\{[^\n]*\}) -->", item.get("body") or "")
+              if len(matches) != 1:
+                  return []
+              try:
+                  payload = json.loads(matches[0])
+              except (json.JSONDecodeError, RecursionError):
+                  return []
+              if (
+                  not isinstance(payload, dict)
+                  or type(payload.get("schema_version")) is not int
+                  or payload.get("schema_version") != 1
+                  or payload.get("status") != "present"
+              ):
+                  return []
+              raw = payload.get("findings")
+              if not isinstance(raw, list) or len(raw) > 200:
+                  return []
+              out = []
+              for index, finding in enumerate(raw):
+                  if not isinstance(finding, dict):
+                      continue
+                  if not all(isinstance(finding.get(key), str) for key in ("path", "severity", "category", "title", "evidence")):
+                      continue
+                  safe_path = finding["path"].replace("\\", "/")
+                  line = finding.get("line")
+                  start_line = finding.get("start_line")
+                  suggestion = finding.get("suggestion")
+                  if (
+                      not finding["path"]
+                      or len(finding["path"]) > 512
+                      or any(ord(ch) < 32 for ch in finding["path"])
+                      or safe_path.startswith("/")
+                      or re.match(r"^[A-Za-z]:", safe_path)
+                      or ".." in safe_path.split("/")
+                      or type(line) is not int
+                      or line < 1
+                      or line > 2_147_483_647
+                      or (
+                          start_line is not None
+                          and (
+                              type(start_line) is not int
+                              or start_line < 1
+                              or start_line > line
+                          )
+                      )
+                      or finding["severity"] not in ("P0", "P1", "P2")
+                      or finding["category"] not in (
+                          "correctness", "security", "reliability", "data_integrity",
+                          "compatibility", "performance", "test_coverage", "other", "unknown",
+                      )
+                      or not finding["title"].strip()
+                      or len(finding["title"]) > 240
+                      or not finding["evidence"].strip()
+                      or len(finding["evidence"]) > 2000
+                      or (
+                          suggestion is not None
+                          and (not isinstance(suggestion, str) or len(suggestion) > 1000)
+                      )
+                  ):
+                      continue
+                  digest_payload = {
+                      key: finding.get(key)
+                      for key in ("title", "evidence", "suggestion", "category", "severity")
+                  }
+                  evidence_digest = hashlib.sha256(
+                      json.dumps(
+                          digest_payload,
+                          ensure_ascii=False,
+                          sort_keys=True,
+                          separators=(",", ":"),
+                      ).encode("utf-8")
+                  ).hexdigest()
+                  out.append({
+                      "finding_id": f"comment:{item['id']}:{index}",
+                      "path": finding["path"],
+                      "start_line": start_line,
+                      "line": line,
+                      "severity": finding["severity"],
+                      "category": finding["category"],
+                      "evidence_digest": evidence_digest,
+                  })
+              return out
+
           # Serialize prior reviews and follow-up comments as structured JSON so untrusted comment bodies
           # cannot forge top-level Markdown headings or maintainer-verification attribution.
           prior_review_records = [
@@ -1913,6 +1997,7 @@ jobs:
                   "baseSha": item["meta"].get("baseSha", ""),
                   "verdict": item["meta"].get("verdict", ""),
                   "mode": item["meta"].get("mode", "legacy"),
+                  "findings": prior_findings(item),
                   "body": item["body"],
               }
               for idx, item in enumerate(prior_reviews, start=1)
@@ -2023,6 +2108,7 @@ jobs:
           - \`delta.patch\` and \`delta-paths.txt\`: author changes since prior reviewed HEAD \`${PRIOR_HEAD_SHA:-none}\` (excludes unrelated base-branch commits)
           - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base whenever the base branch advanced (populated for both \`base-sync\` and \`delta\` passes when \`baseAdvanced\` is true)
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
+          - \`prior-reviews.json\` → \`priorReviews[].findings[]\`: sanitized structured finding observations with stable \`finding_id\` references from earlier passes
           - \`head/<path>\`: full changed files at HEAD \`${REVIEW_HEAD_SHA}\`
           - \`linked/<number>.json\`: referenced issues/PRs
 
@@ -2058,6 +2144,10 @@ jobs:
           10. **Optional inline diff annotations (for P0/P1 blockers on added/modified diff lines):** When there are P0/P1 blockers on lines present in \`pr.patch\`, you may emit a single-line HTML comment immediately BEFORE the final \`<!-- pr-review-meta ... -->\` line:
              \`<!-- pr-review-inline [{"path":"src/file.ts","line":42,"severity":"P1","title":"Short title","body":"Concise failure mode and fix.","suggestion":"optional 1-5 line exact replacement for line 42"}] -->\`
              Include at most 8 blocker items. Only include \`"suggestion"\` when you verified the exact replacement lines from \`.review-context/head/<path>\` (add \`"start_line":N\` if replacing a multi-line range \`N..line\` in the same hunk). The workflow strips this comment from the summary and posts verified diff-line threads via GitHub's Pull Request Review API.
+          11. **Structured finding evidence (required for every pass):** Immediately before the final \`<!-- pr-review-meta ... -->\` line, emit exactly one single-line JSON marker:
+             \`<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[{"path":"src/file.ts","start_line":40,"line":42,"severity":"P1","category":"correctness","title":"Short title","evidence":"Concise verified failure mode","suggestion":"optional fix","related_finding":"comment:123456:0","relationship":"incomplete_fix"}]} -->\`
+             Include every P0, P1, and P2 finding already listed in the expanded \`### Blockers\` / P2 section; emit \`"findings":[]\` when there are none. Use exact 1-based file locations and categories from \`correctness\`, \`security\`, \`reliability\`, \`data_integrity\`, \`compatibility\`, \`performance\`, \`test_coverage\`, \`other\`, or \`unknown\`. Keep \`title\` and \`evidence\` concise and factual. Omit absent \`start_line\` and \`suggestion\`.
+             For a cross-round relationship, set \`related_finding\` to an exact \`finding_id\` from \`prior-reviews.json\`, or \`review-comment:<id>\` from a prior bot-authored inline entry in \`review-comments.json\`, and choose exactly one \`relationship\`: \`incomplete_fix\` (same defect remains after a fix attempt), \`sibling_instance\` (same defect class at a distinct location), \`regression\` (explicitly verified fixed/absent in an intervening full review, then reintroduced), \`contradictory_advice\` (conflicting advice for the same code/revision), or \`scope_change\` (the review/base scope changed). Use \`missed_original\` only for a newly reported P0/P1 on previously reviewed unchanged code, and prefix its title with the existing exact \`[Missed in earlier round — High/Critical]\` wording; it has no related finding ID. If the relationship is not supported by the available evidence, omit it or set \`"relationship":"unknown"\`. Never invent finding IDs or infer a fix, regression, contradiction, or scope transition from a changed line number alone. The relationship is reviewer-attributed evidence, not an independently verified ground-truth label.
 
           Output format (no preamble before \`<h3>Code Review Summary</h3>\` and nothing after the final metadata line):
 
@@ -2100,6 +2190,7 @@ jobs:
           1. 🟡 **NON-BLOCKING · P2** — **<Short title>** (\`<path>:<line>\`) — <concise verified note>
           </details>
 
+          <!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->
           <!-- pr-review-meta {"head":"${REVIEW_HEAD_SHA}","base":"${BASE_REF}","verdict":"approved","tradeoff":false,"needsEvidence":false,"round":${REVIEW_ROUND},"mode":"${REVIEW_MODE}"} -->
           EOF
 
@@ -2571,9 +2662,88 @@ jobs:
             // --- BEGIN REVIEW PRESENTATION & INLINE FORMATTER ---
             const SPELL_BANNER_BASE = "https://raw.githubusercontent.com/mv2sa/.github/main/assets/spell-decomposer";
 
-            const extractInlineAnnotations = (markdown) => {
+            const FINDING_CATEGORIES = new Set([
+              "correctness", "security", "reliability", "data_integrity",
+              "compatibility", "performance", "test_coverage", "other", "unknown",
+            ]);
+            const FINDING_RELATIONSHIPS = new Set([
+              "incomplete_fix", "missed_original", "sibling_instance",
+              "regression", "contradictory_advice", "scope_change", "unknown",
+            ]);
+            const normalizeReviewFindings = (payload, verdict = null) => {
+              if (!payload || typeof payload !== "object" || payload.schema_version !== 1) {
+                return { status: "invalid", findings: [] };
+              }
+              if (payload.status === "missing" || payload.status === "invalid") {
+                return { status: payload.status, findings: [] };
+              }
+              if (payload.status !== "present" || !Array.isArray(payload.findings) || payload.findings.length > 200) {
+                return { status: "invalid", findings: [] };
+              }
+              const findings = [];
+              for (const item of payload.findings) {
+                if (!item || typeof item !== "object" || Array.isArray(item)) return { status: "invalid", findings: [] };
+                const filePath = typeof item.path === "string" ? item.path : "";
+                const safePath = filePath.replace(/\\/g, "/");
+                const line = item.line;
+                const startLine = item.start_line;
+                const relationship = item.relationship;
+                const related = item.related_finding;
+                if (
+                  !filePath || filePath.length > 512 || /[\u0000-\u001f]/.test(filePath) ||
+                  safePath.startsWith("/") || /^[A-Za-z]:/.test(safePath) || safePath.split("/").includes("..") ||
+                  !Number.isSafeInteger(line) || line < 1 || line > 2_147_483_647 ||
+                  (startLine !== undefined && (!Number.isSafeInteger(startLine) || startLine < 1 || startLine > line)) ||
+                  !["P0", "P1", "P2"].includes(item.severity) ||
+                  !FINDING_CATEGORIES.has(item.category) ||
+                  typeof item.title !== "string" || !item.title.trim() || item.title.length > 240 ||
+                  typeof item.evidence !== "string" || !item.evidence.trim() || item.evidence.length > 2000 ||
+                  (item.suggestion !== undefined && (typeof item.suggestion !== "string" || item.suggestion.length > 1000)) ||
+                  (relationship !== undefined && !FINDING_RELATIONSHIPS.has(relationship)) ||
+                  (related !== undefined && (
+                    typeof related !== "string" ||
+                    !/^(?:comment:[1-9][0-9]*:[0-9]{1,3}|review-comment:[1-9][0-9]*)$/.test(related)
+                  )) ||
+                  (relationship !== undefined && !["missed_original", "unknown"].includes(relationship) && related === undefined) ||
+                  (relationship === "missed_original" && (
+                    related !== undefined ||
+                    !["P0", "P1"].includes(item.severity) ||
+                    !item.title.trim().startsWith("[Missed in earlier round — High/Critical]")
+                  )) ||
+                  (related !== undefined && relationship === undefined)
+                ) {
+                  return { status: "invalid", findings: [] };
+                }
+                findings.push({
+                  path: filePath,
+                  ...(startLine === undefined ? {} : { start_line: startLine }),
+                  line,
+                  severity: item.severity,
+                  category: item.category,
+                  title: item.title.trim(),
+                  evidence: item.evidence.trim(),
+                  ...(item.suggestion === undefined ? {} : { suggestion: item.suggestion }),
+                  ...(related === undefined ? {} : { related_finding: related }),
+                  ...(relationship === undefined ? {} : { relationship }),
+                });
+              }
+              const hasBlockingFinding = findings.some((finding) => ["P0", "P1"].includes(finding.severity));
+              if (
+                (verdict === "approved" && hasBlockingFinding) ||
+                (verdict === "needs-changes" && !hasBlockingFinding)
+              ) {
+                return { status: "invalid", findings: [] };
+              }
+              return { status: "present", findings };
+            };
+
+            const extractInlineAnnotations = (markdown, verdict = null) => {
               const collected = [];
-              const cleaned = String(markdown || "")
+              const source = String(markdown || "");
+              let findingStatus = "missing";
+              let findingMarkers = 0;
+              let reviewFindings = [];
+              const cleaned = source
                 .replace(/^[ \t]*<!-- pr-review-inline (\[[^\n]*\]) -->[ \t]*$/gm, (_m, jsonText) => {
                   try {
                     const parsed = JSON.parse(jsonText);
@@ -2583,10 +2753,29 @@ jobs:
                   }
                   return "";
                 })
+                .replace(/^[ \t]*<!-- pr-review-findings:v1 (\{[^\n]*\}) -->[ \t]*$/gm, (_m, jsonText) => {
+                  findingMarkers += 1;
+                  try {
+                    const parsed = normalizeReviewFindings(JSON.parse(jsonText), verdict);
+                    findingStatus = parsed.status;
+                    reviewFindings = parsed.findings;
+                  } catch {
+                    findingStatus = "invalid";
+                    reviewFindings = [];
+                  }
+                  return "";
+                })
                 .replace(/<!-- pr-review-inline[\s\S]*?-->/g, "")
+                .replace(/<!-- pr-review-findings:v1[\s\S]*?-->/g, "")
                 .replace(/\n{3,}/g, "\n\n")
                 .trimEnd();
-              return { body: cleaned, inlineAnnotations: collected };
+              if (findingMarkers > 1) {
+                findingStatus = "invalid";
+                reviewFindings = [];
+              } else if (findingMarkers === 0 && /<!-- pr-review-findings:v1/.test(source)) {
+                findingStatus = "invalid";
+              }
+              return { body: cleaned, inlineAnnotations: collected, findingStatus, reviewFindings };
             };
 
             const parseDiffRightHunks = (patchText) => {
@@ -2802,6 +2991,8 @@ jobs:
 
             const attachReviewProvenance = ({
               bodyWithoutMarker,
+              findingStatus = "missing",
+              reviewFindings = [],
               provenance,
               expectedHead,
               expectedBaseSha,
@@ -2897,14 +3088,45 @@ jobs:
                 mode: reviewMode,
                 succeededModel: `${s.provider}/${s.model}`,
               })} -->`;
-              return `${decorated}\n${provenanceMarker}\n${canonicalMarker}`;
+              const findingsMarkerFor = (status, findings) => `<!-- pr-review-findings:v1 ${safeJson({
+                schema_version: 1,
+                status,
+                findings,
+              })} -->`;
+              const hasBlockingFinding = reviewFindings.some((finding) => ["P0", "P1"].includes(finding.severity));
+              if (
+                findingStatus === "present" &&
+                ((verdict === "approved" && hasBlockingFinding) ||
+                  (verdict === "needs-changes" && !hasBlockingFinding))
+              ) {
+                findingStatus = "invalid";
+                reviewFindings = [];
+              }
+              const suffix = `\n${provenanceMarker}\n${canonicalMarker}`;
+              let findingsMarker = findingsMarkerFor(findingStatus, reviewFindings);
+              let result = `${decorated}\n${findingsMarker}${suffix}`;
+              if (Buffer.byteLength(result, "utf8") > 65_000) {
+                // Keep the human-readable review and canonical verdict, but make oversized
+                // structured evidence explicitly incomplete instead of exceeding GitHub's limit.
+                findingsMarker = findingsMarkerFor("invalid", []);
+                result = `${decorated}\n${findingsMarker}${suffix}`;
+              }
+              if (Buffer.byteLength(result, "utf8") > 65_000) {
+                throw new Error("Review body exceeds the safe GitHub comment size after compacting finding evidence.");
+              }
+              return result;
             };
             // --- END REVIEW PROVENANCE FORMATTER ---
 
             const provenance = JSON.parse(
               fs.readFileSync(path.join(process.env.RUNNER_TEMP, "review-provenance.json"), "utf8"),
             );
-            const { body: bodyNoInline, inlineAnnotations } = extractInlineAnnotations(bodyWithoutMarker);
+            const {
+              body: bodyNoInline,
+              inlineAnnotations,
+              findingStatus,
+              reviewFindings,
+              } = extractInlineAnnotations(bodyWithoutMarker, meta.verdict);
             let changedPathsSet = new Set();
             try {
               const rawPaths = JSON.parse(fs.readFileSync(".review-context/changed-paths.json", "utf8"));
@@ -2921,6 +3143,8 @@ jobs:
             const banneredBody = prependSpellDecomposerBanner(linkedBody, meta.verdict);
             const cleanComment = attachReviewProvenance({
               bodyWithoutMarker: banneredBody,
+              findingStatus,
+              reviewFindings,
               provenance,
               expectedHead,
               expectedBaseSha,

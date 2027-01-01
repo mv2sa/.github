@@ -18,11 +18,32 @@ POST_SCRIPT, = (
 START = "// --- BEGIN REVIEW PRESENTATION & INLINE FORMATTER ---"
 END = "// --- END REVIEW PRESENTATION & INLINE FORMATTER ---"
 PRESENTATION_JS = POST_SCRIPT.split(START, 1)[1].split(END, 1)[0]
+PROVENANCE_START = "// --- BEGIN REVIEW PROVENANCE FORMATTER ---"
+PROVENANCE_END = "// --- END REVIEW PROVENANCE FORMATTER ---"
+PROVENANCE_JS = POST_SCRIPT.split(PROVENANCE_START, 1)[1].split(PROVENANCE_END, 1)[0]
 
 
 def run_js(expr, payload):
     code = (
         PRESENTATION_JS
+        + "\nconst payload = JSON.parse(process.env.PAYLOAD);\n"
+        + f"const result = ({expr});\n"
+        + "process.stdout.write(JSON.stringify(result));\n"
+    )
+    res = subprocess.run(
+        ["node", "-e", code],
+        env={"PAYLOAD": json.dumps(payload), "PATH": "/usr/local/bin:/usr/bin:/bin"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return json.loads(res.stdout)
+
+
+def run_provenance_js(expr, payload):
+    code = (
+        PRESENTATION_JS
+        + PROVENANCE_JS
         + "\nconst payload = JSON.parse(process.env.PAYLOAD);\n"
         + f"const result = ({expr});\n"
         + "process.stdout.write(JSON.stringify(result));\n"
@@ -105,13 +126,33 @@ class ReviewPresentationTests(unittest.TestCase):
             {"path": "src/app.ts", "line": 14, "severity": "P1", "title": "C increment line", "body": "Line starting with +++ inside hunk must stay valid.", "suggestion": "foo\n```\nbar"},
             {"path": "src/app.ts", "line": 15, "severity": "P1", "title": "Post-increment line", "body": "Lines after +++ inside hunk must also remain valid."},
         ]
-        summary = f"<h3>Code Review Summary</h3>\nBody.\n<!-- pr-review-inline {json.dumps(annotations)} -->\n<!-- pr-review-inline [broken json -->"
+        findings = [{
+            "path": "src/app.ts",
+            "start_line": 12,
+            "line": 13,
+            "severity": "P1",
+            "category": "correctness",
+            "title": "Null deref",
+            "evidence": "The caller can pass null.",
+            "related_finding": "comment:12:0",
+            "relationship": "incomplete_fix",
+        }]
+        finding_marker = "<!-- pr-review-findings:v1 " + json.dumps({
+            "schema_version": 1, "status": "present", "findings": findings,
+        }) + " -->"
+        summary = (
+            f"<h3>Code Review Summary</h3>\nBody.\n<!-- pr-review-inline {json.dumps(annotations)} -->\n"
+            f"{finding_marker}\n<!-- pr-review-inline [broken json -->"
+        )
         out = run_js(
-            "(() => { const ex = extractInlineAnnotations(payload.summary); const hunks = parseDiffRightHunks(payload.patch); return { body: ex.body, valid: buildValidInlineComments(ex.inlineAnnotations, hunks) }; })()",
+            "(() => { const ex = extractInlineAnnotations(payload.summary); const hunks = parseDiffRightHunks(payload.patch); return { body: ex.body, valid: buildValidInlineComments(ex.inlineAnnotations, hunks), findingStatus: ex.findingStatus, findings: ex.reviewFindings }; })()",
             {"summary": summary, "patch": patch},
         )
         self.assertNotIn("pr-review-inline", out["body"])
+        self.assertNotIn("pr-review-findings", out["body"])
         self.assertEqual(len(out["valid"]), 4)
+        self.assertEqual(out["findingStatus"], "present")
+        self.assertEqual(out["findings"], findings)
         self.assertEqual(out["valid"][0]["line"], 11)
         self.assertIn("BLOCKER · P0 Critical", out["valid"][0]["body"])
         self.assertIn("```suggestion\nconst b = safe(3);\n```", out["valid"][0]["body"])
@@ -121,6 +162,106 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertEqual(out["valid"][2]["line"], 14)
         self.assertNotIn("```suggestion", out["valid"][2]["body"])
         self.assertEqual(out["valid"][3]["line"], 15)
+
+    def test_invalid_or_duplicate_finding_markers_fail_closed(self):
+        malformed = "<!-- pr-review-findings:v1 {broken} -->"
+        duplicate = "\n".join([
+            "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->",
+            "<!-- pr-review-findings:v1 {\"schema_version\":1,\"status\":\"present\",\"findings\":[]} -->",
+        ])
+        for body in (malformed, duplicate):
+            with self.subTest(body=body):
+                out = run_js(
+                    "extractInlineAnnotations(payload.body)",
+                    {"body": "<h3>Code Review Summary</h3>\n" + body},
+                )
+                self.assertEqual(out["findingStatus"], "invalid")
+                self.assertEqual(out["reviewFindings"], [])
+        out = run_js(
+            "normalizeReviewFindings(payload)",
+            {"schema_version": True, "status": "present", "findings": []},
+        )
+        self.assertEqual(out, {"status": "invalid", "findings": []})
+
+    def test_structured_finding_presence_must_match_review_verdict(self):
+        blocker = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P1",
+            "category": "correctness",
+            "title": "A blocker",
+            "evidence": "A concrete failure.",
+        }
+        present_blocker = {"schema_version": 1, "status": "present", "findings": [blocker]}
+        empty = {"schema_version": 1, "status": "present", "findings": []}
+        nonblocking = {
+            "schema_version": 1,
+            "status": "present",
+            "findings": [{**blocker, "severity": "P2"}],
+        }
+        self.assertEqual(
+            run_js("normalizeReviewFindings(payload.marker, payload.verdict)", {
+                "marker": present_blocker, "verdict": "approved",
+            }),
+            {"status": "invalid", "findings": []},
+        )
+        self.assertEqual(
+            run_js("normalizeReviewFindings(payload.marker, payload.verdict)", {
+                "marker": empty, "verdict": "needs-changes",
+            }),
+            {"status": "invalid", "findings": []},
+        )
+        self.assertEqual(
+            run_js("normalizeReviewFindings(payload.marker, payload.verdict)", {
+                "marker": nonblocking, "verdict": "approved",
+            })["status"],
+            "present",
+        )
+        body = "<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 " + json.dumps(present_blocker) + " -->"
+        extracted = run_js(
+            "extractInlineAnnotations(payload.body, payload.verdict)",
+            {"body": body, "verdict": "approved"},
+        )
+        self.assertEqual(extracted["findingStatus"], "invalid")
+        self.assertEqual(extracted["reviewFindings"], [])
+
+    def test_oversized_structured_findings_fall_back_without_losing_verdict(self):
+        finding = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P1",
+            "category": "correctness",
+            "title": "A" * 240,
+            "evidence": "E" * 2000,
+            "suggestion": "S" * 1000,
+        }
+        payload = {
+            "bodyWithoutMarker": "<h3>Code Review Summary</h3>\nReview retained.",
+            "findingStatus": "present",
+            "reviewFindings": [],
+            "provenance": {"succeeded": {"provider": "test", "model": "reviewer", "effort": "high"}},
+            "expectedHead": "a" * 40,
+            "expectedBaseSha": "b" * 40,
+            "baseRef": "main",
+            "reviewRound": 2,
+            "reviewMode": "full",
+            "verdict": "approved",
+            "tradeoff": False,
+            "needsEvidence": False,
+        }
+        output = run_provenance_js(
+            "attachReviewProvenance({ ...payload, reviewFindings: Array.from({length: 200}, () => ({ ...payload.finding })) })",
+            {**payload, "finding": finding},
+        )
+        marker = next(
+            line for line in output.splitlines()
+            if line.startswith("<!-- pr-review-findings:v1 ")
+        )
+        findings = json.loads(marker[len("<!-- pr-review-findings:v1 "):-4])
+        self.assertEqual(findings, {"schema_version": 1, "status": "invalid", "findings": []})
+        self.assertIn("Review retained.", output)
+        self.assertIn('"verdict":"approved"', output)
+        self.assertLess(len(output.encode("utf-8")), 65_536)
 
 
 if __name__ == "__main__":

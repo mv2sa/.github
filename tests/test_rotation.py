@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -182,7 +183,9 @@ class Rotation(unittest.TestCase):
             meta = dict(head="H",base=base,baseSha=sha,verdict="approved")
             comment = dict(id=1,created_at="now",user=dict(login="github-actions[bot]"),
                            body="<h3>Code Review Summary</h3>\n<!-- pr-review-advisory "+json.dumps(meta)+" -->")
-            with patch("subprocess.check_output",side_effect=[json.dumps(pr),"[]",json.dumps([[comment]])]):
+            with patch("subprocess.check_output",side_effect=[
+                json.dumps(pr),"[]","[]",json.dumps([[comment]])
+            ]):
                 row = collect("mv2sa/example",1)["evidence"][0]
             self.assertTrue(row["advisory"])
             self.assertIs(row["current"],current)
@@ -218,6 +221,43 @@ class Rotation(unittest.TestCase):
                 with patch.dict(os.environ,ROTATE=rotate):
                     exec(snippet,scope)
                 self.assertEqual(scope["issue_comments"],comments if rotate=="false" else comments[:1])
+
+    def test_prior_review_findings_get_stable_references_and_reject_bad_paths(self):
+        state = next(s["run"] for s in WF["jobs"]["review"]["steps"] if s.get("id") == "state")
+        snippet = state[state.index("def prior_findings(item):"):state.index("# Serialize prior reviews")]
+        scope = {"hashlib": hashlib, "json": json, "re": re}
+        exec(snippet, scope)
+        payload = {
+            "schema_version": 1,
+            "status": "present",
+            "findings": [{
+                "path": "src/auth.py",
+                "start_line": 8,
+                "line": 10,
+                "severity": "P1",
+                "category": "security",
+                "title": "Access bypass",
+                "evidence": "Guard is skipped.",
+            }],
+        }
+        item = {"id": 42, "body": "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"}
+        findings = scope["prior_findings"](item)
+        self.assertEqual(findings[0]["finding_id"], "comment:42:0")
+        self.assertEqual((findings[0]["path"], findings[0]["line"]), ("src/auth.py", 10))
+        self.assertEqual(findings[0]["evidence_digest"], hashlib.sha256(
+            json.dumps({
+                "title": "Access bypass",
+                "evidence": "Guard is skipped.",
+                "suggestion": None,
+                "category": "security",
+                "severity": "P1",
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest())
+        self.assertNotIn("title", findings[0])
+        self.assertNotIn("evidence", findings[0])
+        payload["findings"][0]["path"] = "../outside"
+        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
+        self.assertEqual(scope["prior_findings"](item), [])
 
     def test_draft_skip_is_not_an_assessment(self):
         draft = NOTICE.replace("Review skipped","Draft PR not reviewed").replace(
@@ -725,7 +765,9 @@ cat response"""
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\r\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
-        with patch("subprocess.check_output", side_effect=[json.dumps(pr), json.dumps([reviews]), json.dumps([[comment]])]):
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr), json.dumps([reviews]), "[]", json.dumps([[comment]])
+        ]):
             rows = collect("mv2sa/example", 1)["evidence"]
         self.assertEqual([r["id"] for r in rows], [11, 20])
         self.assertEqual(rows[1]["trigger"], "copilot_fallback")
