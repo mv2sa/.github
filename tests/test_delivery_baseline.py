@@ -146,6 +146,7 @@ def _custom_review_comment(
     mode: str = "full",
     trigger: str | None = None,
     handled_comment_id: int | None = None,
+    coverage: str | None = None,
 ) -> dict:
     prov = {
         "schema_version": 1,
@@ -184,6 +185,9 @@ def _custom_review_comment(
         "mode": mode,
         "succeededModel": "azure/gpt-6.3-astra",
     }
+    if coverage is not None:
+        meta["coverage"] = coverage
+        prov["coverage"] = coverage
     body = (
         "<h3>Code Review Summary</h3>\n"
         "Summary text that must never be leaked into baseline records.\n"
@@ -2604,6 +2608,66 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         oh_unk = rec_unk_oh["timing"]["per_review_overhead"]
         self.assertIsNone(oh_unk["total_known_overhead_seconds"])
         self.assertIsNone(oh_unk["by_reviewer"]["copilot-pull-request-reviewer[bot]"]["total_known_overhead_seconds"])
+
+    def test_incomplete_coverage_approval_does_not_supersede_same_head_blocker(self):
+        # 1. Same-HEAD approval marked INCOMPLETE must NOT close a blocking correction window or accrue merge_wait.
+        snap_inc = _full_snapshot(with_agent_spans=True)
+        snap_inc["issue_events"] = [e for e in snap_inc["issue_events"] if e.get("event") == "merged"]
+        snap_inc["statuses"] = [snap_inc["statuses"][0]]
+        snap_inc["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap_inc["comments"].insert(
+            1,
+            _custom_review_comment(
+                50015, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:33:00Z", mode="delta"
+            ),
+        )
+        snap_inc["comments"][2] = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T10:35:00Z",
+            mode="delta",
+            coverage="INCOMPLETE",
+        )
+        rec_inc = db.build_from_snapshot(snap_inc)
+        by_id_inc = {
+            (r["review_ref"]["source"], r["review_ref"]["id"]): r
+            for r in rec_inc["timing"]["per_review_overhead"]["reviews"]
+        }
+        # Blocking review remains open through merge at 11:00 (27m = 1620s), not closed at 10:35 (120s).
+        self.assertEqual(by_id_inc[("comment", 50015)]["follow_up_correction_seconds"], 1620)
+        self.assertEqual(rec_inc["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
+        self.assertFalse(rec_inc["merge"]["approved_on_final_at_merge"])
+
+        # 2. Positive control: a subsequent COMPLETE approval on the same HEAD supersedes the blocker cleanly.
+        snap_comp = _full_snapshot(with_agent_spans=True)
+        snap_comp["issue_events"] = [e for e in snap_comp["issue_events"] if e.get("event") == "merged"]
+        snap_comp["statuses"] = [snap_comp["statuses"][0]]
+        snap_comp["inventory"]["repositories"][0]["required_checks"]["contexts"] = ["Validate"]
+        snap_comp["comments"].insert(
+            1,
+            _custom_review_comment(
+                50015, head=H2, verdict="needs-changes", round_num=2, created_at="2026-01-01T10:33:00Z", mode="delta"
+            ),
+        )
+        snap_comp["comments"][2] = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=3,
+            created_at="2026-01-01T10:35:00Z",
+            mode="delta",
+            coverage="COMPLETE",
+        )
+        rec_comp = db.build_from_snapshot(snap_comp)
+        by_id_comp = {
+            (r["review_ref"]["source"], r["review_ref"]["id"]): r
+            for r in rec_comp["timing"]["per_review_overhead"]["reviews"]
+        }
+        self.assertEqual(by_id_comp[("comment", 50015)]["follow_up_correction_seconds"], 120)
+        self.assertEqual(rec_comp["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1500)
+        self.assertTrue(rec_comp["merge"]["approved_on_final_at_merge"])
 
 
 if __name__ == "__main__":
