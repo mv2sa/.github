@@ -604,8 +604,9 @@ class Rotation(unittest.TestCase):
         )
         self.assertEqual(out, {})
         self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:42:1:v1:sourcery -->"))
-        self.assertIn("Dispatch recorded.", calls[2])
-        self.assertEqual(calls[3:], ["reviewer:sourcery", "sourcery-review"])
+        self.assertIn("Dispatch pending", calls[2])
+        self.assertIn("Dispatch recorded.", calls[-1])
+        self.assertEqual(calls[3:-1], ["reviewer:sourcery", "sourcery-review"])
 
         for invalid in (
             READY_LABEL_SKIP.replace("* reviewer:coderabbit", "* another-label"),
