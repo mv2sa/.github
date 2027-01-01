@@ -1934,6 +1934,31 @@ jobs:
                       continue
                   masked_lines.append(line)
               body = "".join(masked_lines)
+              def escaped_backtick(index):
+                  backslashes = 0
+                  index -= 1
+                  while index >= 0 and body[index] == "\\":
+                      backslashes += 1
+                      index -= 1
+                  return backslashes % 2 == 1
+
+              runs = []
+              cursor = 0
+              while cursor < len(body):
+                  if body[cursor] != "`":
+                      cursor += 1
+                      continue
+                  run_end = cursor + 1
+                  while run_end < len(body) and body[run_end] == "`":
+                      run_end += 1
+                  runs.append([cursor, run_end, run_end - cursor])
+                  cursor = run_end
+              run_by_start = {start: (end, length) for start, end, length in runs}
+              next_run = {}
+              last_by_length = {}
+              for start, _end, length in reversed(runs):
+                  next_run[start] = last_by_length.get(length)
+                  last_by_length[length] = start
               masked = list(body)
               cursor = 0
               while cursor < len(body):
@@ -1943,33 +1968,19 @@ jobs:
                           break
                       cursor = comment_end + 3
                       continue
-                  if body[cursor] != "`":
+                  if body[cursor] != "`" or escaped_backtick(cursor):
                       cursor += 1
                       continue
-                  run_end = cursor + 1
-                  while run_end < len(body) and body[run_end] == "`":
-                      run_end += 1
-                  run_length = run_end - cursor
-                  search = run_end
-                  closing = None
-                  while search < len(body):
-                      if body[search] != "`":
-                          search += 1
-                          continue
-                      candidate_end = search + 1
-                      while candidate_end < len(body) and body[candidate_end] == "`":
-                          candidate_end += 1
-                      if candidate_end - search == run_length:
-                          closing = candidate_end
-                          break
-                      search = candidate_end
+                  run_end, _run_length = run_by_start[cursor]
+                  closing = next_run[cursor]
                   if closing is None:
                       cursor = run_end
                       continue
-                  for index in range(cursor, closing):
+                  close_end = run_by_start[closing][0]
+                  for index in range(cursor, close_end):
                       if masked[index] not in "\r\n":
                           masked[index] = " "
-                  cursor = closing
+                  cursor = close_end
               visible = "".join(masked)
               payloads = []
               cursor = 0
@@ -2801,8 +2812,34 @@ jobs:
                 }
                   return line;
                 }).join("");
-              const masked = fenced.split("");
+              const escapedBacktick = (text, index) => {
+                let backslashes = 0;
+                for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) {
+                  backslashes += 1;
+                }
+                return backslashes % 2 === 1;
+              };
+              const runs = [];
               let cursor = 0;
+              while (cursor < fenced.length) {
+                if (fenced[cursor] !== "`") {
+                  cursor += 1;
+                  continue;
+                }
+                let runEnd = cursor + 1;
+                while (runEnd < fenced.length && fenced[runEnd] === "`") runEnd += 1;
+                runs.push([cursor, runEnd, runEnd - cursor]);
+                cursor = runEnd;
+              }
+              const runByStart = new Map(runs.map(([start, end, length]) => [start, [end, length]]));
+              const nextRun = new Map();
+              const lastByLength = new Map();
+              for (const [start, _end, length] of [...runs].reverse()) {
+                nextRun.set(start, lastByLength.get(length) ?? null);
+                lastByLength.set(length, start);
+              }
+              const masked = fenced.split("");
+              cursor = 0;
               while (cursor < fenced.length) {
                 if (fenced.startsWith("<!--", cursor)) {
                   const commentEnd = fenced.indexOf("-->", cursor + 4);
@@ -2810,36 +2847,21 @@ jobs:
                   cursor = commentEnd + 3;
                   continue;
                 }
-                if (fenced[cursor] !== "`") {
+                if (fenced[cursor] !== "`" || escapedBacktick(fenced, cursor)) {
                   cursor += 1;
                   continue;
                 }
-                let runEnd = cursor + 1;
-                while (runEnd < fenced.length && fenced[runEnd] === "`") runEnd += 1;
-                const runLength = runEnd - cursor;
-                let search = runEnd;
-                let closing = null;
-                while (search < fenced.length) {
-                  if (fenced[search] !== "`") {
-                    search += 1;
-                    continue;
-                  }
-                  let candidateEnd = search + 1;
-                  while (candidateEnd < fenced.length && fenced[candidateEnd] === "`") candidateEnd += 1;
-                  if (candidateEnd - search === runLength) {
-                    closing = candidateEnd;
-                    break;
-                  }
-                  search = candidateEnd;
-                }
+                const [runEnd] = runByStart.get(cursor);
+                const closing = nextRun.get(cursor);
                 if (closing === null) {
                   cursor = runEnd;
                   continue;
                 }
-                for (let index = cursor; index < closing; index += 1) {
+                const [closeEnd] = runByStart.get(closing);
+                for (let index = cursor; index < closeEnd; index += 1) {
                   if (masked[index] !== "\r" && masked[index] !== "\n") masked[index] = " ";
                 }
-                cursor = closing;
+                cursor = closeEnd;
               }
               return masked.join("");
             };

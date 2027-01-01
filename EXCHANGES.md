@@ -128,7 +128,7 @@ Exact duplicate observations are clustered only when reviewer, revision,
 location, severity, category, and evidence digest all match. Same-looking
 findings at different locations are not automatically called siblings. A
 cross-round relation must cite an exact earlier finding ID:
-`comment:<review-comment-id>:<zero-based-index>` for central findings or
+`comment:<issue-comment-id>:<zero-based-index>` for central findings or
 `review-comment:<id>` for native inline comments. The report checks the
 structural prerequisites for incomplete fixes, sibling instances, regressions,
 contradictory advice, and scope changes. Coverage is reconciled against source

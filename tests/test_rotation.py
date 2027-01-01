@@ -251,6 +251,21 @@ class Rotation(unittest.TestCase):
         item["body"] = "Example `<!--`.\n" + marker
         self.assertEqual(len(scope["prior_findings"](item)), 1)
         item["body"] = marker
+        escaped_payload = dict(payload)
+        escaped_payload["findings"] = [dict(payload["findings"][0], title="Check `value`.")]
+        item["body"] = (
+            "Use \\` for a literal backtick.\n<!-- pr-review-findings:v1 "
+            + json.dumps(escaped_payload)
+            + " -->"
+        )
+        self.assertEqual(len(scope["prior_findings"](item)), 1)
+        item["body"] = (
+            "Literal code `value\\` ends here.\n<!-- pr-review-findings:v1 "
+            + json.dumps(escaped_payload)
+            + " -->"
+        )
+        self.assertEqual(len(scope["prior_findings"](item)), 1)
+        item["body"] = marker
         self.assertEqual(findings[0]["evidence_digest"], hashlib.sha256(
             json.dumps({
                 "title": "Access bypass",
