@@ -1835,6 +1835,7 @@ jobs:
           TARGET_HEAD_SHA: ${{ matrix.target-sha }}
           PROVENANCE_ENFORCEMENT: ${{ inputs.provenance-enforcement }}
           PROVENANCE_SCOPE: ${{ inputs.provenance-scope }}
+          HOSTED_WORKFLOW_SHA: ${{ job.workflow_sha }}
         with:
           script: |
             const crypto = require("node:crypto");
@@ -1843,6 +1844,9 @@ jobs:
             const PROVENANCE_CONTEXT = "mv2sa/pr-provenance";
             const PROV_SHA_RE = /^[0-9a-f]{40}$/;
             const PROV_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+            const PROV_CONTEXT_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,79}$/;
+            const PROV_CONTEXT_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+            const PROV_CONTEXT_RUNTIME_NAMES = new Set(["opencode", "codex", "antigravity"]);
             const PROV_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
             const PROV_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
             const PROV_EFFORT_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -2008,8 +2012,10 @@ jobs:
             // Linear-time HTML comment scanner skipping inline backtick code spans (zero ReDoS).
             const provExtractBlocksAndVisible = (unfenced) => {
               const blocks = [];
+              const contextBlocks = [];
               const visibleParts = [];
               let unterminated = false;
+              let contextUnterminated = false;
               let idx = 0;
               while (idx < unfenced.length) {
                 const open = unfenced.indexOf("<!--", idx);
@@ -2035,8 +2041,12 @@ jobs:
                 visibleParts.push(unfenced.slice(idx, open));
                 const close = unfenced.indexOf("-->", open + 4);
                 if (close < 0) {
-                  if (/^\s*pr-provenance:v1(?:\s|$)/.test(unfenced.slice(open + 4))) {
+                  const inner = unfenced.slice(open + 4);
+                  if (/^\s*pr-provenance:v1(?:\s|$)/.test(inner)) {
                     unterminated = true;
+                  }
+                  if (/^\s*pr-provenance-context:v1(?:\s|$)/.test(inner)) {
+                    contextUnterminated = true;
                   }
                   visibleParts.push(unfenced.slice(open));
                   break;
@@ -2044,9 +2054,11 @@ jobs:
                 const inner = unfenced.slice(open + 4, close);
                 const m = /^\s*pr-provenance:v1\s+([\s\S]*)$/.exec(inner);
                 if (m) blocks.push(m[1]);
+                const contextMatch = /^\s*pr-provenance-context:v1\s+([\s\S]*)$/.exec(inner);
+                if (contextMatch) contextBlocks.push(contextMatch[1]);
                 idx = close + 3;
               }
-              return { blocks, visibleText: visibleParts.join(" "), unterminated };
+              return { blocks, contextBlocks, visibleText: visibleParts.join(" "), unterminated, contextUnterminated };
             };
 
             // Scan decoded JSON keys and string values recursively so JSON escapes cannot bypass privacy guards.
@@ -2089,6 +2101,124 @@ jobs:
               if (missing.length > 0) errors.push(`${label} missing keys: ${missing.join(", ")}`);
               if (extra.length > 0) errors.push(`${label} has unknown keys: ${extra.join(", ")}`);
               return missing.length === 0 && extra.length === 0;
+            };
+
+            const provValidateContextSnapshot = (snapshot, label, errors) => {
+              if (
+                !provCheckExactKeys(
+                  snapshot,
+                  ["head_sha", "recorded_at", "toolkit", "runtimes", "specialists", "skills", "policies"],
+                  label,
+                  errors,
+                )
+              ) {
+                return;
+              }
+              if (typeof snapshot.head_sha !== "string" || !PROV_SHA_RE.test(snapshot.head_sha)) {
+                errors.push(`${label}.head_sha must be a 40-char lowercase hex SHA`);
+              }
+              if (!provIsValidIsoUtc(snapshot.recorded_at)) {
+                errors.push(`${label}.recorded_at must be a valid ISO-8601 UTC timestamp`);
+              }
+              const toolkitLabel = `${label}.toolkit`;
+              if (provCheckExactKeys(snapshot.toolkit, ["version", "commit_sha"], toolkitLabel, errors)) {
+                if (typeof snapshot.toolkit.version !== "string" || !PROV_CONTEXT_VERSION_RE.test(snapshot.toolkit.version)) {
+                  errors.push(`${toolkitLabel}.version invalid`);
+                }
+                if (
+                  snapshot.toolkit.commit_sha !== null &&
+                  (typeof snapshot.toolkit.commit_sha !== "string" || !PROV_SHA_RE.test(snapshot.toolkit.commit_sha))
+                ) {
+                  errors.push(`${toolkitLabel}.commit_sha must be null or a 40-char lowercase hex SHA`);
+                }
+              }
+
+              if (snapshot.runtimes !== null) {
+                if (!Array.isArray(snapshot.runtimes) || snapshot.runtimes.length > 16) {
+                  errors.push(`${label}.runtimes must be null or an array of at most 16 items`);
+                } else {
+                  const seen = new Set();
+                  snapshot.runtimes.forEach((runtime, idx) => {
+                    const itemLabel = `${label}.runtimes[${idx}]`;
+                    if (!provCheckExactKeys(runtime, ["name", "version"], itemLabel, errors)) return;
+                    if (typeof runtime.name !== "string" || !PROV_CONTEXT_RUNTIME_NAMES.has(runtime.name)) {
+                      errors.push(`${itemLabel}.name unsupported`);
+                    }
+                    if (
+                      runtime.version !== null &&
+                      (typeof runtime.version !== "string" || !PROV_CONTEXT_VERSION_RE.test(runtime.version))
+                    ) {
+                      errors.push(`${itemLabel}.version invalid`);
+                    }
+                    if (seen.has(runtime.name)) errors.push(`${itemLabel}.name duplicated`);
+                    seen.add(runtime.name);
+                  });
+                }
+              }
+
+              for (const [field, cap] of [["specialists", 64], ["skills", 128], ["policies", 32]]) {
+                const entries = snapshot[field];
+                if (entries === null) continue;
+                if (!Array.isArray(entries) || entries.length > cap) {
+                  errors.push(`${label}.${field} must be null or an array of at most ${cap} items`);
+                  continue;
+                }
+                const seen = new Set();
+                entries.forEach((entry, idx) => {
+                  const itemLabel = `${label}.${field}[${idx}]`;
+                  if (!provCheckExactKeys(entry, ["id", "version"], itemLabel, errors)) return;
+                  if (typeof entry.id !== "string" || !PROV_CONTEXT_ID_RE.test(entry.id)) {
+                    errors.push(`${itemLabel}.id invalid`);
+                  } else if (seen.has(entry.id)) {
+                    errors.push(`${itemLabel}.id duplicated`);
+                  }
+                  seen.add(entry.id);
+                  if (typeof entry.version !== "string" || !PROV_CONTEXT_VERSION_RE.test(entry.version)) {
+                    errors.push(`${itemLabel}.version invalid`);
+                  }
+                });
+              }
+            };
+
+            const provValidateContext = (context, coreCurrent, coreRevisions, errors) => {
+              if (!provCheckExactKeys(context, ["schema_version", "trust", "current", "revisions"], "context", errors)) return;
+              if (context.schema_version !== 1) errors.push("context.schema_version must be 1");
+              if (context.trust !== "author_claimed") errors.push('context.trust must be "author_claimed"');
+              provValidateContextSnapshot(context.current, "context.current", errors);
+              const currentHead = context.current?.head_sha;
+              if (coreCurrent?.head_sha && currentHead !== coreCurrent.head_sha) {
+                errors.push("context.current.head_sha does not match pr-provenance:v1 current.head_sha");
+              }
+              if (coreCurrent?.recorded_at && context.current?.recorded_at !== coreCurrent.recorded_at) {
+                errors.push("context.current.recorded_at does not match pr-provenance:v1 current.recorded_at");
+              }
+              const priorBySha = new Map(
+                Array.isArray(coreRevisions)
+                  ? coreRevisions.map(revision => [revision?.head_sha, revision?.recorded_at])
+                  : [],
+              );
+              if (!Array.isArray(context.revisions) || context.revisions.length > 64) {
+                errors.push("context.revisions must be an array of at most 64 entries");
+              } else {
+                const seen = new Set();
+                const seenHeads = new Set();
+                context.revisions.forEach((revision, idx) => {
+                  const label = `context.revisions[${idx}]`;
+                  provValidateContextSnapshot(revision, label, errors);
+                  if (revision && typeof revision === "object" && !Array.isArray(revision)) {
+                    const key = `${revision.head_sha || ""}\0${revision.recorded_at || ""}`;
+                    if (seen.has(key)) errors.push(`${label} duplicates an earlier context snapshot`);
+                    seen.add(key);
+                    if (seenHeads.has(revision.head_sha)) errors.push(`${label}.head_sha is duplicated`);
+                    seenHeads.add(revision.head_sha);
+                    if (!priorBySha.has(revision.head_sha)) {
+                      errors.push(`${label} is not present in pr-provenance:v1 revisions`);
+                    } else if (priorBySha.get(revision.head_sha) !== revision.recorded_at) {
+                      errors.push(`${label}.recorded_at does not match pr-provenance:v1 revisions`);
+                    }
+                  }
+                });
+              }
             };
 
             const provValidateModelRef = (ref, label, errors) => {
@@ -2191,12 +2321,22 @@ jobs:
             ) => {
               const errors = [];
               const unfenced = provStripFencedCodeBlocks(body);
-              const { blocks, visibleText, unterminated } = provExtractBlocksAndVisible(unfenced);
+              const { blocks, contextBlocks, visibleText, unterminated, contextUnterminated } =
+                provExtractBlocksAndVisible(unfenced);
               if (unterminated) {
                 return {
                   ok: false,
                   present: true,
                   errors: ["unterminated <!-- pr-provenance:v1 comment (missing closing -->)"],
+                  digest: null,
+                  payload: null,
+                };
+              }
+              if (contextUnterminated) {
+                return {
+                  ok: false,
+                  present: true,
+                  errors: ["unterminated <!-- pr-provenance-context:v1 comment (missing closing -->)"],
                   digest: null,
                   payload: null,
                 };
@@ -2547,10 +2687,57 @@ jobs:
                 }
               }
 
-              if (errors.length > 0) {
-                return { ok: false, present: true, errors, digest: null, payload: null };
+              let context = null;
+              let contextDigest = null;
+              if (contextBlocks.length > 1) {
+                errors.push("multiple un-fenced pr-provenance-context:v1 blocks found");
+              } else if (contextBlocks.length === 1) {
+                const rawContext = contextBlocks[0];
+                if (Buffer.byteLength(rawContext, "utf8") > 16384) {
+                  errors.push("pr-provenance-context:v1 payload exceeds 16384 bytes");
+                } else if (
+                  PROV_SECRET_RE.test(rawContext) ||
+                  PROV_PATH_RE.test(rawContext) ||
+                  PROV_SESSION_ID_RE.test(rawContext)
+                ) {
+                  errors.push("pr-provenance-context:v1 payload contains sensitive local data");
+                } else {
+                  try {
+                    context = JSON.parse(rawContext.trim());
+                    const contextPrivacyErrors = provScanDecodedPrivacy(context).map(
+                      error => error.replace("pr-provenance:v1", "pr-provenance-context:v1"),
+                    );
+                    if (contextPrivacyErrors.length > 0) errors.push(...contextPrivacyErrors);
+                    provValidateContext(context, cur, payload.revisions, errors);
+                    if (errors.length === 0) contextDigest = provDigest12(context);
+                  } catch (err) {
+                    errors.push(`invalid JSON in pr-provenance-context:v1: ${err.message}`);
+                    context = null;
+                  }
+                }
               }
-              return { ok: true, present: true, errors: [], digest: provDigest12(payload), payload, visibleText };
+
+              if (errors.length > 0) {
+                return {
+                  ok: false,
+                  present: true,
+                  errors,
+                  digest: null,
+                  payload: null,
+                  context: null,
+                  contextDigest: null,
+                };
+              }
+              return {
+                ok: true,
+                present: true,
+                errors: [],
+                digest: provDigest12(payload),
+                payload,
+                context,
+                contextDigest,
+                visibleText,
+              };
             };
 
             // A presentation hint only. Keep it separate from validation and digest computation.
@@ -2684,17 +2871,21 @@ jobs:
               provenanceScope,
               provenanceEnforcement,
               runUrl,
+              workflowSha,
               core,
             }) => {
               const publish = async (num, baseRef, state, { digest = null, summary = "" }) => {
                 const description = formatProvenanceStatusDescription({ prNumber: num, baseRef, digest, summary });
+                const targetUrl = PROV_SHA_RE.test(workflowSha || "")
+                  ? `${runUrl}#mv2sa-workflow-sha=${workflowSha}`
+                  : runUrl;
                 await github.rest.repos.createCommitStatus({
                   owner,
                   repo,
                   sha: targetSha,
                   context: PROVENANCE_CONTEXT,
                   state,
-                  target_url: runUrl,
+                  target_url: targetUrl,
                   description,
                 });
                 core.info(`PR #${num} (${targetSha}): ${PROVENANCE_CONTEXT} = ${state} (${description})`);
@@ -2912,6 +3103,7 @@ jobs:
             const targetSha = (process.env.TARGET_HEAD_SHA || "").trim();
             const provenanceEnforcement = (process.env.PROVENANCE_ENFORCEMENT || "strict").trim();
             const provenanceScope = (process.env.PROVENANCE_SCOPE || "maintainers").trim();
+            const workflowSha = (process.env.HOSTED_WORKFLOW_SHA || "").trim();
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
 
             await evaluateProvenanceForSha({
@@ -2923,5 +3115,6 @@ jobs:
               provenanceScope,
               provenanceEnforcement,
               runUrl,
+              workflowSha,
               core,
             });

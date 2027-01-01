@@ -2,10 +2,13 @@
 
 import copy
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -28,6 +31,21 @@ HEAD_SHA = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
 MERGE_BASE_SHA = "9e8d7c6b5a4f9e8d7c6b5a4f9e8d7c6b5a4f9e8d"
 OBS_BASE_SHA = "1122334455661122334455661122334455661122"
 PRIOR_SHA = "7766554433227766554433227766554433227766"
+PARITY_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "pr-provenance-parity-v1.json"
+PARITY_FIXTURE_SHA256 = "007a77312929c424da465211abe240944e004e1fe7ddc0df99d3518bfb63e82e"
+DELIVERY_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "delivery-baseline.py"
+
+
+def _load_delivery_module():
+    spec = importlib.util.spec_from_file_location("pr_provenance_delivery_baseline", DELIVERY_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+DELIVERY = _load_delivery_module()
 
 
 def make_valid_payload():
@@ -120,12 +138,42 @@ def make_valid_payload():
     }
 
 
-def make_body(payload, *, heading="## Provenance", short_sha=HEAD_SHA[:7], extra_prefix=""):
-    return (
+def make_valid_context():
+    return {
+        "schema_version": 1,
+        "trust": "author_claimed",
+        "current": {
+            "head_sha": HEAD_SHA,
+            "recorded_at": "2026-12-21T20:00:00Z",
+            "toolkit": {"version": "1.3.0", "commit_sha": "a" * 40},
+            "runtimes": [{"name": "opencode", "version": None}],
+            "specialists": [{"id": "build", "version": "sha256:" + "b" * 64}],
+            "skills": None,
+            "policies": None,
+        },
+        "revisions": [
+            {
+                "head_sha": PRIOR_SHA,
+                "recorded_at": "2026-12-21T18:30:00Z",
+                "toolkit": {"version": "1.2.1", "commit_sha": "c" * 40},
+                "runtimes": None,
+                "specialists": None,
+                "skills": None,
+                "policies": None,
+            }
+        ],
+    }
+
+
+def make_body(payload, *, context=None, heading="## Provenance", short_sha=HEAD_SHA[:7], extra_prefix=""):
+    body = (
         f"{extra_prefix}\n{heading}\n\n"
         f"- HEAD `{short_sha}` (base `main`)\n\n"
         f"<!-- pr-provenance:v1\n{json.dumps(payload, indent=2)}\n-->\n"
     )
+    if context is not None:
+        body += f"\n<!-- pr-provenance-context:v1\n{json.dumps(context, indent=2)}\n-->\n"
+    return body
 
 
 def run_validator(body, *, expected_head=HEAD_SHA, expected_base="main", expected_mb=MERGE_BASE_SHA):
@@ -153,6 +201,200 @@ def python_canonical_digest12(payload):
 
 
 class PrProvenanceValidatorTests(unittest.TestCase):
+    def test_shared_known_answer_fixture_covers_digest_unknowns_and_revision_history(self):
+        raw = PARITY_FIXTURE_PATH.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), PARITY_FIXTURE_SHA256)
+        fixture = json.loads(raw)
+        payload, context = fixture["payload"], fixture["context"]
+        body = make_body(payload, context=context)
+        result = run_validator(body)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["digest"], fixture["expected"]["core_digest"])
+        self.assertEqual(result["contextDigest"], fixture["expected"]["context_digest"])
+        self.assertEqual(result["payload"]["revisions"][0]["head_sha"], PRIOR_SHA)
+        self.assertEqual(result["context"]["current"]["runtimes"][0]["version"], None)
+        self.assertIsNone(result["context"]["current"]["skills"])
+        self.assertIsNone(result["context"]["current"]["policies"])
+
+        core_meta = DELIVERY.REV.body_provenance(body)
+        authorship, revisions = DELIVERY.extract_authorship(
+            body,
+            payload["current"]["head_sha"],
+            "User",
+            {"merged": False, "latest": {"provenance": {"digest": core_meta["digest"]}}},
+            [],
+        )
+        self.assertEqual(authorship["witness_status"], "verified")
+        self.assertEqual(authorship["context_status"], "present")
+        self.assertEqual(authorship["context_witness_status"], "author_claimed_unwitnessed")
+        self.assertEqual(authorship["context_digest"], fixture["expected"]["context_digest"])
+        self.assertEqual(authorship["context"]["current"]["toolkit"]["version"], "1.3.0")
+        self.assertEqual(authorship["context"]["revisions"][0]["toolkit"]["version"], "1.2.1")
+        self.assertEqual({item["head_sha"] for item in revisions}, {payload["current"]["head_sha"], PRIOR_SHA})
+
+        invalid = copy.deepcopy(context)
+        invalid["current"]["head_sha"] = PRIOR_SHA
+        rejected = run_validator(make_body(payload, context=invalid))
+        self.assertFalse(rejected["ok"])
+        self.assertTrue(any("does not match" in error for error in rejected["errors"]))
+
+        stale_body = make_body(payload, context=invalid)
+        stale_missing = []
+        stale_authorship, _stale_revisions = DELIVERY.extract_authorship(
+            stale_body,
+            payload["current"]["head_sha"],
+            "User",
+            {"merged": False, "latest": {"provenance": {"digest": core_meta["digest"]}}},
+            stale_missing,
+        )
+        self.assertEqual(stale_authorship["context_status"], "invalid")
+        self.assertTrue(any(item["field"] == "pr_provenance_context_v1" for item in stale_missing))
+
+    def test_python_context_consumer_rejects_privacy_unhashable_values_and_deep_json(self):
+        context = make_valid_context()
+        core = make_valid_payload()
+        body = make_body(core, context=context)
+        authorship, revisions = DELIVERY.extract_authorship(
+            body,
+            HEAD_SHA,
+            "User",
+            {"merged": False, "latest": {"provenance": {"digest": DELIVERY.REV.body_provenance(body)["digest"]}}},
+            [],
+        )
+        self.assertEqual(authorship["context_status"], "present")
+        self.assertEqual({item["head_sha"] for item in revisions}, {HEAD_SHA, PRIOR_SHA})
+
+        cases = []
+        bad_runtime = copy.deepcopy(context)
+        bad_runtime["current"]["runtimes"] = [{"name": [], "version": None}]
+        cases.append(bad_runtime)
+        bad_id = copy.deepcopy(context)
+        bad_id["current"]["specialists"] = [{"id": {}, "version": "1.0"}]
+        cases.append(bad_id)
+        bad_revision = copy.deepcopy(context)
+        prior = copy.deepcopy(context["current"])
+        prior["head_sha"] = []
+        bad_revision["revisions"] = [prior]
+        cases.append(bad_revision)
+        bad_privacy = copy.deepcopy(context)
+        bad_privacy["current"]["skills"] = [{"id": "safe", "version": "/home/example/private"}]
+        cases.append(bad_privacy)
+
+        core_meta = DELIVERY.REV.body_provenance(body)
+        for bad_context in cases:
+            with self.subTest(context=bad_context):
+                bad_body = make_body(core, context=bad_context)
+                missing_data = []
+                result, _revisions = DELIVERY.extract_authorship(
+                    bad_body,
+                    HEAD_SHA,
+                    "User",
+                    {"merged": False, "latest": {"provenance": {"digest": core_meta["digest"]}}},
+                    missing_data,
+                )
+                self.assertEqual(result["context_status"], "invalid")
+                self.assertTrue(any(item["field"] == "pr_provenance_context_v1" for item in missing_data))
+
+        nested = "[" * 1100 + "null" + "]" * 1100
+        nested_body = (
+            "<!-- pr-provenance-context:v1 "
+            + json.dumps(context).replace('"skills": null', f'"skills": {nested}')
+            + " -->"
+        )
+        nested_result = DELIVERY.REV.body_provenance_context(nested_body, expected_head_sha=HEAD_SHA)
+        self.assertEqual(nested_result["status"], "invalid")
+
+    def test_platform_workflow_revision_requires_trusted_status_and_live_api_head_binding(self):
+        workflow_sha = "f" * 40
+        target_url = (
+            "https://github.com/mv2sa/example/actions/runs/42"
+            f"#mv2sa-workflow-sha={workflow_sha}"
+        )
+        statuses = [
+            {
+                "context": "mv2sa/pr-provenance",
+                "creator": {"login": "github-actions[bot]"},
+                "sha": HEAD_SHA,
+                "state": "success",
+                "created_at": "2026-12-21T20:05:00Z",
+                "target_url": target_url,
+            },
+            {
+                "context": "mv2sa/pr-provenance",
+                "creator": {"login": "not-github-actions[bot]"},
+                "sha": HEAD_SHA,
+                "state": "success",
+                "created_at": "2026-12-21T20:06:00Z",
+                "target_url": target_url.replace("/runs/42", "/runs/43"),
+            },
+            {
+                "context": "mv2sa/pr-provenance",
+                "creator": {"login": "github-actions[bot]"},
+                "sha": PRIOR_SHA,
+                "state": "success",
+                "created_at": "2026-12-21T20:07:00Z",
+                "target_url": target_url.replace("/runs/42", "/runs/44"),
+            },
+            {
+                "context": "mv2sa/pr-provenance",
+                "creator": {"login": "github-actions[bot]"},
+                "sha": HEAD_SHA,
+                "state": "success",
+                "created_at": "2026-12-21T20:08:00Z",
+                "target_url": "https://github.com/other/repo/actions/runs/45#mv2sa-workflow-sha=" + "1" * 40,
+            },
+        ]
+        found = DELIVERY.REV.hosted_workflow_revisions(statuses, HEAD_SHA, repo="mv2sa/example")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["commit_sha"], workflow_sha)
+
+        body = make_body(make_valid_payload())
+        digest = DELIVERY.REV.body_provenance(body)["digest"]
+        api_status = {
+            "id": 7001,
+            "context": "mv2sa/pr-provenance",
+            "state": "success",
+            "created_at": "2026-12-21T20:05:00Z",
+            "description": f"#42@main | OK v1 sha256:{digest}",
+            "creator": {"login": "github-actions[bot]"},
+            "target_url": target_url,
+        }
+        self.assertNotIn("sha", api_status)
+        pr = {
+            "number": 42,
+            "state": "open",
+            "draft": False,
+            "head": {"sha": HEAD_SHA, "ref": "feature"},
+            "base": {"ref": "main", "sha": OBS_BASE_SHA},
+            "user": {"login": "contributor", "type": "User"},
+            "labels": [],
+            "commits": 1,
+            "body": body,
+        }
+
+        def fake_gh(path, *, paginate=False):
+            if path == "repos/mv2sa/example/pulls/42":
+                return pr, None
+            if path == f"repos/mv2sa/example/commits/{HEAD_SHA}/statuses?per_page=100":
+                return [api_status], None
+            if "check-runs" in path:
+                return [{"check_runs": []}], None
+            if path == "repos/mv2sa/example":
+                return {"name": "example", "full_name": "mv2sa/example", "default_branch": "main"}, None
+            return [], None
+
+        with mock.patch.object(DELIVERY, "_gh_api_json", side_effect=fake_gh):
+            record = DELIVERY.collect_pr_live(
+                "mv2sa/example",
+                42,
+                central_reviewer={"status": "inactive", "login": None, "source": "test"},
+                include_prior_checks=False,
+            )
+        evidence = record["verification"]["hosted_workflow_revision_evidence"]
+        self.assertEqual(evidence["status"], "present")
+        self.assertEqual(evidence["revisions"][0]["commit_sha"], workflow_sha)
+        self.assertEqual(evidence["revisions"][0]["source"], "github_actions_job_context")
+
     def test_valid_ai_assisted_payload_matches_python_canonical_digest(self):
         payload = make_valid_payload()
         res = run_validator(make_body(payload))
@@ -179,6 +421,45 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         payload["revisions"] = []
         res = run_validator(make_body(payload))
         self.assertTrue(res["ok"], res)
+
+    def test_optional_context_is_head_bound_and_does_not_change_v1_digest(self):
+        payload = make_valid_payload()
+        context = make_valid_context()
+        old = run_validator(make_body(payload))
+        current = run_validator(make_body(payload, context=context))
+        self.assertTrue(old["ok"], old)
+        self.assertTrue(current["ok"], current)
+        self.assertEqual(current["digest"], old["digest"])
+        self.assertEqual(current["context"], context)
+        self.assertEqual(current["contextDigest"], python_canonical_digest12(context))
+        self.assertEqual(current["context"]["revisions"][0]["toolkit"]["version"], "1.2.1")
+
+        stale = copy.deepcopy(context)
+        stale["current"]["head_sha"] = "0" * 40
+        rejected = run_validator(make_body(payload, context=stale))
+        self.assertFalse(rejected["ok"])
+        self.assertTrue(any("context.current.head_sha" in error for error in rejected["errors"]))
+
+    def test_context_extension_rejects_privacy_duplicate_and_unknown_fields(self):
+        payload = make_valid_payload()
+
+        leaked = make_valid_context()
+        leaked["current"]["skills"] = [{"id": "private", "version": "/home/example/private"}]
+        rejected_leak = run_validator(make_body(payload, context=leaked))
+        self.assertFalse(rejected_leak["ok"])
+        self.assertTrue(any("sensitive local data" in error for error in rejected_leak["errors"]))
+
+        unknown = make_valid_context()
+        unknown["current"]["untrusted"] = "ignored?"
+        rejected_unknown = run_validator(make_body(payload, context=unknown))
+        self.assertFalse(rejected_unknown["ok"])
+        self.assertTrue(any("unknown keys" in error for error in rejected_unknown["errors"]))
+
+        duplicate = make_body(payload, context=make_valid_context())
+        duplicate += "\n<!-- pr-provenance-context:v1 {} -->\n"
+        rejected_duplicate = run_validator(duplicate)
+        self.assertFalse(rejected_duplicate["ok"])
+        self.assertTrue(any("multiple un-fenced" in error for error in rejected_duplicate["errors"]))
 
     def test_missing_telemetry_allows_unknown_models_with_explicit_reason(self):
         payload = make_valid_payload()
@@ -347,6 +628,11 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         conc = PROVENANCE_JOB["concurrency"]
         self.assertEqual(conc["group"], "pr-provenance-sha-${{ matrix.target-sha }}")
         self.assertFalse(conc["cancel-in-progress"])
+        self.assertEqual(
+            PROVENANCE_JOB["steps"][0]["env"]["HOSTED_WORKFLOW_SHA"],
+            "${{ job.workflow_sha }}",
+        )
+        self.assertIn("mv2sa-workflow-sha=${workflowSha}", VALIDATOR_JS)
         # Provenance depends on read-only `prepare` (NOT `intake`), so intake failures cannot skip provenance
         # and intake never writes mv2sa/pr-provenance outside the SHA concurrency group.
         self.assertEqual(PROVENANCE_JOB["needs"], "prepare")
@@ -357,6 +643,28 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertIn('action === "closed"', prepare_script)
         self.assertIn('action === "synchronize"', prepare_script)
         self.assertIn("context.payload.before", prepare_script)
+
+    def test_platform_workflow_sha_is_carried_only_in_status_target_url(self):
+        workflow_sha = "f" * 40
+        out = self._run_gate_orchestrator(
+            prs=[
+                {
+                    "number": 1,
+                    "draft": False,
+                    "user": {"login": "mv2sa", "type": "User"},
+                    "head": {"sha": HEAD_SHA},
+                    "base": {"ref": "main", "sha": OBS_BASE_SHA},
+                    "body": make_body(make_valid_payload()),
+                }
+            ],
+            perm_map={"mv2sa": {"permission": "admin"}},
+            workflow_sha=workflow_sha,
+        )
+        self.assertEqual(out["published"][-1]["state"], "success")
+        self.assertEqual(
+            out["published"][-1]["target_url"],
+            f"https://example.invalid/run/1#mv2sa-workflow-sha={workflow_sha}",
+        )
 
     def test_status_description_preserves_full_digest_for_128_char_base_ref(self):
         long_base = "release/" + ("a" * 120)
@@ -391,7 +699,15 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertIn(f"OK v1 sha256:{digest}", desc)
 
     def _run_gate_orchestrator(
-        self, *, prs, perm_map, scope="maintainers", enforcement="strict", pr_number=1, prs_sequence=None
+        self,
+        *,
+        prs,
+        perm_map,
+        scope="maintainers",
+        enforcement="strict",
+        pr_number=1,
+        prs_sequence=None,
+        workflow_sha=None,
     ):
         harness = (
             'const crypto = require("node:crypto");\n'
@@ -449,6 +765,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 provenanceScope: cfg.scope,
                 provenanceEnforcement: cfg.enforcement,
                 runUrl: "https://example.invalid/run/1",
+                workflowSha: cfg.workflowSha,
                 core,
               });
               process.stdout.write(JSON.stringify({ result, published, warnings }));
@@ -470,6 +787,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                         "scope": scope,
                         "enforcement": enforcement,
                         "prNumber": pr_number,
+                        "workflowSha": workflow_sha,
                     }
                 ),
             ],

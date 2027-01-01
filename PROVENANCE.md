@@ -98,6 +98,59 @@ A Profile A pull request description contains:
 
 Recursively sort all JSON object keys in ascending ASCII/UTF-16 code-point order, serialize compactly with no insignificant whitespace, hash the UTF-8 bytes with SHA-256, and take the first 12 lowercase hex characters (`sha256:<12-hex>`).
 
+## Optional Version Context (`pr-provenance-context:v1`)
+
+Profile A producers may append one optional, unfenced context block beside the
+existing v1 record. Its absence is valid for older producers. The strict
+`pr-provenance:v1` allowlist, canonical digest, commit-status witness, and
+revision history remain unchanged.
+
+```json
+{
+  "schema_version": 1,
+  "trust": "author_claimed",
+  "current": {
+    "head_sha": "<same 40-hex SHA as pr-provenance:v1 current.head_sha>",
+    "recorded_at": "<ISO-8601 UTC>",
+    "toolkit": { "version": "1.3.0", "commit_sha": null },
+    "runtimes": [{ "name": "opencode", "version": null }],
+    "specialists": null,
+    "skills": null,
+    "policies": null
+  },
+  "revisions": []
+}
+```
+
+`current` and each item in `revisions` have exactly the same snapshot fields.
+Context revisions must join to a matching prior v1 revision by `head_sha` and
+`recorded_at`; known context may be omitted for earlier v1 revisions.
+`toolkit` has a compact release `version` and a nullable 40-hex `commit_sha`.
+`runtimes` is `null` when unavailable, otherwise a list of known runtime names
+(`opencode`, `codex`, or `antigravity`) and nullable versions. `specialists`,
+`skills`, and `policies` are `null` when usage/version evidence is unavailable;
+an empty list means the producer observed none. List entries are `{ id,
+version }` with safe identifiers and known versions only. A Toolkit specialist
+is listed only when its observed agent ID matches a file in the verified
+installed release manifest. Skills and effective local policies are not
+inferred from installed configuration. A prior context snapshot is archived
+only when present and valid; pre-context versions remain unknown.
+
+This extension is author-claimed and is **not covered by** the v1 status
+witness. Consumers validate its shape, privacy, and current-head binding, but
+must retain its separate `author_claimed_unwitnessed` trust label. It does not
+change `pr-provenance:v1` digest semantics or upstream `--format upstream`
+output. Consumers may compute the same canonical 12-hex digest for parity
+checks, but that digest is not a platform witness.
+
+The reusable `pr-intake.yml` workflow records its called-workflow SHA from
+GitHub's platform `job.workflow_sha` context in the fragment of the existing
+`mv2sa/pr-provenance` status target URL. Consumers accept it only from the
+trusted GitHub Actions status on the exact PR head. This revision evidence is
+separate from author-provided context; older runs or unavailable platform
+fields remain unknown. Never infer the called workflow revision from the PR
+body or from the caller's workflow SHA.
+
 ## `pr-review-provenance:v1` Hosted `/review` Marker
 
 For `model`, `models` and `delta-models`, append a supported variant such as

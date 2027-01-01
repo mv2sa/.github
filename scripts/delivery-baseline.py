@@ -661,6 +661,10 @@ def extract_authorship(
         },
         "coarse_tokens_present": False,
         "claimed_revisions_count": 0,
+        "context_status": "absent",
+        "context_digest": None,
+        "context_witness_status": "not_applicable",
+        "context": None,
     }
 
     if unterminated or body_meta["status"] != "present" or len(blocks) != 1:
@@ -695,6 +699,35 @@ def extract_authorship(
             "detail": None,
         })
         return base_out, []
+
+    context_current = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+    raw_context_revisions = payload.get("revisions") if isinstance(payload.get("revisions"), list) else []
+    expected_context_revisions = {
+        item.get("head_sha"): item.get("recorded_at")
+        for item in raw_context_revisions
+        if isinstance(item, dict)
+        and isinstance(item.get("head_sha"), str)
+        and isinstance(item.get("recorded_at"), str)
+    }
+    context_meta = REV.body_provenance_context(
+        pr_body,
+        expected_head_sha=pr_head_sha,
+        expected_recorded_at=context_current.get("recorded_at"),
+        expected_revision_records=expected_context_revisions,
+    )
+    base_out["context_status"] = context_meta["status"]
+    base_out["context_digest"] = context_meta["digest"]
+    if context_meta["status"] == "present":
+        base_out["context_witness_status"] = "author_claimed_unwitnessed"
+        base_out["context"] = context_meta["payload"]
+    elif context_meta["status"] not in ("absent",):
+        base_out["context_witness_status"] = "invalid"
+        missing_data.append({
+            "section": "authorship",
+            "field": "pr_provenance_context_v1",
+            "reason": f"context_block_{context_meta['status']}",
+            "detail": None,
+        })
 
     if has_privacy_leak(payload):
         missing_data.append({
@@ -3938,6 +3971,15 @@ def build_delivery_record(
         statuses_available=statuses_available,
         missing_data=missing_data,
     )
+    hosted_workflow_revisions = REV.hosted_workflow_revisions(d_statuses, pr_head_sha, repo=repo)
+    verification_section["hosted_workflow_revision_evidence"] = {
+        "trust": "platform_verified",
+        "status": "present" if hosted_workflow_revisions else "unknown",
+        "revisions": [
+            {**revision, "repo": repo}
+            for revision in hosted_workflow_revisions
+        ],
+    }
 
     # Strip internal-only check specs from serialized policy section after verification consumes them.
     policy_section.pop("_required_check_specs", None)
@@ -4531,7 +4573,11 @@ def collect_pr_live(
         if st_err is not None:
             endpoint_errors.append({"section": "verification", "field": "commit_statuses", **st_err})
         else:
-            statuses = st_data or []
+            statuses = [
+                {**status, "sha": head_sha}
+                for status in (st_data or [])
+                if isinstance(status, dict)
+            ]
             statuses_available = True
 
     resolved_central = central_reviewer

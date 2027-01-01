@@ -6,10 +6,12 @@ PRs. Unknown metadata stays `"unknown"`; nothing is inferred from defaults or wa
 """
 import argparse
 import base64
+from datetime import datetime
 import hashlib
 import json
 import re
 import subprocess
+from urllib.parse import parse_qs, urlsplit
 
 UNKNOWN = "unknown"
 GATE_CONTEXT = "mv2sa/review-gate"
@@ -229,8 +231,8 @@ def _strip_fences(text):
     return "\n".join(kept)
 
 
-def _blocks(text):
-    """Port of provExtractBlocksAndVisible: skips inline code spans; returns (blocks, unterminated)."""
+def _blocks(text, marker="pr-provenance:v1"):
+    """Port of provExtractBlocksAndVisible for one marker; skips inline code spans."""
     blocks, idx, unterminated = [], 0, False
     while idx < len(text):
         opened, tick = text.find("<!--", idx), text.find("`", idx)
@@ -245,13 +247,294 @@ def _blocks(text):
             break
         close = text.find("-->", opened + 4)
         if close < 0:
-            unterminated = bool(re.match(r"^\s*pr-provenance:v1(?:\s|$)", text[opened + 4:]))
+            unterminated = bool(
+                re.match(rf"^\s*{re.escape(marker)}(?:\s|$)", text[opened + 4:])
+            )
             break
-        found = re.match(r"^\s*pr-provenance:v1\s+([\s\S]*)$", text[opened + 4:close])
+        found = re.match(rf"^\s*{re.escape(marker)}\s+([\s\S]*)$", text[opened + 4:close])
         if found:
             blocks.append(found[1])
         idx = close + 3
     return blocks, unterminated
+
+
+PROVENANCE_CONTEXT_MARKER = "pr-provenance-context:v1"
+PROVENANCE_WORKFLOW_NAME = "mv2sa/.github/.github/workflows/pr-intake.yml"
+PROVENANCE_WORKFLOW_SHA_FRAGMENT = "mv2sa-workflow-sha"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+CONTEXT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,79}$")
+CONTEXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+CONTEXT_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+CONTEXT_SECRET_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)"
+)
+CONTEXT_PATH_RE = re.compile(r"(?:/home/|/Users/|[A-Za-z]:[/\\])")
+CONTEXT_SESSION_RE = re.compile(r"\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b")
+
+
+def _context_exact_keys(value, expected, label, errors):
+    if not isinstance(value, dict):
+        errors.append(f"{label} must be an object")
+        return False
+    missing = sorted(set(expected) - set(value))
+    extra = sorted(set(value) - set(expected))
+    if missing:
+        errors.append(f"{label} missing keys: {', '.join(missing)}")
+    if extra:
+        errors.append(f"{label} has unknown keys: {', '.join(extra)}")
+    return not missing and not extra
+
+
+def _context_version(value):
+    return value is None or (
+        isinstance(value, str) and CONTEXT_VERSION_RE.fullmatch(value) is not None
+    )
+
+
+def _context_timestamp(value):
+    if not isinstance(value, str) or not CONTEXT_TIMESTAMP_RE.fullmatch(value):
+        return False
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%dT%H:%M:%SZ") == value
+    except ValueError:
+        return False
+
+
+def _context_has_privacy_leak(value):
+    if isinstance(value, str):
+        return bool(
+            CONTEXT_SECRET_RE.search(value)
+            or CONTEXT_PATH_RE.search(value)
+            or CONTEXT_SESSION_RE.search(value)
+        )
+    if isinstance(value, list):
+        return any(_context_has_privacy_leak(item) for item in value)
+    if isinstance(value, dict):
+        return any(_context_has_privacy_leak(k) or _context_has_privacy_leak(v) for k, v in value.items())
+    return False
+
+
+def validate_provenance_context(
+    payload,
+    *,
+    expected_head_sha=None,
+    expected_recorded_at=None,
+    expected_revision_records=None,
+):
+    """Validate the optional context extension without changing the v1 core digest."""
+    errors = []
+    if _context_has_privacy_leak(payload):
+        errors.append("context contains secret-like data, a local path, or a raw session/message ID")
+    if not _context_exact_keys(payload, ("schema_version", "trust", "current", "revisions"), "context", errors):
+        return errors
+    if isinstance(payload["schema_version"], bool) or payload["schema_version"] != 1:
+        errors.append("context.schema_version must be 1")
+    if payload["trust"] != "author_claimed":
+        errors.append('context.trust must be "author_claimed"')
+
+    def validate_snapshot(snapshot, label):
+        if not _context_exact_keys(
+            snapshot,
+            ("head_sha", "recorded_at", "toolkit", "runtimes", "specialists", "skills", "policies"),
+            label,
+            errors,
+        ):
+            return
+        head = snapshot["head_sha"]
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
+            errors.append(f"{label}.head_sha must be a 40-character lowercase SHA")
+        if not _context_timestamp(snapshot["recorded_at"]):
+            errors.append(f"{label}.recorded_at must be an ISO-8601 UTC timestamp")
+
+        toolkit = snapshot["toolkit"]
+        if _context_exact_keys(toolkit, ("version", "commit_sha"), f"{label}.toolkit", errors):
+            if not isinstance(toolkit["version"], str) or not CONTEXT_VERSION_RE.fullmatch(toolkit["version"]):
+                errors.append(f"{label}.toolkit.version is invalid")
+            commit_sha = toolkit["commit_sha"]
+            if commit_sha is not None and (not isinstance(commit_sha, str) or not SHA_RE.fullmatch(commit_sha)):
+                errors.append(f"{label}.toolkit.commit_sha must be null or a 40-character lowercase SHA")
+
+        runtimes = snapshot["runtimes"]
+        if runtimes is not None:
+            if not isinstance(runtimes, list) or len(runtimes) > 16:
+                errors.append(f"{label}.runtimes must be null or an array of at most 16 entries")
+            else:
+                seen_runtime_names = set()
+                for idx, runtime in enumerate(runtimes):
+                    item_label = f"{label}.runtimes[{idx}]"
+                    if not _context_exact_keys(runtime, ("name", "version"), item_label, errors):
+                        continue
+                    runtime_name = runtime["name"]
+                    if not isinstance(runtime_name, str):
+                        errors.append(f"{item_label}.name is invalid")
+                    elif runtime_name not in ("opencode", "codex", "antigravity"):
+                        errors.append(f"{item_label}.name is unsupported")
+                    if not _context_version(runtime["version"]):
+                        errors.append(f"{item_label}.version is invalid")
+                    if isinstance(runtime_name, str) and runtime_name in seen_runtime_names:
+                        errors.append(f"{item_label}.name is duplicated")
+                    elif isinstance(runtime_name, str) and runtime_name in ("opencode", "codex", "antigravity"):
+                        seen_runtime_names.add(runtime_name)
+
+        for field, cap in (("specialists", 64), ("skills", 128), ("policies", 32)):
+            entries = snapshot[field]
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or len(entries) > cap:
+                errors.append(f"{label}.{field} must be null or an array of at most {cap} entries")
+                continue
+            seen_ids = set()
+            for idx, entry in enumerate(entries):
+                item_label = f"{label}.{field}[{idx}]"
+                if not _context_exact_keys(entry, ("id", "version"), item_label, errors):
+                    continue
+                item_id, version = entry["id"], entry["version"]
+                if not isinstance(item_id, str) or not CONTEXT_ID_RE.fullmatch(item_id):
+                    errors.append(f"{item_label}.id is invalid")
+                elif item_id in seen_ids:
+                    errors.append(f"{item_label}.id is duplicated")
+                elif isinstance(item_id, str) and CONTEXT_ID_RE.fullmatch(item_id):
+                    seen_ids.add(item_id)
+                if not isinstance(version, str) or not CONTEXT_VERSION_RE.fullmatch(version):
+                    errors.append(f"{item_label}.version is invalid")
+
+    current = payload["current"]
+    validate_snapshot(current, "context.current")
+    current_head = current.get("head_sha") if isinstance(current, dict) else None
+    if expected_head_sha and current_head != expected_head_sha:
+        errors.append("context.current.head_sha does not match the PR head")
+    if expected_recorded_at and isinstance(current, dict) and current.get("recorded_at") != expected_recorded_at:
+        errors.append("context.current.recorded_at does not match pr-provenance:v1")
+
+    revisions = payload["revisions"]
+    if not isinstance(revisions, list) or len(revisions) > 64:
+        errors.append("context.revisions must be an array of at most 64 entries")
+    else:
+        seen_revisions = set()
+        seen_heads = set()
+        for idx, revision in enumerate(revisions):
+            validate_snapshot(revision, f"context.revisions[{idx}]")
+            if isinstance(revision, dict):
+                revision_head = revision.get("head_sha")
+                revision_recorded_at = revision.get("recorded_at")
+                if isinstance(revision_head, str) and isinstance(revision_recorded_at, str):
+                    identity = (revision_head, revision_recorded_at)
+                    if identity in seen_revisions:
+                        errors.append(f"context.revisions[{idx}] duplicates an earlier snapshot")
+                    seen_revisions.add(identity)
+                if isinstance(revision_head, str):
+                    if revision_head in seen_heads:
+                        errors.append(f"context.revisions[{idx}].head_sha is duplicated")
+                    seen_heads.add(revision_head)
+                if revision_head == current_head and revision_recorded_at == (
+                    current.get("recorded_at") if isinstance(current, dict) else None
+                ):
+                    errors.append(f"context.revisions[{idx}] duplicates the current snapshot")
+                if expected_revision_records is not None and isinstance(revision_head, str):
+                    expected_at = expected_revision_records.get(revision_head)
+                    if expected_at is None:
+                        errors.append(f"context.revisions[{idx}] is not present in pr-provenance:v1 revisions")
+                    elif revision_recorded_at != expected_at:
+                        errors.append(f"context.revisions[{idx}].recorded_at does not match pr-provenance:v1")
+    return errors
+
+
+def body_provenance_context(
+    body,
+    *,
+    expected_head_sha=None,
+    expected_recorded_at=None,
+    expected_revision_records=None,
+):
+    """Return the optional context payload and its author-claimed canonical digest."""
+    blocks, unterminated = _blocks(_strip_fences(body or ""), PROVENANCE_CONTEXT_MARKER)
+    if unterminated:
+        return dict(status="invalid", digest=None, payload=None, errors=["unterminated context block"])
+    if not blocks:
+        return dict(status="absent", digest=None, payload=None, errors=[])
+    if len(blocks) > 1:
+        return dict(status="multiple", digest=None, payload=None, errors=["multiple context blocks"])
+    if len(blocks[0].encode("utf-8")) > 16384:
+        return dict(status="invalid", digest=None, payload=None, errors=["context block exceeds 16384 bytes"])
+    try:
+        payload = json.loads(blocks[0])
+    except (ValueError, TypeError, RecursionError):
+        return dict(status="invalid", digest=None, payload=None, errors=["invalid context JSON"])
+    try:
+        errors = validate_provenance_context(
+            payload,
+            expected_head_sha=expected_head_sha,
+            expected_recorded_at=expected_recorded_at,
+            expected_revision_records=expected_revision_records,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return dict(status="invalid", digest=None, payload=None, errors=["invalid context structure"])
+    if errors:
+        return dict(status="invalid", digest=None, payload=None, errors=errors)
+    return dict(status="present", digest=digest12(payload), payload=payload, errors=[])
+
+
+def hosted_workflow_revisions(statuses, head_sha, repo=None):
+    """Extract only bot-published reusable-workflow SHAs from provenance status URLs."""
+    if not isinstance(statuses, list) or not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha):
+        return []
+    if repo is not None and (
+        not isinstance(repo, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+", repo) is None
+    ):
+        return []
+    out, seen = [], set()
+    for status in statuses:
+        if not isinstance(status, dict) or status.get("context") != PROVENANCE_CONTEXT or not _is_trusted_status(status):
+            continue
+        if status.get("sha") != head_sha:
+            continue
+        target_url = status.get("target_url")
+        if not isinstance(target_url, str):
+            continue
+        try:
+            parsed = urlsplit(target_url)
+            fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            continue
+        expected_path = (
+            rf"/{re.escape(repo)}/actions/runs/[1-9][0-9]*"
+            if repo is not None
+            else r"/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/actions/runs/[1-9][0-9]*"
+        )
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or re.fullmatch(expected_path, parsed.path) is None
+        ):
+            continue
+        shas = fragment.get(PROVENANCE_WORKFLOW_SHA_FRAGMENT) or []
+        if (
+            set(fragment) != {PROVENANCE_WORKFLOW_SHA_FRAGMENT}
+            or len(shas) != 1
+            or not SHA_RE.fullmatch(shas[0])
+        ):
+            continue
+        timestamp = status.get("created_at")
+        if not _context_timestamp(timestamp):
+            timestamp = None
+        state = status.get("state")
+        state = state if state in ("pending", "success", "failure", "error") else UNKNOWN
+        item = {
+            "workflow": PROVENANCE_WORKFLOW_NAME,
+            "commit_sha": shas[0],
+            "timestamp_utc": timestamp,
+            "status": state,
+            "source": "github_actions_job_context",
+        }
+        key = (item["commit_sha"], item["timestamp_utc"], item["status"])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return sorted(out, key=lambda item: (item["timestamp_utc"] or "", item["commit_sha"], item["status"]))
 
 
 def body_provenance(body):
