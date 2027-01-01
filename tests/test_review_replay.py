@@ -65,7 +65,10 @@ class ReviewReplayTests(unittest.TestCase):
             ["status", GATE, HEAD, "pending"], ["label+", "size:XS"],
             ["label+", "review:needed"], ["status", GATE, HEAD, "failure"],
         ])
-        replay.assessment(COPILOT)
+        replay.assessment(
+            COPILOT,
+            "### Changes requested\nP1: Validate the response before using it.",
+        )
         self.assertEqual(replay.scan(), [])
         command = replay.request()
         [target] = replay.scan()
@@ -534,6 +537,27 @@ class ReviewReplayTests(unittest.TestCase):
                 self.assertEqual(replay.collect()["evidence"], [])
                 self.assertEqual(replay.route(policy, target=target, attempt=2)["effects"], [])
 
+    def test_copilot_failure_after_secondary_reservation_resumes_same_assignment(self):
+        replay = Replay()
+        policy = rotation_policy("sourcery")
+        [target] = replay.scan(policy)
+        interrupted = replay.route(policy, target=target, fault=fault("issues.createComment", at=2))
+        self.assertIn("503", interrupted["error"])
+        self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
+        self.assertEqual(review_records(replay, "<!-- mv2sa-dispatch:"), [])
+
+        replay.assessment(
+            COPILOT,
+            "Copilot was unable to review this pull request because of a processing error.",
+        )
+        [resumed] = replay.scan(policy)
+        self.assertEqual(resumed, target)
+        dispatched = replay.route(policy, target=resumed, run=20)
+        self.assertEqual(self.effects(dispatched).count(["label+", "sourcery-review"]), 1)
+        self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
+        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
+        self.assertEqual(replay.scan(policy), [])
+
     def test_head_changes_during_selection_forbid_stale_dispatch(self):
         for read, reservations, receipts in ((2, 0, 0), (4, 1, 1)):
             with self.subTest(live_read=read):
@@ -668,6 +692,84 @@ class ReviewReplayTests(unittest.TestCase):
                 self.assertEqual(self.effects(result), [])
                 self.assertEqual(result["outputs"], {})
         self.assertEqual(replay.collect()["evidence"], [])
+
+    def test_first_round_copilot_pending_findings_and_explicit_rereview(self):
+        initial_activity = [{"after": HEAD, "timestamp": "2026-01-01T23:59:50Z"}]
+
+        absent = Replay()
+        absent.advance(1800)
+        [target] = absent.scan(activity=initial_activity)
+        self.assertEqual((target["trigger"], target["head_sha"]), ("copilot_fallback", HEAD))
+
+        actionable = Replay()
+        actionable.assessment(
+            COPILOT,
+            "### Changes requested\nP1: Validate the response before using it.",
+        )
+        actionable.advance(1800)
+        self.assertEqual(actionable.scan(activity=initial_activity), [])
+        [completed] = actionable.collect()["evidence"]
+        self.assertEqual((completed["head"], completed["state"], completed["current"]), (HEAD, "COMMENTED", True))
+        actionable.pr["head"]["sha"] = NEXT_HEAD
+        self.assertEqual(actionable.scan(activity=[{
+            "after": NEXT_HEAD,
+            "timestamp": timestamp(actionable.state["now"]),
+        }]), [])
+        [prior] = actionable.collect()["evidence"]
+        self.assertEqual((prior["head"], prior["current"]), (HEAD, False))
+        self.assertEqual(actionable.collect()["revisions"], [{
+            "head": HEAD,
+            "final": False,
+            "reviews": [{"source": "review", "id": prior["id"]}],
+        }])
+
+        pending = Replay()
+        pending.assessment(COPILOT, state="PENDING")
+        pending.advance(1800)
+        self.assertEqual(pending.scan(activity=initial_activity), [])
+        pending_collected = pending.collect()
+        self.assertEqual(pending_collected["evidence"], [])
+        self.assertEqual(pending_collected["revisions"], [])
+        self.assertEqual(
+            [(review["commit_id"], review["state"]) for review in pending.state["reviews"]],
+            [(HEAD, "PENDING")],
+        )
+        pending.pr["head"]["sha"] = NEXT_HEAD
+        self.assertEqual(pending.scan(activity=[{
+            "after": NEXT_HEAD,
+            "timestamp": timestamp(pending.state["now"]),
+        }]), [])
+
+        rereview = Replay()
+        rereview.assessment(COPILOT, "First-round assessment completed.", head=HEAD)
+        rereview.set_draft(True)
+        rereview.pr["head"]["sha"] = NEXT_HEAD
+        rereview.set_draft(False)
+        rereview.advance(1800)
+        rereview.pr["requested_reviewers"] = [{"login": COPILOT}]
+        rereview_activity = [{"after": NEXT_HEAD, "timestamp": "2026-01-02T00:00:02Z"}]
+        self.assertEqual(rereview.scan(activity=rereview_activity), [])
+        rereview.pr["requested_reviewers"] = []
+        rereview.assessment(COPILOT, "Later-head assessment completed.", head=NEXT_HEAD)
+        self.assertEqual(rereview.scan(activity=rereview_activity), [])
+        self.assertEqual(
+            [(review["head"], review["state"], review["current"]) for review in rereview.collect()["evidence"]],
+            [(HEAD, "COMMENTED", False), (NEXT_HEAD, "COMMENTED", True)],
+        )
+
+        failed_rereview = Replay()
+        failed_rereview.assessment(COPILOT, "First-round assessment completed.", head=HEAD)
+        failed_rereview.pr["head"]["sha"] = NEXT_HEAD
+        failed_rereview.pr["requested_reviewers"] = [{"login": COPILOT}]
+        self.assertEqual(failed_rereview.scan(), [])
+        failed_rereview.pr["requested_reviewers"] = []
+        failed_rereview.assessment(
+            COPILOT,
+            "Copilot was unable to review this pull request because of a processing error.",
+            head=NEXT_HEAD,
+        )
+        [target] = failed_rereview.scan()
+        self.assertEqual((target["trigger"], target["head_sha"]), ("copilot_fallback", NEXT_HEAD))
 
     def test_draft_push_before_ready_is_eligible_for_first_ready_fallback(self):
         replay = Replay(draft=True)

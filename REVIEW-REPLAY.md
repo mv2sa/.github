@@ -41,10 +41,53 @@ permission, environment binding and caller checks.
 | --- | --- |
 | Ready, findings, correction, authorized re-review, Draft, close/reopen; delayed and duplicate deliveries | Intake is the single review-gate writer. A late Draft event respects live readiness. A historical verdict or approval cannot clear a new head; old review evidence survives. [Gate contract](LABELS.md), [mode replay](RECONCILE.md). |
 | Overlapping technical and owner label events; same-head invalidation; missing required status | Preserve unrelated labels and bind each approval separately. A technical pass cannot supply sensitive-path sign-off. A green review or later status cannot replace a required at-merge status. [#72](https://github.com/mv2sa/.github/pull/72), [#81](https://github.com/mv2sa/.github/pull/81). |
-| Native Copilot pending, absent, failed, reviewed or late; watcher, central and manual overlap | GitHub owns native Copilot. Outside rotation, fallback needs current failure or first-ready evidence, and rechecks before work. A later push alone does not justify fallback. A rotation receipt fences legacy dispatch even if the watcher signal itself is eligible. [#69](https://github.com/mv2sa/.github/pull/69), [rotation policy](REVIEW.md). |
+| Native Copilot pending, absent, failed, actionable, explicitly re-requested, reviewed or late; watcher, central and manual overlap | GitHub owns native Copilot. Outside rotation, fallback needs a current-head failure or first-ready evidence, and rechecks before work. An actionable first-round review remains a completed Copilot assessment, while a pending first-round review and a later push alone do not justify fallback. An explicit later re-review is evaluated on its own head. A rotation receipt fences legacy dispatch even if the watcher signal itself is eligible. [#69](https://github.com/mv2sa/.github/pull/69), [rotation policy](REVIEW.md). |
 | CodeRabbit skip layouts and positive label; Sourcery temporary label; HeyDeer command; retired CodeAnt history | One persistent secondary, qualified for the actual sender. A positive label/command is a trigger, and a skip or receipt proves no completed review. Preserve Sourcery's assignment after trigger removal and CodeAnt's old records without selecting it. [CodeRabbit pilot](https://github.com/mv2sa/.github/issues/70), [account qualification evidence](REVIEW.md). |
-| Assignment, pending dispatch, started worker, denied publication and intake interruption | Resume a reservation only at its original comparison without a trigger receipt. A pending receipt is uncertain and prevents resend. Retry intake from durable verdict/status evidence, and bound the cooldown, dispatch retries and approval-revocation wait. [#74](https://github.com/mv2sa/.github/pull/74), [#84](https://github.com/mv2sa/.github/pull/84). |
+| Assignment before Copilot failure; pending dispatch, started worker, denied publication and intake interruption | Resume a reservation only at its original comparison without a trigger receipt. A pending receipt is uncertain and prevents resend. Copilot failure arriving after reservation resumes that same secondary instead of creating another assignment. Retry intake from durable verdict/status evidence, and bound the cooldown, dispatch retries and approval-revocation wait. [#74](https://github.com/mv2sa/.github/pull/74), [#84](https://github.com/mv2sa/.github/pull/84). |
 | Custom inference refusal, uncertain provider work, expired route, missing coverage; fork/manual authorization; advisory self-intake | Providers share the custom identity. Only a refusal before work can try the next rotation provider; an incomplete attempt cannot approve. The reviewed comparison, reviewed coverage and publisher matter. An author claim or unverified reviewer identity doesn't supply independent coverage. [#86](https://github.com/mv2sa/.github/pull/86), [provenance contract](PROVENANCE.md). |
+
+## Transition ownership and review state (1.5/1.6)
+
+| Transition or state | Owner | Replay evidence |
+| --- | --- | --- |
+| Draft, ready, reopen, close, and current revision | GitHub owns PR state; intake reconciles the live PR and its exact-head gate status. Central discovery observes the ready transition only for initial silent-skip eligibility. | `test_rapid_pushes_draft_close_reopen_and_stale_approval`; `test_draft_push_before_ready_is_eligible_for_first_ready_fallback`. |
+| Native Copilot request and execution | GitHub/Copilot. Central discovery is an observer and does not turn every later push into another native review request. | `test_copilot_pending_absent_failure_and_late_success`; `test_first_round_copilot_pending_findings_and_explicit_rereview`; `test_silent_later_push_is_not_a_missed_first_ready_review`. |
+| Manual request | A maintainer creates the `/review` request; central discovery and the review gate validate the request and pin it to the current comparison. | `test_findings_correction_and_authorized_review_through_intake`; `test_legacy_claim_denial_is_not_execution_and_needs_a_new_request`. |
+| Secondary selection, reservation, and dispatch | Central rotation owns the stable secondary slot. The review router records the comparison-bound reservation before dispatch, then resumes only from that reservation or a durable dispatch receipt. | `test_copilot_failure_after_secondary_reservation_resumes_same_assignment`; `test_restart_from_reservation_and_uncertain_dispatch`; `test_rotation_fences_central_watcher_and_manual_legacy_paths`. |
+| Failure, inactivity, suppression, and completion classification | Central discovery classifies current-head failure and first-ready absence from GitHub review, request, timeline, and branch-activity evidence. The review gate rechecks the live PR before doing work. | `test_copilot_pending_absent_failure_and_late_success`; `test_first_round_copilot_pending_findings_and_explicit_rereview`; `test_silent_later_push_is_not_a_missed_first_ready_review`. |
+| Benchmark selection | Central discovery selects only the configured sample; the benchmark route does not grant normal review-gate approval. | `test_discover_samples_blind_benchmark_prs_when_copilot_succeeded` in `tests/test_central_review.py`. |
+| Disposition and approval | Intake owns gate-label/status reconciliation. A technical verdict cannot impersonate owner trade-off approval; an approval is bound to the current comparison. | `test_out_of_order_review_and_tradeoff_decisions`; `test_sensitive_technical_review_does_not_supply_human_signoff`; `test_at_merge_coverage_and_required_status_are_independent`. |
+
+State distinctions are explicit: pending requests or pending reviews are not failures; a current-head quota/error review is a failure; expected-but-absent is limited to the first-ready comparison after the grace period with GitHub branch-activity proof; suppression includes drafts, active Copilot requests, forks, already-completed first-round reviews, and rotation-owned work; a substantive review is completed only for the revision it names. A later push invalidates final-head coverage but does not erase first-round evidence.
+
+## Caller-level serialization boundary
+
+The reusable `pr-intake.yml` `intake` job has no concurrency key of its own. The
+verified callers provide different outer protections:
+
+| Caller | Verified serialization | Boundary |
+| --- | --- | --- |
+| `mv2sa/agent-toolkit` `.github/workflows/pr-intake.yml` at `5501311ae1f066cffca423a48d960081fb0b478a` | Workflow-level group `pr-intake-${{ github.event.pull_request.number || inputs.pr-number }}`, `cancel-in-progress: false`. | The default single-pending queue can replace an older pending run with a newer one; it is not a lossless event queue. |
+| `mv2sa/.github` `.github/workflows/self-intake.yml` at `36a667c5283f1d5cf91a267bbd55202c7de79b95` | Calls intake with `provenance-only: true` and `enable-review-gate: false`; provenance writes are serialized per target HEAD SHA. | This caller does not run label or review-gate reconciliation, so it is not evidence of serialization for those writes. |
+| Central review worker | `pr-review.yml` queues the review job per target repository and PR; its assignment gate has a separate per-repository lock. | These locks bound review work and assignment, not a universal lock inside the reusable intake job. |
+
+GitHub documents that concurrency groups are shared across workflows in a
+repository, are case-insensitive, and, with the default single-pending queue,
+replace an existing pending run when another run joins the group. See
+[GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+The Toolkit group is therefore not a lossless event queue, and one caller's
+group name does not establish compatibility or collision safety for every
+enrolled repository.
+
+The replay exercises ordered deliveries and API interleavings, not scheduler
+queue replacement or cross-caller concurrency. Existing evidence verifies the
+logical owner and event behavior for the covered paths; it does not prove a
+universal reusable-workflow serialization guarantee. No inspected replay
+demonstrates a false approval or extra inference caused by that boundary, so a
+universal intake lock is a separate hardening follow-up, not a completed
+acceptance claim. Revisit it only with the full caller inventory, including
+pending-run replacement and concurrency-group collision checks, or a concrete
+incorrect-effect reproduction.
 
 The earlier tests still cover algorithm and wiring details (including the #81
 same-head supersession regression). The replay adds ordered handoffs: durable
