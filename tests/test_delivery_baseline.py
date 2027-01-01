@@ -3265,6 +3265,38 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
                 self.assertFalse(record["merge"]["approved_on_final_at_merge"])
                 self.assertEqual(record["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
 
+    def test_later_unbound_blocker_does_not_preserve_older_approval(self):
+        snap = _full_snapshot(with_agent_spans=True)
+        prior_approval = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T10:32:00Z",
+            mode="delta",
+        )
+        unbound_blocker = _custom_review_comment(
+            50015,
+            head=H2,
+            verdict="needs-changes",
+            round_num=3,
+            created_at="2026-01-01T10:33:00Z",
+            mode="delta",
+        )
+        marker = "<!-- pr-review-meta "
+        prefix, payload = unbound_blocker["body"].split(marker, 1)
+        payload, suffix = payload.split(" -->", 1)
+        metadata = json.loads(payload)
+        metadata.pop("baseSha")
+        unbound_blocker["body"] = (
+            prefix + marker + json.dumps(metadata) + " -->" + suffix
+        )
+        snap["comments"] = [prior_approval, unbound_blocker]
+        _refresh_snapshot_comment_edit_statuses(snap)
+
+        record = db.build_from_snapshot(snap)
+        self.assertFalse(record["merge"]["approved_on_final_at_merge"])
+
 
 if __name__ == "__main__":
     unittest.main()
