@@ -2445,6 +2445,54 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertEqual(len(roll_alias["overall"]["amortized_benchmark_summary"]["cost_pools_observed"]), 1)
         self.assertTrue(roll_alias["overall"]["amortized_benchmark_summary"]["amortized_share_exceeds_denominator"])
 
+        #    (f) Round-3 Copilot fixes:
+        #        - Clone-local git_history_status (`complete` vs `incomplete` shallow clone) MUST share ONE cost pool!
+        #        - Missing upkeep OR denominator-free upkeep with unrecorded effort MUST mark subscription_usage unknown!
+        #        - Subscription rollups MUST aggregate tokens in private mode and redact tokens + set status=`redacted` in public_safe!
+        up_shallow = dc.normalize_benchmark_upkeep({
+            "schema_version": 1, "scope": {"revision": "e" * 40},
+            "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 3.0, "partial_recorded_usd": None},
+                       "development_upkeep": {"active_agent_effort_recorded": True, "git_history_status": "incomplete", "git_history_reason": "shallow clone"}},
+        })
+        assert up_shallow is not None
+        self.assertEqual(up_head["upkeep_digest"], up_shallow["upkeep_digest"])
+
+        rec_no_up = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=41, authorship_mode="manual_only", dev_entries=[]))
+        self.assertEqual(rec_no_up["categories"]["amortized_benchmark"]["subscription_usage"]["status"], "unknown")
+        up_unrec = dc.normalize_benchmark_upkeep({
+            "schema_version": 1, "scope": {"revision": "f" * 40},
+            "totals": {"reports": 1, "inference": {"reports_with_known_total": 1, "reports_with_partial_total": 0, "reports_with_unknown_total": 0, "known_estimated_usd": 1.0, "partial_recorded_usd": None},
+                       "development_upkeep": {"active_agent_effort_recorded": False, "git_history_status": "complete"}},
+        })
+        rec_no_den_sub = dc.build_cost_record(_baseline_fixture(repo="mv2sa/alpha", number=42, authorship_mode="manual_only", dev_entries=[]), benchmark_upkeep=up_unrec)
+        self.assertEqual(rec_no_den_sub["categories"]["amortized_benchmark"]["subscription_usage"]["status"], "unknown")
+
+        billing_sub_tok = dc.normalize_billing_config({
+            "providers": {"github-copilot": {"billing_mode": "subscription", "subscription_included_zero_marginal": True}},
+        })
+        base_st = _baseline_fixture(
+            repo="mv2sa/alpha",
+            number=43,
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["github-copilot/gpt-6.2-sol"], "attempts_count": 1, "failed_attempts": 0}],
+        )
+        led_st = [{
+            "pr_ref": "mv2sa/alpha#43",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [{
+                "role": "primary_author", "provider": "github-copilot", "model": "gpt-6.2-sol", "outcome": "succeeded",
+                "tokens": {"input": 5000, "cache_read": 0, "cache_write": 0, "output": 500, "reasoning": 0}, "actual_cost_usd": 0.0,
+            }]},
+        }]
+        priv_st = dc.build_cost_record(base_st, public_pricing=pricing, billing_config=billing_sub_tok, ledger_rows=led_st, benchmark_upkeep=upkeep, amortization_prs=10)
+        priv_st_roll = dc.build_cohort_rollup([priv_st])
+        self.assertEqual(priv_st_roll["overall"]["subscription_usage"]["tokens"]["input"], 5000)
+        self.assertEqual(priv_st_roll["overall"]["subscription_usage"]["tokens"]["output"], 500)
+        self.assertFalse(priv_st_roll["overall"]["subscription_usage"]["tokens_redacted"])
+        pub_st_roll = dc.build_cohort_rollup([dc.to_public_safe(priv_st)])
+        self.assertEqual(pub_st_roll["overall"]["subscription_usage"]["status"], "redacted")
+        self.assertIsNone(pub_st_roll["overall"]["subscription_usage"]["tokens"])
+        self.assertTrue(pub_st_roll["overall"]["subscription_usage"]["tokens_redacted"])
+
 
 if __name__ == "__main__":
     unittest.main()

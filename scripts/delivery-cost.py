@@ -663,13 +663,21 @@ def normalize_benchmark_upkeep(raw: Any) -> dict[str, Any] | None:
     scope = raw.get("scope") if isinstance(raw.get("scope"), dict) else {}
     revision = _safe_token(scope.get("revision"), UNKNOWN)
 
-    # Exclude non-canonical revision_ref alias (e.g. HEAD vs main) from cost-pool digest so identical resolved revisions share one pool!
-    canonical_upkeep = deepcopy(raw)
-    if isinstance(canonical_upkeep.get("scope"), dict):
-        canonical_upkeep["scope"].pop("revision_ref", None)
+    # Derive cost-pool digest strictly from immutable cost-bearing evidence (never clone-local Git history or revision aliases)!
+    pool_seed = {
+        "schema_version": 1,
+        "revision": revision,
+        "reports_total": n_reports,
+        "reports_with_known_total": n_known,
+        "reports_with_partial_total": n_partial,
+        "reports_with_unknown_total": n_unknown,
+        "known_estimated_usd": str(known_usd) if known_usd is not None else None,
+        "partial_recorded_usd": str(partial_usd) if partial_usd is not None else None,
+        "active_agent_effort_recorded": active_effort,
+    }
     return {
         "schema_version": 1,
-        "upkeep_digest": _canonical_digest12(canonical_upkeep),
+        "upkeep_digest": _canonical_digest12(pool_seed),
         "revision": revision,
         "reports_total": n_reports,
         "reports_with_known_total": n_known,
@@ -3271,6 +3279,12 @@ def _account_amortized_benchmark(
     eff_prs = amortization_prs if amortization_prs is not None else cfg_prs
     denom_from_private = (amortization_prs is None and cfg_prs is not None)
 
+    # Subscription usage uncertainty depends on upkeep evidence availability, NOT on whether an amortization denominator was supplied!
+    if benchmark_upkeep is None:
+        bench_acc.mark_subscription_unknown("benchmark_upkeep", "benchmark_upkeep_subscription_not_recorded")
+    elif not benchmark_upkeep["active_agent_effort_recorded"] or benchmark_upkeep["reports_with_unknown_total"] > 0:
+        bench_acc.mark_subscription_unknown("benchmark_upkeep", "benchmark_upkeep_subscription_not_recorded")
+
     if benchmark_upkeep is None and not cfg_bu:
         bench_acc.add_actual_unknown("benchmark_upkeep", "benchmark_upkeep_not_supplied")
         bench_acc.add_estimate_unknown("benchmark_upkeep", "benchmark_upkeep_not_supplied")
@@ -3950,6 +3964,9 @@ def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
     sub_reqs = 0
     sub_mins = Decimal("0")
     sub_mins_redacted = False
+    sub_tokens: dict[str, int] = {tf: 0 for tf in TOKEN_FIELDS}
+    sub_has_tokens = False
+    sub_tokens_redacted = False
 
     for obj in objs:
         act = obj.get("actual_incremental_spend") or {}
@@ -4005,6 +4022,13 @@ def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
             sub_mins_redacted = True
         elif sub.get("runner_minutes") is not None:
             sub_mins += _to_nonneg_decimal(sub["runner_minutes"], "rollup.subscription_usage.runner_minutes")
+        if sub.get("tokens_redacted"):
+            sub_tokens_redacted = True
+        elif isinstance(sub.get("tokens"), dict):
+            for tf in TOKEN_FIELDS:
+                if tf in sub["tokens"] and sub["tokens"][tf] is not None:
+                    sub_tokens[tf] += _to_nonneg_int(sub["tokens"][tf], f"rollup.subscription_usage.tokens.{tf}")
+            sub_has_tokens = True
 
     total_n = len(objs)
     if total_n == 0:
@@ -4030,7 +4054,7 @@ def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             est_status = UNKNOWN
 
-        if sub_mins_redacted:
+        if sub_mins_redacted or sub_tokens_redacted:
             sub_status = "redacted"
         elif (sub_obs > 0 or sub_partial > 0) and (sub_unknown > 0 or sub_partial > 0):
             sub_status = "partial"
@@ -4072,6 +4096,8 @@ def _rollup_plane_bucket(objs: list[dict[str, Any]]) -> dict[str, Any]:
             "unknown_pr_count": sub_unknown,
             "none_pr_count": sub_none,
             "total_requests": sub_reqs,
+            "tokens": None if (sub_tokens_redacted or not sub_has_tokens) else dict(sub_tokens),
+            "tokens_redacted": sub_tokens_redacted,
             "total_runner_minutes": None if sub_mins_redacted else float(sub_mins.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "minutes_redacted": sub_mins_redacted,
         },
