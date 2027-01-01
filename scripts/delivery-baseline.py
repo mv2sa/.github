@@ -1310,6 +1310,8 @@ def summarize_review_evidence(
             "id": row["id"],
             "actor": row["actor"],
             "head": row["head"],
+            "base_ref": row.get("base") if isinstance(row.get("base"), str) else None,
+            "base_sha": row.get("baseSha") if isinstance(row.get("baseSha"), str) and SHA_RE.fullmatch(row["baseSha"]) else None,
             "submitted": row["submitted"],
             "state": row["state"],
             "current": row.get("current"),
@@ -1318,6 +1320,7 @@ def summarize_review_evidence(
             "mode": row.get("mode"),
             "trigger": row.get("trigger"),
             "benchmark": row.get("benchmark"),
+            "coverage": row.get("coverage"),
             "provenance_status": row.get("provenance"),
             "succeeded_model": _fmt_model_ref(succeeded) if (path.get("status") == "present" and succeeded) else None,
             "declared_model": declared_model,
@@ -4261,8 +4264,52 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
         })
 
     checkpoints = []
+    benchmark_attempts = []
     trusted = _trusted_review_comment_publishers(bot_login)
+    benchmark_trusted = trusted | {"github-actions[bot]"}
     for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+        login = user.get("login")
+        if (
+            isinstance(login, str)
+            and login.lower() in benchmark_trusted
+            and _is_int(comment.get("id"))
+        ):
+            body = comment.get("body")
+            attempt = (
+                re.search(r"<!-- pr-review-attempt (\{[^\n]*\}) -->\s*$", body)
+                if isinstance(body, str) else None
+            )
+            if attempt:
+                try:
+                    payload = json.loads(attempt[1])
+                except (json.JSONDecodeError, RecursionError):
+                    payload = None
+                if isinstance(payload, dict):
+                    head = payload.get("head")
+                    base_sha = payload.get("baseSha")
+                    base_ref = payload.get("base")
+                    try:
+                        attempted_at = fmt_ts(parse_ts(comment.get("created_at")))
+                    except (TypeError, ValueError):
+                        attempted_at = None
+                    if (
+                        payload.get("trigger") == "benchmark"
+                        and payload.get("outcome") == "failed"
+                        and isinstance(head, str) and SHA_RE.fullmatch(head)
+                        and isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha)
+                        and isinstance(base_ref, str) and base_ref
+                        and attempted_at is not None
+                    ):
+                        benchmark_attempts.append({
+                            "id": comment["id"],
+                            "head": head,
+                            "base_sha": base_sha,
+                            "base_ref": base_ref,
+                            "at": attempted_at,
+                        })
         if not REV._comment_is_unedited(comment):
             continue
         status, marker, meta, body = _parse_trusted_review_comment_meta(comment, trusted)
@@ -4315,6 +4362,7 @@ def collection_evidence(pr, events, comments, bot_login, timeline_available, com
         "comments_available": comments_available,
         "lifecycle": lifecycle,
         "checkpoints": checkpoints,
+        "benchmark_attempts": benchmark_attempts,
         "abandoned": pr.get("state_reason") == "not_planned",
     }
 

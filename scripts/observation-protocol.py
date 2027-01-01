@@ -856,7 +856,7 @@ def _normalize_collection_evidence(value, path):
         key: _optional_bool(evidence.get(key), f"{path}.{key}", default=False)
         for key in ("timeline_available", "comments_available", "abandoned")
     }
-    for key in ("lifecycle", "checkpoints"):
+    for key in ("lifecycle", "checkpoints", "benchmark_attempts"):
         normalized[key] = []
         for idx, raw in enumerate(_require_list(evidence.get(key, []), f"{path}.{key}")):
             name = f"{path}.{key}[{idx}]"
@@ -867,6 +867,12 @@ def _normalize_collection_evidence(value, path):
                 item["kind"] = _require_safe_token(row.get("kind"), f"{name}.kind")
                 item["id"] = _optional_non_neg_int(row.get("id"), f"{name}.id")
                 item["abandoned"] = _optional_bool(row.get("abandoned"), f"{name}.abandoned", default=False)
+            if key == "benchmark_attempts":
+                item["id"] = _require_int(row.get("id"), f"{name}.id", min_val=1)
+                item["base_ref"] = _require_str(row.get("base_ref"), f"{name}.base_ref")
+                for field in ("head", "base_sha"):
+                    if not SHA_RE.fullmatch(_require_str(row.get(field), f"{name}.{field}")):
+                        raise ProtocolError(f"{name}.{field} must be a 40-hex commit SHA")
             normalized[key].append(item)
     if evidence.get("start") is not None:
         start = _require_dict(evidence["start"], f"{path}.start")
@@ -1387,6 +1393,139 @@ def _normalize_follow_up_escapes(raw: Any) -> dict[str, int | None]:
     return out
 
 
+def _normalize_regression_linkage_inputs(
+    raw: Any,
+    *,
+    eval_dt: datetime,
+) -> dict[tuple[str, int], dict[str, Any]]:
+    """Parse regression-linkage.py v1 records or observation-escapes envelope with strict cutoff checks."""
+    if raw is None:
+        return {}
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, dict) and raw.get("record_kind") == "observation_follow_up_escapes":
+        if raw.get("schema_version") != 1 or not isinstance(raw.get("by_pr"), dict):
+            raise ProtocolError("Invalid observation_follow_up_escapes envelope")
+        if raw.get("evaluated_at") is not None:
+            env_eval = _parse_utc_ts(raw.get("evaluated_at"), "observation_follow_up_escapes.evaluated_at")
+            if env_eval != eval_dt:
+                raise ProtocolError("observation_follow_up_escapes.evaluated_at must match report evaluated_at_utc")
+        for item in raw["by_pr"].values():
+            if not isinstance(item, dict):
+                raise ProtocolError("observation_follow_up_escapes.by_pr values must be objects")
+            entries.append(item)
+    elif isinstance(raw, dict):
+        entries = [raw]
+    elif isinstance(raw, list):
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ProtocolError(f"regression_records[{idx}] must be a JSON object")
+            entries.append(item)
+    else:
+        raise ProtocolError("regression_records must be a JSON object or array")
+
+    by_pr: dict[tuple[str, int], dict[str, Any]] = {}
+    for idx, entry in enumerate(entries):
+        if entry.get("record_kind") == "regression_linkage":
+            if entry.get("schema_version") != 1:
+                raise ProtocolError(f"regression_records[{idx}] requires schema_version 1")
+            repo = _require_repo_slug((entry.get("repository") or {}).get("repo"), f"regression_records[{idx}].repository.repo")
+            pr_obj = entry.get("pr")
+            if not isinstance(pr_obj, dict):
+                raise ProtocolError(f"regression_records[{idx}].pr must be a JSON object")
+            pr_num = _require_int(pr_obj.get("number"), f"regression_records[{idx}].pr.number", min_val=1)
+            pr_merged = pr_obj.get("merged")
+            if not isinstance(pr_merged, bool):
+                raise ProtocolError(f"regression_records[{idx}].pr.merged must be boolean")
+            pr_merged_dt = _parse_utc_ts(pr_obj.get("merged_at"), f"regression_records[{idx}].pr.merged_at") if pr_obj.get("merged_at") is not None else None
+            rec_eval = _parse_utc_ts(entry.get("evaluated_at"), f"regression_records[{idx}].evaluated_at")
+            escapes = _normalize_follow_up_escapes(entry.get("follow_up_escapes"))
+            if any(v is not None for v in escapes.values()):
+                if not pr_merged or pr_merged_dt is None:
+                    raise ProtocolError(f"regression_records[{idx}] cannot supply non-null follow_up_escapes for unmerged PR")
+            wins = entry.get("windows")
+            if not isinstance(wins, dict):
+                raise ProtocolError(f"regression_records[{idx}].windows must be a JSON object")
+            probable_total = len((entry.get("links") or {}).get("probable") or [])
+            uncertain_total = len((entry.get("links") or {}).get("uncertain") or [])
+            raw_inc = entry.get("incomplete_windows")
+            if raw_inc is not None and not isinstance(raw_inc, list):
+                raise ProtocolError(f"regression_records[{idx}].incomplete_windows must be a list")
+            raw_imm = entry.get("immature_windows")
+            if raw_imm is not None and not isinstance(raw_imm, list):
+                raise ProtocolError(f"regression_records[{idx}].immature_windows must be a list")
+            incomplete_wins = list(raw_inc or [])
+            immature_wins = list(raw_imm or [])
+            # Require a matching mature_complete window agreeing with confirmed_count and zero incomplete/immature markers!
+            for d in REQUIRED_FOLLOW_UP_WINDOWS:
+                wkey = f"d{d}"
+                hkey = f"{d}d"
+                w = wins.get(wkey)
+                if isinstance(w, dict) and w.get("status") == "incomplete" and wkey not in incomplete_wins:
+                    incomplete_wins.append(wkey)
+                esc_val = escapes.get(hkey)
+                if esc_val is not None:
+                    if not isinstance(w, dict):
+                        raise ProtocolError(f"regression_records[{idx}] missing window metadata for non-null escape count {hkey}")
+                    if w.get("status") != "mature_complete":
+                        raise ProtocolError(f"regression_records[{idx}] cannot supply non-null escape count for {w.get('status')} window {wkey}")
+                    if wkey in incomplete_wins or wkey in immature_wins:
+                        raise ProtocolError(f"regression_records[{idx}] cannot supply non-null escape count for incomplete/immature window {wkey}")
+                    conf_cnt = w.get("confirmed_count")
+                    if not _is_int(conf_cnt) or conf_cnt != esc_val:
+                        raise ProtocolError(f"regression_records[{idx}] follow_up_escapes.{hkey} disagrees with windows.{wkey}.confirmed_count")
+        else:
+            repo = _require_repo_slug(entry.get("repo"), f"regression_records[{idx}].repo")
+            pr_num = _require_int(entry.get("pr_number"), f"regression_records[{idx}].pr_number", min_val=1)
+            rec_eval = _parse_utc_ts(entry.get("evaluated_at"), f"regression_records[{idx}].evaluated_at")
+            escapes = _normalize_follow_up_escapes(entry.get("follow_up_escapes"))
+            p_counts = entry.get("probable_counts")
+            if p_counts is not None and not isinstance(p_counts, dict):
+                raise ProtocolError(f"regression_records[{idx}].probable_counts must be an object")
+            u_counts = entry.get("uncertain_counts")
+            if u_counts is not None and not isinstance(u_counts, dict):
+                raise ProtocolError(f"regression_records[{idx}].uncertain_counts must be an object")
+            raw_pt = entry.get("probable_total")
+            raw_ut = entry.get("uncertain_total")
+            if raw_pt is not None:
+                probable_total = _require_int(raw_pt, f"regression_records[{idx}].probable_total", min_val=0)
+            else:
+                probable_total = max((int(v) for v in (p_counts or {}).values() if _is_int(v) and v >= 0), default=0)
+            if raw_ut is not None:
+                uncertain_total = _require_int(raw_ut, f"regression_records[{idx}].uncertain_total", min_val=0)
+            else:
+                uncertain_total = max((int(v) for v in (u_counts or {}).values() if _is_int(v) and v >= 0), default=0)
+            raw_inc = entry.get("incomplete_windows")
+            if raw_inc is not None and not isinstance(raw_inc, list):
+                raise ProtocolError(f"regression_records[{idx}].incomplete_windows must be a list")
+            raw_imm = entry.get("immature_windows")
+            if raw_imm is not None and not isinstance(raw_imm, list):
+                raise ProtocolError(f"regression_records[{idx}].immature_windows must be a list")
+            incomplete_wins = list(raw_inc or [])
+            immature_wins = list(raw_imm or [])
+            for d in REQUIRED_FOLLOW_UP_WINDOWS:
+                wkey = f"d{d}"
+                if (wkey in incomplete_wins or wkey in immature_wins) and escapes.get(f"{d}d") is not None:
+                    raise ProtocolError(
+                        f"regression_records[{idx}] cannot supply non-null escape count for incomplete/immature window {wkey}"
+                    )
+
+        if rec_eval != eval_dt:
+            raise ProtocolError(f"regression_records[{idx}].evaluated_at must match report evaluated_at_utc")
+        key = (repo.lower(), pr_num)
+        normalized = {
+            "follow_up_escapes": escapes,
+            "probable_total": probable_total,
+            "uncertain_total": uncertain_total,
+            "incomplete_windows": incomplete_wins,
+        }
+        if key in by_pr:
+            if by_pr[key] != normalized:
+                raise ProtocolError(f"Conflicting duplicate regression records for {repo}#{pr_num}")
+        else:
+            by_pr[key] = normalized
+    return by_pr
+
+
 def _dedupe_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     seen: dict[tuple[str, int], dict[str, Any]] = {}
     duplicates_skipped = 0
@@ -1645,6 +1784,7 @@ def build_report(
     evaluated_at_utc: str,
     records: list[dict[str, Any]],
     historical_records: list[dict[str, Any]] | None = None,
+    regression_records: list[dict[str, Any]] | dict[str, Any] | None = None,
     prerequisites_verified: bool = False,
     unexplained_mode_discrepancies: int = 0,
     coverage_declined: bool = False,
@@ -1668,6 +1808,38 @@ def build_report(
     # Normalize & dedupe prospective input records
     norm_input = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(records)]
     norm_input, input_dupes = _dedupe_records(norm_input)
+
+    # Optionally join verified 4.4 regression-linkage follow_up_escapes (keeping immature/incomplete windows None).
+    reg_map = _normalize_regression_linkage_inputs(regression_records, eval_dt=eval_dt)
+    if reg_map:
+        for rec in norm_input:
+            rkey = (rec["repo"].lower(), rec["pr_number"])
+            reg_info = reg_map.get(rkey)
+            if reg_info is None:
+                continue
+            merged_dt_rec = _parse_utc_ts(rec["merged_at"], "merged_at") if rec.get("merged_at") else None
+            for days in REQUIRED_FOLLOW_UP_WINDOWS:
+                hkey = f"{days}d"
+                wkey = f"d{days}"
+                inc_val = reg_info["follow_up_escapes"].get(hkey)
+                cur_val = rec["follow_up_escapes"].get(hkey)
+                if wkey in reg_info["incomplete_windows"] and cur_val is not None:
+                    raise ProtocolError(
+                        f"Conflicting completeness for follow_up_escapes.{hkey} on {rec['repo']}#{rec['pr_number']}"
+                    )
+                if inc_val is not None:
+                    if merged_dt_rec is None:
+                        raise ProtocolError(
+                            f"Cannot attach follow_up_escapes.{hkey} to unmerged PR {rec['repo']}#{rec['pr_number']}"
+                        )
+                    if merged_dt_rec + timedelta(days=days) > eval_dt:
+                        raise ProtocolError(
+                            f"Cannot attach non-null follow_up_escapes.{hkey} to immature PR {rec['repo']}#{rec['pr_number']}"
+                        )
+                if cur_val is not None and inc_val is not None and cur_val != inc_val:
+                    raise ProtocolError(f"Conflicting follow_up_escapes.{hkey} for {rec['repo']}#{rec['pr_number']}")
+                if cur_val is None and inc_val is not None:
+                    rec["follow_up_escapes"][hkey] = inc_val
 
     # Normalize & dedupe explicit historical records
     norm_hist = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(historical_records or [])]
@@ -2161,6 +2333,34 @@ def build_report(
             "cohorts_below_min_sample": cohorts_underpowered,
         },
         "follow_up_windows": follow_up_windows,
+        **(
+            {
+                "regression_linkage_summary": {
+                    "records_supplied": len(reg_map),
+                    "records_matched_eligible": sum(
+                        1 for r in eligible if (r["repo"].lower(), r["pr_number"]) in reg_map
+                    ),
+                    "probable_links_total": sum(
+                        reg_map[(r["repo"].lower(), r["pr_number"])]["probable_total"]
+                        for r in eligible
+                        if (r["repo"].lower(), r["pr_number"]) in reg_map
+                    ),
+                    "uncertain_links_total": sum(
+                        reg_map[(r["repo"].lower(), r["pr_number"])]["uncertain_total"]
+                        for r in eligible
+                        if (r["repo"].lower(), r["pr_number"]) in reg_map
+                    ),
+                    "incomplete_window_prs": sum(
+                        1
+                        for r in eligible
+                        if (r["repo"].lower(), r["pr_number"]) in reg_map
+                        and reg_map[(r["repo"].lower(), r["pr_number"])]["incomplete_windows"]
+                    ),
+                }
+            }
+            if reg_map
+            else {}
+        ),
         "quality_safeguards": {
             "prerequisites_verified": prerequisites_verified,
             "unexplained_mode_discrepancies": unexplained_mode_discrepancies,
@@ -2255,6 +2455,16 @@ def _render_report_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| {key} | `{fw['status']}` | {fw['mature_count']} | {fw['immature_open_count']} | {fw['evaluated_escapes']} |"
         )
+    if isinstance(report.get("regression_linkage_summary"), dict):
+        rls = report["regression_linkage_summary"]
+        lines.extend(
+            [
+                "",
+                f"- **Regression linkage joined:** {rls['records_matched_eligible']}/{rls['records_supplied']} record(s) "
+                f"(probable={rls['probable_links_total']}, uncertain={rls['uncertain_links_total']}, "
+                f"incomplete_window_prs={rls['incomplete_window_prs']})",
+            ]
+        )
     lines.extend(
         [
             "",
@@ -2299,6 +2509,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--day-zero", help="Exact day-zero UTC timestamp (required if --baseline is omitted).")
     p_rep.add_argument("--evaluated-at", required=True, help="Exact evaluation UTC timestamp (ISO-8601 UTC).")
     p_rep.add_argument("--records", required=True, help="Path to prospective PR records (JSON, combined fixture envelope, or JSONL).")
+    p_rep.add_argument("--regressions", help="Optional regression-linkage.py v1 JSON/JSONL or observation-escapes envelope to populate follow_up_escapes.")
     p_rep.add_argument("--historical", help="Optional separate historical feasibility records (JSON or JSONL).")
     p_rep.add_argument("--prerequisites", help="Optional JSON file mapping prerequisite IDs (1.7, 2.7, 2.8) to verification status.")
     p_rep.add_argument("--unexplained-mode-discrepancies", type=int, default=0, help="Count of unexplained review-mode discrepancies in window.")
@@ -2393,12 +2604,19 @@ def main(argv: list[str] | None = None) -> int:
             records, envelope_hist = _read_records_bundle(args.records, "records")
             explicit_hist = _read_records_file(args.historical, "historical") if args.historical else []
             combined_hist = envelope_hist + explicit_hist
+            reg_input: Any = None
+            if args.regressions:
+                try:
+                    reg_input = _read_json(args.regressions, "regressions")
+                except ProtocolError:
+                    reg_input = _read_records_file(args.regressions, "regressions")
             report = build_report(
                 protocol,
                 day_zero_utc=day_zero,
                 evaluated_at_utc=args.evaluated_at,
                 records=records,
                 historical_records=combined_hist or None,
+                regression_records=reg_input,
                 prerequisites_verified=prerequisites_verified,
                 unexplained_mode_discrepancies=args.unexplained_mode_discrepancies,
                 coverage_declined=args.coverage_declined,

@@ -131,6 +131,13 @@ class CentralReviewTests(unittest.TestCase):
             "requested_reviewers": [{"login": r} for r in (requested or [])],
         }
 
+    def test_central_caller_binds_environment_secrets_by_name(self):
+        declared = PR_REVIEW_WF[True]["workflow_call"]["secrets"]
+        self.assertEqual(
+            CENTRAL_WF["jobs"]["review"]["secrets"],
+            {name: "${{ secrets." + name + " }}" for name in declared},
+        )
+
     def test_legacy_pr_comment_tokens_allow_writes_only_to_the_target_repo(self):
         steps = PR_REVIEW_WF["jobs"]["gate"]["steps"]
         for writer_name, token_id in (
