@@ -347,6 +347,11 @@ def intervention_regime(history, subject, spec, arms):
     spans = [(timestamp(arm["started_at"]), timestamp(arm["submitted_at"])) for arm in arms]
     start, end = min(low for low, _ in spans), max(high for _, high in spans)
     repo = subject["repo"].lower()
+    if spec["population"] == "prospective" and not any(
+            timestamp(span["start_utc"]) <= start <= end < timestamp(span["end_utc"])
+            for span in history.get("policy_coverage", {}).get(repo, [])):
+        return None, True
+
     def affected(repos):
         return any(item.lower() in (repo, "*") for item in repos)
 
@@ -475,8 +480,7 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
         return {**result, "status": "insufficient_attribution"}
     if spec["population"] == "prospective" and (history is None
             or history["window"]["start_utc"] != baseline["window"]["start_utc"]
-            or history["window"]["end_utc"] != baseline["window"]["end_utc"]
-            or subject["repo"].lower() not in {repo.lower() for repo in history.get("in_window_policy_repositories", [])}):
+            or history["window"]["end_utc"] != baseline["window"]["end_utc"]):
         return {**result, "status": "uncertain_intervention"}
     regime, uncertain = intervention_regime(history, subject, spec, arms)
     if uncertain:

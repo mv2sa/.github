@@ -463,11 +463,11 @@ class ComparisonTests(unittest.TestCase):
         c["observation"] = record
         history_module = COMPARE["evidence_module"]("intervention-history.py")
 
-        def history(repo):
+        def history(repo, policy_by_day=None):
+            policy_by_day = policy_by_day or {day: {"required_checks": [], "copilot": False} for day in (1, 8, 15, 22, 29)}
             return history_module["build_intervention_history"](
                 window_start_utc=baseline["window"]["start_utc"], window_end_utc=baseline["window"]["end_utc"],
-                policy_snapshots=[dict(timestamp_utc=utc(day), repositories={repo: dict(
-                    review_policy="frozen", workflow_pins={"pr-review.yml": "a" * 40})}) for day in (1, 8, 15, 22, 29)],
+                policy_snapshots=[dict(timestamp_utc=utc(day), repositories={repo: policy}) for day, policy in policy_by_day.items()],
                 platform_evidence=[dict(repo=repo, reviewer="copilot", timestamp_utc=utc(2, 3))],
             )
 
@@ -479,8 +479,13 @@ class ComparisonTests(unittest.TestCase):
             arm["witness"].update(repo=evidence["repo"], source="review_context_attestation")
         sample["intervention_history"] = history("mv2sa/unrelated")
         self.assertEqual(outcome()["status"], "uncertain_intervention")
+        sample["intervention_history"] = history(evidence["repo"], {1: {"category": "infrastructure"}, 8: {"copilot": False}})
+        self.assertEqual(outcome()["status"], "uncertain_intervention")
+        sample["intervention_history"] = history(evidence["repo"], {1: {"copilot": False}, 2: {"copilot": "unknown"},
+                                                                  3: {"copilot": False}})
+        self.assertEqual(outcome()["status"], "uncertain_intervention")
         legacy = history(evidence["repo"])
-        legacy.pop("in_window_policy_repositories")
+        legacy.pop("policy_coverage")
         legacy["history_digest"] = history_module["_canonical_digest"]({k: v for k, v in legacy.items() if k != "history_digest"})
         sample["intervention_history"] = legacy
         self.assertEqual(outcome()["status"], "uncertain_intervention")

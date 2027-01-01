@@ -381,6 +381,13 @@ class InterventionHistoryTests(unittest.TestCase):
         with self.assertRaises(IH.HistoryError):
             IH.verify_history_manifest(_re_digest(bad3))
 
+        # A recomputed digest does not make overlapping policy coverage valid.
+        bad_coverage = copy.deepcopy(base_hist)
+        span = {key: bad_coverage["window"][key] for key in ("start_utc", "end_utc")}
+        bad_coverage["policy_coverage"] = {"mv2sa/example": [span, span]}
+        with self.assertRaises(IH.HistoryError):
+            IH.verify_history_manifest(_re_digest(bad_coverage))
+
         # 4) Unknown triggering intervention_id
         bad4 = copy.deepcopy(base_hist)
         bad4["segments"][0]["triggering_interventions"] = ["deadbeefcafe"]

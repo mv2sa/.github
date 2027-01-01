@@ -105,8 +105,9 @@ requested route's resolution. A resolved alias change makes new strata; the
 last and next observations bound an uncertain change interval without backfilling
 any intervening observations. An optional `intervention_history` manifest from
 [3.8](INTERVENTION_HISTORY.md) contributes dated, applicable policy, prompt,
-routing and effort changes. Prospective pairs need that manifest for the same
-window and repository. Pairs spanning a material change or applicable telemetry
+routing and effort changes. Prospective pairs need policy coverage for their
+repository across the review interval from a manifest for the same window.
+Pairs spanning a material change or applicable telemetry
 gap stay uncertain. Unrelated revisions, PRs and reviewers do not split the
 treatment.
 
