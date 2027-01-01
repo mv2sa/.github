@@ -404,50 +404,63 @@ jobs:
               const lines = notice.trim().split('\n').filter(Boolean);
               if (lines.shift() !== '<!-- coderabbit-ai-generated:v1 -->' ||
                   lines.shift() !== '<!-- This is an auto-generated comment: summarize by coderabbit.ai -->' ||
-                  lines.shift() !== '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->' ||
-                  lines.shift() !== '> [!IMPORTANT]') return false;
+                  lines.shift() !== '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->') return false;
+              const matchesLines = (actual, expected) => expected.length === actual.length &&
+                expected.every((line,i) => line instanceof RegExp ? line.test(actual[i]) : line === actual[i]);
+              const labelReason = 'Auto reviews are limited based on label configuration.';
+              const labelDetails = [
+                '<details>',
+                '<summary><strong>:label: Required labels (at least one): 1</strong></summary>',
+                '<dl>', '<dd>', '<br>', '* reviewer:coderabbit',
+                '</dd>', '</dl>', '</details>',
+              ];
+              const settingsHelp = 'Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository.';
+              const manualHelp = settingsHelp + ' To trigger a single review, invoke the `@coderabbitai review` command.';
+              const triggerReview = /^- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/;
+              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
+              const runConfig = [
+                '<details>',
+                `<summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
+                '<dl>', '<dd>', '<br>', '- **Source mode**: Auto',
+                '- **Repository**: Unavailable', '- **Branch**: Unavailable',
+                '- **File**: No configuration file from this repository applied',
+                '- **Commit**: Unavailable', '- **Layers**: Organization UI',
+                /^- \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
+                /^- \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
+                /^- \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
+                '</dd>', '</dl>', '</details>',
+              ];
+              // CodeRabbit also posts this label skip without a Markdown callout.
+              if (lines[0] === '## Review skipped') return matchesLines(lines, [
+                '## Review skipped', labelReason, ...labelDetails, settingsHelp, triggerReview, ...runConfig,
+              ]);
+              if (lines.shift() !== '> [!IMPORTANT]') return false;
               const heading = lines.shift();
               const content = lines.filter(line => line.trim() !== '>');
               const reason = content.shift();
-              const same = expected => expected.length === content.length &&
-                expected.every((line,i) => line instanceof RegExp ? line.test(content[i]) : line === content[i]);
-              const labelLimited = reason === '> Auto reviews are limited based on label configuration.';
+              const matchesQuoted = (actual, expected) => actual.every(line => line.startsWith('> ')) &&
+                matchesLines(actual.map(line => line.slice(2)), expected);
+              const labelLimited = reason === `> ${labelReason}`;
               if (heading === '> ## Draft PR not reviewed') {
                 if (reason !== '> Draft PRs are not automatically reviewed by default.') return false;
-                return !content.length || same([
-                  /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger a manual review$/,
-                  '> To automatically review draft PRs, update your CodeRabbit configuration:',
-                  '> ```yaml','> reviews:','>   auto_review:','>     drafts: true','> ```'
+                return !content.length || matchesQuoted(content, [
+                  /^- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger a manual review$/,
+                  'To automatically review draft PRs, update your CodeRabbit configuration:',
+                  '```yaml','reviews:','  auto_review:','    drafts: true','```',
                 ]);
               } else if (heading === '> ## Review skipped') {
                 const disabled = '> Auto reviews are disabled on this repository.';
-                const help = ' Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.';
                 if (labelLimited) {
-                  const required = [
-                    '> <details>',
-                    '> <summary><strong>:label: Required labels (at least one): 1</strong></summary>',
-                    '> <dl>', '> <dd>', '> <br>', '> * reviewer:coderabbit',
-                    '> </dd>', '> </dl>', '> </details>', '>' + help
-                  ];
-                  if (!required.every((line,i) => content[i] === line)) return false;
+                  const required = [...labelDetails, manualHelp];
+                  if (!matchesQuoted(content.slice(0, required.length), required)) return false;
                   content.splice(0, required.length);
-                } else if (reason !== disabled && reason !== disabled + help) return false;
+                } else if (reason !== disabled && reason !== `${disabled} ${manualHelp}`) return false;
               } else return false;
-              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
-              return (!labelLimited && !content.length) || same([
-                '> <details>',
-                `> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
-                '> <dl>', '> <dd>', '> <br>', '> - **Source mode**: Auto',
-                '> - **Repository**: Unavailable', '> - **Branch**: Unavailable',
-                '> - **File**: No configuration file from this repository applied',
-                '> - **Commit**: Unavailable', '> - **Layers**: Organization UI',
-                /^> - \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
-                /^> - \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
-                /^> - \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
-                '> </dd>', '> </dl>', '> </details>',
-                '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.',
-                '> Use the checkbox below for a quick retry:',
-                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/
+              return (!labelLimited && !content.length) || matchesQuoted(content, [
+                ...runConfig,
+                'You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.',
+                'Use the checkbox below for a quick retry:',
+                triggerReview,
               ]);
             };
             const countsAsActivity = c => {

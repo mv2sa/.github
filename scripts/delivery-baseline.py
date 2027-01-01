@@ -2784,7 +2784,7 @@ def _analyze_reviews_and_corrections(
         re_ci_us: int | None = None
         next_head: str | None = None
         if is_blocking:
-            # Only a genuine non-advisory approval decision by the same reviewer on the same HEAD
+            # Only a genuine complete non-advisory approval decision by the same reviewer on the same HEAD
             # (and matching base/baseSha for custom reviews) supersedes a blocking review.
             def _same_base_eligible(other_row: dict[str, Any]) -> bool:
                 if actor != "custom":
@@ -2808,6 +2808,7 @@ def _analyze_reviews_and_corrections(
                 and str(other["row"].get("head") or "") == head
                 and not other["row"].get("advisory")
                 and str(other["row"].get("state") or "").lower() == "approved"
+                and not REV._is_incomplete_row(other["row"])
                 and _same_base_eligible(other["row"])
             ]
             supersede_at = same_head_supersede[0] if same_head_supersede else None

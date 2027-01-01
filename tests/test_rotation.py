@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import yaml
 
+from test_coderabbit_pilot import READY_LABEL_SKIP, SKIP_END
+
 
 WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
 GATE_STEPS = {s["id"]: s for s in WF["jobs"]["gate"]["steps"] if "id" in s}
@@ -594,6 +596,26 @@ class Rotation(unittest.TestCase):
                         body+"\nFinding"):
             self.assert_blocked([dict(rabbit,body=invalid)])
         self.assert_blocked([rabbit],reviews=[rabbit])
+
+    def test_central_dispatch_ignores_only_a_complete_plain_label_skip(self):
+        rabbit = dict(user=dict(login="coderabbitai[bot]", type="Bot"), body=READY_LABEL_SKIP)
+        calls, out = self.run_route(
+            "sourcery", central=True, comments=[rabbit], path="README.md", policy={"canaryPr": 1},
+        )
+        self.assertEqual(out, {})
+        self.assertTrue(calls[1].startswith("<!-- mv2sa-assignment:42:1:v1:sourcery -->"))
+        self.assertIn("Dispatch recorded.", calls[2])
+        self.assertEqual(calls[3:], ["reviewer:sourcery", "sourcery-review"])
+
+        for invalid in (
+            READY_LABEL_SKIP.replace("* reviewer:coderabbit", "* another-label"),
+            READY_LABEL_SKIP.replace("- [ ]", "- [x]"),
+            READY_LABEL_SKIP.replace(SKIP_END, f"Unexpected review text.\n{SKIP_END}"),
+            READY_LABEL_SKIP + "\nUnexpected review text.",
+        ):
+            with self.subTest(notice=invalid):
+                self.assert_blocked([dict(rabbit, body=invalid)], central=True)
+        self.assert_blocked([rabbit], central=True, reviews=[rabbit])
 
     def test_disabled_review_and_quality_gate_notices(self):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
