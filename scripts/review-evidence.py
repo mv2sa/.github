@@ -339,11 +339,29 @@ def route(prov, meta):
     )
 
 
+def _without_findings_footer(body):
+    """Drop the publisher's findings footer, whose JSON strings may quote marker text."""
+    match = re.search(
+        r"\n<!-- " + re.escape(FINDINGS_MARKER_PREFIX) + r" (\{[^\n]*\}) -->"
+        r"(?=\n<!-- pr-review-provenance:v1 )",
+        body,
+    )
+    if not match or "-->" in match[1]:
+        return body
+    try:
+        json.loads(match[1])
+    except (json.JSONDecodeError, RecursionError):
+        return body
+    return body[:match.start()] + body[match.end():]
+
+
 def _comment_provenance(body):
     """Parse one workflow provenance footer; distinguish absence from malformed evidence."""
     if not isinstance(body, str):
         return None
-    marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
+    marker_count = len(re.findall(
+        r"<!--\s*pr-review-provenance:v1\b", _without_findings_footer(body),
+    ))
     if not marker_count:
         return None
     match = re.search(

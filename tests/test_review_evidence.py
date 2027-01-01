@@ -319,6 +319,43 @@ class RouteEvidence(unittest.TestCase):
         }])["evidence"][0]
         self.assertEqual(duplicated["provenance"], "malformed")
 
+    def test_provenance_marker_quoted_in_findings_is_not_a_second_footer(self):
+        def with_findings(evidence, extra=""):
+            row = comment(1, meta(), prov())
+            findings = json.dumps(dict(
+                schema_version=1, status="present",
+                findings=[dict(path="a.py", line=1, severity="P2", category="other",
+                               title="Quoted marker", evidence=evidence)],
+            )).replace("-->", "--\\u003e")
+            row["body"] = row["body"].replace(
+                "\n<!-- pr-review-provenance:v1 ",
+                f"{extra}\n<!-- pr-review-findings:v1 {findings} -->\n<!-- pr-review-provenance:v1 ", 1,
+            )
+            return row
+
+        quoted = "Rejects <!-- pr-review-provenance:v1 {} --> in text"
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                row = with_findings(quoted)
+                row["body"] = row["body"].replace("\n", newline)
+                result = run_collect([row])
+                self.assertEqual(result["evidence"][0]["provenance"], "present")
+                self.assertEqual(result["invalid"], [])
+                self.assertTrue(reconstruct(result, [], [])["atMerge"]["approvedOnFinal"])
+
+        duplicate = with_findings(quoted, "\n<!-- pr-review-provenance:v1 {} -->")
+        unescaped = with_findings("plain")
+        unescaped["body"] = unescaped["body"].replace(
+            '"plain"', '"x --> <!-- pr-review-provenance:v1 {} -->"',
+        )
+        malformed = with_findings(quoted)
+        malformed["body"] = malformed["body"].replace('{"schema_version"', '{broken "schema_version"')
+        for name, row in (("duplicate", duplicate), ("unescaped", unescaped), ("malformed", malformed)):
+            with self.subTest(case=name):
+                result = run_collect([row])
+                self.assertEqual(result["evidence"][0]["provenance"], "malformed")
+                self.assertFalse(reconstruct(result, [], [])["atMerge"]["approvedOnFinal"])
+
     def test_shared_actions_comments_are_not_trusted_review_publisher_evidence(self):
         row = comment(
             53,

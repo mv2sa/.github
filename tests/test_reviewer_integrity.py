@@ -1393,6 +1393,22 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(verified, {"731"})
         self.assertEqual(unverified, {"730"})
 
+    def test_provenance_marker_quoted_in_findings_keeps_report_binding(self):
+        provenance = {"head_sha": "h2", "base_sha": "base", "base_ref": "main"}
+        footer = "\n<!-- pr-review-provenance:v1 " + json.dumps(provenance) + " -->"
+        findings = (
+            "\n<!-- pr-review-findings:v1 "
+            + json.dumps({"findings": [{"evidence": "<!-- pr-review-provenance:v1 {}"}]})
+            + " -->"
+        )
+        meta = '\n<!-- pr-review-meta {"head":"h2"} -->'
+        parse = MOD["_platform_comment_provenance"]
+        heading = "<h3>Code Review Summary</h3>"
+        self.assertEqual(parse({"body": heading + findings + footer + meta}), provenance)
+        self.assertEqual(parse({"body": heading + footer + findings + footer + meta}), "")
+        self.assertIsNone(parse({"body": heading + meta}))
+        self.assertEqual(parse({"body": None}), "")
+
     def test_shared_actions_comment_cannot_supply_report_or_workflow_marker_evidence(self):
         report = dict(
             source="comment",

@@ -431,23 +431,7 @@ def _platform_comment_provenance(comment):
     body = comment.get("body")
     if not isinstance(body, str):
         return ""
-    body = body.replace("\r\n", "\n")
-    marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
-    match = re.search(
-        r'\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n'
-        r'<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$',
-        body,
-    )
-    provenance = None
-    if marker_count:
-        if marker_count != 1 or not match:
-            provenance = ""
-        else:
-            try:
-                provenance = json.loads(match[1])
-            except (ValueError, TypeError, RecursionError):
-                provenance = ""
-    return provenance
+    return REV["_comment_provenance"](body.replace("\r\n", "\n"))
 
 
 def _report_route_matches_comment(row, platform_route):
