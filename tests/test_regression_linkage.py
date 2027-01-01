@@ -791,6 +791,117 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertEqual(rec_no_msha["incomplete_windows"], ["d7", "d30", "d90"])
         self.assertEqual(rec_no_msha["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
+    def test_copilot_round2_all_ten_findings(self):
+        # 1. Text beyond MAX_TEXT_SCAN_LEN records explicit text_truncated gap -> incomplete windows!
+        long_body = ("x" * (rl.MAX_TEXT_SCAN_LEN + 50)) + "\nReverts #42"
+        snap_tr = _complete_snapshot(
+            pull_requests=[
+                {"number": 201, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "Large PR", "body": long_body}
+            ]
+        )
+        rec_tr = rl.evaluate_pr_regressions(_baseline_pr(), snap_tr, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertTrue(any(m.startswith("text_truncated:") for m in rec_tr["missing_sources"]))
+        self.assertEqual(rec_tr["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 2. Negated causal assertions (`This is not a regression from #42`) produce 0 confirmed links!
+        snap_neg = _complete_snapshot(
+            pull_requests=[
+                {"number": 202, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix: unrelated bug", "body": "This is not a regression from #42. Not caused by #42.", "files": ["src/other.py"]}
+            ]
+        )
+        rec_neg = rl.evaluate_pr_regressions(_baseline_pr(), snap_neg, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_neg["links"]["confirmed"], [])
+
+        # 3. Clause-bound corrective evidence: title `fix: regression from #99` + body `Documents API introduced in #42` -> 0 links for #42!
+        snap_desc = _complete_snapshot(
+            pull_requests=[
+                {"number": 203, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix: regression from #99", "body": "Documents the API introduced in #42.", "files": ["src/other.py"]}
+            ]
+        )
+        rec_desc = rl.evaluate_pr_regressions(_baseline_pr(), snap_desc, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_desc["links"]["confirmed"], [])
+        self.assertEqual(rec_desc["links"]["probable"], [])
+        self.assertEqual(rec_desc["links"]["uncertain"], [])
+
+        # 4. Optional feeds (`incidents`, `deploy_check_runs`) explicitly marked truncated/unavailable -> incomplete!
+        snap_opt = _complete_snapshot(
+            sources_available={"commits": True, "pull_requests": True, "issue_timelines": True, "deployments": True, "incidents": True},
+            truncated={"commits": False, "pull_requests": False, "issue_timelines": False, "deployments": False, "incidents": True},
+        )
+        rec_opt = rl.evaluate_pr_regressions(_baseline_pr(), snap_opt, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertIn("incidents:truncated", rec_opt["missing_sources"])
+        self.assertEqual(rec_opt["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 5. Closed, unmerged PR with `Reverts #42` is excluded from open-PR signals!
+        snap_ab = _complete_snapshot(
+            pull_requests=[
+                {"number": 204, "state": "closed", "merged": False, "created_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "Revert #42", "body": "Reverts #42"}
+            ]
+        )
+        rec_ab = rl.evaluate_pr_regressions(_baseline_pr(), snap_ab, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_ab["links"]["confirmed"], [])
+        self.assertEqual(rec_ab["links"]["probable"], [])
+
+        # 6. Correlated commit created at +3d whose PR merged at +20d uses PR merged_at (+20d -> d30/d90, NOT d7)!
+        corr_sha = "5" * 39 + "b"
+        snap_corr = _complete_snapshot(
+            commits=[{"sha": corr_sha, "committed_at": "2026-01-04T12:00:00Z", "subject": "fix: auth", "body": "Regression from #42.", "branch": "main"}],
+            pull_requests=[
+                {"number": 205, "state": "merged", "merged": True, "created_at": "2026-01-04T12:00:00Z",
+                 "merged_at": "2026-01-21T12:00:00Z", "merge_commit_sha": corr_sha, "base_ref": "main",
+                 "title": "fix: auth", "body": "Regression from #42."}
+            ],
+        )
+        rec_corr = rl.evaluate_pr_regressions(_baseline_pr(), snap_corr, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_corr["windows"]["d7"]["confirmed_count"], 0)
+        self.assertEqual(rec_corr["windows"]["d30"]["confirmed_count"], 1)
+        self.assertEqual(rec_corr["links"]["confirmed"][0]["occurred_at"], "2026-01-21T12:00:00Z")
+
+        # 7. Per-horizon reopen retention: +2d probable reopen stays in d7 while +10d confirmed reopen wins in d30/d90!
+        base_iss = _baseline_pr(linked_issues=[{"repo": "mv2sa/example", "number": 12, "relation": "fixes", "source": "pr_body"}])
+        snap_h = _complete_snapshot(
+            issue_timelines={
+                "12": {
+                    "available": True,
+                    "events": [
+                        {"id": 10, "event": "reopened", "created_at": "2026-01-03T12:00:00Z"},  # +2d -> probable (no prior close)
+                        {"id": 11, "event": "closed", "created_at": "2026-01-09T12:00:00Z", "commit_id": MERGE_SHA},
+                        {"id": 12, "event": "reopened", "created_at": "2026-01-11T12:00:00Z"},  # +10d -> confirmed
+                    ],
+                }
+            }
+        )
+        rec_h = rl.evaluate_pr_regressions(base_iss, snap_h, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_h["windows"]["d7"]["probable_count"], 1)
+        self.assertEqual(rec_h["windows"]["d7"]["confirmed_count"], 0)
+        self.assertEqual(rec_h["windows"]["d30"]["confirmed_count"], 1)
+        self.assertEqual(rec_h["windows"]["d30"]["probable_count"], 0)
+
+        # 8. Multi-PR bundled deployment stays uncertain even when a failed check run shares its deployment_id!
+        dep_b = {"id": 7400, "sha": MERGE_SHA, "environment": "production", "status": "failure", "status_at": "2026-01-01T12:15:00Z", "included_prs": [42, 43]}
+        cr_b = {"id": 8400, "deployment_id": 7400, "head_sha": MERGE_SHA, "environment": "production", "conclusion": "failure", "completed_at": "2026-01-01T12:16:00Z"}
+        rec_b = rl.evaluate_pr_regressions(_baseline_pr(), _complete_snapshot(deployments=[dep_b], deploy_check_runs=[cr_b]), evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_b["links"]["confirmed"], [])
+        self.assertEqual(len(rec_b["links"]["uncertain"]), 1)
+        self.assertEqual(rec_b["links"]["uncertain"][0]["uncertainty_reason"], "bundled_with_2_prs")
+
+        # 9 & 10. Unknown base_ref sentinel (`"unknown"`) does NOT discard `main` reverts and marks windows incomplete!
+        base_unk = _baseline_pr(base_ref="unknown")
+        snap_unk = _complete_snapshot(
+            pull_requests=[
+                {"number": 206, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "Revert #42", "body": "Reverts #42"}
+            ]
+        )
+        rec_unk = rl.evaluate_pr_regressions(base_unk, snap_unk, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertIn("base_ref:missing_or_unknown", rec_unk["missing_sources"])
+        self.assertEqual(len(rec_unk["links"]["confirmed"]), 1)
+        self.assertEqual(rec_unk["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
 
 if __name__ == "__main__":
     unittest.main()

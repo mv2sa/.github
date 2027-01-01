@@ -86,6 +86,12 @@ NEUTRAL_ONLY_REF_RE = re.compile(
     r"(?i)\b(?:part\s+of|builds?\s+on|parent:|see\s+also|related\s+to|refactors?|inspired\s+by|supersedes?)\b"
 )
 FOLLOW_UP_FIX_RE = re.compile(r"(?i)\bfollow[- ]?up\s+(?:fix|patch|repair)\b")
+NEGATION_PREFIX_RE = re.compile(
+    r"(?i)\b(?:not|never|no|neither|nor|wasn['’]t|isn['’]t|aren['’]t|doesn['’]t|didn['’]t|without)\s+(?:a\s+|an\s+|the\s+)?$"
+)
+CLAUSE_DEFECT_RE = re.compile(
+    r"(?i)\b(?:fix(?:es|ed|ing)?|bugfix|hotfix|repair(?:s|ed)?|patch(?:es|ed)?|crash(?:es)?|bug|defect|error|failure|regression|regressed|broke|broken)\b"
+)
 
 # Separate regression labels from independent fix/bug labels so `regression` alone never satisfies both predicates.
 REGRESSION_LABELS = frozenset({"regression", "type:regression"})
@@ -169,10 +175,14 @@ def _evidence_digest(payload: dict[str, Any]) -> str:
     return f"sha256:{_canonical_digest12(payload)}"
 
 
-def _bounded_text(val: Any) -> str:
+def _bounded_text(val: Any, trunc_gaps: list[str] | None = None, label: str = "text") -> str:
     if not isinstance(val, str):
         return ""
-    return val[:MAX_TEXT_SCAN_LEN]
+    if len(val) > MAX_TEXT_SCAN_LEN:
+        if trunc_gaps is not None:
+            trunc_gaps.append(f"text_truncated:{_safe_token(label)}")
+        return val[:MAX_TEXT_SCAN_LEN]
+    return val
 
 
 def _safe_token(val: Any, default: str = UNKNOWN) -> str:
@@ -359,6 +369,26 @@ def _causal_match_targets(
     return False, False
 
 
+def _is_negated_in_clause(text: str, match_start: int) -> bool:
+    """Return True if the causal match is negated earlier in the same sentence/clause."""
+    clause_start = 0
+    for sep in CLAUSE_SPLIT_RE.finditer(text, 0, match_start):
+        clause_start = sep.end()
+    prefix = text[clause_start:match_start]
+    # Check immediate negation before the causal phrase (within 32 chars inside the same clause).
+    tail = prefix[max(0, len(prefix) - 32):]
+    return bool(NEGATION_PREFIX_RE.search(tail))
+
+
+def _clause_around(text: str, start: int, end: int) -> str:
+    c_start = 0
+    for sep in CLAUSE_SPLIT_RE.finditer(text, 0, start):
+        c_start = sep.end()
+    sep_after = CLAUSE_SPLIT_RE.search(text, end)
+    c_end = sep_after.start() if sep_after else len(text)
+    return text[c_start:c_end]
+
+
 def _has_bound_causal_regression(
     text: str,
     repo: str,
@@ -367,33 +397,45 @@ def _has_bound_causal_regression(
     *,
     has_corrective_signal: bool = False,
 ) -> bool:
-    """Return True only when a defect/regression causal statement binds to the target PR/SHA.
+    """Return True only when a non-negated defect/regression causal statement binds to the target PR/SHA.
 
-    Generic phrases (`introduced in #N`, `caused by #N`) require an independent defect/fix
-    signal so docs/feature references (`docs: document API introduced in #42`) never confirm.
+    Generic phrases (`introduced in #N`, `caused by #N`) require defect/corrective evidence
+    bound to the SAME clause as the target reference (not an unrelated PR title).
     """
     if not text:
         return False
     norm = _normalize_pr_urls(text)
     for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(norm):
+        if _is_negated_in_clause(norm, m.start()):
+            continue
         hit_target, _hit_other = _causal_match_targets(m, repo, pr_number, target_shas)
         if hit_target:
             return True
 
     if has_corrective_signal:
         for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(norm):
+            if _is_negated_in_clause(norm, m.start()):
+                continue
             hit_target, _hit_other = _causal_match_targets(m, repo, pr_number, target_shas)
-            if hit_target:
+            if not hit_target:
+                continue
+            clause = _clause_around(norm, m.start(), m.end())
+            if CLAUSE_DEFECT_RE.search(clause):
                 return True
 
     # General causal phrase in the SAME sentence/clause as a non-neutral target reference,
-    # provided that clause does NOT explicitly attribute causality to a different PR/SHA.
+    # provided that clause is not negated and does NOT attribute causality to another PR/SHA.
     for clause in CLAUSE_SPLIT_RE.split(norm):
-        if not clause.strip() or not CAUSAL_GENERAL_RE.search(clause):
+        if not clause.strip():
+            continue
+        gm = CAUSAL_GENERAL_RE.search(clause)
+        if not gm or _is_negated_in_clause(clause, gm.start()):
             continue
         other_causal = False
         for pat in (STRONG_CAUSAL_WITH_TARGET_RE, GENERIC_CAUSAL_WITH_TARGET_RE):
             for cm in pat.finditer(clause):
+                if _is_negated_in_clause(clause, cm.start()):
+                    continue
                 _t, o = _causal_match_targets(cm, repo, pr_number, target_shas)
                 if o:
                     other_causal = True
@@ -426,13 +468,17 @@ def _has_contradictory_causal_attribution(
     if _has_bound_causal_regression(norm, repo, pr_number, target_shas, has_corrective_signal=has_corrective_signal):
         return False
     for m in STRONG_CAUSAL_WITH_TARGET_RE.finditer(norm):
+        if _is_negated_in_clause(norm, m.start()):
+            continue
         _t, o = _causal_match_targets(m, repo, pr_number, target_shas)
         if o:
             return True
     if has_corrective_signal:
         for m in GENERIC_CAUSAL_WITH_TARGET_RE.finditer(norm):
+            if _is_negated_in_clause(norm, m.start()):
+                continue
             _t, o = _causal_match_targets(m, repo, pr_number, target_shas)
-            if o:
+            if o and CLAUSE_DEFECT_RE.search(_clause_around(norm, m.start(), m.end())):
                 return True
     return False
 
@@ -546,6 +592,14 @@ def normalize_repo_snapshot(snapshot: Any, repo: str) -> tuple[dict[str, Any] | 
         if val is not None:
             if not isinstance(val, list) or any(not isinstance(item, dict) for item in val):
                 raise LinkageError("invalid_snapshot", f"snapshot.{opt_list_key} must be a list of objects")
+        # Optional feeds stay optional when undeclared, but explicit unavailability/truncation is an incomplete source!
+        if opt_list_key in avail:
+            if avail.get(opt_list_key) is not True:
+                missing.append(f"{opt_list_key}:unavailable")
+            elif val is None:
+                missing.append(f"{opt_list_key}:missing_payload")
+        if trunc.get(opt_list_key) is True:
+            missing.append(f"{opt_list_key}:truncated")
 
     return repo_data, missing
 
@@ -566,15 +620,17 @@ def _evaluate_revert_and_fix_candidates(
     cutoff_dt: datetime,
     commits: list[dict[str, Any]],
     pull_requests: list[dict[str, Any]],
+    trunc_gaps: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate both PR and commit evidence for reverts and regression fixes, then deduplicate
     correlated PR+commit pairs keeping the strongest supported classification and merged refs."""
-    pr_by_merge_sha: dict[str, int] = {}
+    pr_by_merge_sha: dict[str, tuple[int, datetime | None]] = {}
     for p in pull_requests:
         if isinstance(p, dict) and _is_int(p.get("number")) and isinstance(p.get("merge_commit_sha"), str):
             msha = p["merge_commit_sha"].lower()
             if SHA_RE.fullmatch(msha):
-                pr_by_merge_sha[msha] = int(p["number"])
+                is_m = bool(p.get("merged")) or str(p.get("state") or "").lower() == "merged"
+                pr_by_merge_sha[msha] = (int(p["number"]), parse_ts(p.get("merged_at")) if is_m else None)
 
     # Entity key -> best candidate link (correlated across PR and its merge commit).
     by_entity: dict[str, dict[str, Any]] = {}
@@ -604,7 +660,11 @@ def _evaluate_revert_and_fix_candidates(
             continue
         if base_ref and p.get("base_ref") and str(p["base_ref"]) != base_ref:
             continue
-        is_merged = bool(p.get("merged")) or str(p.get("state") or "").lower() == "merged"
+        pr_state = str(p.get("state") or "").lower()
+        is_merged = bool(p.get("merged")) or pr_state == "merged"
+        # Closed, unmerged proposals are abandoned and must not be classified as open revert/fix signals.
+        if not is_merged and pr_state == "closed":
+            continue
         ev_dt = parse_ts(p.get("merged_at")) if is_merged else parse_ts(p.get("created_at"))
         if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
             continue
@@ -619,8 +679,8 @@ def _evaluate_revert_and_fix_candidates(
         if p_msha:
             source_refs.append({"kind": "commit", "repo": repo, "sha": p_msha})
 
-        title = _bounded_text(p.get("title"))
-        body = _bounded_text(p.get("body"))
+        title = _bounded_text(p.get("title"), trunc_gaps, f"pr:{pnum}:title")
+        body = _bounded_text(p.get("body"), trunc_gaps, f"pr:{pnum}:body")
         combined = f"{title}\n{body}"
         labels = {str(lbl).strip().lower() for lbl in (p.get("labels") or []) if isinstance(lbl, str)}
         xref_hit = pr_number in {x for x in (p.get("cross_referenced_prs") or []) if _is_int(x)}
@@ -725,23 +785,26 @@ def _evaluate_revert_and_fix_candidates(
             continue
         if base_ref and c.get("branch") and str(c["branch"]) != base_ref:
             continue
-        ev_dt = parse_ts(c.get("committed_at"))
+        owner_info = pr_by_merge_sha.get(csha)
+        owner_pnum = owner_info[0] if owner_info is not None else None
+        owner_merged_dt = owner_info[1] if owner_info is not None else None
+        if owner_pnum == pr_number:
+            continue
+        # For commits correlated to a merged PR, use the PR's merge delivery timestamp for horizon assignment!
+        ev_dt = owner_merged_dt if owner_merged_dt is not None else parse_ts(c.get("committed_at"))
         if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
             continue
         horizons = _horizons_for_event(merged_dt, ev_dt)
         if not horizons:
             continue
 
-        owner_pnum = pr_by_merge_sha.get(csha)
-        if owner_pnum == pr_number:
-            continue
         entity_key = f"pr:{repo.lower()}#{owner_pnum}" if owner_pnum is not None else f"commit:{repo.lower()}@{csha[:12]}"
         source_refs = [{"kind": "commit", "repo": repo, "sha": csha}]
         if owner_pnum is not None:
             source_refs.append({"kind": "pull_request", "repo": repo, "number": owner_pnum})
 
-        subject = _bounded_text(c.get("subject"))
-        body = _bounded_text(c.get("body"))
+        subject = _bounded_text(c.get("subject"), trunc_gaps, f"commit:{csha[:12]}:subject")
+        body = _bounded_text(c.get("body"), trunc_gaps, f"commit:{csha[:12]}:body")
         combined = f"{subject}\n{body}"
 
         # 2a. Commit revert evaluation (supports BOTH `This reverts commit <sha>` AND `Reverts #N`!)
@@ -925,33 +988,46 @@ def _link_reopened_issues(
 
         if not qualifying:
             continue
-        # Pick highest confidence, then earliest qualifying reopen timestamp.
-        qualifying.sort(key=lambda x: (-CONF_RANK[x[0]], x[1], x[2]))
-        best_conf, best_dt, best_id, best_reason, best_unc = qualifying[0]
-        horizons = _horizons_for_event(merged_dt, best_dt)
-        if not horizons:
-            continue
-        links.append({
-            "link_id": f"reopened_issue:{t_repo_l}#{inum}",
-            "signal_class": "reopened_issue",
-            "confidence": best_conf,
-            "occurred_at": fmt_ts(best_dt),
-            "days_since_merge": _days_since_merge(merged_dt, best_dt),
-            "horizons": horizons,
-            "reason": best_reason,
-            "uncertainty_reason": best_unc,
-            "reopen_count_in_window": len(qualifying),
-            "source_refs": [
-                {"kind": "issue", "repo": t_repo, "number": inum, "event_id": best_id if best_id > 0 else None}
-            ],
-            "evidence_digest": _evidence_digest({
-                "class": "reopened_issue",
-                "repo": t_repo_l,
-                "issue": inum,
-                "event_id": best_id,
+        # Select strongest qualifying reopen separately per horizon (d7, d30, d90) so a later stronger
+        # reopen never erases valid earlier-window evidence, then group identical winners across horizons!
+        winners_to_horizons: dict[tuple[str, datetime, int, str, str | None], list[str]] = {}
+        for days in HORIZONS_DAYS:
+            w_end = merged_dt + timedelta(days=days)
+            in_h = [q for q in qualifying if q[1] <= w_end]
+            if not in_h:
+                continue
+            in_h.sort(key=lambda x: (-CONF_RANK[x[0]], x[1], x[2]))
+            winners_to_horizons.setdefault(in_h[0], []).append(f"d{days}")
+
+        multi_winners = len(winners_to_horizons) > 1
+        for (best_conf, best_dt, best_id, best_reason, best_unc), w_horizons in winners_to_horizons.items():
+            lid = (
+                f"reopened_issue:{t_repo_l}#{inum}:{best_conf}"
+                if multi_winners
+                else f"reopened_issue:{t_repo_l}#{inum}"
+            )
+            links.append({
+                "link_id": lid,
+                "signal_class": "reopened_issue",
+                "confidence": best_conf,
+                "occurred_at": fmt_ts(best_dt),
+                "days_since_merge": _days_since_merge(merged_dt, best_dt),
+                "horizons": w_horizons,
                 "reason": best_reason,
-            }),
-        })
+                "uncertainty_reason": best_unc,
+                "reopen_count_in_window": len(qualifying),
+                "source_refs": [
+                    {"kind": "issue", "repo": t_repo, "number": inum, "event_id": best_id if best_id > 0 else None}
+                ],
+                "evidence_digest": _evidence_digest({
+                    "class": "reopened_issue",
+                    "repo": t_repo_l,
+                    "issue": inum,
+                    "event_id": best_id,
+                    "reason": best_reason,
+                    "horizons": w_horizons,
+                }),
+            })
 
     return links, missing_issues
 
@@ -1024,6 +1100,8 @@ def _link_deployment_failures(
                 "dep_id": dep_id,
                 "check_id": cr_id,
                 "inc_id": None,
+                "bundled_multi_pr": len(inc_prs) > 1,
+                "independent_causal": False,
                 "explicit_ids": exp_ids,
                 "sha_env": sha_env,
                 "cand": {
@@ -1072,6 +1150,8 @@ def _link_deployment_failures(
             "dep_id": cr_dep_id,
             "check_id": cid,
             "inc_id": None,
+            "bundled_multi_pr": False,
+            "independent_causal": False,
             "explicit_ids": exp_ids,
             "sha_env": (c_sha, env),
             "cand": {
@@ -1150,6 +1230,8 @@ def _link_deployment_failures(
                 "dep_id": inc_dep_id,
                 "check_id": inc_cr_id,
                 "inc_id": iid,
+                "bundled_multi_pr": len(inc_prs) > 1 and not (causal_pr == pr_number and is_allowlisted_confirmed),
+                "independent_causal": bool(causal_pr == pr_number and is_allowlisted_confirmed),
                 "explicit_ids": exp_ids,
                 "sha_env": sha_env,
                 "cand": {
@@ -1218,12 +1300,15 @@ def _link_deployment_failures(
             if se is not None:
                 se_to_comps.setdefault(se, set()).add(cid)
 
-    # Build adjacency over immutable explicit-ID components connected by shared (sha, env).
+    # Build linear-space star adjacency over immutable explicit-ID components connected by shared (sha, env).
     adj: dict[int, set[int]] = {cid: set() for cid in comp_ids}
     for cset in se_to_comps.values():
         if len(cset) >= 2:
-            for a in cset:
-                adj[a].update(cset - {a})
+            ordered_c = sorted(cset)
+            hub = ordered_c[0]
+            for other in ordered_c[1:]:
+                adj[hub].add(other)
+                adj[other].add(hub)
 
     # Visit each connected component G of the candidate fallback graph once (completely order-invariant).
     visited_c: set[int] = set()
@@ -1277,11 +1362,20 @@ def _link_deployment_failures(
         for m in members:
             merged_refs = _merge_source_refs(merged_refs, m["cand"]["source_refs"])
 
-        # Deterministic winner: highest confidence, then earliest timestamp, then canonical reason.
-        best_m = max(
-            members,
-            key=lambda m: (CONF_RANK[m["cand"]["confidence"]], -m["cand"]["ev_dt"].timestamp(), m["cand"]["reason"]),
-        )
+        # Preserve multi-PR deployment bundle ambiguity unless an independent PR-specific causal incident resolves it!
+        has_multi_pr_bundle = any(m.get("bundled_multi_pr") for m in members)
+        has_independent_causal = any(m.get("independent_causal") for m in members)
+        if has_multi_pr_bundle and not has_independent_causal:
+            bundle_members = [m for m in members if m.get("bundled_multi_pr")]
+            best_m = max(
+                bundle_members,
+                key=lambda m: (CONF_RANK[m["cand"]["confidence"]], -m["cand"]["ev_dt"].timestamp(), m["cand"]["reason"]),
+            )
+        else:
+            best_m = max(
+                members,
+                key=lambda m: (CONF_RANK[m["cand"]["confidence"]], -m["cand"]["ev_dt"].timestamp(), m["cand"]["reason"]),
+            )
         c = best_m["cand"]
         envs = sorted({m["cand"]["environment"] for m in members if m["cand"]["environment"] != UNKNOWN})
         env_out = envs[0] if envs else UNKNOWN
@@ -1343,7 +1437,9 @@ def evaluate_pr_regressions(
     merged_dt = parse_ts(pr_sec.get("merged_at")) if merged else None
     merge_sha_raw = pr_sec.get("merge_commit_sha") or (baseline.get("merge") or {}).get("merge_commit_sha")
     merge_sha = merge_sha_raw.lower() if isinstance(merge_sha_raw, str) and SHA_RE.fullmatch(merge_sha_raw.lower()) else None
-    base_ref = pr_sec.get("base_ref") if isinstance(pr_sec.get("base_ref"), str) else None
+    raw_base_ref = pr_sec.get("base_ref") if isinstance(pr_sec.get("base_ref"), str) else None
+    base_ref_missing = not raw_base_ref or raw_base_ref.strip().lower() == UNKNOWN
+    base_ref = None if base_ref_missing else raw_base_ref.strip()
 
     target_shas: set[str] = set()
     if merge_sha:
@@ -1395,6 +1491,8 @@ def evaluate_pr_regressions(
     repo_snap, missing_sources = normalize_repo_snapshot(snapshot, repo)
     if merge_sha is None:
         missing_sources.append("merge_commit_sha:missing")
+    if base_ref_missing:
+        missing_sources.append("base_ref:missing_or_unknown")
     if eval_dt < merged_dt:
         raise LinkageError("evaluated_at_before_merge", "evaluated_at cannot precede merged_at")
 
@@ -1422,6 +1520,7 @@ def evaluate_pr_regressions(
             cutoff_dt=cutoff_dt,
             commits=commits,
             pull_requests=pull_requests,
+            trunc_gaps=missing_sources,
         )
         issue_links, missing_issues = _link_reopened_issues(
             repo=repo,
