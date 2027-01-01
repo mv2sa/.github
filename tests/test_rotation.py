@@ -391,7 +391,7 @@ cat response"""
             }.items():
                 (root / cmd).write_text("#!/bin/bash\nset -eu\n"+body+"\n")
                 (root / cmd).chmod(0o700)
-            meta = dict(head="a"*40, verdict="approved", tradeoff=False, needsEvidence=False)
+            meta = dict(head="a"*40, verdict="approved", coverage="COMPLETE", tradeoff=False, needsEvidence=False)
             text = ("<h3>Code Review Summary</h3>\nReviewed HEAD: `"+meta["head"]+"`\n"
                     "**Verdict:** APPROVED\n**Trade-off check:** NONE\n"
                     "<!-- pr-review-meta "+json.dumps(meta)+" -->")

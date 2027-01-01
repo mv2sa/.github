@@ -1,0 +1,1054 @@
+"""Exercise additive sensitive-path technical review and independent SHA-bound human approval gates."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REVIEW_WF = yaml.safe_load((ROOT / ".github/workflows/pr-review.yml").read_text(encoding="utf-8"))
+INTAKE_WF = yaml.safe_load((ROOT / ".github/workflows/pr-intake.yml").read_text(encoding="utf-8"))
+
+REVIEW_STEPS = REVIEW_WF["jobs"]["review"]["steps"]
+TRUST_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "trust")
+STATE_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "state")
+POST_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "post")
+FAIL_STEP = next(
+    s for s in REVIEW_STEPS if s.get("name", "").startswith("Record failed central review attempt")
+)
+INTAKE_STEP = next(s for s in INTAKE_WF["jobs"]["intake"]["steps"] if s.get("id") == "sync")
+
+DEFAULT_SENSITIVE_REGEX = REVIEW_WF[True]["workflow_call"]["inputs"]["sensitive-path-regex"]["default"]
+
+HEAD_1 = "1" * 40
+HEAD_2 = "2" * 40
+BASE_SHA = "b" * 40
+
+
+def run_trust_step(changed_paths, regex=DEFAULT_SENSITIVE_REGEX):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ctx = root / ".review-context"
+        ctx.mkdir()
+        (ctx / "changed-paths.json").write_text(json.dumps(changed_paths), encoding="utf-8")
+        harness = (
+            "const outputs = {}, notices = [];\n"
+            "const core = {\n"
+            "  setOutput: (k, v) => { outputs[k] = v; },\n"
+            "  notice: (m) => notices.push(m),\n"
+            "};\n"
+            "(async () => {\n"
+            + TRUST_STEP["with"]["script"]
+            + "\n})().catch(e => { outputs.error = e.message; })"
+            ".finally(() => console.log(JSON.stringify({ outputs, notices })));\n"
+        )
+        env = {**os.environ, "SENSITIVE_PATH_REGEX": regex}
+        res = subprocess.run(
+            ["node", "-e", harness],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        sens_path = ctx / "sensitive-paths.json"
+        data["sensitivePaths"] = json.loads(sens_path.read_text(encoding="utf-8")) if sens_path.exists() else None
+        return data
+
+
+def run_post_step(
+    review_markdown,
+    *,
+    changed_paths,
+    sensitive_paths,
+    sensitive_hit=None,
+    head=HEAD_1,
+    base_sha=BASE_SHA,
+    base_ref="main",
+    review_round=1,
+    review_mode="full",
+    convergence_cap=4,
+    rotate=False,
+    benchmark=False,
+    enable_review_gate=True,
+    progress_comment_id=0,
+):
+    if sensitive_hit is None:
+        sensitive_hit = len(sensitive_paths) > 0
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ctx = root / ".review-context"
+        ctx.mkdir()
+        (ctx / "changed-paths.json").write_text(json.dumps(changed_paths), encoding="utf-8")
+        if sensitive_paths is not None:
+            (ctx / "sensitive-paths.json").write_text(json.dumps(sensitive_paths), encoding="utf-8")
+        (ctx / "pr.patch").write_text("", encoding="utf-8")
+        (root / "review-comment.md").write_text(review_markdown, encoding="utf-8")
+        (root / "review-provenance.json").write_text(
+            json.dumps({
+                "configured": [{"provider": "openai", "model": "gpt-6.3-astra", "effort": "medium"}],
+                "attempts": [{
+                    "provider": "openai",
+                    "model": "gpt-6.3-astra",
+                    "effort": "medium",
+                    "outcome": "succeeded",
+                    "failure_category": None,
+                    "http_status": None,
+                    "exit_code": 0,
+                }],
+                "succeeded": {"provider": "openai", "model": "gpt-6.3-astra", "effort": "medium"},
+            }),
+            encoding="utf-8",
+        )
+        harness = (
+            "const state = { comments: [], deleted: [], dispatches: [], reviews: [], outputs: {}, notices: [], warnings: [], error: null };\n"
+            "const context = { repo: { owner: 'mv2sa', repo: 'agent-toolkit' } };\n"
+            f"const pr = {{ state: 'open', draft: false, head: {{ sha: {json.dumps(head)} }}, base: {{ sha: {json.dumps(base_sha)}, ref: {json.dumps(base_ref)} }} }};\n"
+            "const github = {\n"
+            "  rest: {\n"
+            "    pulls: {\n"
+            "      get: async () => ({ data: pr }),\n"
+            "      createReview: async (args) => state.reviews.push(args),\n"
+            "    },\n"
+            "    issues: {\n"
+            "      createComment: async (args) => { state.comments.push(args); return { data: { id: 900 } }; },\n"
+            "      deleteComment: async (args) => state.deleted.push(args),\n"
+            "      addLabels: async () => {},\n"
+            "    },\n"
+            "    actions: {\n"
+            "      createWorkflowDispatch: async (args) => state.dispatches.push(args),\n"
+            "    },\n"
+            "  },\n"
+            "};\n"
+            "const core = {\n"
+            "  setOutput: (k, v) => { state.outputs[k] = v; },\n"
+            "  notice: (m) => state.notices.push(m),\n"
+            "  warning: (m) => state.warnings.push(m),\n"
+            "};\n"
+            "(async () => {\n"
+            + POST_STEP["with"]["script"]
+            + "\n})().catch(e => { state.error = e.message; })"
+            ".finally(() => console.log(JSON.stringify(state)));\n"
+        )
+        env = {
+            **os.environ,
+            "RUNNER_TEMP": str(root),
+            "TARGET_REPO": "",
+            "ROTATE": "true" if rotate else "false",
+            "COPILOT_FALLBACK": "false",
+            "BENCHMARK_MODE": "true" if benchmark else "false",
+            "HANDLED_COMMENT_ID": "0",
+            "PROGRESS_COMMENT_ID": str(progress_comment_id),
+            "PR_NUMBER": "74",
+            "REVIEW_HEAD_SHA": head,
+            "BASE_SHA": base_sha,
+            "BASE_REF": base_ref,
+            "DEFAULT_BRANCH": "main",
+            "REVIEW_ROUND": str(review_round),
+            "REVIEW_MODE": review_mode,
+            "CONVERGENCE_CAP": str(convergence_cap),
+            "SENSITIVE_HIT": "true" if sensitive_hit else "false",
+            "INTAKE_WORKFLOW": "pr-intake.yml",
+            "ENABLE_REVIEW_GATE": "true" if enable_review_gate else "false",
+        }
+        res = subprocess.run(
+            ["node", "-e", harness],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(res.stdout)
+
+
+def run_fail_step(*, head=HEAD_1, base_sha=BASE_SHA, base_ref="main", trigger="manual", progress_comment_id=55):
+    harness = (
+        "const state = { comments: [], deleted: [], error: null };\n"
+        "const context = { serverUrl: 'https://github.com', runId: 12345, repo: { owner: 'mv2sa', repo: '.github' } };\n"
+        "const github = {\n"
+        "  rest: {\n"
+        "    issues: {\n"
+        "      createComment: async (args) => state.comments.push(args),\n"
+        "      deleteComment: async (args) => state.deleted.push(args),\n"
+        "    },\n"
+        "  },\n"
+        "};\n"
+        "(async () => {\n"
+        + FAIL_STEP["with"]["script"]
+        + "\n})().catch(e => { state.error = e.message; })"
+        ".finally(() => console.log(JSON.stringify(state)));\n"
+    )
+    env = {
+        **os.environ,
+        "TARGET_REPO": "agent-toolkit",
+        "PR_NUMBER": "74",
+        "REVIEW_HEAD_SHA": head,
+        "BASE_SHA": base_sha,
+        "BASE_REF": base_ref,
+        "TRIGGER": trigger,
+        "COMMENT_ID": "10",
+        "PROGRESS_COMMENT_ID": str(progress_comment_id),
+    }
+    res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
+    return json.loads(res.stdout)
+
+
+def make_review_body(
+    *,
+    head=HEAD_1,
+    base="main",
+    verdict="approved",
+    coverage="COMPLETE",
+    tradeoff=False,
+    needs_evidence=False,
+    include_coverage_field=True,
+):
+    display_verdict = {
+        "approved": "APPROVED",
+        "needs-changes": "NEEDS_CHANGES",
+        "incomplete": "INCOMPLETE",
+    }[verdict]
+    display_tradeoff = "REQUIRED" if tradeoff else "NONE"
+    meta = {
+        "head": head,
+        "base": base,
+        "verdict": verdict,
+        "tradeoff": tradeoff,
+        "needsEvidence": needs_evidence,
+        "round": 1,
+        "mode": "full",
+    }
+    if include_coverage_field:
+        meta["coverage"] = coverage
+    parts = [
+        "<h3>Code Review Summary</h3>",
+        "",
+        "**For the maintainer:** Technical review completed.",
+        "",
+        f"**Verdict:** {display_verdict}",
+        "**Blockers:** 0 (0 P0 Critical, 0 P1 High) · **Non-blocking:** 0",
+        f"**Trade-off check:** {display_tradeoff}",
+        "Review round: 1 (`full`)",
+        f"Reviewed HEAD: `{head}`",
+        "",
+    ]
+    if tradeoff:
+        parts.extend([
+            "### Trade-off check for owner (`human:tradeoff-review`)",
+            "**Approach taken:** Chose option A over option B.",
+            "**Why it needs your nod:** Changes downstream compatibility.",
+            "**Decision needed:** Accept option A?",
+            "",
+        ])
+    parts.extend([
+        "### Blockers",
+        "",
+        "No technical blockers in this pass.",
+        f"<!-- pr-review-meta {json.dumps(meta)} -->",
+    ])
+    return "\n".join(parts)
+
+
+class IntakeHarness:
+    """Stateful runner for .github/workflows/pr-intake.yml sync script."""
+
+    def __init__(
+        self,
+        *,
+        pr_number=74,
+        head=HEAD_1,
+        base_sha=BASE_SHA,
+        base_ref="main",
+        author="mv2sa",
+        author_association="OWNER",
+        draft=False,
+        files=None,
+        changed_files=None,
+        perms=None,
+        review_bot_login="mv2sa-pr-reviewer[bot]",
+        sensitive_path_regex=DEFAULT_SENSITIVE_REGEX,
+    ):
+        self.pr_number = pr_number
+        self.head = head
+        self.base_sha = base_sha
+        self.base_ref = base_ref
+        self.author = author
+        self.author_association = author_association
+        self.draft = draft
+        self.files = list(files or [])
+        self.changed_files = changed_files if changed_files is not None else len(self.files)
+        self.perms = dict(perms or {"mv2sa": "admin", "collab": "write", "external": "none"})
+        self.review_bot_login = review_bot_login
+        self.sensitive_path_regex = sensitive_path_regex
+        self.labels = []
+        self.comments = []
+        self.timeline = []
+        self.statuses = []
+        self._next_id = 100
+
+    def _tick_id(self):
+        self._next_id += 1
+        return self._next_id
+
+    def _ts(self, idx=None):
+        n = idx if idx is not None else self._next_id
+        return f"2026-12-31T00:{(n // 60) % 60:02d}:{n % 60:02d}Z"
+
+    def add_comment(self, login, body, user_type="Bot"):
+        cid = self._tick_id()
+        ts = self._ts(cid)
+        self.comments.append({
+            "id": cid,
+            "created_at": ts,
+            "user": {"login": login, "type": user_type},
+            "body": body,
+        })
+        self.timeline.append({
+            "event": "commented",
+            "id": cid,
+            "created_at": ts,
+            "actor": {"login": login, "type": user_type},
+        })
+        return cid
+
+    def apply_label_event(self, actor_login, label_name, *, event_type="labeled", actor_type="User", event_head=None):
+        eid = self._tick_id()
+        ts = self._ts(eid)
+        if event_type == "labeled":
+            if label_name not in self.labels:
+                self.labels.append(label_name)
+        else:
+            if label_name in self.labels:
+                self.labels.remove(label_name)
+        self.timeline.append({
+            "event": event_type,
+            "id": eid,
+            "created_at": ts,
+            "label": {"name": label_name},
+            "actor": {"login": actor_login, "type": actor_type},
+        })
+        return self.run(
+            event_name="pull_request_target",
+            action=event_type,
+            changed_label=label_name,
+            event_head=event_head or self.head,
+        )
+
+    def push_head(self, new_head, files=None, changed_files=None):
+        self.head = new_head
+        if files is not None:
+            self.files = list(files)
+            self.changed_files = changed_files if changed_files is not None else len(self.files)
+        return self.run(event_name="pull_request_target", action="synchronize", event_head=new_head)
+
+    def latest_gate_status(self, sha=None):
+        target = sha or self.head
+        matching = [
+            s for s in self.statuses
+            if s["sha"] == target and s["context"] == "mv2sa/review-gate" and s["state"] != "pending"
+        ]
+        return matching[-1] if matching else None
+
+    def run(
+        self,
+        *,
+        event_name="workflow_dispatch",
+        action="",
+        changed_label="",
+        event_head=None,
+        event_base=None,
+        invalidate_approval=False,
+    ):
+        state_in = {
+            "pr": {
+                "number": self.pr_number,
+                "state": "open",
+                "draft": self.draft,
+                "body": "Fixes #56",
+                "additions": sum(f.get("additions", 1) for f in self.files),
+                "deletions": sum(f.get("deletions", 0) for f in self.files),
+                "changed_files": self.changed_files,
+                "head": {"sha": self.head},
+                "base": {"sha": self.base_sha, "ref": self.base_ref},
+                "user": {"login": self.author, "type": "User"},
+                "author_association": self.author_association,
+                "labels": [{"name": n} for n in self.labels],
+            },
+            "files": self.files,
+            "perms": self.perms,
+            "comments": self.comments,
+            "timeline": self.timeline,
+            "statuses": self.statuses,
+            "nextId": self._next_id,
+            "eventName": event_name,
+            "action": action,
+            "changedLabel": changed_label,
+            "eventHead": event_head or self.head,
+            "eventBase": event_base or self.base_ref,
+        }
+        harness = r"""
+        const st = JSON.parse(process.env.STATE);
+        const warnings = [], notices = [], infos = [];
+        let nextId = st.nextId;
+        const tick = () => { nextId += 1; return nextId; };
+        const tsFor = (n) => `2026-12-31T00:${String(Math.floor(n / 60) % 60).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}Z`;
+        const context = {
+          serverUrl: 'https://github.com',
+          runId: 777,
+          repo: { owner: 'mv2sa', repo: 'agent-toolkit' },
+          eventName: st.eventName,
+          payload: {
+            action: st.action,
+            label: st.changedLabel ? { name: st.changedLabel } : undefined,
+            pull_request: {
+              head: { sha: st.eventHead },
+              base: { ref: st.eventBase },
+            },
+          },
+        };
+        const github = {
+          paginate: async (fn, params) => fn(params),
+          graphql: async () => ({ repository: { pullRequest: { closingIssuesReferences: { totalCount: 1 } } } }),
+          rest: {
+            pulls: {
+              get: async () => ({ data: JSON.parse(JSON.stringify(st.pr)) }),
+              list: async () => [JSON.parse(JSON.stringify(st.pr))],
+              listFiles: async () => st.files,
+            },
+            issues: {
+              get: async () => ({ data: { number: 56 } }),
+              getLabel: async () => ({ data: {} }),
+              createLabel: async () => ({ data: {} }),
+              addLabels: async ({ labels }) => {
+                for (const name of labels) {
+                  if (!st.pr.labels.some(l => l.name === name)) {
+                    st.pr.labels.push({ name });
+                    const id = tick();
+                    st.timeline.push({
+                      event: 'labeled',
+                      id,
+                      created_at: tsFor(id),
+                      label: { name },
+                      actor: { login: 'github-actions[bot]', type: 'Bot' },
+                    });
+                  }
+                }
+              },
+              removeLabel: async ({ name }) => {
+                const before = st.pr.labels.length;
+                st.pr.labels = st.pr.labels.filter(l => l.name !== name);
+                if (st.pr.labels.length !== before) {
+                  const id = tick();
+                  st.timeline.push({
+                    event: 'unlabeled',
+                    id,
+                    created_at: tsFor(id),
+                    label: { name },
+                    actor: { login: 'github-actions[bot]', type: 'Bot' },
+                  });
+                }
+              },
+              listComments: async () => st.comments,
+              createComment: async ({ body }) => {
+                const id = tick();
+                const c = { id, created_at: tsFor(id), user: { login: 'github-actions[bot]', type: 'Bot' }, body };
+                st.comments.push(c);
+                st.timeline.push({ event: 'commented', id, created_at: c.created_at, actor: c.user });
+                return { data: c };
+              },
+              updateComment: async ({ comment_id, body }) => {
+                const c = st.comments.find(x => x.id === comment_id);
+                if (c) c.body = body;
+              },
+              listEventsForTimeline: async () => st.timeline,
+            },
+            repos: {
+              getCollaboratorPermissionLevel: async ({ username }) => {
+                if (!(username in st.perms)) throw Object.assign(new Error('404'), { status: 404 });
+                return { data: { permission: st.perms[username], role_name: st.perms[username] } };
+              },
+              compareCommitsWithBasehead: async () => ({ data: { files: st.files } }),
+              listCommitStatusesForRef: async ({ ref }) => st.statuses.filter(s => s.sha === ref),
+              createCommitStatus: async ({ sha, context: ctx, state, description }) => {
+                const id = tick();
+                st.statuses.push({
+                  id,
+                  sha,
+                  context: ctx,
+                  state,
+                  description,
+                  created_at: tsFor(id),
+                  creator: { login: 'github-actions[bot]' },
+                });
+              },
+            },
+          },
+        };
+        const core = {
+          info: (m) => infos.push(m),
+          notice: (m) => notices.push(m),
+          warning: (m) => warnings.push(m),
+        };
+        let error = null;
+        (async () => {
+        """ + INTAKE_STEP["with"]["script"] + r"""
+        })().catch(e => { error = e.message; }).finally(() => {
+          console.log(JSON.stringify({
+            labels: st.pr.labels.map(l => l.name),
+            comments: st.comments,
+            timeline: st.timeline,
+            statuses: st.statuses,
+            nextId,
+            warnings,
+            notices,
+            error,
+          }));
+        });
+        """
+        env = {
+            **os.environ,
+            "STATE": json.dumps(state_in),
+            "PR_NUMBER": str(self.pr_number),
+            "REQUIRE_ISSUE": "true",
+            "BLOCK_ON_MISSING_ISSUE": "true",
+            "ENABLE_REVIEW_GATE": "true",
+            "INVALIDATE_APPROVAL": "true" if invalidate_approval else "false",
+            "ALLOWED_MEDIA_PREFIXES": "docs/demos/",
+            "EXTRA_SIZE_EXCLUDES": "",
+            "SOFT_SIZE_LIMIT": "4000",
+            "SIZE_LIMIT_INCLUDE_TESTS": "true",
+            "REVIEW_BOT_LOGIN": self.review_bot_login,
+            "SENSITIVE_PATH_REGEX": self.sensitive_path_regex,
+        }
+        res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)
+        if out["error"] is not None:
+            raise AssertionError(f"pr-intake.yml script threw unexpected error: {out['error']}")
+        self.labels = out["labels"]
+        self.comments = out["comments"]
+        self.timeline = out["timeline"]
+        self.statuses = out["statuses"]
+        self._next_id = out["nextId"]
+        return out
+
+
+class SensitiveReviewGateTests(unittest.TestCase):
+    def test_pr_review_workflow_never_skips_technical_review_on_sensitive_paths(self):
+        for step in REVIEW_STEPS:
+            cond = str(step.get("if", ""))
+            self.assertNotIn(
+                "sensitive_hit",
+                cond,
+                f"Step {step.get('name')!r} must not short-circuit technical review on sensitive_hit",
+            )
+        intake_default = INTAKE_WF[True]["workflow_call"]["inputs"]["sensitive-path-regex"]["default"]
+        self.assertEqual(intake_default, DEFAULT_SENSITIVE_REGEX)
+
+    def test_trust_step_records_sensitive_paths_without_suppressing_review(self):
+        hit = run_trust_step(["src/app.py", "CONTRIBUTING.md", ".github/workflows/ci.yml", "sub/AGENTS.md"])
+        self.assertEqual(hit["outputs"]["sensitive_hit"], "true")
+        self.assertEqual(hit["outputs"]["sensitive_count"], "3")
+        self.assertEqual(
+            hit["sensitivePaths"],
+            [".github/workflows/ci.yml", "CONTRIBUTING.md", "sub/AGENTS.md"],
+        )
+
+        clean = run_trust_step(["src/app.py", "tests/test_app.py"])
+        self.assertEqual(clean["outputs"]["sensitive_hit"], "false")
+        self.assertEqual(clean["outputs"]["sensitive_count"], "0")
+        self.assertEqual(clean["sensitivePaths"], [])
+
+    def test_acceptance_1_clean_technical_review_without_human_approval_blocks_on_human_gate(self):
+        changed = ["CONTRIBUTING.md", "src/app.py"]
+        sensitive = ["CONTRIBUTING.md"]
+        posted = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=changed,
+            sensitive_paths=sensitive,
+        )
+        self.assertIsNone(posted["error"])
+        self.assertEqual(len(posted["comments"]), 1)
+        self.assertEqual(len(posted["dispatches"]), 1)
+        body = posted["comments"][0]["body"]
+        self.assertTrue(body.startswith("<h3>Code Review Summary</h3>"))
+        self.assertIn("assets/spell-decomposer/approved.svg", body)
+        self.assertIn("**Verdict:** APPROVED", body)
+        self.assertIn("**Trade-off check:** REQUIRED", body)
+        self.assertIn(f"Reviewed base: `main` (`{BASE_SHA}`)", body)
+        self.assertIn("Coverage: `COMPLETE` (2 changed path(s), including 1 sensitive path(s))", body)
+        self.assertIn("#### Sensitive-path human approval required", body)
+        self.assertIn("- `CONTRIBUTING.md`", body)
+
+        meta_line = body.splitlines()[-1]
+        meta = json.loads(meta_line[len("<!-- pr-review-meta "):-len(" -->")])
+        self.assertEqual(meta["verdict"], "approved")
+        self.assertEqual(meta["coverage"], "COMPLETE")
+        self.assertTrue(meta["tradeoff"])
+        self.assertTrue(meta["sensitive"])
+        self.assertFalse(meta["designTradeoff"])
+
+        intake = IntakeHarness(files=[{"filename": "CONTRIBUTING.md"}, {"filename": "src/app.py"}])
+        intake.run(event_name="pull_request_target", action="opened")
+        self.assertIn("review:needed", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+
+        intake.add_comment("mv2sa-pr-reviewer[bot]", body)
+        intake.run(event_name="workflow_dispatch")
+
+        self.assertIn("review:approved", intake.labels)
+        self.assertNotIn("review:needs-changes", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertNotIn("human:tradeoff-approved", intake.labels)
+        gate = intake.latest_gate_status()
+        self.assertEqual(gate["state"], "failure")
+        self.assertEqual(gate["description"], "#74@main | Code approved; blocked by: human:tradeoff-review")
+
+    def test_acceptance_2_human_approval_present_does_not_waive_blocked_or_incomplete_review(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        intake = IntakeHarness(files=files)
+        intake.run(event_name="pull_request_target", action="opened")
+
+        # Owner approves sensitive change on H1 before technical review finishes.
+        intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        self.assertNotIn("human:tradeoff-review", intake.labels)
+        self.assertIn("review:needed", intake.labels)
+        gate_pre = intake.latest_gate_status()
+        self.assertEqual(gate_pre["state"], "failure")
+        self.assertEqual(gate_pre["description"], "#74@main | Blocked by: review:needed (trade-off approved)")
+
+        # 2a. Technical review returns INCOMPLETE: stays on review:needed (not approved, not needs-changes).
+        incomplete_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="incomplete", coverage="INCOMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(incomplete_post["error"])
+        inc_body = incomplete_post["comments"][0]["body"]
+        self.assertIn("**Verdict:** INCOMPLETE", inc_body)
+        self.assertIn("Coverage: `INCOMPLETE`", inc_body)
+        self.assertIn("assets/spell-decomposer/needs-changes.svg", inc_body)
+        self.assertNotIn("assets/spell-decomposer/approved.svg", inc_body)
+
+        intake.add_comment("mv2sa-pr-reviewer[bot]", inc_body)
+        intake.run(event_name="workflow_dispatch")
+        self.assertIn("review:needed", intake.labels)
+        self.assertNotIn("review:approved", intake.labels)
+        self.assertNotIn("review:needs-changes", intake.labels)
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        gate_inc = intake.latest_gate_status()
+        self.assertEqual(gate_inc["state"], "failure")
+        self.assertEqual(gate_inc["description"], "#74@main | Blocked by: review:needed (trade-off approved)")
+
+        # 2b. Technical review finds real P0/P1 blockers -> review:needs-changes keeps PR blocked.
+        blocked_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="needs-changes", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(blocked_post["error"])
+        intake.add_comment("mv2sa-pr-reviewer[bot]", blocked_post["comments"][0]["body"])
+        intake.run(event_name="workflow_dispatch")
+        self.assertIn("review:needs-changes", intake.labels)
+        self.assertNotIn("review:approved", intake.labels)
+        gate_blocked = intake.latest_gate_status()
+        self.assertEqual(gate_blocked["state"], "failure")
+        self.assertEqual(gate_blocked["description"], "#74@main | Blocked by: review:needs-changes (trade-off approved)")
+
+        # 2c. Model cannot smuggle verdict=approved with coverage=INCOMPLETE or missing coverage
+        # (fail closed in both pr-review.yml post/provider validators and pr-intake.yml).
+        bad_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="INCOMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIn("Cannot issue 'approved' verdict when review coverage is INCOMPLETE", bad_post["error"])
+        self.assertEqual(bad_post["comments"], [])
+
+        missing_cov_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", include_coverage_field=False, tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIn("Approved review verdict requires explicit coverage: 'COMPLETE'", missing_cov_post["error"])
+        self.assertEqual(missing_cov_post["comments"], [])
+
+        # ROTATE provider validator also rejects newly generated approvals missing explicit coverage.
+        run_step_script = next(
+            s["run"] for s in REVIEW_STEPS if s.get("name", "").startswith("Run read-only PR review agent")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".review-context").mkdir()
+            (root / ".review-context/focus.txt").write_text("", encoding="utf-8")
+            cli = root / "opencode"
+            cli.write_text("#!/bin/bash\ncat response.json\n", encoding="utf-8")
+            cli.chmod(0o700)
+            missing_body = make_review_body(head=HEAD_1, verdict="approved", include_coverage_field=False, tradeoff=False)
+            (root / "response.json").write_text(
+                json.dumps({"type": "text", "part": {"messageID": "m1", "text": missing_body}}),
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": f"{root}:/usr/bin:/bin",
+                "RUNNER_TEMP": str(root),
+                "ROTATE": "true",
+                "ACTIVE_MODELS": "openai/example",
+                "OPENAI_API_KEY": "fake-key",
+                "PR_NUMBER": "74",
+                "REVIEW_HEAD_SHA": HEAD_1,
+                "BASE_REF": "main",
+                "REVIEW_ROUND": "1",
+                "REVIEW_MODE": "full",
+            }
+            res = subprocess.run(
+                ["bash", "-e", "-c", run_step_script],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((root / "review-comment.md").exists())
+
+        for bad_cov_json in ('"INCOMPLETE"', "null", "false"):
+            with self.subTest(intake_coverage=bad_cov_json):
+                spoofed_intake = IntakeHarness(files=files)
+                spoofed_intake.run(event_name="pull_request_target", action="opened")
+                spoofed_intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+                spoofed_intake.add_comment(
+                    "mv2sa-pr-reviewer[bot]",
+                    f'<h3>Code Review Summary</h3>\n<!-- pr-review-meta {{"head":"{HEAD_1}","base":"main","verdict":"approved","coverage":{bad_cov_json},"tradeoff":true,"sensitive":true,"designTradeoff":false}} -->',
+                )
+                spoofed_intake.run(event_name="workflow_dispatch")
+                self.assertIn("review:needed", spoofed_intake.labels)
+                self.assertNotIn("review:approved", spoofed_intake.labels)
+                self.assertEqual(spoofed_intake.latest_gate_status()["state"], "failure")
+
+        # 2d. Failed review execution reports INCOMPLETE explicitly and removes progress comment.
+        failed = run_fail_step(head=HEAD_1, base_sha=BASE_SHA, base_ref="main", trigger="manual", progress_comment_id=55)
+        self.assertIsNone(failed["error"])
+        self.assertEqual(len(failed["deleted"]), 1)
+        self.assertEqual(failed["deleted"][0]["comment_id"], 55)
+        self.assertEqual(len(failed["comments"]), 1)
+        fail_body = failed["comments"][0]["body"]
+        self.assertIn("**INCOMPLETE**", fail_body)
+        self.assertIn(f"`{HEAD_1[:7]}`", fail_body)
+        self.assertIn("`main`", fail_body)
+        attempt_line = fail_body.splitlines()[-1]
+        attempt = json.loads(attempt_line[len("<!-- pr-review-attempt "):-len(" -->")])
+        self.assertEqual(attempt["status"], "INCOMPLETE")
+        self.assertEqual(attempt["outcome"], "failed")
+
+    def test_acceptance_3_both_independent_technical_review_and_human_approval_allow_on_same_head(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        clean_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(clean_post["error"])
+        clean_body = clean_post["comments"][0]["body"]
+
+        # 3a. Clean automated review first, then owner applies human:tradeoff-approved on H1.
+        intake_a = IntakeHarness(files=files)
+        intake_a.run(event_name="pull_request_target", action="opened")
+        intake_a.add_comment("mv2sa-pr-reviewer[bot]", clean_body)
+        intake_a.run(event_name="workflow_dispatch")
+        self.assertEqual(intake_a.latest_gate_status()["state"], "failure")
+
+        intake_a.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertIn("review:approved", intake_a.labels)
+        self.assertIn("human:tradeoff-approved", intake_a.labels)
+        self.assertNotIn("human:tradeoff-review", intake_a.labels)
+        gate_a = intake_a.latest_gate_status()
+        self.assertEqual(gate_a["state"], "success")
+        self.assertIn("Approved", gate_a["description"])
+        self.assertIn("(trade-off approved)", gate_a["description"])
+
+        # 3b. PR #74 order: owner applies human:tradeoff-approved on H1 first, then clean review finishes on H1.
+        intake_b = IntakeHarness(files=files)
+        intake_b.run(event_name="pull_request_target", action="opened")
+        intake_b.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertEqual(intake_b.latest_gate_status()["state"], "failure")
+
+        intake_b.add_comment("mv2sa-pr-reviewer[bot]", clean_body)
+        intake_b.run(event_name="workflow_dispatch")
+        self.assertIn("review:approved", intake_b.labels)
+        self.assertIn("human:tradeoff-approved", intake_b.labels)
+        self.assertNotIn("human:tradeoff-review", intake_b.labels)
+        gate_b = intake_b.latest_gate_status()
+        self.assertEqual(gate_b["state"], "success")
+        self.assertIn("(trade-off approved)", gate_b["description"])
+
+        # 3c. Owner pre-approved H1, then review flags a NEW design trade-off -> must re-block on human:tradeoff-review.
+        design_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=True),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        design_meta = json.loads(
+            design_post["comments"][0]["body"].splitlines()[-1][len("<!-- pr-review-meta "):-len(" -->")]
+        )
+        self.assertTrue(design_meta["sensitive"])
+        self.assertTrue(design_meta["designTradeoff"])
+
+        intake_c = IntakeHarness(files=files)
+        intake_c.run(event_name="pull_request_target", action="opened")
+        intake_c.apply_label_event("mv2sa", "human:tradeoff-approved")
+        intake_c.add_comment("mv2sa-pr-reviewer[bot]", design_post["comments"][0]["body"])
+        intake_c.run(event_name="workflow_dispatch")
+        self.assertIn("review:approved", intake_c.labels)
+        self.assertIn("human:tradeoff-review", intake_c.labels)
+        self.assertNotIn("human:tradeoff-approved", intake_c.labels)
+        self.assertEqual(intake_c.latest_gate_status()["state"], "failure")
+
+        # 3d. Co-applied review:approved + human:tradeoff-approved on sensitive PR works in both event orders.
+        for first_label, second_label in [
+            ("review:approved", "human:tradeoff-approved"),
+            ("human:tradeoff-approved", "review:approved"),
+        ]:
+            with self.subTest(order=(first_label, second_label)):
+                intake_d = IntakeHarness(files=files)
+                intake_d.run(event_name="pull_request_target", action="opened")
+                # Simulate GitHub dropdown applying both labels before event 1 runs.
+                intake_d.labels = [l for l in intake_d.labels if l != "review:needed"]
+                for lbl in (first_label, second_label):
+                    if lbl not in intake_d.labels:
+                        intake_d.labels.append(lbl)
+                    eid = intake_d._tick_id()
+                    intake_d.timeline.append({
+                        "event": "labeled",
+                        "id": eid,
+                        "created_at": intake_d._ts(eid),
+                        "label": {"name": lbl},
+                        "actor": {"login": "mv2sa", "type": "User"},
+                    })
+                intake_d.run(event_name="pull_request_target", action="labeled", changed_label=first_label)
+                self.assertEqual(intake_d.latest_gate_status()["state"], "failure")
+                intake_d.run(event_name="pull_request_target", action="labeled", changed_label=second_label)
+                self.assertEqual(intake_d.latest_gate_status()["state"], "success")
+
+    def test_acceptance_4_head_changes_invalidate_stale_approvals_independently_and_non_sensitive_stays_normal(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        intake = IntakeHarness(files=files, author="mv2sa", author_association="OWNER")
+        intake.run(event_name="pull_request_target", action="opened")
+
+        clean_h1 = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+            head=HEAD_1,
+        )
+        intake.add_comment("mv2sa-pr-reviewer[bot]", clean_h1["comments"][0]["body"])
+        intake.run(event_name="workflow_dispatch")
+        intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertEqual(intake.latest_gate_status(HEAD_1)["state"], "success")
+
+        # Pre-re-review invalidation on SAME HEAD H1 revokes review:approved but keeps human:tradeoff-approved witness.
+        intake.run(event_name="workflow_dispatch", invalidate_approval=True)
+        self.assertIn("review:needed", intake.labels)
+        self.assertNotIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        inv_status = intake.latest_gate_status(HEAD_1)
+        self.assertEqual(inv_status["state"], "failure")
+        self.assertIn("(trade-off approved)", inv_status["description"])
+
+        # Re-approve H1 cleanly via new bot review on same H1 -> succeeds again.
+        intake.add_comment("mv2sa-pr-reviewer[bot]", clean_h1["comments"][0]["body"])
+        intake.run(event_name="workflow_dispatch")
+        self.assertEqual(intake.latest_gate_status(HEAD_1)["state"], "success")
+
+        # New commit H2 pushed: BOTH review:approved AND human:tradeoff-approved MUST be invalidated on H2!
+        intake.push_head(HEAD_2, files=files)
+        self.assertIn("review:needed", intake.labels)
+        self.assertNotIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertNotIn("human:tradeoff-approved", intake.labels)
+        gate_h2 = intake.latest_gate_status(HEAD_2)
+        self.assertEqual(gate_h2["state"], "failure")
+        self.assertEqual(gate_h2["description"], "#74@main | Blocked by: review:needed, human:tradeoff-review")
+        self.assertNotIn("(trade-off approved)", gate_h2["description"])
+
+        # Clean review on H2 without renewed human approval keeps H2 blocked on human:tradeoff-review.
+        clean_h2 = run_post_step(
+            make_review_body(head=HEAD_2, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+            head=HEAD_2,
+        )
+        intake.add_comment("mv2sa-pr-reviewer[bot]", clean_h2["comments"][0]["body"])
+        intake.run(event_name="workflow_dispatch")
+        self.assertIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertEqual(intake.latest_gate_status(HEAD_2)["state"], "failure")
+
+        # Owner deleting human:tradeoff-review without applying human:tradeoff-approved cannot bypass sensitive gate.
+        intake.apply_label_event("mv2sa", "human:tradeoff-review", event_type="unlabeled")
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertEqual(intake.latest_gate_status(HEAD_2)["state"], "failure")
+
+        # Bots and non-admin collaborators cannot supply human:tradeoff-approved.
+        for actor, actor_type in [
+            ("mv2sa-pr-reviewer[bot]", "Bot"),
+            ("github-actions[bot]", "Bot"),
+            ("collab", "User"),
+        ]:
+            with self.subTest(unauthorized_actor=actor):
+                intake.apply_label_event(actor, "human:tradeoff-approved", actor_type=actor_type)
+                self.assertNotIn("human:tradeoff-approved", intake.labels)
+                self.assertIn("human:tradeoff-review", intake.labels)
+                self.assertEqual(intake.latest_gate_status(HEAD_2)["state"], "failure")
+
+        # Authorized owner approval on H2 clears the gate.
+        intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertEqual(intake.latest_gate_status(HEAD_2)["state"], "success")
+
+        # Truncated file list fails closed (requires human:tradeoff-approved even if visible paths look non-sensitive).
+        trunc = IntakeHarness(files=[{"filename": "src/app.py"}], changed_files=5000)
+        trunc.run(event_name="pull_request_target", action="opened")
+        self.assertIn("human:tradeoff-review", trunc.labels)
+
+        # Draft synchronize on sensitive PR drops stale human:tradeoff-approved.
+        draft_pr = IntakeHarness(files=files, draft=True)
+        draft_pr.labels = ["human:tradeoff-approved"]
+        draft_pr.push_head(HEAD_2, files=files)
+        self.assertNotIn("human:tradeoff-approved", draft_pr.labels)
+
+        # Non-sensitive PR retains normal review and merge requirements (no human:tradeoff-review).
+        normal = IntakeHarness(files=[{"filename": "src/app.py"}])
+        normal.run(event_name="pull_request_target", action="opened")
+        self.assertIn("review:needed", normal.labels)
+        self.assertNotIn("human:tradeoff-review", normal.labels)
+
+        normal_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=["src/app.py"],
+            sensitive_paths=[],
+        )
+        self.assertIsNone(normal_post["error"])
+        normal_meta = json.loads(
+            normal_post["comments"][0]["body"].splitlines()[-1][len("<!-- pr-review-meta "):-len(" -->")]
+        )
+        self.assertNotIn("sensitive", normal_meta)
+        self.assertFalse(normal_meta["tradeoff"])
+
+        normal.add_comment("mv2sa-pr-reviewer[bot]", normal_post["comments"][0]["body"])
+        normal.run(event_name="workflow_dispatch")
+        self.assertIn("review:approved", normal.labels)
+        self.assertNotIn("human:tradeoff-review", normal.labels)
+        self.assertEqual(normal.latest_gate_status()["state"], "success")
+
+    def test_state_step_preserves_partial_findings_and_forces_full_after_incomplete_review(self):
+        def run_state(issue_comments):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ctx = root / ".review-context"
+                (ctx / "linked").mkdir(parents=True)
+                (ctx / "pr.json").write_text(
+                    json.dumps({"title": "PR", "body": "", "author": {"login": "mv2sa"}}),
+                    encoding="utf-8",
+                )
+                (ctx / "review-comments.json").write_text("[]", encoding="utf-8")
+                (ctx / "sensitive-paths.json").write_text(
+                    json.dumps([".github/workflows/ci.yml"]),
+                    encoding="utf-8",
+                )
+                (ctx / "issue-comments.json").write_text(json.dumps(issue_comments), encoding="utf-8")
+                gh_output = root / "gh_output"
+                gh_output.write_text("", encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "ROTATE": "false",
+                    "GH_TOKEN": "dummy",
+                    "REVIEW_REPOSITORY": "mv2sa/agent-toolkit",
+                    "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]",
+                    "BLIND_CONTEXT": "false",
+                    "BASE_SHA": BASE_SHA,
+                    "BASE_REF": "main",
+                    "REVIEW_HEAD_SHA": HEAD_2,
+                    "COMMENT_BODY": "/review",
+                    "CONVERGENCE_CAP": "4",
+                    "CONFIGURED_MODELS": "openai/gpt-6.3-astra#medium",
+                    "CONFIGURED_DELTA_MODELS": "openai/gpt-6.3-astra#medium",
+                    "RESOLVED_MODELS": "openai/gpt-6.3-astra#medium",
+                    "RESOLVED_DELTA_MODELS": "openai/gpt-6.3-astra#medium",
+                    "GITHUB_OUTPUT": str(gh_output),
+                }
+                subprocess.run(
+                    ["bash", "-e", "-c", STATE_STEP["run"]],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return (
+                    json.loads((ctx / "review-state.json").read_text(encoding="utf-8")),
+                    json.loads((ctx / "prior-reviews.json").read_text(encoding="utf-8")),
+                )
+
+        # Case 1: Single prior INCOMPLETE review forces full pass and stays visible in prior-reviews.json.
+        state1, prior1 = run_state([
+            {
+                "id": 10,
+                "created_at": "2026-12-31T00:01:00Z",
+                "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    f'<!-- pr-review-meta {{"head":"{HEAD_1}","base":"main","baseSha":"{BASE_SHA}","verdict":"incomplete","coverage":"INCOMPLETE","mode":"full"}} -->'
+                ),
+            }
+        ])
+        self.assertEqual(state1["round"], 1)
+        self.assertEqual(state1["mode"], "full")
+        self.assertEqual(state1["deltaBasis"], "prior-review-incomplete-full-fallback")
+        self.assertTrue(state1["sensitiveHit"])
+        self.assertEqual(state1["sensitivePaths"], [".github/workflows/ci.yml"])
+        self.assertEqual(prior1["completedRounds"], 0)
+        self.assertEqual(len(prior1["priorReviews"]), 1)
+        self.assertEqual(prior1["priorReviews"][0]["coverage"], "INCOMPLETE")
+
+        # Case 2: Older complete approval followed by partial needs-changes reporting a P0 blocker
+        # MUST preserve the confirmed P0 blocker in prior-reviews.json AND force a full pass
+        # (never reusing the older approval as a delta or base-sync baseline).
+        state2, prior2 = run_state([
+            {
+                "id": 10,
+                "created_at": "2026-12-31T00:01:00Z",
+                "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\nAll clear.\n"
+                    f'<!-- pr-review-meta {{"head":"{HEAD_1}","base":"main","baseSha":"{BASE_SHA}","verdict":"approved","coverage":"COMPLETE","mode":"full"}} -->'
+                ),
+            },
+            {
+                "id": 20,
+                "created_at": "2026-12-31T00:05:00Z",
+                "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n1. BLOCKER P0: Workflow token escalation in .github/workflows/ci.yml:12\n"
+                    f'<!-- pr-review-meta {{"head":"{HEAD_1}","base":"main","baseSha":"{BASE_SHA}","verdict":"needs-changes","coverage":"INCOMPLETE","mode":"delta"}} -->'
+                ),
+            },
+        ])
+        self.assertEqual(state2["round"], 2)
+        self.assertEqual(state2["mode"], "full")
+        self.assertEqual(state2["deltaBasis"], "prior-review-incomplete-full-fallback")
+        self.assertEqual(state2["priorVerdict"], "needs-changes")
+        self.assertEqual(prior2["completedRounds"], 1)
+        self.assertEqual(len(prior2["priorReviews"]), 2)
+        self.assertEqual(prior2["priorReviews"][1]["verdict"], "needs-changes")
+        self.assertEqual(prior2["priorReviews"][1]["coverage"], "INCOMPLETE")
+        self.assertIn("Workflow token escalation", prior2["priorReviews"][1]["body"])
+
+
+if __name__ == "__main__":
+    unittest.main()
