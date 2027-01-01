@@ -68,7 +68,11 @@ class CollectorTests(unittest.TestCase):
         excluded = set(self.protocol["exclusions"]["excluded_labels"])
         private = C.private_record(value, {REPO}, {"size:S"} | excluded)
         return C.save_observation(previous, private, self.window, self.protocol, excluded, now,
-                                  policy_available=True)
+                                   policy_available=True)
+
+    def inspect_bucket(self, bucket):
+        return C.LEDGER.repository_integrity(REPO, bucket, self.window, C.BASE.record_digest,
+                                             C.valid_capture, C.parse_ts)
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
@@ -128,7 +132,8 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(entry["follow_up"]["7"]["captured_at"])
         for days in (7, 30, 90):
             evaluated = C.parse_ts(READY) + timedelta(days=days)
-            self.assertTrue(C.due_for_refresh(entry, self.window, evaluated, lifecycle_pending=True))
+            pending = self.inspect_bucket({"pulls": {"1": entry}}).pending["1"]
+            self.assertTrue(C.due_for_refresh(entry, self.window, evaluated, lifecycle_pending=True, pending_deadlines=pending))
             refreshed = record(at=evaluated, state="closed", closed_at=READY, merged_at=READY, updated_at=READY)
             entry = self.observe(refreshed, previous=json.loads(json.dumps(entry)), now=evaluated)
             self.assertEqual(entry["follow_up"][str(days)]["captured_at"], C.fmt_ts(evaluated))
@@ -144,7 +149,7 @@ class CollectorTests(unittest.TestCase):
         saved_30 = entry["captures"]["30"]
         saved_90 = entry["captures"]["90"]
         del entry["captures"]["7"]
-        self.assertTrue(C.due_for_refresh(entry, self.window, retry_at, lifecycle_pending=False))
+        self.assertFalse(C.valid_capture(entry, "7"))
         refreshed = record(at=retry_at, state="closed", closed_at=READY, merged_at=READY, updated_at=READY)
         recovered = self.observe(refreshed, previous=json.loads(json.dumps(entry)), now=retry_at)
         self.assertEqual(recovered["captures"]["7"]["collected_at"], C.fmt_ts(retry_at))
@@ -299,7 +304,8 @@ class CollectorTests(unittest.TestCase):
         self.assertLess(observed, due)
         entry = self.observe(snapshot, now=observed)
         self.assertFalse(C.valid_capture(entry, "7"))
-        self.assertTrue(C.due_for_refresh(entry, self.window, instant, lifecycle_pending=False))
+        pending = self.inspect_bucket({"pulls": {"1": entry}}).pending["1"]
+        self.assertTrue(C.due_for_refresh(entry, self.window, instant, lifecycle_pending=False, pending_deadlines=pending))
 
     def test_retargeting_does_not_hide_known_exclusions_or_override_protocol(self):
         self.protocol["eligible_starts"]["require_non_zero_diff"] = False
@@ -596,6 +602,314 @@ class CollectorTests(unittest.TestCase):
             with C.locked_directory(path) as fd:
                 self.assertEqual(C.read_state(fd), state)
 
+    def test_missing_repository_history_cannot_be_exported_or_healthy_after_recreation(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        state = C.new_state(self.window, [REPO])
+        now = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=2)
+        state["repositories"][REPO]["scanned_through"] = C.fmt_ts(now - timedelta(days=1))
+        state["health"] = {"window_close": {"status": "complete"}}
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            args = ["--day-zero", START, "--state-dir", str(path)]
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                    patch.object(C, "updated_pulls", return_value={}), \
+                    redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                clock.now.return_value = now
+                self.assertEqual(C.main(args + ["--export-records"]), 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn("state_enrollment_history_not_verified", errors.getvalue())
+                self.assertEqual(C.main(args), 2)
+                self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_enrollment_history"], 1)
+            with C.locked_directory(path) as fd:
+                persisted = C.read_state(fd)
+        self.assertTrue(persisted["repositories"][other]["enrollment_history_missing"])
+        self.assertIsNone(persisted["repositories"][other]["scanned_through"])
+        self.assertEqual(persisted["health"], state["health"])
+
+    def test_capture_copied_to_another_milestone_stays_quarantined(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(first, now=week)
+        entry["follow_up"]["30"] = dict(entry["follow_up"]["7"])
+        entry["captures"]["30"] = entry["captures"]["7"]
+        self.assertTrue(C.valid_capture(entry, "7"))
+        self.assertFalse(C.valid_capture(entry, "30"))
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        snapshot = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: snapshot,
+                  lambda *_: {"1": {}}, lambda _: None)
+        retained = bucket["pulls"]["1"]
+        self.assertTrue(C.valid_capture(retained, "7"))
+        self.assertFalse(C.valid_capture(retained, "30"))
+        self.assertEqual(retained["follow_up"]["30"], entry["follow_up"]["30"])
+        self.assertEqual(retained["captures"]["30"], entry["captures"]["30"])
+        self.assertTrue(bucket["failed"])
+        self.assertEqual(bucket["unverified_history"], ["1"])
+        self.assertEqual(self.inspect_bucket(bucket).bad_captures, {"1": {"30"}})
+
+    def test_capture_from_another_pull_or_repository_is_quarantined(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        for other_repo in (False, True):
+            with self.subTest(other_repo=other_repo):
+                state = C.new_state(self.window, [REPO])
+                snapshot = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+                entry = self.observe(snapshot, now=week)
+                other = self.observe(record(
+                    1 if other_repo else 2, at=week, state="closed", closed_at=READY, merged_at=READY,
+                ), now=week)
+                foreign_capture = other["captures"]["7"]
+                if other_repo:
+                    foreign_capture["repository"]["repo"] = "mv2sa/other-fixture"
+                    foreign_capture["record_digest"] = C.BASE.record_digest(foreign_capture)
+                    other["follow_up"]["7"]["record_digest"] = foreign_capture["record_digest"]
+                entry["follow_up"]["7"] = other["follow_up"]["7"]
+                entry["captures"]["7"] = foreign_capture
+                self.assertTrue(C.valid_capture(entry, "7"))
+                bucket = state["repositories"][REPO]
+                bucket["pulls"]["1"] = entry
+                integrity = self.inspect_bucket(bucket)
+                self.assertEqual(integrity.bad_captures, {"1": {"7"}})
+                self.assertEqual(integrity.unverified_history, {"1"})
+                refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+                C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                          lambda *_: {"1": {}}, lambda _: None)
+                retained = bucket["pulls"]["1"]
+                self.assertTrue(bucket["failed"])
+                self.assertEqual(bucket["unverified_history"], ["1"])
+                self.assertEqual(retained["captures"]["7"], foreign_capture)
+                self.assertTrue(C.valid_capture(retained, "30"))
+
+    def test_current_record_from_another_pull_cannot_replace_owned_history(self):
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        state = C.new_state(self.window, [REPO])
+        entry = self.observe(record(at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+        capture = json.loads(json.dumps(entry["captures"]["7"]))
+        foreign = self.observe(record(2, at=week, state="closed", closed_at=READY, merged_at=READY), now=week)
+        entry["record"] = foreign["record"]
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        counts = C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: record(2, at=month),
+                           lambda *_: {"1": {}}, lambda _: None)
+        self.assertEqual(counts["mismatched_pulls"], 1)
+        self.assertEqual(bucket["pending_pulls"], ["1"])
+        self.assertIs(bucket["pulls"]["1"], entry)
+
+        refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        repaired = bucket["pulls"]["1"]
+        self.assertEqual(repaired["record"]["pr"]["number"], 1)
+        self.assertEqual(repaired["captures"]["7"], capture)
+        self.assertTrue(C.valid_capture(repaired, "7"))
+        self.assertEqual(bucket["unverified_history"], ["1"])
+
+    def test_corrupt_current_record_does_not_skip_unblocked_follow_up_after_lifecycle_cutoff(self):
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        merge = cutoff - timedelta(days=10)
+        week = merge + timedelta(days=7)
+        month = merge + timedelta(days=30)
+        merged_at = C.fmt_ts(merge)
+        for corrupt in (None, record(2, at=week, state="closed", closed_at=merged_at, merged_at=merged_at)):
+            with self.subTest(missing_record=corrupt is None):
+                state = C.new_state(self.window, [REPO])
+                first = record(at=week, state="closed", closed_at=merged_at, merged_at=merged_at)
+                entry = self.observe(first, now=week)
+                capture = json.loads(json.dumps(entry["captures"]["7"]))
+                entry["record"] = corrupt
+                bucket = state["repositories"][REPO]
+                bucket["scanned_through"] = C.fmt_ts(cutoff)
+                bucket["pulls"]["1"] = entry
+                fetch = Mock(return_value=record(at=month, state="closed", closed_at=merged_at, merged_at=merged_at))
+                C.collect(state, self.protocol, self.inventory, set(), month, fetch,
+                          Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
+                fetch.assert_called_once_with(REPO, 1)
+                repaired = bucket["pulls"]["1"]
+                self.assertEqual(repaired["captures"]["7"], capture)
+                self.assertTrue(C.valid_capture(repaired, "7"))
+                self.assertTrue(C.valid_capture(repaired, "30"))
+                self.assertEqual(repaired["follow_up"]["30"]["captured_at"], C.fmt_ts(month))
+                self.assertTrue(bucket["failed"])
+                self.assertEqual(bucket["unverified_history"], ["1"])
+                self.assertEqual(bucket["scanned_through"], C.fmt_ts(cutoff))
+
+    def test_canonical_deadline_recovers_after_cutoff_without_reusing_damaged_history(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        self.window = C._window(self.protocol, START)
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        merge = cutoff - timedelta(days=10)
+        week, month = merge + timedelta(days=7), merge + timedelta(days=30)
+        merged_at = C.fmt_ts(merge)
+        first = record(at=week, state="closed", closed_at=merged_at, merged_at=merged_at)
+        for defect in ("pending", "missing", "history", "history_element", "frozen_start", "current"):
+            with self.subTest(defect=defect):
+                entry = self.observe(first, now=week)
+                saved = json.loads(json.dumps(entry["captures"]["7"]))
+                if defect == "missing":
+                    del entry["follow_up"]["30"]
+                else:
+                    entry["follow_up"]["30"]["due_at"] = self.window["expires_at"]
+                if defect == "history":
+                    entry["observations"] = None
+                if defect == "history_element":
+                    entry["observations"].append(None)
+                if defect == "frozen_start":
+                    del entry["record"]["collection_evidence"]["start"]["eligibility"]
+                    entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+                if defect == "current":
+                    entry["record"] = None
+                state = C.new_state(self.window, [REPO, other])
+                for bucket in state["repositories"].values():
+                    bucket["scanned_through"] = C.fmt_ts(cutoff)
+                bucket = state["repositories"][REPO]
+                bucket["pulls"]["1"] = entry
+                no_scan = Mock(side_effect=AssertionError("lifecycle scan complete"))
+                no_fetch = Mock(side_effect=AssertionError("canonical date not reached"))
+                C.collect(state, self.protocol, self.inventory, set(), month - timedelta(hours=1),
+                          no_fetch, no_scan, lambda _: None)
+                no_fetch.assert_not_called()
+                self.assertEqual(bucket["unverified_history"], ["1"])
+                self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "30"))
+
+                retry = Mock(side_effect=RuntimeError("source unavailable"))
+                C.collect(state, self.protocol, self.inventory, set(), month, retry, no_scan, lambda _: None)
+                retry.assert_called_once_with(REPO, 1)
+                self.assertEqual(bucket["pending_pulls"], ["1"])
+                self.assertEqual(bucket["pulls"]["1"]["captures"]["7"], saved)
+                restart = json.loads(json.dumps(state))
+                later = month + timedelta(hours=1)
+                owned = Mock(return_value=record(at=later, state="closed", closed_at=merged_at, merged_at=merged_at))
+                C.collect(restart, self.protocol, self.inventory, set(), later, owned, no_scan, lambda _: None)
+                owned.assert_called_once_with(REPO, 1)
+                affected, healthy = (restart["repositories"][key] for key in (REPO, other))
+                refreshed = affected["pulls"]["1"]
+                self.assertEqual(refreshed["captures"]["7"], saved)
+                self.assertTrue(C.valid_capture(refreshed, "30"))
+                self.assertEqual(refreshed["follow_up"]["30"]["captured_at"], C.fmt_ts(later))
+                self.assertEqual(affected["scanned_through"], C.fmt_ts(cutoff))
+                self.assertEqual(affected["pending_pulls"], [])
+                self.assertTrue(affected["failed"])
+                self.assertEqual(self.inspect_bucket(affected).unverified_history, {"1"})
+                self.assertEqual(healthy["last_success_at"], C.fmt_ts(later))
+
+    def test_malformed_pull_rows_are_quarantined_across_collection_and_export(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        self.window = C._window(self.protocol, START)
+        state = C.new_state(self.window, [REPO, other])
+        state["repositories"][REPO]["pulls"] = {"1": None, "2": ["damaged"]}
+        state["health"] = {"window_close": {"status": "complete"}}
+        now = C.parse_ts(self.window["lifecycle_until"]) + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            args = ["--day-zero", START, "--state-dir", str(path)]
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                    patch.object(C, "updated_pulls", side_effect=lambda repo, _: {"1": {}, "2": {}} if repo == REPO else {}), \
+                    patch.object(C.BASE.REV, "resolve_review_bot", side_effect=AssertionError("quarantined pulls")), \
+                    patch.object(C.BASE, "collect_pr_live", side_effect=AssertionError("quarantined pulls")), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
+                clock.now.return_value = now
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(C.main(args + ["--export-records"]), 2)
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(C.main(args), 2)
+                    self.assertEqual(json.loads(output.getvalue())["repositories_with_unverified_history"], 1)
+            with C.locked_directory(path) as fd:
+                restored = C.read_state(fd)
+
+        affected = restored["repositories"][REPO]
+        self.assertEqual(affected["pulls"], {"1": None, "2": ["damaged"]})
+        self.assertEqual(affected["unverified_history"], ["1", "2"])
+        self.assertEqual(restored["repositories"][other]["last_success_at"], C.fmt_ts(now))
+    def test_export_rejects_both_corrupt_current_record_and_unverified_replacement(self):
+        state = C.new_state(self.window, [REPO])
+        entry = self.observe(record())
+        entry["record"]["pr"]["additions"] += 1
+        state["repositories"][REPO]["pulls"]["1"] = entry
+        later = NOW + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
+                clock.now.return_value = later
+                for rebuilt in (False, True):
+                    with self.subTest(rebuilt=rebuilt):
+                        if rebuilt:
+                            C.collect(state, self.protocol, self.inventory, set(), later,
+                                      lambda *_: record(at=later), lambda *_: {"1": {}}, lambda _: None)
+                            current = state["repositories"][REPO]["pulls"]["1"]["record"]
+                            self.assertEqual(current["record_digest"], C.BASE.record_digest(current))
+                        with C.locked_directory(path) as fd:
+                            C.save_state(path, fd, state)
+                        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                            self.assertEqual(C.main(["--day-zero", START, "--state-dir", str(path), "--export-records"]), 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
+
+    def test_replacing_corrupt_current_record_keeps_verified_earlier_milestones(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        month = C.parse_ts(READY) + timedelta(days=30)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        entry = self.observe(first, now=week)
+        before = json.loads(json.dumps(entry["captures"]["7"]))
+        metadata = dict(entry["follow_up"]["7"])
+        entry["record"]["pr"]["additions"] = 999
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = entry
+        refreshed = record(at=month, state="closed", closed_at=READY, merged_at=READY)
+        C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: refreshed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        recovered = bucket["pulls"]["1"]
+        self.assertEqual(recovered["captures"]["7"], before)
+        self.assertEqual(recovered["follow_up"]["7"], metadata)
+        self.assertTrue(C.valid_capture(recovered, "7"))
+        self.assertTrue(C.valid_capture(recovered, "30"))
+        self.assertEqual(recovered["follow_up"]["30"]["captured_at"], C.fmt_ts(month))
+        self.assertTrue(bucket["failed"])
+        self.assertEqual(bucket["unverified_history"], ["1"])
+
+    def test_captures_survive_a_second_refresh_after_rebuilt_record_becomes_ineligible(self):
+        state = C.new_state(self.window, [REPO])
+        week = C.parse_ts(READY) + timedelta(days=7)
+        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+        original = self.observe(first, now=week)
+        saved = json.loads(json.dumps(original["captures"]["7"]))
+        metadata = dict(original["follow_up"]["7"])
+        original["record"]["pr"]["additions"] = 999
+        bucket = state["repositories"][REPO]
+        bucket["pulls"]["1"] = original
+        for days in (30, 31):
+            now = C.parse_ts(READY) + timedelta(days=days)
+            snapshot = record(at=now, state="closed", closed_at=READY, merged_at=READY,
+                              labels=[{"name": "pilot:synthetic"}])
+            C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                      lambda *_: {"1": {}}, lambda _: None)
+            refreshed = bucket["pulls"]["1"]
+            self.assertEqual(refreshed["eligibility"], "pilot_or_synthetic")
+            self.assertEqual(refreshed["captures"], {"7": saved})
+            self.assertEqual(refreshed["follow_up"]["7"], metadata)
+            self.assertTrue(C.valid_capture(refreshed, "7"))
+            self.assertTrue(bucket["failed"])
 
 if __name__ == "__main__":
     unittest.main()
