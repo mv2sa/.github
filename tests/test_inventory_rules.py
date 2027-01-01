@@ -1372,8 +1372,9 @@ class InventoryRulesTests(unittest.TestCase):
         by_file = {c["caller_file"]: c for c in rec["workflows"]["reusable_callers"]}
         self.assertEqual(by_file[".github/workflows/cyclic.yml"]["caller_interface"]["referenced_outputs"], ["out1"])
         self.assertNotIn("referenced_outputs", by_file[".github/workflows/deep.yml"]["caller_interface"])
-        self.assertIn("deep.yml", rec["workflows"]["parse_errors"])
-        self.assertIs(rec["workflows"]["complete"], False)
+        # Output traversal exhaustion must NOT mark workflow discovery incomplete or break legacy drift checks.
+        self.assertEqual(rec["workflows"]["parse_errors"], [])
+        self.assertIs(rec["workflows"]["complete"], True)
         self.assertTrue(any(u["reason"] == "yaml_complexity_limit" for u in rec["unknowns"]))
 
 

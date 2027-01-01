@@ -302,11 +302,14 @@ sparse compatibility evidence for reusable workflows:
   `deprecated`, or `unsupported` historical revisions with `rationale`,
   `evidence`, and optional `applies_when`.
 - **Validation:** Run `python3 scripts/workflow-compatibility.py --validate-only
-  --compatibility policy/workflow-compatibility.json`. Validation fails closed
-  on unsupported future schema versions, duplicate JSON keys, unknown keys,
-  unsafe paths, schema-level contradictions, and missing commit SHAs; evaluation
-  also flags history-level contradictions when a `supported` revision conflicts
-  with a subsequent applicable `required_fix`.
+  --compatibility policy/workflow-compatibility.json` in a full-history Git
+  checkout (shallow clones lack historical commit objects). Validation fails
+  closed on unsupported future schema versions, duplicate JSON keys, unknown
+  keys, unsafe paths, schema-level contradictions, and missing commit SHAs or
+  declared dependency paths; evaluation also flags history-level contradictions
+  when a `supported` revision conflicts with a subsequent applicable
+  `required_fix`, and flags intervening reverted changes
+  (`reverted_workflow_changes`).
 
 ### Unknown and Incomplete Evidence
 
@@ -346,8 +349,9 @@ distinct from an observed incompatibility:
 Reporting never moves pins. When an operator authorizes a downstream migration:
 
 1. Identify the caller's current immutable 40-character commit SHA from the report.
-2. Establish the proposed target immutable SHA (`relevant_source_revision` or
-   central `main` HEAD).
+2. Establish the proposed target immutable SHA (`recommended_target_revision` or
+   an independently verified supported `target_revision`; never migrate to an
+   unsupported `relevant_source_revision`).
 3. Review all `interface_differences` and `relevant_behavior_changes` between
    the current and target revisions.
 4. Verify all `known_prerequisites` (caller `with` inputs, `secrets`,

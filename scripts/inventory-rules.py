@@ -684,8 +684,24 @@ MAX_OUTPUT_WALK_NODES = 10_000
 
 
 def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> tuple[list[str] | None, bool]:
-    pattern = re.compile(rf"\bneeds\.{re.escape(target_job_id)}\.outputs\.([A-Za-z0-9_-]+)\b")
+    job_esc = re.escape(target_job_id)
+    base_outputs_re = re.compile(
+        rf"\bneeds(?:\.{job_esc}(?![A-Za-z0-9_-])|\[\s*'{job_esc}'\s*\])"
+        rf"(?:\.outputs(?![A-Za-z0-9_-])|\[\s*'outputs'\s*\])"
+        rf"(?:(?:\.([A-Za-z0-9_-]+))|(?:\[\s*'([A-Za-z0-9_-]+)'\s*\]))?",
+        re.IGNORECASE,
+    )
+    dynamic_job_re = re.compile(
+        r"\bneeds\[\s*(?!'[^']*'\s*\])[^\]]+\](?:\.outputs(?![A-Za-z0-9_-])|\[\s*'outputs'\s*\])",
+        re.IGNORECASE,
+    )
+    whole_job_re = re.compile(
+        rf"\bneeds(?:\.{job_esc}(?![A-Za-z0-9_-])|\[\s*'{job_esc}'\s*\])"
+        rf"(?!\s*(?:\.(?:outputs|result)(?![A-Za-z0-9_-])|\[\s*'(?:outputs|result)'\s*\]))",
+        re.IGNORECASE,
+    )
     found: set[str] = set()
+    dynamic_or_whole = False
     seen_containers: set[int] = set()
     stack: list[tuple[Any, int]] = [
         (other_job, 0) for other_id, other_job in jobs.items() if str(other_id) != target_job_id
@@ -698,8 +714,15 @@ def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> tup
         if depth > MAX_OUTPUT_WALK_DEPTH or nodes_visited > MAX_OUTPUT_WALK_NODES:
             return None, True
         if isinstance(node, str):
-            for match in pattern.finditer(node):
-                found.add(match.group(1))
+            if dynamic_job_re.search(node) or whole_job_re.search(node):
+                dynamic_or_whole = True
+                continue
+            for match in base_outputs_re.finditer(node):
+                out_name = match.group(1) or match.group(2)
+                if out_name:
+                    found.add(out_name)
+                else:
+                    dynamic_or_whole = True
         elif isinstance(node, list):
             nid = id(node)
             if nid in seen_containers:
@@ -715,6 +738,8 @@ def _collect_referenced_outputs(jobs: dict[str, Any], target_job_id: str) -> tup
             for val in node.values():
                 stack.append((val, depth + 1))
 
+    if dynamic_or_whole:
+        return None, False
     return sorted(found), False
 
 
@@ -955,6 +980,7 @@ def _inspect_workflows(
     watcher_workflows: list[str] = []
     enabled_watcher_workflows: list[str] = []
     parse_errors: list[str] = []
+    output_limit_files: set[str] = set()
     step_actions_total = 0
     step_actions_unpinned = 0
 
@@ -1003,8 +1029,8 @@ def _inspect_workflows(
                 caller_iface, iface_truncated = _extract_caller_interface(
                     doc, jobs, str(job_id), job, wf_triggers
                 )
-                if iface_truncated and fname not in parse_errors:
-                    parse_errors.append(fname)
+                if iface_truncated and fname not in output_limit_files:
+                    output_limit_files.add(fname)
                     _add_unknown(
                         unknowns,
                         f"workflows.{fname}.referenced_outputs",

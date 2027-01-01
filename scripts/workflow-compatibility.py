@@ -91,6 +91,8 @@ IMPACT_ALLOWED_OLDER_COMPAT: dict[str, frozenset[str]] = {
 }
 
 PERM_LEVELS: dict[str, int] = {"none": 0, "read": 1, "write": 2}
+RESTRICTED_DEFAULT_READ_SCOPES = frozenset({"contents", "packages"})
+IMPLICIT_INPUT_DEFAULTS: dict[str, Any] = {"boolean": False, "number": 0, "string": ""}
 DEFAULT_TRIGGER_TYPES: dict[str, frozenset[str]] = {
     "pull_request": frozenset({"opened", "reopened", "synchronize"}),
     "pull_request_target": frozenset({"opened", "reopened", "synchronize"}),
@@ -507,6 +509,10 @@ class GitRevisionSource:
             self._file_cache[key] = proc.stdout if proc.returncode == 0 else None
         return self._file_cache[key]
 
+    def is_shallow(self) -> bool:
+        proc = self._run_git(["rev-parse", "--is-shallow-repository"])
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
     def list_touching_commits(self, base_sha: str, target_sha: str, paths: list[str]) -> list[str] | None:
         if not (self.has_commit(base_sha) and self.has_commit(target_sha)) or not paths:
             return None
@@ -713,19 +719,46 @@ def parse_reusable_workflow_contract(yaml_text: str) -> dict[str, Any] | None:
     if not isinstance(doc, dict):
         return None
     on_block = doc["on"] if "on" in doc else doc.get(True)
-    if not isinstance(on_block, dict) or "workflow_call" not in on_block:
+    if isinstance(on_block, str):
+        if on_block.strip() != "workflow_call":
+            return None
+        wc_block: dict[str, Any] = {}
+    elif isinstance(on_block, list):
+        if "workflow_call" not in [item.strip() for item in on_block if isinstance(item, str)]:
+            return None
+        wc_block = {}
+    elif isinstance(on_block, dict) and "workflow_call" in on_block:
+        raw_wc = on_block.get("workflow_call")
+        if raw_wc is not None and not isinstance(raw_wc, dict):
+            return None
+        wc_block = raw_wc if isinstance(raw_wc, dict) else {}
+    else:
         return None
-    wc_block = on_block.get("workflow_call") if isinstance(on_block.get("workflow_call"), dict) else {}
 
     inputs_out: dict[str, dict[str, Any]] = {}
     for name, spec in sorted((wc_block.get("inputs") or {}).items(), key=lambda x: str(x[0])) if isinstance(wc_block.get("inputs"), dict) else ():
         if isinstance(name, str) and name:
             spec_map = spec if isinstance(spec, dict) else {}
+            req = bool(spec_map.get("required", False))
+            in_type = str(spec_map.get("type") or "string").strip().lower()
+            has_explicit = "default" in spec_map
+            explicit_default = spec_map.get("default") if has_explicit else None
+            if has_explicit and explicit_default is not None:
+                has_eff = True
+                eff_default = explicit_default
+            elif not req and in_type in IMPLICIT_INPUT_DEFAULTS:
+                has_eff = True
+                eff_default = IMPLICIT_INPUT_DEFAULTS[in_type]
+            else:
+                has_eff = False
+                eff_default = None
             inputs_out[name] = {
-                "required": bool(spec_map.get("required", False)),
-                "type": str(spec_map.get("type") or "string").strip().lower(),
-                "has_default": "default" in spec_map,
-                "default": spec_map.get("default") if "default" in spec_map else None,
+                "required": req,
+                "type": in_type,
+                "has_default": has_explicit,
+                "default": explicit_default,
+                "has_effective_default": has_eff,
+                "effective_default": eff_default,
             }
 
     secrets_out = {
@@ -794,8 +827,14 @@ def _resolve_effective_caller_input(
             return True, _coerce_input_value(entry.get("value"), input_type)
         return False, None
     for contract in (pinned_contract, target_contract):
-        if contract and input_name in contract["inputs"] and contract["inputs"][input_name]["has_default"]:
-            return True, _coerce_input_value(contract["inputs"][input_name]["default"], input_type)
+        if contract and input_name in contract["inputs"]:
+            spec = contract["inputs"][input_name]
+            if not spec.get("has_effective_default"):
+                continue
+            raw_default = spec.get("effective_default")
+            if isinstance(raw_default, str) and EXPR_RE.search(raw_default):
+                return False, None
+            return True, _coerce_input_value(raw_default, input_type)
     return False, None
 
 
@@ -1007,10 +1046,12 @@ def _diff_inputs(
         return
     for name in sorted(set(pinned_inputs) & set(target_inputs)):
         p_spec, t_spec = pinned_inputs[name], target_inputs[name]
-        if p_spec["has_default"] == t_spec["has_default"] and _typed_equal(p_spec["default"], t_spec["default"]):
+        p_has = p_spec.get("has_effective_default", p_spec["has_default"])
+        t_has = t_spec.get("has_effective_default", t_spec["has_default"])
+        p_def = p_spec.get("effective_default") if p_has else None
+        t_def = t_spec.get("effective_default") if t_has else None
+        if p_has == t_has and _typed_equal(p_def, t_def):
             continue
-        p_def = p_spec["default"] if p_spec["has_default"] else None
-        t_def = t_spec["default"] if t_spec["has_default"] else None
         if caller_with is not None and name in caller_with:
             _add_diff(diffs, "default_value_changed_overridden_by_caller", "informational", f"Default for '{name}' changed, but caller explicitly overrides it.", input=name, pinned_default=p_def, target_default=t_def)
         else:
@@ -1132,11 +1173,19 @@ def _diff_permissions(
     if mode == "default":
         if default_workflow_permissions == "write":
             return
-        if default_workflow_permissions == "read" and (req_shorthand == "write-all" or write_needed):
-            missing = [f"{s}:write" for s in write_needed] or ["write-all"]
-            _add_diff(diffs, "insufficient_permissions", "breaking", "Caller omits permissions while repository default_workflow_permissions is read-only.", missing_scopes=missing)
-            prereqs.append(f"Declare explicit caller permissions granting: {', '.join(missing)}.")
-        elif write_needed or req_shorthand == "write-all":
+        if default_workflow_permissions == "read":
+            missing = [
+                f"{s}:{lvl}"
+                for s, lvl in sorted(req_scopes.items())
+                if lvl == "write" or (lvl == "read" and s not in RESTRICTED_DEFAULT_READ_SCOPES)
+            ]
+            if req_shorthand in ("read-all", "write-all"):
+                missing.append(req_shorthand)
+            if missing:
+                _add_diff(diffs, "insufficient_permissions", "breaking", f"Caller omits permissions while restricted default_workflow_permissions (contents:read, packages:read) lacks: {', '.join(missing)}.", missing_scopes=missing)
+                prereqs.append(f"Declare explicit caller permissions granting: {', '.join(missing)}.")
+            return
+        if req_scopes or req_shorthand:
             _add_uncertainty(uncertainty, "caller_permissions_unverified", "Caller omits permissions and repository default_workflow_permissions is unknown.")
             _diff_unobserved_permissions(pinned_contract, req_scopes, req_shorthand, diffs, prereqs)
         return
@@ -1323,6 +1372,7 @@ def _build_base_caller_record(
         "resolved_revision": resolved_rev,
         "target_source_revision": target_sha or "unknown",
         "relevant_source_revision": "unknown",
+        "recommended_target_revision": None,
         "effective_pin_status": caller.get("pin_status") if isinstance(caller.get("pin_status"), str) else "unknown",
         "revision_freshness": "unknown",
         "workflow_file_changed": None,
@@ -1347,9 +1397,11 @@ def _evaluate_inactive_override(rec: dict[str, Any], is_retired: bool) -> None:
         rec["compatibility"] = "not_applicable"
         rec["migration_necessity"] = "not_applicable"
         rec["migration_recommendation"] = "not_applicable"
+        rec["recommended_target_revision"] = None
     elif rec["job_disabled"] or rec["executable"] is False:
         rec["migration_necessity"] = "not_applicable"
         rec["migration_recommendation"] = "not_applicable"
+        rec["recommended_target_revision"] = None
 
 
 def _evaluate_non_sha_caller(
@@ -1382,6 +1434,8 @@ def _evaluate_non_sha_caller(
         pins_policy = repo_policy.get("pins") if isinstance(repo_policy, dict) and isinstance(repo_policy.get("pins"), dict) else {}
         if not is_retired and pins_policy.get("allow_local") is False:
             _set_outcome(rec, "not_applicable", "required", "migration_required", "complete")
+            if rec["target_source_revision"] != "unknown":
+                rec["recommended_target_revision"] = rec["target_source_revision"]
             rec["known_prerequisites"].append("Replace local reusable workflow reference with an immutable 40-character commit SHA pin.")
         else:
             _set_outcome(rec, "not_applicable", "not_applicable", "not_applicable", "complete")
@@ -1394,6 +1448,8 @@ def _evaluate_non_sha_caller(
             return True
         rec["revision_freshness"] = "unpinned"
         _set_outcome(rec, "unknown", "required", "migration_required", "partial")
+        if rec["target_source_revision"] != "unknown":
+            rec["recommended_target_revision"] = rec["target_source_revision"]
         rec["known_prerequisites"].append("Replace mutable branch or tag reference with an immutable 40-character commit SHA.")
         _add_uncertainty(rec["uncertainty"], "mutable_reference", "Mutable tag or branch references cannot bind a deterministic workflow revision.")
         _evaluate_inactive_override(rec, is_retired)
@@ -1495,9 +1551,21 @@ def _assess_revision_changes(
     uncertainty: list[dict[str, Any]],
 ) -> dict[str, Any]:
     history_incomplete = False
-    if (workflow_changed or changed_deps) and (touching_commits is None or not touching_commits):
+    reverted_changes = False
+    if touching_commits is None:
+        history_incomplete = True
+        _add_uncertainty(uncertainty, "history_unavailable", "Relevant commit history could not be enumerated between pinned and target revisions.")
+    elif (workflow_changed or changed_deps) and not touching_commits:
         history_incomplete = True
         _add_uncertainty(uncertainty, "history_unavailable", "Relevant commit history could not be enumerated for changed workflow or dependencies.")
+    elif not workflow_changed and not changed_deps and touching_commits:
+        reverted_changes = True
+        _add_uncertainty(
+            uncertainty,
+            "reverted_workflow_changes",
+            f"Workflow or declared dependencies had {len(touching_commits)} intervening commit(s) reverted back to pinned content.",
+            commits=list(touching_commits),
+        )
     commits_list = list(touching_commits or [])
 
     if wf_spec is None:
@@ -1505,7 +1573,8 @@ def _assess_revision_changes(
         if commits_list:
             _add_uncertainty(uncertainty, "unassessed_workflow_changes", f"{len(commits_list)} workflow commit(s) lack compatibility declarations.", commits=commits_list)
         return {
-            "relevant_changes": [], "unassessed_commits": commits_list, "history_incomplete": history_incomplete,
+            "relevant_changes": [], "unassessed_commits": commits_list,
+            "history_incomplete": history_incomplete, "reverted_changes": reverted_changes,
             "intentionally_supported": False, "deprecated_revision": False,
             "explicitly_unsupported": False, "potentially_unsupported": False,
             "target_unsupported": False, "target_potentially_unsupported": False,
@@ -1586,8 +1655,31 @@ def _assess_revision_changes(
     )
     return {
         "relevant_changes": relevant_changes, "unassessed_commits": unassessed_commits,
-        "history_incomplete": history_incomplete, **sup,
+        "history_incomplete": history_incomplete, "reverted_changes": reverted_changes, **sup,
     }
+
+
+def _assign_recommended_target(
+    rec: dict[str, Any], target_sha: str | None, assessment: dict[str, Any], pinned_equals_target: bool
+) -> None:
+    action = rec["migration_recommendation"]
+    if not target_sha or action in ("keep_pin", "not_applicable", "unknown_insufficient_evidence"):
+        rec["recommended_target_revision"] = None
+        return
+    if action in ("migration_required", "optional_upgrade"):
+        rec["recommended_target_revision"] = target_sha
+        return
+    # review_required_before_migration: omit recommended target if target itself is unusable/reverted/equal/non-ancestor.
+    if (
+        pinned_equals_target
+        or assessment.get("target_unsupported")
+        or assessment.get("target_potentially_unsupported")
+        or assessment.get("reverted_changes")
+        or rec["revision_freshness"] in ("ahead", "diverged")
+    ):
+        rec["recommended_target_revision"] = None
+    else:
+        rec["recommended_target_revision"] = target_sha
 
 
 def _decide_outcome(
@@ -1605,6 +1697,7 @@ def _decide_outcome(
     relevant_changes = assessment["relevant_changes"]
     unassessed = assessment["unassessed_commits"]
     history_incomplete = assessment.get("history_incomplete", False)
+    reverted_changes = assessment.get("reverted_changes", False)
     deprecated_revision = assessment.get("deprecated_revision", False)
     target_unsupported = assessment.get("target_unsupported", False)
     target_pot_unsupported = assessment.get("target_potentially_unsupported", False)
@@ -1636,6 +1729,13 @@ def _decide_outcome(
     if assessment["contradiction"]:
         _set_outcome(rec, "unknown", "review_required", "review_required_before_migration", "insufficient")
         return
+    if reverted_changes and (
+        has_confirmed_required_fix or has_potential_required_fix or has_confirmed_breaking_change
+        or has_potential_breaking_change or has_review_change or incomplete_coverage
+    ):
+        rec["known_prerequisites"].append("Intervening workflow or dependency changes were reverted back to pinned content; verify target revision before migrating.")
+        _set_outcome(rec, "unknown", "review_required", "review_required_before_migration", "insufficient")
+        return
     if has_breaking_diff or has_confirmed_breaking_change:
         necessity = "required" if has_confirmed_required_fix else "review_required"
         _set_outcome(rec, "incompatible_caller_requirements", necessity, "review_required_before_migration", completeness)
@@ -1657,7 +1757,7 @@ def _decide_outcome(
         return
 
     if not workflow_changed and not changed_deps:
-        if incomplete_coverage:
+        if incomplete_coverage or reverted_changes:
             _set_outcome(rec, "unknown", "unknown", "unknown_insufficient_evidence", "insufficient")
             return
         if not wf_spec_present and tree_changed:
@@ -1822,10 +1922,11 @@ def _evaluate_sha_caller(
         rec["interface_differences"], rec["known_prerequisites"], rec["evidence_references"] = diffs, _dedupe_sorted(prereqs), _dedupe_sorted(evidence)
         _decide_outcome(
             rec=rec, diffs=diffs,
-            assessment={"relevant_changes": [], "unassessed_commits": [], "history_incomplete": False, **sup},
+            assessment={"relevant_changes": [], "unassessed_commits": [], "history_incomplete": False, "reverted_changes": False, **sup},
             workflow_changed=False, changed_deps=[], missing_deps=missing_deps,
             wf_spec_present=wf_spec is not None, tree_changed=False, pinned_equals_target=True,
         )
+        _assign_recommended_target(rec, target_sha, {"reverted_changes": False, **sup}, pinned_equals_target=True)
         _evaluate_inactive_override(rec, is_retired)
         return
 
@@ -1867,7 +1968,7 @@ def _evaluate_sha_caller(
         rec["revision_freshness"] = "workflow_stale"
         evidence.append(f"git:workflow_changed:{pinned_sha[:12]}..{target_sha[:12]}")
 
-    touching_commits = rev_source.list_touching_commits(pinned_sha, target_sha, relevant_paths) if (workflow_changed or changed_deps) else []
+    touching_commits = rev_source.list_touching_commits(pinned_sha, target_sha, relevant_paths)
     assessment = _assess_revision_changes(
         wf_spec=wf_spec, pinned_sha=pinned_sha, target_sha=target_sha, touching_commits=touching_commits,
         workflow_changed=workflow_changed, changed_deps=changed_deps, caller_interface=caller_interface,
@@ -1890,6 +1991,7 @@ def _evaluate_sha_caller(
         rec=rec, diffs=diffs, assessment=assessment, workflow_changed=workflow_changed,
         changed_deps=changed_deps, missing_deps=missing_deps, wf_spec_present=wf_spec is not None, tree_changed=tree_changed,
     )
+    _assign_recommended_target(rec, target_sha, assessment, pinned_equals_target=False)
     _evaluate_inactive_override(rec, is_retired)
 
 
@@ -1919,8 +2021,9 @@ def _extract_catalog_metadata(
 def _section_item(rec: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "repo", "repository_category", "caller_file", "job", "target_workflow",
-        "resolved_revision", "configured_ref", "effective_pin_status", "revision_freshness",
-        "policy_approval_status", "policy_drift_status", "compatibility", "migration_recommendation",
+        "resolved_revision", "recommended_target_revision", "configured_ref",
+        "effective_pin_status", "revision_freshness", "policy_approval_status",
+        "policy_drift_status", "compatibility", "migration_recommendation",
     )
     return {k: rec[k] for k in keys}
 
@@ -2267,9 +2370,15 @@ def _append_actionable_markdown(lines: list[str], h2: str, callers: list[dict[st
         return
     lines.extend(["", f"{h2} Actionable migration requirements", ""])
     for rec in actionable:
+        rec_target = (
+            f"`{rec['recommended_target_revision'][:12]}`"
+            if rec.get("recommended_target_revision")
+            else "none (select a supported target)"
+        )
         lines.append(
             f"- **`{rec['repo']}`** `{rec['caller_file']}` (`{rec['job']}` -> `{rec['target_workflow']}@{_short_ref(rec)}`): "
-            f"`{rec['migration_recommendation']}` (`{rec['compatibility']}`, relevant target `{str(rec['relevant_source_revision'])[:12]}`)"
+            f"`{rec['migration_recommendation']}` (`{rec['compatibility']}`, recommended target {rec_target}, "
+            f"last content change `{str(rec['relevant_source_revision'])[:12]}`)"
         )
         for diff in rec["interface_differences"]:
             if diff["severity"] in ("breaking", "unverified_breaking", "review"):

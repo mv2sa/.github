@@ -2307,6 +2307,68 @@ class ReportDriftTests(unittest.TestCase):
                     dr.main(["--policy", str(p_file), "--inventory", str(i_file), "--target-rev", HEAD_SHA])
             self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_output_traversal_exhaustion_preserves_missing_required_workflow_drift_and_exit_code(self):
+        deep_nested = "[" * 40 + "'${{ needs.intake.outputs.hidden }}'" + "]" * 40
+        snap = {
+            "repos": {
+                "acme/.github": {"meta": _meta(".github"), "head_sha": HEAD_SHA, "actions_variables": [], "actions_secret_names": []},
+                "acme/deep-app": {
+                    "meta": _meta("deep-app"),
+                    "branch_rules": [],
+                    "rulesets": [],
+                    "branch_protection": {"__error__": {"status": 404, "message": "Branch not protected"}},
+                    "actions_permissions": {"enabled": True, "sha_pinning_required": True},
+                    "actions_workflow_permissions": {"default_workflow_permissions": "read"},
+                    "actions_workflows": [{"path": ".github/workflows/pr-intake.yml", "state": "active"}],
+                    "actions_variables": [],
+                    "files": {
+                        ".github/workflows/pr-intake.yml": (
+                            "name: PR intake\n"
+                            "on: pull_request_target\n"
+                            "jobs:\n"
+                            "  intake:\n"
+                            f"    uses: acme/.github/.github/workflows/pr-intake.yml@{HEAD_SHA}\n"
+                            "  other:\n"
+                            "    runs-on: ubuntu-latest\n"
+                            f"    env: {{payload: {deep_nested}}}\n"
+                        )
+                    },
+                },
+            }
+        }
+        policy = {
+            "schema_version": 1,
+            "policy_id": "test-policy",
+            "repositories": {
+                "acme/deep-app": {
+                    "pins": {"required_workflows": ["pr-intake.yml", "pr-review.yml"]}
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p_file = Path(tmp) / "policy.json"
+            p_file.write_text(json.dumps(policy), encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(snap))), contextlib.redirect_stdout(stdout):
+                rc = dr.main(
+                    [
+                        "--policy",
+                        str(p_file),
+                        "--owner",
+                        "acme",
+                        "--scope",
+                        "public-participating",
+                        "--stdin-snapshot",
+                        "--fail-on-drift",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "drift")
+            repo_res = payload["repositories"][0]
+            self.assertEqual([d["field"] for d in repo_res["drift"]], ["pins.required_workflows"])
+            self.assertEqual(repo_res["drift"][0]["details"], {"missing": ["pr-review.yml"]})
+
 
 if __name__ == "__main__":
     unittest.main()
