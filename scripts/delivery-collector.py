@@ -533,23 +533,27 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
             established_merge = parse_ts(prior["record"]["pr"].get("merged_at")) if prior else None
-            if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
-                collection_failed = True
-                pending.add(number)
-                counts["stale_pulls"] += 1
-                continue
+            reported_merge = parse_ts(record["pr"].get("merged_at"))
+            stale = prior is not None and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or "")
             partial = source_failed(record)
-            if partial:
-                collection_failed = True
-                pending.add(number)
-                counts["partial_pulls"] += 1
-                if corrupt or (prior and not prior["source_failed"]):
-                    # Keep the last successful snapshot and its confirmed cutoffs while retrying.
-                    continue
             observed = parse_ts(record["collected_at"]) or now
             try:
-                if not partial and established_merge is not None and parse_ts(record["pr"].get("merged_at")) != established_merge:
+                # The PR endpoint supplied an explicit merge date even if other evidence failed.
+                if (established_merge is not None and reported_merge != established_merge
+                        and (reported_merge is not None or not (partial or stale))):
                     raise ObservationConflict("merge", record["pr"].get("merged_at"))
+                if stale:
+                    collection_failed = True
+                    pending.add(number)
+                    counts["stale_pulls"] += 1
+                    continue
+                if partial:
+                    collection_failed = True
+                    pending.add(number)
+                    counts["partial_pulls"] += 1
+                    if corrupt or (prior and not prior["source_failed"]):
+                        # Keep the last successful snapshot and its confirmed cutoffs while retrying.
+                        continue
                 observation = save_observation(prior, record, window, protocol, excluded, observed,
                                                policy_available=policy_available, recovery_history=recovery_history,
                                                capture_start=integrity.capture_starts.get(number))
