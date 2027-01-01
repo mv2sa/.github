@@ -9,6 +9,8 @@ python3 scripts/review-evidence.py mv2sa/REPO NUMBER --at-merge \
   --review-bot 'spell-decomposer[bot]' > evidence.json
 python3 scripts/review-exchanges.py evidence.json --format json
 python3 scripts/review-exchanges.py evidence.json --format markdown
+python3 scripts/review-findings.py evidence.json --format json
+python3 scripts/review-findings.py evidence.json --format markdown
 ```
 
 For the current `mv2sa/.github` central-review installation,
@@ -19,8 +21,9 @@ changes; do not infer it from PR comments.
 The input may be one `review-evidence.py` record, an array of records, or JSONL.
 Conflicting snapshots for the same PR are rejected rather than silently
 selecting one. The input file must resolve inside the current working directory;
-run the command from the directory containing the evidence file. Review and
-failure bodies are neither read nor emitted.
+run the command from the directory containing the evidence file. Raw review and
+failure bodies are not emitted; the 3.2 finding report retains only SHA-256
+digests for finding evidence.
 
 ## Counter semantics
 
@@ -39,8 +42,8 @@ failure bodies are neither read nor emitted.
   `CHANGES_REQUESTED` / `needs-changes` verdict reviews a previously unseen
   head SHA. A repeated review on the same or previously reviewed head is
   recorded separately as `repeat_without_fixes`. This is a revision-backed
-  proxy; without 3.2 finding normalization it cannot prove that the new commit
-  fixed a particular finding or distinguish an unrelated commit.
+  proxy; 3.2 adds reviewer-attributed finding relations, not independent proof
+  that the new commit fixed a particular finding.
 - Counting stops at the first known explicit clean verdict. Its history is
   retained even when a later uncovered head invalidates `final_coverage`.
   Final coverage is evaluated independently against the PR's current/final
@@ -102,14 +105,67 @@ known final-head verdict. PR/reviewer pairs whose only recorded evidence is at
 or after a known merge or closure are excluded from observed-start denominators
 and counted as post-terminal diagnostics.
 
-This item does not normalize or cluster findings, classify finding-level
-duplicates, declare a population baseline, start an observation window, make a
-reviewer-quality claim, or change deployed policy. Those are separate evidence
-or owner-governed work.
+## Finding normalization (3.2)
+
+`scripts/review-findings.py` consumes the same offline `review-evidence.py`
+record. Central reviews now carry a versioned `pr-review-findings:v1` marker
+with one structured entry per P0/P1 blocker and P2 note. Each entry is bound to
+the review comment, reviewer, full HEAD, round, mode, and recorded base scope.
+Categories are `correctness`, `security`, `reliability`, `data_integrity`,
+`compatibility`, `performance`, `test_coverage`, `other`, or `unknown`.
+
+The report emits path and line range, severity, category, an opaque
+SHA-256 evidence digest, and a source reference; it never emits the finding
+title, explanation, suggestion, or inline comment body. Bot-authored native
+inline comments are included with their revision/location and a body digest.
+Current and original inline coordinates remain bound to their corresponding
+commit, parent review, and supported diff side; ambiguous locations are omitted.
+Their category and round remain unknown. Benchmark and advisory central reviews
+are excluded. A review with unknown benchmark scope is not included as a
+finding observation and makes coverage unknown/incomplete.
+
+Exact duplicate observations are clustered only when reviewer, revision,
+location, severity, category, and evidence digest all match. Same-looking
+findings at different locations are not automatically called siblings. A
+cross-round relation must cite an exact earlier finding ID:
+`comment:<issue-comment-id>:<zero-based-index>` for central findings or
+`review-comment:<id>` for native inline comments. The report checks the
+structural prerequisites for incomplete fixes, sibling instances, regressions,
+contradictory advice, and scope changes. Coverage is reconciled against source
+events and retained observations, including reviewer, revision, round, mode,
+verdict, and finding counts; mismatches make the report incomplete. A present
+marker is invalid when its P0/P1 presence contradicts the verdict: `approved`
+requires none, while `needs-changes` requires at least one. Event timestamps are
+validated as timezone-aware instants and normalized to UTC before ordering. A
+regression also requires a known distinct intervening revision, the same
+verified base scope, and a present clean full-review marker whose source coverage
+is not explicitly incomplete. A later P0/P1 explicitly prefixed
+`[Missed in earlier round — High/Critical]` is retained as a reviewer-attributed
+missed-original claim.
+Scope-dependent central relationships are retained only when both referenced
+reviews include a verified base ref and base SHA.
+Marker indexes must be contiguous from zero; dismissed native reviews are
+explicitly excluded, while unresolved native wrappers leave coverage unknown.
+
+These relation labels are reviewer-attributed evidence, not adjudicated
+ground truth. A structurally invalid reference, absent prior finding, missing
+intervening full clean review, or incomplete scope remains `unknown`. Explicit
+infrastructure failures are reported separately rather than counted as
+findings. Coverage is `incomplete` when a marker is missing or invalid, or
+when evidence is inline-only; historical reviews without the marker therefore
+remain unknown rather than being treated as clean. Explicit `coverage: INCOMPLETE`
+on a source review also makes aggregate coverage incomplete, while its observed
+findings remain available and cannot establish an intervening clean review.
+
+The 3.1 exchange count remains a revision-backed proxy and does not use these
+finding relations to claim a fix. Neither report declares a population
+baseline, starts an observation window, makes a reviewer-quality claim, or
+changes deployed policy.
 
 ## Verification
 
 ```sh
 python3 -B -m unittest tests.test_review_exchanges -v
+python3 -B -m unittest tests.test_review_findings -v
 python3 -B -m unittest discover -s tests
 ```

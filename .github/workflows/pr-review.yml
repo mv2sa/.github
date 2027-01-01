@@ -1752,7 +1752,7 @@ jobs:
           RESOLVED_DELTA_MODELS: ${{ needs.gate.outputs.resolved-delta-models }}
         run: |
           python3 - <<'PY'
-          import base64, json, math, os, pathlib, re, subprocess, urllib.parse
+          import base64, hashlib, json, math, os, pathlib, re, subprocess, urllib.parse
 
           ctx = pathlib.Path(".review-context")
           base_sha = os.environ["BASE_SHA"]
@@ -2124,6 +2124,205 @@ jobs:
               u = rc.get("user") or {}
               resolve_commenter_perm(u.get("login", ""), rc.get("author_association") or "", u.get("type") or "User")
 
+          def review_finding_marker_payloads(body):
+              if not isinstance(body, str):
+                  return []
+              original_body = body
+              masked_lines = []
+              fence_char = None
+              fence_length = 0
+              for line in body.splitlines(keepends=True):
+                  if line.endswith("\r\n"):
+                      content = line[:-2]
+                  elif line.endswith(("\r", "\n")):
+                      content = line[:-1]
+                  else:
+                      content = line
+                  if fence_char is not None:
+                      closing = re.fullmatch(r" {0,3}(`+|~+)[ \t]*", content)
+                      if closing and closing[1][0] == fence_char and len(closing[1]) >= fence_length:
+                          fence_char = None
+                          fence_length = 0
+                      masked_lines.append("".join(ch if ch in "\r\n" else " " for ch in line))
+                      continue
+                  if re.match(r"^ {0,3}>", content) or re.match(r"^ {0,3}(?: {4}|\t)", content):
+                      masked_lines.append("".join(ch if ch in "\r\n" else " " for ch in line))
+                      continue
+                  opening = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", content)
+                  if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+                      fence_char = opening[1][0]
+                      fence_length = len(opening[1])
+                      masked_lines.append("".join(ch if ch in "\r\n" else " " for ch in line))
+                      continue
+                  masked_lines.append(line)
+              body = "".join(masked_lines)
+              def escaped_backtick(index):
+                  backslashes = 0
+                  index -= 1
+                  while index >= 0 and body[index] == "\\":
+                      backslashes += 1
+                      index -= 1
+                  return backslashes % 2 == 1
+
+              runs = []
+              cursor = 0
+              while cursor < len(body):
+                  if body[cursor] != "`":
+                      cursor += 1
+                      continue
+                  run_end = cursor + 1
+                  while run_end < len(body) and body[run_end] == "`":
+                      run_end += 1
+                  runs.append([cursor, run_end, run_end - cursor])
+                  cursor = run_end
+              run_by_start = {start: (end, length) for start, end, length in runs}
+              next_run = {}
+              last_by_length = {}
+              for start, _end, length in reversed(runs):
+                  if escaped_backtick(start):
+                      if length > 1:
+                          next_run[start + 1] = last_by_length.get(length - 1)
+                  else:
+                      next_run[start] = last_by_length.get(length)
+                  last_by_length[length] = start
+              masked = list(body)
+              cursor = 0
+              while cursor < len(body):
+                  if body.startswith("<!--", cursor):
+                      comment_end = body.find("-->", cursor + 4)
+                      if comment_end < 0:
+                          break
+                      cursor = comment_end + 3
+                      continue
+                  if body[cursor] != "`":
+                      cursor += 1
+                      continue
+                  run_end, _run_length = run_by_start[cursor]
+                  if escaped_backtick(cursor):
+                      if _run_length > 1:
+                          cursor += 1
+                          _run_length -= 1
+                      else:
+                          cursor = run_end
+                          continue
+                  closing = next_run.get(cursor)
+                  if closing is None:
+                      cursor = run_end
+                      continue
+                  close_end = run_by_start[closing][0]
+                  for index in range(cursor, close_end):
+                      if masked[index] not in "\r\n":
+                          masked[index] = " "
+                  cursor = close_end
+              visible = "".join(masked)
+              payloads = []
+              cursor = 0
+              while True:
+                  start = visible.find("<!--", cursor)
+                  if start < 0:
+                      break
+                  end = visible.find("-->", start + 4)
+                  content_end = len(visible) if end < 0 else end
+                  content = visible[start + 4:content_end]
+                  declaration = content.lstrip()
+                  prefix = "pr-review-findings:v1"
+                  if declaration.startswith(prefix):
+                      payload_start = start + 4 + len(content) - len(declaration) + len(prefix)
+                      payloads.append(original_body[payload_start:content_end].strip() if end >= 0 else None)
+                  if end < 0:
+                      break
+                  cursor = end + 3
+              return payloads
+
+          def review_finding_text_is_unicode(value):
+              return isinstance(value, str) and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+          def prior_findings(item):
+              matches = review_finding_marker_payloads(item.get("body") or "")
+              if len(matches) != 1:
+                  return []
+              if matches[0] is None:
+                  return []
+              try:
+                  payload = json.loads(matches[0])
+              except (json.JSONDecodeError, RecursionError):
+                  return []
+              if (
+                  not isinstance(payload, dict)
+                  or type(payload.get("schema_version")) is not int
+                  or payload.get("schema_version") != 1
+                  or payload.get("status") != "present"
+              ):
+                  return []
+              raw = payload.get("findings")
+              if not isinstance(raw, list) or len(raw) > 200:
+                  return []
+              out = []
+              for index, finding in enumerate(raw):
+                  if not isinstance(finding, dict):
+                      continue
+                  if not all(review_finding_text_is_unicode(finding.get(key)) for key in ("path", "severity", "category", "title", "evidence")):
+                      continue
+                  safe_path = finding["path"].replace("\\", "/")
+                  line = finding.get("line")
+                  start_line = finding.get("start_line")
+                  suggestion = finding.get("suggestion")
+                  if (
+                      not finding["path"]
+                      or len(finding["path"]) > 512
+                      or any(ord(ch) < 32 for ch in finding["path"])
+                      or safe_path.startswith("/")
+                      or re.match(r"^[A-Za-z]:", safe_path)
+                      or ".." in safe_path.split("/")
+                      or type(line) is not int
+                      or line < 1
+                      or line > 2_147_483_647
+                      or (
+                          start_line is not None
+                          and (
+                              type(start_line) is not int
+                              or start_line < 1
+                              or start_line > line
+                          )
+                      )
+                      or finding["severity"] not in ("P0", "P1", "P2")
+                      or finding["category"] not in (
+                          "correctness", "security", "reliability", "data_integrity",
+                          "compatibility", "performance", "test_coverage", "other", "unknown",
+                      )
+                      or not finding["title"].strip()
+                      or len(finding["title"]) > 240
+                      or not finding["evidence"].strip()
+                      or len(finding["evidence"]) > 2000
+                      or (
+                          suggestion is not None
+                          and (not review_finding_text_is_unicode(suggestion) or len(suggestion) > 1000)
+                      )
+                  ):
+                      continue
+                  digest_payload = {
+                      key: finding.get(key)
+                      for key in ("title", "evidence", "suggestion", "category", "severity")
+                  }
+                  evidence_digest = hashlib.sha256(
+                      json.dumps(
+                          digest_payload,
+                          ensure_ascii=False,
+                          sort_keys=True,
+                          separators=(",", ":"),
+                      ).encode("utf-8")
+                  ).hexdigest()
+                  out.append({
+                      "finding_id": f"comment:{item['id']}:{index}",
+                      "path": finding["path"],
+                      "start_line": start_line,
+                      "line": line,
+                      "severity": finding["severity"],
+                      "category": finding["category"],
+                      "evidence_digest": evidence_digest,
+                  })
+              return out
+
           # Serialize prior reviews and follow-up comments as structured JSON so untrusted comment bodies
           # cannot forge top-level Markdown headings or maintainer-verification attribution.
           prior_review_records = [
@@ -2140,6 +2339,7 @@ jobs:
                       else str(item["meta"].get("coverage") or "COMPLETE").upper()
                   ),
                   "mode": item["meta"].get("mode", "legacy"),
+                  "findings": prior_findings(item),
                   "body": item["body"],
               }
               for idx, item in enumerate(prior_reviews, start=1)
@@ -2262,6 +2462,7 @@ jobs:
           - \`delta.patch\` and \`delta-paths.txt\`: author changes since prior reviewed HEAD \`${PRIOR_HEAD_SHA:-none}\` (excludes unrelated base-branch commits)
           - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base whenever the base branch advanced (populated for both \`base-sync\` and \`delta\` passes when \`baseAdvanced\` is true)
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
+          - \`prior-reviews.json\` → \`priorReviews[].findings[]\`: sanitized structured finding observations with stable \`finding_id\` references from earlier passes
           - \`head/<path>\`: full changed files at HEAD \`${REVIEW_HEAD_SHA}\`
           - \`linked/<number>.json\`: referenced issues/PRs
 
@@ -2299,6 +2500,10 @@ jobs:
           10. **Optional inline diff annotations (for P0/P1 blockers on added/modified diff lines):** When there are P0/P1 blockers on lines present in \`pr.patch\`, you may emit a single-line HTML comment immediately BEFORE the final \`<!-- pr-review-meta ... -->\` line:
              \`<!-- pr-review-inline [{"path":"src/file.ts","line":42,"severity":"P1","title":"Short title","body":"Concise failure mode and fix.","suggestion":"optional 1-5 line exact replacement for line 42"}] -->\`
              Include at most 8 blocker items. Only include \`"suggestion"\` when you verified the exact replacement lines from \`.review-context/head/<path>\` (add \`"start_line":N\` if replacing a multi-line range \`N..line\` in the same hunk). The workflow strips this comment from the summary and posts verified diff-line threads via GitHub's Pull Request Review API.
+          11. **Structured finding evidence (required for every pass):** Immediately before the final \`<!-- pr-review-meta ... -->\` line, emit exactly one single-line JSON marker:
+             \`<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[{"path":"src/file.ts","start_line":40,"line":42,"severity":"P1","category":"correctness","title":"Short title","evidence":"Concise verified failure mode","suggestion":"optional fix","related_finding":"comment:123456:0","relationship":"incomplete_fix"}]} -->\`
+             Include every P0, P1, and P2 finding already listed in the expanded \`### Blockers\` / P2 section; emit \`"findings":[]\` when there are none. Use exact 1-based file locations and categories from \`correctness\`, \`security\`, \`reliability\`, \`data_integrity\`, \`compatibility\`, \`performance\`, \`test_coverage\`, \`other\`, or \`unknown\`. Keep \`title\` and \`evidence\` concise and factual. Omit absent \`start_line\` and \`suggestion\`.
+             For a cross-round relationship, set \`related_finding\` to an exact \`finding_id\` from \`prior-reviews.json\`, or \`review-comment:<id>\` from a prior bot-authored inline entry in \`review-comments.json\`, and choose exactly one \`relationship\`: \`incomplete_fix\` (same defect remains after a fix attempt), \`sibling_instance\` (same defect class at a distinct location), \`regression\` (explicitly verified fixed/absent in an intervening full review, then reintroduced), \`contradictory_advice\` (conflicting advice for the same code/revision), or \`scope_change\` (the review/base scope changed). Use \`missed_original\` only for a newly reported P0/P1 on previously reviewed unchanged code, and prefix its title with the existing exact \`[Missed in earlier round — High/Critical]\` wording; it has no related finding ID. If the relationship is not supported by the available evidence, omit it or set \`"relationship":"unknown"\`. Never invent finding IDs or infer a fix, regression, contradiction, or scope transition from a changed line number alone. The relationship is reviewer-attributed evidence, not an independently verified ground-truth label.
 
           Output format (no preamble before \`<h3>Code Review Summary</h3>\` and nothing after the final metadata line):
 
@@ -2342,6 +2547,7 @@ jobs:
           1. 🟡 **NON-BLOCKING · P2** — **<Short title>** (\`<path>:<line>\`) — <concise verified note>
           </details>
 
+          <!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]} -->
           <!-- pr-review-meta {"head":"${REVIEW_HEAD_SHA}","base":"${BASE_REF}","verdict":"approved","coverage":"COMPLETE","tradeoff":false,"needsEvidence":false,"round":${REVIEW_ROUND},"mode":"${REVIEW_MODE}"} -->
           EOF
 
@@ -2955,9 +3161,238 @@ jobs:
             // --- BEGIN REVIEW PRESENTATION & INLINE FORMATTER ---
             const SPELL_BANNER_BASE = "https://raw.githubusercontent.com/mv2sa/.github/main/assets/spell-decomposer";
 
-            const extractInlineAnnotations = (markdown) => {
+            const FINDING_CATEGORIES = new Set([
+              "correctness", "security", "reliability", "data_integrity",
+              "compatibility", "performance", "test_coverage", "other", "unknown",
+            ]);
+            const FINDING_RELATIONSHIPS = new Set([
+              "incomplete_fix", "missed_original", "sibling_instance",
+              "regression", "contradictory_advice", "scope_change", "unknown",
+            ]);
+            const hasInvalidUnicodeScalar = (value) => {
+              for (let index = 0; index < value.length; index += 1) {
+                const code = value.charCodeAt(index);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                  const next = value.charCodeAt(index + 1);
+                  if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+                  index += 1;
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const maskReviewCode = (source) => {
+              let fenceChar = null;
+              let fenceLength = 0;
+              const lines = source.match(/[^\n]*\n|[^\n]+$/g) || [];
+              const fenced = lines.map((line) => {
+                const content = line.replace(/\r?\n$/, "");
+                if (fenceChar !== null) {
+                  const closing = content.match(/^ {0,3}(`+|~+)[ \t]*$/);
+                  if (closing && closing[1][0] === fenceChar && closing[1].length >= fenceLength) {
+                    fenceChar = null;
+                    fenceLength = 0;
+                  }
+                  return line.replace(/[^\r\n]/g, " ");
+                }
+                if (/^ {0,3}>/.test(content) || /^ {0,3}(?: {4}|\t)/.test(content)) {
+                  return line.replace(/[^\r\n]/g, " ");
+                }
+                const opening = content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+                if (opening && !(opening[1][0] === "`" && opening[2].includes("`"))) {
+                  fenceChar = opening[1][0];
+                  fenceLength = opening[1].length;
+                  return line.replace(/[^\r\n]/g, " ");
+                }
+                  return line;
+                }).join("");
+              const escapedBacktick = (text, index) => {
+                let backslashes = 0;
+                for (let cursor = index - 1; cursor >= 0 && text[cursor] === "\\"; cursor -= 1) {
+                  backslashes += 1;
+                }
+                return backslashes % 2 === 1;
+              };
+              const runs = [];
+              let cursor = 0;
+              while (cursor < fenced.length) {
+                if (fenced[cursor] !== "`") {
+                  cursor += 1;
+                  continue;
+                }
+                let runEnd = cursor + 1;
+                while (runEnd < fenced.length && fenced[runEnd] === "`") runEnd += 1;
+                runs.push([cursor, runEnd, runEnd - cursor]);
+                cursor = runEnd;
+              }
+              const runByStart = new Map(runs.map(([start, end, length]) => [start, [end, length]]));
+              const nextRun = new Map();
+              const lastByLength = new Map();
+              for (const [start, _end, length] of [...runs].reverse()) {
+                if (escapedBacktick(fenced, start)) {
+                  if (length > 1) nextRun.set(start + 1, lastByLength.get(length - 1) ?? null);
+                } else {
+                  nextRun.set(start, lastByLength.get(length) ?? null);
+                }
+                lastByLength.set(length, start);
+              }
+              const masked = fenced.split("");
+              cursor = 0;
+              while (cursor < fenced.length) {
+                if (fenced.startsWith("<!--", cursor)) {
+                  const commentEnd = fenced.indexOf("-->", cursor + 4);
+                  if (commentEnd < 0) break;
+                  cursor = commentEnd + 3;
+                  continue;
+                }
+                if (fenced[cursor] !== "`") {
+                  cursor += 1;
+                  continue;
+                }
+                const [runEnd] = runByStart.get(cursor);
+                if (escapedBacktick(fenced, cursor)) {
+                  const [, runLength] = runByStart.get(cursor);
+                  if (runLength > 1) cursor += 1;
+                  else {
+                    cursor = runEnd;
+                    continue;
+                  }
+                }
+                const closing = nextRun.get(cursor);
+                if (closing === null) {
+                  cursor = runEnd;
+                  continue;
+                }
+                const [closeEnd] = runByStart.get(closing);
+                for (let index = cursor; index < closeEnd; index += 1) {
+                  if (masked[index] !== "\r" && masked[index] !== "\n") masked[index] = " ";
+                }
+                cursor = closeEnd;
+              }
+              return masked.join("");
+            };
+            const findReviewFindingMarkers = (source) => {
+              const visible = maskReviewCode(source);
+              const markers = [];
+              let cursor = 0;
+              while (cursor < visible.length) {
+                const start = visible.indexOf("<!--", cursor);
+                if (start < 0) break;
+                const end = visible.indexOf("-->", start + 4);
+                const contentEnd = end < 0 ? visible.length : end;
+                const content = visible.slice(start + 4, contentEnd);
+                const declaration = content.trimStart();
+                const prefix = "pr-review-findings:v1";
+                if (declaration.startsWith(prefix)) {
+                  const payloadStart = start + 4 + content.length - declaration.length + prefix.length;
+                  markers.push({
+                    start,
+                    end: end < 0 ? source.length : end + 3,
+                    payload: end < 0 ? null : source.slice(payloadStart, contentEnd).trim(),
+                  });
+                }
+                if (end < 0) break;
+                cursor = end + 3;
+              }
+              return markers;
+            };
+            const removeReviewFindingMarkers = (source, markers) => {
+              let cleaned = source;
+              for (const marker of [...markers].reverse()) {
+                cleaned = cleaned.slice(0, marker.start) + cleaned.slice(marker.end);
+              }
+              return cleaned;
+            };
+            const normalizeReviewFindings = (payload, verdict = null) => {
+              if (!payload || typeof payload !== "object" || payload.schema_version !== 1) {
+                return { status: "invalid", findings: [] };
+              }
+              if (payload.status === "missing" || payload.status === "invalid") {
+                return { status: payload.status, findings: [] };
+              }
+              if (payload.status !== "present" || !Array.isArray(payload.findings) || payload.findings.length > 200) {
+                return { status: "invalid", findings: [] };
+              }
+              const findings = [];
+              for (const item of payload.findings) {
+                if (!item || typeof item !== "object" || Array.isArray(item)) return { status: "invalid", findings: [] };
+                const filePath = typeof item.path === "string" ? item.path : "";
+                const safePath = filePath.replace(/\\/g, "/");
+                const line = item.line;
+                const startLine = item.start_line;
+                const relationship = item.relationship;
+                const related = item.related_finding;
+                if (
+                  !filePath || filePath.length > 512 || /[\u0000-\u001f]/.test(filePath) ||
+                  hasInvalidUnicodeScalar(filePath) ||
+                  safePath.startsWith("/") || /^[A-Za-z]:/.test(safePath) || safePath.split("/").includes("..") ||
+                  !Number.isSafeInteger(line) || line < 1 || line > 2_147_483_647 ||
+                  (startLine !== undefined && (!Number.isSafeInteger(startLine) || startLine < 1 || startLine > line)) ||
+                  !["P0", "P1", "P2"].includes(item.severity) ||
+                  !FINDING_CATEGORIES.has(item.category) ||
+                  typeof item.title !== "string" || hasInvalidUnicodeScalar(item.title) || !item.title.trim() || item.title.length > 240 ||
+                  typeof item.evidence !== "string" || hasInvalidUnicodeScalar(item.evidence) || !item.evidence.trim() || item.evidence.length > 2000 ||
+                  (item.suggestion !== undefined && (typeof item.suggestion !== "string" || hasInvalidUnicodeScalar(item.suggestion) || item.suggestion.length > 1000)) ||
+                  (relationship !== undefined && !FINDING_RELATIONSHIPS.has(relationship)) ||
+                  (related !== undefined && (
+                    typeof related !== "string" ||
+                    !/^(?:comment:[1-9][0-9]*:[0-9]{1,3}|review-comment:[1-9][0-9]*)$/.test(related)
+                  )) ||
+                  (relationship !== undefined && !["missed_original", "unknown"].includes(relationship) && related === undefined) ||
+                  (relationship === "missed_original" && (
+                    related !== undefined ||
+                    !["P0", "P1"].includes(item.severity) ||
+                    !item.title.trim().startsWith("[Missed in earlier round — High/Critical]")
+                  )) ||
+                  (related !== undefined && relationship === undefined)
+                ) {
+                  return { status: "invalid", findings: [] };
+                }
+                findings.push({
+                  path: filePath,
+                  ...(startLine === undefined ? {} : { start_line: startLine }),
+                  line,
+                  severity: item.severity,
+                  category: item.category,
+                  title: item.title.trim(),
+                  evidence: item.evidence.trim(),
+                  ...(item.suggestion === undefined ? {} : { suggestion: item.suggestion }),
+                  ...(related === undefined ? {} : { related_finding: related }),
+                  ...(relationship === undefined ? {} : { relationship }),
+                });
+              }
+              const hasBlockingFinding = findings.some((finding) => ["P0", "P1"].includes(finding.severity));
+              if (
+                (verdict === "approved" && hasBlockingFinding) ||
+                (verdict === "needs-changes" && !hasBlockingFinding)
+              ) {
+                return { status: "invalid", findings: [] };
+              }
+              return { status: "present", findings };
+            };
+
+            const extractInlineAnnotations = (markdown, verdict = null) => {
               const collected = [];
-              const cleaned = String(markdown || "")
+              const source = String(markdown || "");
+              let findingStatus = "missing";
+              let reviewFindings = [];
+              const findingMarkers = findReviewFindingMarkers(source);
+              if (findingMarkers.length === 1) {
+                try {
+                  const declaration = findingMarkers[0];
+                  if (declaration.payload === null) throw new Error("Unterminated findings marker.");
+                  const parsed = normalizeReviewFindings(JSON.parse(declaration.payload), verdict);
+                  findingStatus = parsed.status;
+                  reviewFindings = parsed.findings;
+                } catch {
+                  findingStatus = "invalid";
+                  reviewFindings = [];
+                }
+              } else if (findingMarkers.length > 1) {
+                findingStatus = "invalid";
+              }
+              const cleaned = removeReviewFindingMarkers(source, findingMarkers)
                 .replace(/^[ \t]*<!-- pr-review-inline (\[[^\n]*\]) -->[ \t]*$/gm, (_m, jsonText) => {
                   try {
                     const parsed = JSON.parse(jsonText);
@@ -2970,7 +3405,7 @@ jobs:
                 .replace(/<!-- pr-review-inline[\s\S]*?-->/g, "")
                 .replace(/\n{3,}/g, "\n\n")
                 .trimEnd();
-              return { body: cleaned, inlineAnnotations: collected };
+              return { body: cleaned, inlineAnnotations: collected, findingStatus, reviewFindings };
             };
 
             const parseDiffRightHunks = (patchText) => {
@@ -3188,6 +3623,8 @@ jobs:
 
             const attachReviewProvenance = ({
               bodyWithoutMarker,
+              findingStatus = "missing",
+              reviewFindings = [],
               provenance,
               expectedHead,
               expectedBaseSha,
@@ -3311,14 +3748,45 @@ jobs:
                 mode: reviewMode,
                 succeededModel: `${s.provider}/${s.model}`,
               })} -->`;
-              return `${decorated}\n${provenanceMarker}\n${canonicalMarker}`;
+              const findingsMarkerFor = (status, findings) => `<!-- pr-review-findings:v1 ${safeJson({
+                schema_version: 1,
+                status,
+                findings,
+              })} -->`;
+              const hasBlockingFinding = reviewFindings.some((finding) => ["P0", "P1"].includes(finding.severity));
+              if (
+                findingStatus === "present" &&
+                ((verdict === "approved" && hasBlockingFinding) ||
+                  (verdict === "needs-changes" && !hasBlockingFinding))
+              ) {
+                findingStatus = "invalid";
+                reviewFindings = [];
+              }
+              const suffix = `\n${provenanceMarker}\n${canonicalMarker}`;
+              let findingsMarker = findingsMarkerFor(findingStatus, reviewFindings);
+              let result = `${decorated}\n${findingsMarker}${suffix}`;
+              if (Buffer.byteLength(result, "utf8") > 65_000) {
+                // Keep the human-readable review and canonical verdict, but make oversized
+                // structured evidence explicitly incomplete instead of exceeding GitHub's limit.
+                findingsMarker = findingsMarkerFor("invalid", []);
+                result = `${decorated}\n${findingsMarker}${suffix}`;
+              }
+              if (Buffer.byteLength(result, "utf8") > 65_000) {
+                throw new Error("Review body exceeds the safe GitHub comment size after compacting finding evidence.");
+              }
+              return result;
             };
             // --- END REVIEW PROVENANCE FORMATTER ---
 
             const provenance = JSON.parse(
               fs.readFileSync(path.join(process.env.RUNNER_TEMP, "review-provenance.json"), "utf8"),
             );
-            const { body: bodyNoInline, inlineAnnotations } = extractInlineAnnotations(bodyWithoutMarker);
+            const {
+              body: bodyNoInline,
+              inlineAnnotations,
+              findingStatus,
+              reviewFindings,
+              } = extractInlineAnnotations(bodyWithoutMarker, meta.verdict);
             let changedPathsSet = new Set();
             try {
               const rawPaths = JSON.parse(fs.readFileSync(".review-context/changed-paths.json", "utf8"));
@@ -3335,6 +3803,8 @@ jobs:
             const banneredBody = prependSpellDecomposerBanner(linkedBody, meta.verdict);
             const cleanComment = attachReviewProvenance({
               bodyWithoutMarker: banneredBody,
+              findingStatus,
+              reviewFindings,
               provenance,
               expectedHead,
               expectedBaseSha,

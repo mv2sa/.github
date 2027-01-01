@@ -1664,7 +1664,10 @@ class SensitiveReviewGateTests(unittest.TestCase):
             "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
             "body": inc_post["comments"][0]["body"],
         }
-        with patch("subprocess.check_output", side_effect=[json.dumps(pr_payload), "[]", json.dumps([[inc_comment]])]):
+        with patch(
+            "subprocess.check_output",
+            side_effect=[json.dumps(pr_payload), "[]", "[]", json.dumps([[inc_comment]])],
+        ):
             ev = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
         self.assertEqual(len(ev["evidence"]), 1)
         self.assertEqual(ev["evidence"][0]["state"], "incomplete")
@@ -1711,7 +1714,10 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 "body": partial_blocker_post["comments"][0]["body"],
             },
         ]
-        with patch("subprocess.check_output", side_effect=[json.dumps(pr_payload), "[]", json.dumps([comments_override])]):
+        with patch(
+            "subprocess.check_output",
+            side_effect=[json.dumps(pr_payload), "[]", "[]", json.dumps([comments_override])],
+        ):
             ev2 = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
         ev2["mergeBaseSha"] = BASE_SHA
         rec2 = rev["reconstruct"](
