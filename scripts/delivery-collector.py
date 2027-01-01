@@ -56,6 +56,14 @@ class CollectionError(RuntimeError):
     """A machine-readable failure code safe to surface outside the private ledger."""
 
 
+class ObservationConflict(CollectionError):
+    """A fresh source read contradicts an established obligation."""
+
+    def __init__(self, kind, reported_at, event_id=None):
+        super().__init__(f"conflicting_{kind}")
+        self.evidence = {"kind": kind, "reported_at": fmt_ts(parse_ts(reported_at)), "event_id": event_id}
+
+
 def _window(protocol, day_zero):
     manifest = OBS.build_baseline(protocol, day_zero_utc=day_zero)
     own = manifest["window"]
@@ -295,9 +303,12 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     pr["review_start_kind"] = kind
     norm = OBS._normalize_record(record, protocol, 0)
     first = norm["eligible_start_at"]
-    if (recovery_history is not None and prior["eligibility"] in FROZEN_ELIGIBILITY
-            and prior["start_at"] != first):
-        raise CollectionError("conflicting_recovery_start")
+    if ((recovery_history is not None and prior["eligibility"] in FROZEN_ELIGIBILITY and prior["start_at"] != first)
+            or (capture_start is not None and capture_start["at"] != first)):
+        event_id = next((event["id"] for event in facts["lifecycle"]
+                         if event["kind"] == "ready_for_review" and event["at"] == first
+                         and type(event.get("id")) is int and event["id"] > 0), None)
+        raise ObservationConflict("start", first, event_id)
     start, end = parse_ts(window["start"]), parse_ts(window["end"])
     when = parse_ts(first)
     if prior is None:
@@ -335,7 +346,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         "window_start": window["start"],
     }
     if capture_start is not None and facts["start"] != capture_start:
-        raise CollectionError("conflicting_capture_start")
+        raise ObservationConflict("start", first)
     checkpoints = facts["checkpoints"]
     latest_approval = max((entry["submitted"] or "" for entry in record["review_evidence"]["entries"]
                            if entry["actor"] == "custom" and entry["state"] == "approved"
@@ -467,7 +478,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             counts["repositories_with_unverified_history"] += 1
         conflicts = integrity.pending_conflicts
-        pending = set(bucket.get("pending_pulls", [])) | conflicts
+        conflict_evidence = dict(bucket.get("conflict_evidence", {}))
+        pending = set(bucket.get("pending_pulls", [])) - conflicts
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         replay = backfill or bucket.get("backfill_pending", False)
@@ -475,6 +487,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         numbers = pending | {
             number for number, item in pulls.items()
             if bad_captures.get(number, ()) is not None and number not in integrity.conflicting
+            and number not in conflicts
             and due_for_refresh(item, window, now, lifecycle_pending=should_scan,
                                 corrupt=number in corrupt_pulls, pending_deadlines=integrity.pending.get(number, ()))
         }
@@ -490,7 +503,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 counts["failed_listings"] += 1
 
         for number in sorted(numbers, key=int):
-            if bad_captures.get(number, ()) is None or number in integrity.conflicting:
+            if bad_captures.get(number, ()) is None or number in integrity.conflicting or number in conflicts:
                 continue
             prior = pulls.get(number)
             original = prior
@@ -515,12 +528,6 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
             established_merge = parse_ts(prior["record"]["pr"].get("merged_at")) if prior else None
-            if established_merge is not None and parse_ts(record["pr"].get("merged_at")) != established_merge:
-                collection_failed = True
-                pending.add(number)
-                conflicts.add(number)
-                counts["conflicting_pulls"] += 1
-                continue
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
                 collection_failed = True
                 pending.add(number)
@@ -536,18 +543,20 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                     continue
             observed = parse_ts(record["collected_at"]) or now
             try:
+                if not partial and established_merge is not None and parse_ts(record["pr"].get("merged_at")) != established_merge:
+                    raise ObservationConflict("merge", record["pr"].get("merged_at"))
                 observation = save_observation(prior, record, window, protocol, excluded, observed,
                                                policy_available=policy_available, recovery_history=recovery_history,
                                                capture_start=integrity.capture_starts.get(number))
-            except CollectionError:
+            except ObservationConflict as exc:
                 collection_failed = True
-                pending.add(number)
                 conflicts.add(number)
+                pending.discard(number)
+                conflict_evidence[number] = dict(exc.evidence, observed_at=fmt_ts(observed))
                 counts["conflicting_pulls"] += 1
                 continue
-            if not partial and (observation is not None or number not in conflicts):
+            if not partial:
                 pending.discard(number)
-                conflicts.discard(number)
             if observation is not None:
                 # A later read cannot recreate a milestone. Captures belong to the ledger,
                 # independently of current record integrity or eligibility.
@@ -574,8 +583,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if conflicts:
             bucket["pending_conflicts"] = sorted(conflicts, key=int)
             counts["repositories_with_pending_conflicts"] += 1
-        else:
-            bucket.pop("pending_conflicts", None)
+        if conflict_evidence:
+            bucket["conflict_evidence"] = conflict_evidence
         bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
         persist(state)
     return counts

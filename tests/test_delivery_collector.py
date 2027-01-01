@@ -985,15 +985,6 @@ class CollectorTests(unittest.TestCase):
                     now = merge + timedelta(days=days)
                     state = json.loads(json.dumps(state))
                     bucket = state["repositories"][REPO]
-                    if days == 30:
-                        original = json.loads(json.dumps(bucket["pulls"]["1"]))
-                        incompatible = record(at=now, state="closed", closed_at=merged_at)
-                        counts = C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: incompatible,
-                                           Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
-                        self.assertEqual(counts["conflicting_pulls"], 1)
-                        self.assertEqual(bucket["pending_pulls"], ["1"])
-                        self.assertEqual(bucket["pending_conflicts"], ["1"])
-                        self.assertEqual(bucket["pulls"]["1"], original)
                     snapshot = record(at=now, state="closed", closed_at=merged_at, merged_at=merged_at,
                                       labels=[{"name": "pilot:synthetic"}])
                     C.collect(state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
@@ -1028,7 +1019,7 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(bucket["pulls"]["1"], untouched)
         self.assertEqual(bucket["unverified_history"], ["1"])
 
-    def test_normal_refresh_cannot_change_the_start_bound_to_a_verified_capture(self):
+    def test_missing_contradictory_event_on_a_later_read_cannot_clear_export_quarantine(self):
         cutoff = C.parse_ts(self.window["lifecycle_until"])
         merge = cutoff - timedelta(days=10)
         week, month = merge + timedelta(days=7), merge + timedelta(days=30)
@@ -1049,8 +1040,10 @@ class CollectorTests(unittest.TestCase):
         counts = C.collect(state, self.protocol, self.inventory, set(), month, lambda *_: fresh,
                            Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
         self.assertEqual(counts["conflicting_pulls"], 1)
-        self.assertEqual(bucket["pending_pulls"], ["1"])
+        self.assertEqual(bucket["pending_pulls"], [])
         self.assertEqual(bucket["pending_conflicts"], ["1"])
+        expected_conflict = {"kind": "start", "reported_at": earlier, "event_id": 4, "observed_at": C.fmt_ts(month)}
+        self.assertEqual(bucket["conflict_evidence"], {"1": expected_conflict})
         self.assertTrue(bucket["failed"])
         self.assertEqual(bucket["pulls"]["1"], original)
         self.assertNotIn("30", bucket["pulls"]["1"]["captures"])
@@ -1073,18 +1066,20 @@ class CollectorTests(unittest.TestCase):
 
             fresh = record(at=later, created=created, state="closed", closed_at=merged_at, merged_at=merged_at,
                            events=[event("ready_for_review")])
-            C.collect(restored, self.protocol, self.inventory, set(), later, lambda *_: fresh,
+            fetch = Mock(return_value=fresh)
+            C.collect(restored, self.protocol, self.inventory, set(), later, fetch,
                       Mock(side_effect=AssertionError("scan period ended")), lambda _: None)
+            fetch.assert_not_called()
             repaired = restored["repositories"][REPO]
-            self.assertNotIn("pending_conflicts", repaired)
-            self.assertEqual(repaired["pending_pulls"], [])
-            self.assertEqual(repaired["pulls"]["1"]["captures"]["7"], original["captures"]["7"])
-            self.assertTrue(C.valid_capture(repaired["pulls"]["1"], "30"))
+            self.assertEqual(repaired["pending_conflicts"], ["1"])
+            self.assertEqual(repaired["conflict_evidence"], {"1": expected_conflict})
+            self.assertEqual(repaired["pulls"]["1"], original)
             with C.locked_directory(path) as fd:
                 C.save_state(path, fd, restored)
-            with redirect_stdout(io.StringIO()) as records:
-                self.assertEqual(C.main(args), 0)
-                self.assertEqual(len(json.loads(records.getvalue())), 1)
+            with redirect_stdout(io.StringIO()) as records, redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(C.main(args), 2)
+                self.assertEqual(records.getvalue(), "")
+                self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
 
 if __name__ == "__main__":
     unittest.main()
