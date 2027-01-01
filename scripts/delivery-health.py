@@ -361,7 +361,9 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
             missing = set(known) - set(observed)
             if missing:
                 defects["missing_starts"] = sorted(missing, key=int)
-                repair[repo] = missing
+                repairable = missing - integrity.pending_conflicts - integrity.conflicting
+                if repairable:
+                    repair[repo] = repairable
             mismatches = {number for number in known.keys() & observed.keys()
                           if parse(known[number]) != parse(observed[number])}
             if mismatches:
