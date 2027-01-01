@@ -1,6 +1,7 @@
 """Independent, read-only checks for the prospective delivery collector."""
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import timedelta
 import json
 import subprocess
@@ -225,31 +226,108 @@ def record_belongs_to(record, repo, number):
             and type(pull_number) is int and str(pull_number) == str(number))
 
 
-def repository_integrity(repo, bucket, record_digest, validate_milestone):
-    """Return currently corrupt records and historical damage that still cannot be certified."""
-    corrupt = {}
-    bad_captures = {}
+@dataclass
+class RepositoryIntegrity:
+    corrupt: dict = field(default_factory=dict)
+    bad_captures: dict = field(default_factory=dict)
+    pending: dict = field(default_factory=dict)
+    bad_deadlines: set = field(default_factory=set)
+    unverified_history: set = field(default_factory=set)
+
+
+def _frozen_start(record):
+    facts = record.get("collection_evidence")
+    start = facts.get("start") if isinstance(facts, dict) else None
+    return start if isinstance(start, dict) and isinstance(start.get("eligibility"), str) else None
+
+
+def milestone_deadlines(record, window, parse):
+    pr, start = record["pr"], _frozen_start(record)
+    merged = parse(pr.get("merged_at"))
+    if (start is not None and start["eligibility"] in ("eligible", "observed_non_primary")
+            and pr.get("merged") is True and merged is not None and merged <= parse(window["lifecycle_until"])):
+        return {str(days): merged + timedelta(days=days) for days in window["follow_up_days"]}
+    return {}
+
+
+def _valid_history(entry, record, window, parse):
+    if "start_at" not in entry or _frozen_start(record) != {
+        "at": entry.get("start_at"), "eligibility": entry.get("eligibility"),
+        "protocol_digest": window["protocol_digest"], "window_start": window["start"],
+    }:
+        return False
+    watermark = record.get("source_watermark")
+    if watermark is not None and (not isinstance(watermark, list)
+                                  or tuple(map(type, watermark)) != (int, str, str, int, int, int, int, str)):
+        return False
+    observed_at = parse(record.get("last_observed_at"))
+    if (observed_at is None or parse(record.get("collected_at")) is None
+            or parse(record.get("first_observed_at")) is None
+            or parse(entry.get("last_attempt_at")) != observed_at
+            or type(entry.get("source_failed")) is not bool
+            or entry.get("start_kind") not in ("unknown", "opened_ready", "ready_for_review", "draft_never_ready")
+            or entry.get("start_kind") != record["pr"].get("review_start_kind")
+            or (entry["start_at"] is not None and parse(entry["start_at"]) is None)
+            or not isinstance(entry["eligibility"], str)):
+        return False
+    observations, outcomes = entry.get("observations"), entry.get("outcomes_at_cutoff")
+    return (isinstance(observations, list) and bool(observations)
+            and all(isinstance(row, dict) and parse(row.get("observed_at")) is not None
+                    and row.get("state") in ("open", "closed", "merged", "unknown")
+                    and isinstance(row.get("detail"), str) for row in observations)
+            and isinstance(outcomes, dict)
+            and all(key in ("end", "lifecycle_until") and isinstance(row, dict)
+                    and row.get("state") in ("open", "closed", "merged", "unknown")
+                    and isinstance(row.get("detail"), str) and (row.get("at") is None or parse(row["at"]) is not None)
+                    for key, row in outcomes.items()))
+
+
+def repository_integrity(repo, bucket, window, record_digest, validate_capture, parse):
+    """Classify damage before the ledger is reused, repaired, or exported."""
+    result = RepositoryIntegrity(unverified_history=set(bucket.get("unverified_history", [])))
     for number, entry in bucket["pulls"].items():
         if not isinstance(entry, dict):
-            corrupt[number] = "record_identity"
-            bad_captures[number] = None
+            result.corrupt[number] = "record_identity"
+            result.bad_captures[number] = None
             continue
         record = entry.get("record")
+        anchor = None
         if not record_belongs_to(record, repo, number):
-            corrupt[number] = "record_identity"
+            result.corrupt[number] = "record_identity"
         elif record_digest(record) != record.get("record_digest"):
-            corrupt[number] = "record_digest"
+            result.corrupt[number] = "record_digest"
+        else:
+            anchor = record if _frozen_start(record) is not None else None
+            if not _valid_history(entry, record, window, parse):
+                result.corrupt[number] = "observation_history"
         metadata, captures = entry.get("follow_up"), entry.get("captures", {})
         if not isinstance(metadata, dict) or not isinstance(captures, dict):
             # There is no safe way to restore individual milestones from a broken map.
-            bad_captures[number] = None
+            result.bad_captures[number] = None
             continue
-        invalid = {key for key in metadata.keys() | captures.keys()
-                   if not validate_milestone(entry, key)
-                   or (key in captures and not record_belongs_to(captures[key], repo, number))}
+        pending = {key: info for key, info in metadata.items()
+                   if key not in captures and isinstance(info, dict)
+                   and info.get("captured_at") is None and info.get("record_digest") is None}
+        immutable = (metadata.keys() | captures.keys()) - pending.keys()
+        invalid = {key for key in immutable if not validate_capture(entry, key)
+                   or not record_belongs_to(captures.get(key), repo, number)}
         if invalid:
-            bad_captures[number] = invalid
-    return corrupt, bad_captures, corrupt.keys() | bad_captures.keys() | set(bucket.get("unverified_history", []))
+            result.bad_captures[number] = invalid
+        verified = [captures[key] for key in sorted(captures.keys() - invalid) if _frozen_start(captures[key]) is not None]
+        if anchor is None and verified and len({capture["pr"]["merged_at"] for capture in verified}) == 1:
+            anchor = verified[0]
+        if anchor is None:
+            # Confirm an unresolved obligation with a fresh read rather than trusting its date.
+            if pending:
+                result.pending[number] = (None,)
+            continue
+        deadlines = {key: due for key, due in milestone_deadlines(anchor, window, parse).items()
+                     if key not in immutable}
+        result.pending[number] = tuple(deadlines.values())
+        if pending.keys() != deadlines.keys() or any(parse(pending[key].get("due_at")) != due for key, due in deadlines.items()):
+            result.bad_deadlines.add(number)
+    result.unverified_history.update(result.corrupt.keys() | result.bad_captures.keys() | result.bad_deadlines)
+    return result
 
 
 def _verified_refs(record, entry, outcome, cutoff, parse):
@@ -273,7 +351,7 @@ def _verified_refs(record, entry, outcome, cutoff, parse):
     return {(row["source"], row["id"]) for row in evidence["entries"] if row["current"] is True}
 
 
-def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs, base, parse):
+def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, end, inclusive, obs, base, parse):
     record = entry["record"]
     normalized = obs._normalize_record(record, protocol, 0)
     start = parse(entry["start_at"])
@@ -281,6 +359,11 @@ def _count_cohort(cohorts, entry, repo_config, protocol, cutoff, inclusive, obs,
         start = max(start, parse(normalized["non_draft_at"]))
     facts = normalized["collection_evidence"]
     outcome = obs.collection_outcome_at(normalized, facts, normalized["collected_at"], cutoff, inclusive=inclusive)
+    # An interim open-PR measurement uses its own fresh snapshot. The fixed window
+    # close still requires evidence at that instant, even when a later read agrees.
+    observed = parse(normalized["collected_at"])
+    if inclusive and outcome["state"] == "open" and observed is not None and cutoff <= observed < end:
+        cutoff = observed
     refs = _verified_refs(record, entry, outcome, cutoff, parse)
     terminal = parse(outcome["at"])
     if terminal:
@@ -343,7 +426,7 @@ def _confirmed_exclusion(entry, at, window, parse):
             and parse(frozen.get("at")) == parse(at))
 
 
-def reconcile(state, protocol, independent, now, obs, base, validate_milestone, parse, fmt):
+def reconcile(state, protocol, independent, now, obs, base, validate_capture, parse, fmt):
     end = parse(state["window"]["end"])
     cutoff, inclusive = min(now, end), now < end
     blockers = {}
@@ -367,7 +450,8 @@ def reconcile(state, protocol, independent, now, obs, base, validate_milestone, 
             defects["collection_failed"] = True
         if bucket.get("enrollment_history_missing"):
             defects["repository_history_not_verified"] = True
-        corrupt, bad_captures, unverified_history = repository_integrity(repo, bucket, base.record_digest, validate_milestone)
+        integrity = repository_integrity(repo, bucket, state["window"], base.record_digest, validate_capture, parse)
+        corrupt, bad_captures, unverified_history = integrity.corrupt, integrity.bad_captures, integrity.unverified_history
         observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, corrupt)
         if source is None:
             defects["independent_enumeration_failed"] = True
@@ -394,12 +478,14 @@ def reconcile(state, protocol, independent, now, obs, base, validate_milestone, 
         digests = {}
         for number, entry in bucket["pulls"].items():
             gaps = _record_gaps(entry, bucket, record_failure=corrupt.get(number), bad_capture=number in bad_captures)
+            if number in integrity.bad_deadlines:
+                gaps.append("follow_up_deadline")
             if number in unverified_history and number not in corrupt:
                 gaps.append("unverified_history_after_digest_failure")
             if gaps:
                 digests[number] = gaps
             elif number in observed and primary:
-                _count_cohort(cohorts, entry, config, protocol, cutoff, inclusive, obs, base, parse)
+                _count_cohort(cohorts, entry, config, protocol, cutoff, end, inclusive, obs, base, parse)
         for number in unverified_history - set(bucket["pulls"]):
             digests[number] = ["unverified_history_after_digest_failure"]
         if digests:

@@ -269,15 +269,6 @@ def valid_capture(entry, milestone):
                 and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
 
 
-def valid_milestone(entry, key):
-    metadata = entry["follow_up"].get(key)
-    if key not in MILESTONE_DAYS or not isinstance(metadata, dict) or parse_ts(metadata.get("due_at")) is None:
-        return False
-    if key in entry.get("captures", {}) or metadata.get("captured_at") is not None or metadata.get("record_digest") is not None:
-        return valid_capture(entry, key)
-    return True
-
-
 def save_observation(prior, record, window, protocol, excluded, now, *, policy_available):
     if prior is not None:
         record = preserve_history(prior["record"], record)
@@ -360,18 +351,14 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
 
     follow_up, captures = {}, {}
     capture_ready = policy_available and not source_failed(record)
-    if (status in {"eligible", "observed_non_primary"} and pr["merged"]
-            and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"])):
-        for days in window["follow_up_days"]:
-            key = str(days)
-            due = parse_ts(pr["merged_at"]) + timedelta(days=days)
-            follow_up[key] = {"due_at": fmt_ts(due), "captured_at": None, "record_digest": None}
-            if prior and valid_capture(prior, key):
-                follow_up[key] = prior["follow_up"][key]
-                captures[key] = prior["captures"][key]
-            elif now >= due and capture_ready:
-                follow_up[key].update(captured_at=fmt_ts(now), record_digest=record["record_digest"])
-                captures[key] = deepcopy(record)
+    for key, due in HEALTH.milestone_deadlines(record, window, parse_ts).items():
+        follow_up[key] = {"due_at": fmt_ts(due), "captured_at": None, "record_digest": None}
+        if prior and valid_capture(prior, key):
+            follow_up[key] = prior["follow_up"][key]
+            captures[key] = prior["captures"][key]
+        elif now >= due and capture_ready:
+            follow_up[key].update(captured_at=fmt_ts(now), record_digest=record["record_digest"])
+            captures[key] = deepcopy(record)
     as_of = {key: OBS.collection_outcome_at(pr, facts, record["collected_at"], parse_ts(window[key]),
                                            inclusive=key == "lifecycle_until")
              for key in ("end", "lifecycle_until") if now >= parse_ts(window[key])}
@@ -389,8 +376,8 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     }
 
 
-def due_for_refresh(entry, window, now, *, lifecycle_pending, corrupt=False, blocked_captures=()):
-    if entry.get("source_failed"):
+def due_for_refresh(entry, window, now, *, lifecycle_pending, corrupt=False, pending_deadlines=()):
+    if entry.get("source_failed") is True:
         return True
     if lifecycle_pending:
         if corrupt or entry["record"]["pr"]["state"] == "open":
@@ -398,8 +385,7 @@ def due_for_refresh(entry, window, now, *, lifecycle_pending, corrupt=False, blo
         if any(key not in entry.get("outcomes_at_cutoff", {}) and now >= parse_ts(window[key])
                for key in ("end", "lifecycle_until")):
             return True
-    return any(key not in blocked_captures and parse_ts(item["due_at"]) <= now and not valid_capture(entry, key)
-               for key, item in entry["follow_up"].items())
+    return any(due is None or due <= now for due in pending_deadlines)
 
 
 def inventory_source_failed(unknowns):
@@ -452,8 +438,9 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if checkpoint and checkpoint > now:
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
-        corrupt_pulls, bad_captures, unverified_history = HEALTH.repository_integrity(
-            repo, bucket, BASE.record_digest, valid_milestone)
+        integrity = HEALTH.repository_integrity(repo, bucket, window, BASE.record_digest, valid_capture, parse_ts)
+        corrupt_pulls, bad_captures = integrity.corrupt, integrity.bad_captures
+        unverified_history = integrity.unverified_history
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             counts["repositories_with_unverified_history"] += 1
@@ -466,7 +453,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             number for number, item in pulls.items()
             if bad_captures.get(number, ()) is not None
             and due_for_refresh(item, window, now, lifecycle_pending=should_scan,
-                                corrupt=number in corrupt_pulls, blocked_captures=bad_captures.get(number, ()))
+                                corrupt=number in corrupt_pulls, pending_deadlines=integrity.pending.get(number, ()))
         }
         if should_scan:
             floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
@@ -555,10 +542,10 @@ def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerat
         return counts, None
 
     independent = HEALTH.collect_independent(state, protocol, now, OBS, parse_ts, enumerate_repo)
-    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_milestone, parse_ts, fmt_ts)
+    report, repairs = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_capture, parse_ts, fmt_ts)
     if repairs:
         counts.update(collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, repair=repairs))
-        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_milestone, parse_ts, fmt_ts)
+        report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, valid_capture, parse_ts, fmt_ts)
 
     history = state.setdefault("health", {})
     preserved = history.get(checkpoint["checkpoint"], {})
@@ -623,7 +610,8 @@ def main(argv=None):
             if args.export_records or args.export_health:
                 blockers = {}
                 for repo, bucket in state["repositories"].items():
-                    _, _, damaged = HEALTH.repository_integrity(repo, bucket, BASE.record_digest, valid_milestone)
+                    damaged = HEALTH.repository_integrity(
+                        repo, bucket, window, BASE.record_digest, valid_capture, parse_ts).unverified_history
                     if damaged:
                         blockers[repo] = sorted(damaged, key=int)
                 if args.export_records:

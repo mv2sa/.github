@@ -104,6 +104,7 @@ attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair 
 assignments with a benchmark evidence marker. A missing marker or an unverified head or base
 never proves coverage. Agreement between reads on either side of a cutoff cannot verify an open
 PR's revision at the cutoff, and a later read cannot verify a closed PR's close-time base.
+Interim checks can assess an open PR's pair at the time of its fresh snapshot, before window close.
 Current GitHub metadata cannot always confirm eligibility frozen before a
 retarget or label change, so those cases stay unknown rather than becoming false missing starts.
 Recorded benchmark failures without a matching successful retry count toward attrition. A new
