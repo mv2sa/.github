@@ -84,6 +84,8 @@ python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory 
 
 See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, explicit unknown-time rules, and deferred items (`4.3` cost accounting and `4.4` 7/30/90-day regression linkage).
 
+See [`COLLECTION.md`](COLLECTION.md) for scheduled evidence collection, restart and backfill, and the private ledger's retention rules.
+
 ## 30-day observation protocol
 
 Validate the versioned pre-day-zero observation protocol, generate a frozen day-zero baseline manifest with exact UTC boundaries, and generate 30-day observation reports without mutating settings or mixing historical feasibility data into prospective cohorts:
