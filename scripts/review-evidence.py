@@ -638,19 +638,22 @@ def _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, ba
         return False
     workflow = matching[0]
     path_ref = workflow.get("path", "")[len(PROVENANCE_WORKFLOW_NAME) + 1:]
+    path_is_sha_pinned = re.fullmatch(r"[0-9a-fA-F]{40}", path_ref) is not None
+    workflow_ref = workflow.get("ref")
+    workflow_ref_valid = (
+        path_is_sha_pinned
+        if "ref" not in workflow
+        else isinstance(workflow_ref, str) and bool(workflow_ref)
+    )
     resolved_sha = workflow.get("sha")
     if (
         not path_ref
         or any(ch in path_ref for ch in "\r\n")
-        or not isinstance(workflow.get("ref"), str)
-        or not workflow["ref"]
+        or not workflow_ref_valid
         or not isinstance(resolved_sha, str)
         or not SHA_RE.fullmatch(resolved_sha)
         or resolved_sha.lower() != workflow_sha.lower()
-        or (
-            re.fullmatch(r"[0-9a-fA-F]{40}", path_ref) is not None
-            and path_ref.lower() != resolved_sha.lower()
-        )
+        or (path_is_sha_pinned and path_ref.lower() != resolved_sha.lower())
     ):
         return False
 
@@ -1324,7 +1327,23 @@ def _gate_prefix_ok(description, number, base_ref):
 
 
 def _prov_prefix_ok(description, number, base_ref):
-    return _strip_gate_prefix(description, number, base_ref) is not None
+    return (
+        _strip_gate_prefix(description, number, base_ref) is not None
+        or _plain_ellipsis_prov_tail(description, number, base_ref) is not None
+    )
+
+
+def _plain_ellipsis_prov_tail(description, number, base_ref):
+    """Accept the historical long-base provenance prefix until migration is ready."""
+    if not isinstance(description, str) or not isinstance(base_ref, str) or not base_ref:
+        return None
+    prefix = re.match(rf"^#{number}@([^|\r\n]+) \| ", description)
+    if prefix is None:
+        return None
+    displayed_base = prefix[1]
+    if not displayed_base.endswith("…") or not base_ref.startswith(displayed_base[:-1]):
+        return None
+    return description[prefix.end():]
 
 
 def _prov_status_digest(status, number, base_ref):
@@ -1332,59 +1351,11 @@ def _prov_status_digest(status, number, base_ref):
         return None
     tail = _strip_gate_prefix(status.get("description"), number, base_ref)
     if tail is None:
+        tail = _plain_ellipsis_prov_tail(status.get("description"), number, base_ref)
+    if tail is None:
         return None
     found = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
     return found[1] if found else None
-
-
-def _legacy_prov_status_digest(status, number, base_ref):
-    """Return a non-verifying digest hint for the old plain-ellipsis prefix."""
-    if (
-        not isinstance(status, dict)
-        or status.get("state") not in ("pending", "success")
-        or not isinstance(base_ref, str)
-        or not base_ref
-    ):
-        return None
-    description = status.get("description")
-    if not isinstance(description, str):
-        return None
-    match = re.fullmatch(rf"#{number}@([^|\r\n]+) \| (.+)", description)
-    if match is None:
-        return None
-    displayed_base, tail = match.groups()
-    if (
-        len(displayed_base) != 40
-        or not displayed_base.endswith("…")
-        or not base_ref.startswith(displayed_base[:-1])
-    ):
-        return None
-    digest = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
-    return digest[1] if digest else None
-
-
-def _legacy_pending_chain_witness(trusted, effective, number, base_ref):
-    """Return the pending witness and digest when its same-run finalizer chain is clean."""
-    if not isinstance(effective.get("target_url"), str) or not effective["target_url"]:
-        return None
-    candidates = [
-        (idx, status, digest)
-        for idx, status in enumerate(trusted[:-1])
-        if status.get("state") == "pending"
-        and (digest := _legacy_prov_status_digest(status, number, base_ref)) is not None
-    ]
-    if not candidates:
-        return None
-    idx, witness, digest = candidates[-1]
-    run_url = effective["target_url"]
-    between = trusted[idx + 1:-1]
-    if (
-        witness.get("target_url") != run_url
-        or any(status.get("target_url") != run_url for status in between)
-        or not all(_prov_any_status_digest(status) is not None for status in between)
-    ):
-        return None
-    return witness, digest
 
 
 def _prov_any_status_digest(status):
@@ -1470,16 +1441,6 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
     witness = trusted[witness_idx] if witness_idx is not None else None
     eff_view = _status_view(effective, _prov_status_digest(effective, number, base_ref))
     wit_view = _status_view(witness, _prov_status_digest(witness, number, base_ref))
-    legacy_witness_digest = (
-        _legacy_prov_status_digest(effective, number, base_ref)
-        if witness is None and eff_view["state"] == "success"
-        else None
-    )
-    legacy_witness = effective if legacy_witness_digest is not None else None
-    if witness is None and eff_view["state"] == "success" and legacy_witness_digest is None:
-        legacy_candidate = _legacy_pending_chain_witness(trusted, effective, number, base_ref)
-        if legacy_candidate is not None:
-            legacy_witness, legacy_witness_digest = legacy_candidate
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
@@ -1500,7 +1461,7 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
             )
             if same_run and clean_chain:
                 digest, finalized = wit_view["digest"], True
-    result = dict(
+    return dict(
         state=eff_view["state"],
         description=eff_view["description"],
         at=eff_view["at"],
@@ -1510,17 +1471,6 @@ def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
         supersededByOtherPr=bool(witness and effective["id"] != witness["id"]
                                  and not _prov_prefix_ok(effective.get("description"), number, base_ref)),
     )
-    if legacy_witness_digest is not None:
-        # This hint is only for an explicit same-watermark ledger migration. It
-        # never populates `digest` or marks this collection as verified.
-        result["legacyWitnessDigest"] = legacy_witness_digest
-        if (
-            isinstance(legacy_witness, dict)
-            and isinstance(legacy_witness.get("id"), int)
-            and not isinstance(legacy_witness.get("id"), bool)
-        ):
-            result["legacyWitnessId"] = legacy_witness["id"]
-    return result
 
 
 def _labels_at(events, until=None):

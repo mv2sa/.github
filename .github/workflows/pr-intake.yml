@@ -2050,7 +2050,7 @@ jobs:
                   if (/^\s*pr-provenance-context:v1(?:\s|$)/.test(inner)) {
                     contextUnterminated = true;
                   }
-                  visibleParts.push(unfenced.slice(open));
+                  if (!contextUnterminated) visibleParts.push(unfenced.slice(open));
                   break;
                 }
                 const inner = unfenced.slice(open + 4, close);

@@ -667,16 +667,6 @@ def extract_authorship(
         "context_witness_status": "not_applicable",
         "context": None,
     }
-    legacy_witness_digest = prov_status.get("legacyWitnessDigest")
-    if (
-        not status_digest
-        and isinstance(legacy_witness_digest, str)
-        and re.fullmatch(r"[0-9a-f]{12}", legacy_witness_digest)
-        and body_meta["digest"] == legacy_witness_digest
-    ):
-        # Preserve the candidate only as a migration hint. The ambiguous legacy
-        # prefix does not grant verification in a newly collected record.
-        base_out["legacy_witness_candidate_digest"] = legacy_witness_digest
 
     if unterminated or body_meta["status"] != "present" or len(blocks) != 1:
         reason = f"body_block_{body_meta['status']}"
@@ -3823,46 +3813,12 @@ def build_delivery_record(
     statuses_available: bool = True,
     checked_revisions: set[str] | None = None,
     include_collection_evidence: bool = False,
-    _skip_legacy_replay_fingerprint: bool = False,
 ) -> dict[str, Any]:
     repo = validate_repo_slug(repo)
     if not _is_int(number) or number < 1:
         raise ValueError(f"PR number must be a positive integer, got {number!r}")
     if not isinstance(pr, dict):
         raise ValueError("PR payload must be a JSON object")
-
-    replay_inputs = {
-        "pr": pr,
-        "reviews": reviews,
-        "comments": comments,
-        "statuses": statuses,
-        "statuses_head_sha": statuses_head_sha,
-        "workflow_run_metadata": workflow_run_metadata,
-        "issue_events": issue_events,
-        "timeline_events": timeline_events,
-        "check_runs": check_runs,
-        "commits": commits,
-        "repo_meta": repo_meta,
-        "merge_commit_obj": merge_commit_obj,
-        "merge_base_sha": merge_base_sha,
-        "inventory": inventory,
-        "central_reviewer": central_reviewer,
-        "review_bot": review_bot,
-        "owner_logins": owner_logins,
-        "agent_spans": agent_spans,
-        "collected_at": collected_at,
-        "observed_at": observed_at,
-        "endpoint_errors": endpoint_errors,
-        "reviews_available": reviews_available,
-        "comments_available": comments_available,
-        "issue_events_available": issue_events_available,
-        "timeline_available": timeline_available,
-        "commits_available": commits_available,
-        "check_runs_available": check_runs_available,
-        "statuses_available": statuses_available,
-        "checked_revisions": checked_revisions,
-        "include_collection_evidence": include_collection_evidence,
-    }
 
     owner_part, name_part = repo.split("/", 1)
     effective_owners = {o.lower() for o in (owner_logins or {owner_part}) if isinstance(o, str) and o}
@@ -4295,102 +4251,6 @@ def build_delivery_record(
         )
     record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
-
-    # A migration-only counterfactual binds the fresh unfinalized record to the
-    # exact projection produced when its legacy witness is accepted. It lets an
-    # exact same-watermark replay preserve a prior v1 record without normalizing
-    # timing, completeness, or any other derived field.
-    prov_view = (
-        reconstruction.get("atMerge")
-        if reconstruction.get("merged")
-        else reconstruction.get("atClose") or reconstruction.get("latest")
-    ) or {}
-    prov_status = prov_view.get("provenance") or {}
-    candidate_digest = authorship_section.get("legacy_witness_candidate_digest")
-    candidate_id = prov_status.get("legacyWitnessId")
-    base_ref = (pr.get("base") or {}).get("ref")
-    if (
-        not _skip_legacy_replay_fingerprint
-        and isinstance(candidate_digest, str)
-        and isinstance(candidate_id, int)
-        and isinstance(base_ref, str)
-        and len(base_ref) > 40
-        and authorship_section.get("witness_status") == "unfinalized"
-        and authorship_section.get("witness_digest") is None
-    ):
-        matching_statuses = [
-            status
-            for status in d_statuses
-            if isinstance(status, dict)
-            and status.get("id") == candidate_id
-            and status.get("context") == REV.PROVENANCE_CONTEXT
-            and REV._is_trusted_status(status)
-            and REV._legacy_prov_status_digest(status, number, base_ref) == candidate_digest
-        ]
-        raw_matches = [
-            status
-            for status in (statuses or [])
-            if isinstance(status, dict) and status.get("id") == candidate_id
-        ]
-        raw_statuses_identical = bool(raw_matches) and all(
-            status == raw_matches[0] for status in raw_matches[1:]
-        )
-        if len(matching_statuses) == 1 and raw_statuses_identical:
-            status = matching_statuses[0]
-            raw_bound_status = dict(raw_matches[0])
-            if "sha" not in raw_bound_status and isinstance(statuses_head_sha, str):
-                raw_bound_status["sha"] = statuses_head_sha
-            if raw_bound_status != status:
-                matching_statuses = []
-        if len(matching_statuses) == 1 and raw_statuses_identical:
-            status = matching_statuses[0]
-            description = status.get("description")
-            legacy_match = (
-                re.fullmatch(rf"#{number}@([^|\r\n]+) \| (.+)", description)
-                if isinstance(description, str)
-                else None
-            )
-            if legacy_match is not None:
-                base_hash = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:12]
-                safe_base = f"{base_ref[:26]}…~{base_hash}"
-                rewritten_statuses = json.loads(json.dumps(statuses or []))
-                rewritten_count = 0
-                for rewritten_status in rewritten_statuses:
-                    if (
-                        isinstance(rewritten_status, dict)
-                        and rewritten_status.get("id") == candidate_id
-                    ):
-                        rewritten_status["description"] = f"#{number}@{safe_base} | {legacy_match[2]}"
-                        rewritten_count += 1
-                if rewritten_count == len(raw_matches):
-                    rewritten_candidate = dict(status, description=f"#{number}@{safe_base} | {legacy_match[2]}")
-                    if (
-                        REV._prov_status_digest(rewritten_candidate, number, base_ref)
-                        == candidate_digest
-                    ):
-                        counterfactual_inputs = dict(replay_inputs)
-                        counterfactual_inputs["statuses"] = rewritten_statuses
-                        counterfactual_inputs["_skip_legacy_replay_fingerprint"] = True
-                        counterfactual = build_delivery_record(
-                            repo, number, **counterfactual_inputs
-                        )
-                        alternate_authorship = counterfactual.get("authorship") or {}
-                        if (
-                            counterfactual.get("record_id") == record.get("record_id")
-                            and counterfactual.get("source_watermark") == record.get("source_watermark")
-                            and alternate_authorship.get("witness_status") == "verified"
-                            and alternate_authorship.get("witness_digest") == candidate_digest
-                        ):
-                            record["legacy_replay"] = {
-                                "version": 1,
-                                "candidate_digest": candidate_digest,
-                                "unfinalized_record_digest": record["record_digest"],
-                                "verified_record_digest": counterfactual["record_digest"],
-                                "verified_record_delta": _record_projection_delta(
-                                    record, counterfactual
-                                ),
-                            }
-                            record["record_digest"] = record_digest(record)
     return record
 
 
@@ -4605,142 +4465,6 @@ def _merge_historical_refs(existing: dict[str, Any], incoming: dict[str, Any]) -
     return merged
 
 
-def _record_projection_delta(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build a deterministic JSON-safe patch from one record projection to another."""
-    operations: list[dict[str, Any]] = []
-
-    def walk(old_value: Any, new_value: Any, path: list[str]) -> None:
-        if isinstance(old_value, dict) and isinstance(new_value, dict):
-            old_keys, new_keys = set(old_value), set(new_value)
-            for key in sorted(old_keys - new_keys):
-                operations.append({"op": "remove", "path": path + [key]})
-            for key in sorted(new_keys - old_keys):
-                operations.append({
-                    "op": "set",
-                    "path": path + [key],
-                    "value": new_value[key],
-                })
-            for key in sorted(old_keys & new_keys):
-                walk(old_value[key], new_value[key], path + [key])
-            return
-        if old_value != new_value:
-            operations.append({"op": "set", "path": path, "value": new_value})
-
-    walk(before, after, [])
-    return operations
-
-
-def _apply_record_projection_delta(
-    source: dict[str, Any],
-    operations: Any,
-) -> dict[str, Any] | None:
-    """Apply a bounded, strictly shaped record-projection patch."""
-    if not isinstance(operations, list) or len(operations) > 10_000:
-        return None
-    result = json.loads(json.dumps(source))
-    for operation in operations:
-        if not isinstance(operation, dict):
-            return None
-        op = operation.get("op")
-        path = operation.get("path")
-        if (
-            not isinstance(path, list)
-            or not path
-            or not all(isinstance(part, str) for part in path)
-            or path[0] == "legacy_replay"
-        ):
-            return None
-        if op == "remove":
-            if set(operation) != {"op", "path"}:
-                return None
-        elif op == "set":
-            if set(operation) != {"op", "path", "value"}:
-                return None
-        else:
-            return None
-
-        parent: Any = result
-        for part in path[:-1]:
-            if not isinstance(parent, dict) or part not in parent:
-                return None
-            parent = parent[part]
-        leaf = path[-1]
-        if not isinstance(parent, dict):
-            return None
-        if op == "remove":
-            if leaf not in parent:
-                return None
-            parent.pop(leaf)
-        else:
-            parent[leaf] = json.loads(json.dumps(operation["value"]))
-    return result
-
-
-def _legacy_witness_replay_compatible(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
-    """Preserve a prior verified record only when its exact counterfactual matches."""
-    if _watermark(existing) != _watermark(incoming):
-        return False
-    old_pr, new_pr = existing.get("pr") or {}, incoming.get("pr") or {}
-    if not isinstance(old_pr, dict) or not isinstance(new_pr, dict):
-        return False
-    base_ref = old_pr.get("base_ref")
-    if not isinstance(base_ref, str) or len(base_ref) <= 40 or new_pr.get("base_ref") != base_ref:
-        return False
-    old_auth, new_auth = existing.get("authorship") or {}, incoming.get("authorship") or {}
-    if not isinstance(old_auth, dict) or not isinstance(new_auth, dict):
-        return False
-    old_digest = old_auth.get("witness_digest")
-    if not (
-        old_auth.get("witness_status") == "verified"
-        and new_auth.get("witness_status") == "unfinalized"
-        and isinstance(old_digest, str)
-        and re.fullmatch(r"[0-9a-f]{12}", old_digest)
-        and old_auth.get("body_digest") == old_digest
-        and new_auth.get("body_digest") == old_digest
-        and new_auth.get("witness_digest") is None
-        and new_auth.get("legacy_witness_candidate_digest") == old_digest
-    ):
-        return False
-
-    replay = incoming.get("legacy_replay")
-    if (
-        not isinstance(replay, dict)
-        or set(replay) != {
-            "version",
-            "candidate_digest",
-            "unfinalized_record_digest",
-            "verified_record_digest",
-            "verified_record_delta",
-        }
-        or type(replay.get("version")) is not int
-        or replay.get("version") != 1
-        or replay.get("candidate_digest") != old_digest
-        or not all(
-            isinstance(replay.get(key), str)
-            and re.fullmatch(r"[0-9a-f]{12}", replay[key])
-            for key in ("unfinalized_record_digest", "verified_record_digest")
-        )
-    ):
-        return False
-
-    fresh = json.loads(json.dumps(incoming))
-    fresh.pop("legacy_replay", None)
-    if replay["unfinalized_record_digest"] != record_digest(fresh):
-        return False
-    verified = _apply_record_projection_delta(fresh, replay["verified_record_delta"])
-    if (
-        not isinstance(verified, dict)
-        or verified.get("legacy_replay") is not None
-        or replay["verified_record_digest"] != record_digest(verified)
-    ):
-        return False
-    existing_digest = record_digest(existing)
-    if replay["verified_record_digest"] == existing_digest:
-        return True
-    merged_verified = _merge_historical_refs(existing, verified)
-    return merged_verified["record_digest"] == existing_digest
-
-
 def merge_records(
     existing_records: list[dict[str, Any]],
     incoming_records: list[dict[str, Any]],
@@ -4788,15 +4512,6 @@ def merge_records(
             cur["last_observed_at"] = candidate.get("last_observed_at")
             if inc_wm > cur_wm:
                 cur["source_watermark"] = list(inc_wm)
-            stats["unchanged"] += 1
-            return
-
-        if _legacy_witness_replay_compatible(cur, rec_copy):
-            cur["last_observed_at"] = _max_ts_str(
-                cur.get("last_observed_at"),
-                rec_copy.get("last_observed_at"),
-                rec_copy.get("collected_at"),
-            )
             stats["unchanged"] += 1
             return
 

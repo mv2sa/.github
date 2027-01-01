@@ -767,6 +767,28 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(unterminated_js["contextStatus"], "invalid")
         self.assertEqual(unterminated_js["digest"], python_canonical_digest12(payload))
 
+        short_sha_only_in_rejected_context = make_body(payload, short_sha="not-current") + (
+            "\n<!-- pr-provenance-context:v1\n" + HEAD_SHA[:7]
+        )
+        rejected_context_sha = run_validator(short_sha_only_in_rejected_context)
+        self.assertFalse(rejected_context_sha["ok"], rejected_context_sha)
+        self.assertIn(
+            "visible Provenance summary must reference current HEAD",
+            " ".join(rejected_context_sha["errors"]),
+        )
+        self.assertEqual(rejected_context_sha["contextStatus"], "invalid")
+
+        heading_only_in_rejected_context = make_body(payload, heading="## Review") + (
+            "\n<!-- pr-provenance-context:v1\n## Provenance"
+        )
+        rejected_context_heading = run_validator(heading_only_in_rejected_context)
+        self.assertFalse(rejected_context_heading["ok"], rejected_context_heading)
+        self.assertIn(
+            "missing visible '## Provenance' heading",
+            rejected_context_heading["errors"],
+        )
+        self.assertEqual(rejected_context_heading["contextStatus"], "invalid")
+
         unknown = make_valid_context()
         unknown["current"]["untrusted"] = "ignored?"
         rejected_unknown = run_validator(make_body(payload, context=unknown))

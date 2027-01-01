@@ -33,21 +33,6 @@ H2 = "2" * 40
 H3 = "3" * 40
 BASE = "b" * 40
 MERGE_COMMIT = "c" * 40
-LEGACY_LONG_BASE_RECORD = (
-    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-record-v1.json"
-)
-LEGACY_SHARED_HEAD_RECORD = (
-    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-shared-head-v1.json"
-)
-LEGACY_REQUIRED_PROVENANCE_RECORD = (
-    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-required-provenance-v1.json"
-)
-LEGACY_REQUIRED_UNATTESTED_RECORD = (
-    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-required-unattested-v1.json"
-)
-LEGACY_LATE_WITNESS_RECORD = (
-    Path(__file__).resolve().parent / "fixtures" / "legacy-long-base-late-witness-v1.json"
-)
 
 
 def _make_provenance_block(
@@ -470,28 +455,6 @@ def _full_snapshot(*, with_agent_spans: bool = False) -> dict:
     return snapshot
 
 
-def _legacy_long_base_snapshot() -> tuple[dict, str, str]:
-    """Build the unchanged source snapshot used by pre-change legacy fixtures."""
-    long_base = "release/" + ("legacy-branch-" * 4)
-    snapshot = _full_snapshot(with_agent_spans=True)
-    block, payload = _make_provenance_block(
-        head=H2,
-        base_ref=long_base,
-        recorded_at="2026-01-01T10:30:00Z",
-    )
-    snapshot["pr"]["base"]["ref"] = long_base
-    snapshot["pr"]["body"] = (
-        "## What and why\n\nHistorical baseline record.\n\n"
-        "## Provenance\n\n"
-        f"{block}\n"
-    )
-    digest = db.REV.digest12(payload)
-    snapshot["statuses"][0]["description"] = (
-        f"#42@{long_base[:39]}… | OK v1 sha256:{digest}"
-    )
-    return snapshot, long_base, digest
-
-
 class DeliveryBaselineRecordTests(unittest.TestCase):
     """Item 4.1: Versioned record join by reference, privacy, deduplication, and missing data."""
 
@@ -632,6 +595,25 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
         self.assertEqual(evidence["revisions"][0]["commit_sha"], workflow_sha)
         self.assertEqual(evidence["revisions"][0]["run_id"], run_id)
 
+        pinned_without_ref = json.loads(json.dumps(snap))
+        del pinned_without_ref["workflow_run_metadata"][0]["referenced_workflows"][0]["ref"]
+        pinned_evidence = db.build_from_snapshot(pinned_without_ref)["verification"][
+            "hosted_workflow_revision_evidence"
+        ]
+        self.assertEqual(pinned_evidence["status"], "present")
+        self.assertEqual(pinned_evidence["revisions"][0]["commit_sha"], workflow_sha)
+
+        unpinned_without_ref = json.loads(json.dumps(pinned_without_ref))
+        unpinned_without_ref["workflow_run_metadata"][0]["referenced_workflows"][0][
+            "path"
+        ] = "mv2sa/.github/.github/workflows/pr-intake.yml@refs/heads/main"
+        self.assertEqual(
+            db.build_from_snapshot(unpinned_without_ref)["verification"][
+                "hosted_workflow_revision_evidence"
+            ]["status"],
+            "unknown",
+        )
+
         missing_endpoint_binding = dict(snap)
         missing_endpoint_binding.pop("statuses_head_sha")
         self.assertEqual(
@@ -735,282 +717,6 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
         divergent["source_watermark"] = list(legacy["source_watermark"])
         conflict = db.merge_records([legacy], [divergent])
         self.assertEqual(conflict["stats"]["conflicts"], 1)
-
-    def test_prechange_long_base_witness_replay_is_preserved_without_new_verification(self):
-        snapshot, long_base, digest = _legacy_long_base_snapshot()
-
-        # This fixture was emitted by the pre-change collector at PR base
-        # 63544dc4; it is not synthesized from the new collector's output.
-        old_record = json.loads(LEGACY_LONG_BASE_RECORD.read_text())
-        self.assertEqual(old_record["pr"]["base_ref"], long_base)
-        self.assertEqual(old_record["authorship"]["witness_status"], "verified")
-        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
-
-        fresh = db.build_from_snapshot(snapshot)
-        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
-        self.assertIsNone(fresh["authorship"]["witness_digest"])
-        self.assertEqual(fresh["authorship"]["legacy_witness_candidate_digest"], digest)
-        replay_metadata = fresh["legacy_replay"]
-        fresh_projection = json.loads(json.dumps(fresh))
-        fresh_projection.pop("legacy_replay")
-        self.assertEqual(
-            replay_metadata["unfinalized_record_digest"],
-            db.record_digest(fresh_projection),
-        )
-        self.assertEqual(
-            replay_metadata["verified_record_digest"],
-            db.record_digest(old_record),
-        )
-
-        # Updating a prior open observation unions and reorders historical refs
-        # in the persisted legacy ledger record before the exact replay.
-        prior_snapshot, _prior_base, _prior_digest = _legacy_long_base_snapshot()
-        prior_snapshot["pr"]["state"] = "open"
-        prior_snapshot["pr"]["merged_at"] = None
-        prior_snapshot["pr"]["closed_at"] = None
-        prior_snapshot["pr"]["updated_at"] = "2026-01-01T10:20:00Z"
-        prior_snapshot["pr"]["head"] = {"sha": H1}
-        prior_snapshot["pr"]["merge_commit_sha"] = None
-        prior_snapshot["merge_commit"] = None
-        prior_snapshot["commits"] = [prior_snapshot["commits"][0]]
-        prior_snapshot["statuses"] = []
-        prior_snapshot["check_runs"] = [
-            check for check in prior_snapshot["check_runs"] if check["head_sha"] == H1
-        ]
-        prior_snapshot["checked_revisions"] = [H1]
-        prior_record = db.build_from_snapshot(prior_snapshot)
-        prior_merge = db.merge_records([prior_record], [old_record])
-        self.assertEqual(prior_merge["stats"]["updated"], 1)
-        persisted_legacy = prior_merge["records"][0]
-        self.assertNotEqual(db.record_digest(persisted_legacy), db.record_digest(old_record))
-        replay = db.merge_records([persisted_legacy], [fresh])
-        self.assertEqual(replay["stats"]["unchanged"], 1)
-        self.assertEqual(replay["stats"]["conflicts"], 0)
-        self.assertEqual(replay["records"][0]["authorship"]["witness_status"], "verified")
-        self.assertEqual(
-            db.record_digest(replay["records"][0]),
-            db.record_digest(persisted_legacy),
-        )
-
-        first_collection = db.merge_records([], [fresh])
-        self.assertEqual(first_collection["records"][0]["authorship"]["witness_status"], "unfinalized")
-        self.assertEqual(first_collection["stats"]["conflicts"], 0)
-
-        changed = json.loads(json.dumps(snapshot))
-        changed["pr"]["additions"] += 1
-        divergent = db.build_from_snapshot(changed)
-        conflict = db.merge_records([old_record], [divergent])
-        self.assertEqual(conflict["stats"]["conflicts"], 1)
-
-    def test_prechange_shared_head_legacy_witness_chain_replays_without_new_verification(self):
-        snapshot, _long_base, digest = _legacy_long_base_snapshot()
-        run_url = "https://github.com/mv2sa/example/actions/runs/shared-7001"
-        own_pending = snapshot["statuses"][0]
-        own_pending.update({
-            "state": "pending",
-            "created_at": "2026-01-01T10:31:00Z",
-            "target_url": run_url,
-        })
-        snapshot["statuses"].append({
-            "id": 7003,
-            "context": "mv2sa/pr-provenance",
-            "state": "pending",
-            "created_at": "2026-01-01T10:31:30Z",
-            "description": "#43@main | OK v1 sha256:abcdef012345",
-            "creator": {"login": "github-actions[bot]"},
-            "target_url": run_url,
-        })
-        snapshot["statuses"].append({
-            "id": 7004,
-            "context": "mv2sa/pr-provenance",
-            "state": "success",
-            "created_at": "2026-01-01T10:32:00Z",
-            "description": "#43@main | OK v1 sha256:abcdef012345",
-            "creator": {"login": "github-actions[bot]"},
-            "target_url": run_url,
-        })
-
-        # This static record was emitted by the pre-change collector for this
-        # exact shared-head source watermark, where PR #43 finalized PR #42's
-        # pending witness through the same Actions run.
-        old_record = json.loads(LEGACY_SHARED_HEAD_RECORD.read_text())
-        fresh = db.build_from_snapshot(snapshot)
-        self.assertEqual(fresh["source_watermark"], old_record["source_watermark"])
-        self.assertEqual(old_record["authorship"]["witness_status"], "verified")
-        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
-        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
-        self.assertEqual(fresh["authorship"]["legacy_witness_candidate_digest"], digest)
-
-        replay = db.merge_records([old_record], [fresh])
-        self.assertEqual(replay["stats"]["unchanged"], 1)
-        self.assertEqual(replay["stats"]["conflicts"], 0)
-        self.assertEqual(replay["records"][0]["authorship"]["witness_status"], "verified")
-
-        first_collection = db.merge_records([], [fresh])
-        self.assertEqual(first_collection["records"][0]["authorship"]["witness_status"], "unfinalized")
-        self.assertEqual(first_collection["stats"]["conflicts"], 0)
-
-        different_run = json.loads(json.dumps(snapshot))
-        different_run["statuses"][-1]["target_url"] = run_url + "-different"
-        different_run_record = db.build_from_snapshot(different_run)
-        self.assertEqual(different_run_record["authorship"]["witness_status"], "unfinalized")
-        self.assertIsNone(different_run_record["authorship"].get("legacy_witness_candidate_digest"))
-
-        dirty_chain = json.loads(json.dumps(snapshot))
-        next(status for status in dirty_chain["statuses"] if status["id"] == 7003)["state"] = "failure"
-        dirty_chain_record = db.build_from_snapshot(dirty_chain)
-        self.assertEqual(dirty_chain_record["authorship"]["witness_status"], "unfinalized")
-        self.assertIsNone(dirty_chain_record["authorship"].get("legacy_witness_candidate_digest"))
-
-        changed = json.loads(json.dumps(snapshot))
-        changed["pr"]["additions"] += 1
-        divergent = db.build_from_snapshot(changed)
-        conflict = db.merge_records([old_record], [divergent])
-        self.assertEqual(conflict["stats"]["conflicts"], 1)
-
-    def test_prechange_required_provenance_coverage_downgrade_is_replay_only(self):
-        snapshot, long_base, digest = _legacy_long_base_snapshot()
-        snapshot["agent_spans"].append({
-            "start": "2026-01-01T10:50:00Z",
-            "end": "2026-01-01T10:55:00Z",
-            "phase": "fix_round",
-        })
-        repository = snapshot["inventory"]["repositories"][0]
-        repository["default_branch"] = long_base
-        repository["required_checks"] = {
-            "status": "known",
-            "contexts": ["mv2sa/pr-provenance"],
-        }
-        repository["reviewers"]["review_gate"]["effective_mode"] = "disabled"
-        snapshot["statuses"] = [
-            status for status in snapshot["statuses"]
-            if status["context"] != "mv2sa/review-gate"
-        ]
-
-        # The old collector verified this required status. The current
-        # collector deliberately marks the ambiguous legacy prefix unfinalized.
-        old_record = json.loads(LEGACY_REQUIRED_PROVENANCE_RECORD.read_text())
-        fresh = db.build_from_snapshot(snapshot)
-        self.assertEqual(fresh["source_watermark"], old_record["source_watermark"])
-        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
-        self.assertEqual(old_record["verification"]["required_checks_coverage"], "verified")
-        self.assertEqual(old_record["incomplete"], False)
-        self.assertEqual(old_record["timing"]["category_totals"]["merge_wait"], 900)
-        self.assertEqual(old_record["timing"]["timeline_partition"]["merge_wait"]["seconds"], 600)
-        self.assertEqual(old_record["timing"]["parallel_overlap_seconds"], 1500)
-        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
-        self.assertEqual(fresh["verification"]["required_checks_coverage"], "partial")
-        self.assertEqual(fresh["incomplete"], True)
-        self.assertEqual(fresh["timing"]["category_totals"]["merge_wait"], 0)
-        self.assertEqual(fresh["timing"]["timeline_partition"]["merge_wait"]["seconds"], 0)
-
-        replay = db.merge_records([old_record], [fresh])
-        self.assertEqual(replay["stats"]["unchanged"], 1)
-        self.assertEqual(replay["stats"]["conflicts"], 0)
-        self.assertEqual(replay["records"][0]["authorship"]["witness_status"], "verified")
-        self.assertEqual(replay["records"][0]["verification"]["required_checks_coverage"], "verified")
-        self.assertEqual(replay["records"][0]["incomplete"], False)
-
-        first_collection = db.merge_records([], [fresh])
-        self.assertEqual(first_collection["records"][0]["authorship"]["witness_status"], "unfinalized")
-        self.assertEqual(first_collection["records"][0]["verification"]["required_checks_coverage"], "partial")
-        self.assertEqual(first_collection["records"][0]["incomplete"], True)
-
-        changed = json.loads(json.dumps(snapshot))
-        changed["pr"]["additions"] += 1
-        divergent = db.build_from_snapshot(changed)
-        conflict = db.merge_records([old_record], [divergent])
-        self.assertEqual(conflict["stats"]["conflicts"], 1)
-
-        unrelated_timing_change = json.loads(json.dumps(fresh))
-        unrelated_timing_change["timing"]["category_totals"]["owner_wait"] += 1
-        unrelated_timing_change["record_digest"] = db.record_digest(unrelated_timing_change)
-        unrelated_conflict = db.merge_records([old_record], [unrelated_timing_change])
-        self.assertEqual(unrelated_conflict["stats"]["conflicts"], 1)
-
-        shifted_unknown_start = json.loads(json.dumps(fresh))
-        unknown_intervals = shifted_unknown_start["timing"]["unknown_accounting"]["unknown_intervals"]
-        self.assertTrue(unknown_intervals)
-        original_start = unknown_intervals[0]["start"]
-        unknown_intervals[0]["start"] = "2026-01-01T10:40:00Z"
-        self.assertNotEqual(unknown_intervals[0]["start"], original_start)
-        shifted_unknown_start["record_digest"] = db.record_digest(shifted_unknown_start)
-        boundary_conflict = db.merge_records([old_record], [shifted_unknown_start])
-        self.assertEqual(boundary_conflict["stats"]["conflicts"], 1)
-        self.assertEqual(boundary_conflict["stats"]["unchanged"], 0)
-
-    def test_prechange_unattested_required_check_coverage_replays_exactly(self):
-        snapshot, long_base, digest = _legacy_long_base_snapshot()
-        repository = snapshot["inventory"]["repositories"][0]
-        repository["default_branch"] = long_base
-        repository["required_checks"] = {
-            "status": "known",
-            "contexts": ["mv2sa/pr-provenance", "Validate"],
-        }
-        repository["reviewers"]["review_gate"]["effective_mode"] = "disabled"
-        snapshot["statuses"] = [
-            status for status in snapshot["statuses"]
-            if status["context"] != "mv2sa/review-gate"
-        ]
-
-        old_record = json.loads(LEGACY_REQUIRED_UNATTESTED_RECORD.read_text())
-        fresh = db.build_from_snapshot(snapshot)
-        self.assertEqual(fresh["source_watermark"], old_record["source_watermark"])
-        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
-        self.assertEqual(
-            old_record["verification"]["required_checks_coverage"],
-            "matched_unattested",
-        )
-        self.assertEqual(fresh["verification"]["required_checks_coverage"], "partial")
-        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
-
-        replay = db.merge_records([old_record], [fresh])
-        self.assertEqual(replay["stats"]["unchanged"], 1)
-        self.assertEqual(replay["stats"]["conflicts"], 0)
-        self.assertEqual(
-            replay["records"][0]["verification"]["required_checks_coverage"],
-            "matched_unattested",
-        )
-
-    def test_prechange_late_legacy_witness_replays_under_unknown_policy(self):
-        snapshot, _long_base, digest = _legacy_long_base_snapshot()
-        candidate_status = next(
-            status
-            for status in snapshot["statuses"]
-            if status["context"] == "mv2sa/pr-provenance"
-        )
-        candidate_status["created_at"] = "2026-01-01T10:50:00Z"
-        snapshot["statuses"].append(json.loads(json.dumps(candidate_status)))
-
-        old_record = json.loads(LEGACY_LATE_WITNESS_RECORD.read_text())
-        fresh = db.build_from_snapshot(snapshot)
-        self.assertEqual(fresh["source_watermark"], old_record["source_watermark"])
-        self.assertEqual(old_record["authorship"]["witness_digest"], digest)
-        self.assertEqual(old_record["verification"]["required_checks_coverage"], "unknown")
-        self.assertEqual(fresh["verification"]["required_checks_coverage"], "unknown")
-        self.assertEqual(old_record["timing"]["category_totals"]["merge_wait"], 600)
-        self.assertEqual(fresh["timing"]["category_totals"]["merge_wait"], 900)
-        self.assertEqual(old_record["deduplication"]["duplicate_statuses_removed"], 1)
-        self.assertEqual(fresh["deduplication"]["duplicate_statuses_removed"], 1)
-        self.assertEqual(fresh["authorship"]["witness_status"], "unfinalized")
-
-        replay = db.merge_records([old_record], [fresh])
-        self.assertEqual(replay["stats"]["unchanged"], 1)
-        self.assertEqual(replay["stats"]["conflicts"], 0)
-        self.assertEqual(replay["records"][0]["authorship"]["witness_status"], "verified")
-
-        contradictory_duplicate = json.loads(json.dumps(snapshot))
-        duplicate_status = next(
-            status
-            for index, status in enumerate(contradictory_duplicate["statuses"])
-            if index > 0 and status["id"] == candidate_status["id"]
-        )
-        duplicate_status["description"] += " | contradictory"
-        dirty_record = db.build_from_snapshot(contradictory_duplicate)
-        self.assertEqual(dirty_record["authorship"]["witness_status"], "unfinalized")
-        self.assertNotIn("legacy_replay", dirty_record)
-        dirty_replay = db.merge_records([old_record], [dirty_record])
-        self.assertEqual(dirty_replay["stats"]["conflicts"], 1)
 
     def test_cross_record_ledger_merge_idempotency_monotonicity_and_conflicts(self):
         # 1. Open PR snapshot at H1.

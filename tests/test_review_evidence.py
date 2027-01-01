@@ -663,7 +663,6 @@ class BlockerRegressions(unittest.TestCase):
             "#7@main | Advisory would fail: sha256:abcdef012345",
             "#8@main | OK v1 sha256:abcdef012345",
             "#7 | OK v1 sha256:abcdef012345",
-            "#7@main… | OK v1 sha256:abcdef012345",
             "#7@main | failure text OK v1 sha256:abcdef012345",
         ]
         for description in invalid_descriptions:
@@ -690,6 +689,23 @@ class BlockerRegressions(unittest.TestCase):
             pr_created_at="2026-01-01T00:00:00Z",
         )
         self.assertEqual(valid["digest"], "abcdef012345")
+
+        unicode_base = "release/" + "😀" * 30
+        legacy_display = "release/" + "😀" * 15 + "…"
+        legacy = MOD["_prov_status_at"](
+            [
+                status(
+                    MOD["PROVENANCE_CONTEXT"],
+                    "success",
+                    BEFORE,
+                    description=f"#7@{legacy_display} | OK v1 sha256:abcdef012345",
+                )
+            ],
+            7,
+            unicode_base,
+            pr_created_at="2026-01-01T00:00:00Z",
+        )
+        self.assertEqual(legacy["digest"], "abcdef012345")
 
     def test_provenance_witness_is_bounded_to_pr_lifetime_and_cutoff(self):
         own = status(
