@@ -131,6 +131,19 @@ class CentralReviewTests(unittest.TestCase):
             "requested_reviewers": [{"login": r} for r in (requested or [])],
         }
 
+    def test_legacy_pr_comment_tokens_allow_writes_only_to_the_target_repo(self):
+        steps = PR_REVIEW_WF["jobs"]["gate"]["steps"]
+        for writer_name, token_id in (
+            ("Claim the legacy reviewer before leaving the assignment lock", "app_token"),
+            ("Post central gate failure attempt marker", "gate_fail_token"),
+        ):
+            with self.subTest(writer=writer_name):
+                writer = next(step for step in steps if step.get("name") == writer_name)
+                token_inputs = next(step["with"] for step in steps if step.get("id") == token_id)
+                self.assertIn(f"steps.{token_id}.outputs.token", writer["with"]["github-token"])
+                self.assertEqual(token_inputs["repositories"], "${{ inputs.target-repo }}")
+                self.assertEqual(token_inputs["permission-pull-requests"], "write")
+
     def test_discover_picks_up_manual_review_and_deduplicates_after_bot_response(self):
         pr = self.make_pr()
         # Pending maintainer /review comment -> discovered as manual trigger (bounded to line 1).
@@ -712,7 +725,9 @@ class CentralReviewTests(unittest.TestCase):
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
-        with patch("subprocess.check_output", side_effect=[json.dumps(pr), "[]", json.dumps([[comment]])]):
+        with patch("subprocess.check_output", side_effect=[
+            json.dumps(pr), "[]", "[]", json.dumps([[comment]])
+        ]):
             rows = collect("mv2sa/example", 1, review_bot="mv2sa-pr-reviewer[bot]")["evidence"]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["actor"], "custom")
