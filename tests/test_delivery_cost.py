@@ -163,6 +163,38 @@ class DeliveryCostAccountingTests(unittest.TestCase):
             {
                 "pr_ref": "mv2sa/example#42",
                 "head_sha": H2,
+                "payload": {
+                    "current": {
+                        "head_sha": H2,
+                        "development": [
+                            {
+                                "role": "primary_author",
+                                "actor_type": "ai",
+                                "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                                "attempts": [
+                                    {"provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed"},
+                                    {"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"},
+                                ],
+                            },
+                            {
+                                "role": "architect_escalation",
+                                "actor_type": "ai",
+                                "succeeded": [{"provider": "github-copilot", "model": "gpt-6.2-sol"}],
+                                "attempts": [{"provider": "github-copilot", "model": "gpt-6.2-sol", "outcome": "succeeded"}],
+                            },
+                        ],
+                        "internal_review": {
+                            "mode": "independent_subagent",
+                            "passes": [
+                                {
+                                    "independence": "independent_subagent",
+                                    "succeeded": {"provider": "github-copilot", "model": "gpt-6-luna"},
+                                    "attempts": [{"provider": "github-copilot", "model": "gpt-6-luna", "outcome": "succeeded"}],
+                                }
+                            ],
+                        },
+                    }
+                },
                 "local_metrics": {
                     "role_metrics": [
                         {
@@ -453,6 +485,7 @@ class DeliveryCostAccountingTests(unittest.TestCase):
                 {
                     "source": "comment",
                     "id": 5001,
+                    "head": H2,
                     "route": {
                         "status": "present",
                         "attempts": [
@@ -1640,10 +1673,28 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
             dev_entries=[{"role": "human_manual", "actor_type": "human", "succeeded_models": [], "attempts_count": 0, "failed_attempts": 0}],
             internal_review={"mode": "independent_subagent", "strategy": "single_pass_code", "pass_count": 1, "succeeded_models": ["openai/gpt-6-luna"]},
         )
-        ledger_so = [{"pr_ref": "mv2sa/example#42", "head_sha": H2, "local_metrics": {
-            "exact_tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 2000, "reasoning": 0},
-            "exact_cost_usd": 0.002,
-        }}]
+        ledger_so = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "payload": {
+                "current": {
+                    "head_sha": H2,
+                    "development": [{"role": "human_manual", "actor_type": "human", "succeeded": [], "attempts": []}],
+                    "internal_review": {
+                        "mode": "independent_subagent",
+                        "passes": [{
+                            "independence": "independent_subagent",
+                            "succeeded": {"provider": "openai", "model": "gpt-6-luna"},
+                            "attempts": [{"provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded"}],
+                        }],
+                    },
+                }
+            },
+            "local_metrics": {
+                "exact_tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 2000, "reasoning": 0},
+                "exact_cost_usd": 0.002,
+            },
+        }]
         rec_so = dc.build_cost_record(base_so, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_so)
         self.assertEqual(rec_so["categories"]["author"]["status"], "not_applicable")
         self.assertEqual(rec_so["categories"]["specialist"]["actual_incremental_spend"]["usd"], 0.002)
@@ -1821,6 +1872,128 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertEqual(rec_ci4["categories"]["ci"]["counts"]["total_billable_minutes"], 8)
         self.assertEqual(rec_ci4["categories"]["ci"]["subscription_usage"]["runner_minutes"], 4.0)
         self.assertEqual(rec_ci4["categories"]["ci"]["subscription_usage"]["status"], "partial")
+
+    def test_copilot_round5_all_six_findings(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+        })
+
+        # 1. Single-model granular row supplying covers_models fails closed (cannot cover paid model with free row)!
+        base_cm = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openrouter/z-ai-free", "openai/gpt-6.3-astra"], "attempts_count": 2, "failed_attempts": 0}]
+        )
+        ledger_cm = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [{
+                "role": "primary_author", "provider": "openrouter", "model": "z-ai-free", "outcome": "succeeded",
+                "covers_models": ["openai/gpt-6.3-astra"],
+                "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.0,
+            }]},
+        }]
+        with self.assertRaises(dc.CostError) as ctx_cm:
+            dc.build_cost_record(base_cm, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_cm)
+        self.assertEqual(ctx_cm.exception.code, "unsupported_cross_model_coverage")
+
+        # 2. Supplemental review route missing `head` SHA fails closed with hosted_route_revision_mismatch!
+        base_nh = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            review_entries=[{
+                "source": "comment", "id": 9201, "actor": "custom", "head": H2, "submitted": "2026-01-01T10:30:00Z",
+                "state": "approved", "provenance_status": "present", "succeeded_model": "openrouter/z-ai-free", "failed_attempts": 1,
+            }],
+        )
+        rev_ev_no_head = {"repo": "mv2sa/example", "number": 42, "evidence": [
+            {"source": "comment", "id": 9201, "route": {"status": "present", "attempts": [{"provider": "openrouter", "model": "z-ai-free", "outcome": "failed"}]}}
+        ]}
+        rec_nh = dc.build_cost_record(base_nh, public_pricing=pricing, billing_config=billing, review_evidence=rev_ev_no_head)
+        self.assertTrue(any(u["reason"] == "hosted_route_revision_mismatch" for u in rec_nh["categories"]["retries"]["unknown_components"]))
+        self.assertIsNone(rec_nh["categories"]["retries"]["actual_incremental_spend"]["usd"])
+
+        # 3. Baseline dev summary collapsing 2 non-failed attempts into 1 succeeded_model flags collapsed coverage gap without full provenance!
+        base_col = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.3-astra"], "attempts_count": 2, "failed_attempts": 0}]
+        )
+        ledger_col = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [{
+                "role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012,
+            }]},
+        }]
+        rec_col = dc.build_cost_record(base_col, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_col)
+        self.assertTrue(any(u["reason"] == "baseline_summary_collapsed_same_model_attempts" for u in rec_col["categories"]["author"]["unknown_components"]))
+        self.assertFalse(rec_col["totals"]["scope_a_categories_complete"])
+
+        # 4. Baseline internal_review summary without full pass attempts keeps retry history explicitly unknown!
+        base_ir_sum = _baseline_fixture(
+            internal_review={"mode": "independent_subagent", "strategy": "single_pass_code", "pass_count": 1, "succeeded_models": ["openai/gpt-6-luna"]}
+        )
+        ledger_ir_sum = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [
+                {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                 "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                {"role": "code_reviewer", "provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded",
+                 "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.001},
+            ]},
+        }]
+        rec_ir_sum = dc.build_cost_record(base_ir_sum, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_ir_sum)
+        self.assertTrue(any(u["reason"] == "internal_review_attempt_history_unavailable" for u in rec_ir_sum["categories"]["retries"]["unknown_components"]))
+        self.assertFalse(rec_ir_sum["totals"]["scope_a_categories_complete"])
+
+        # 5. Failed internal-review attempt documented in same-head provenance but omitted from granular rows counts in retry counters (without double-counting)!
+        prov_ir_fail = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                                 "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                "internal_review": {
+                    "mode": "independent_subagent",
+                    "passes": [{
+                        "independence": "independent_subagent",
+                        "succeeded": {"provider": "openai", "model": "gpt-6-luna"},
+                        "attempts": [
+                            {"provider": "openai", "model": "gpt-6-luna", "outcome": "failed"},
+                            {"provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded"},
+                        ],
+                    }],
+                },
+                "coarse_tokens": None,
+            },
+            "revisions": [],
+        }
+        rec_ir_fail = dc.build_cost_record(base_ir_sum, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_ir_sum, provenance_payload=prov_ir_fail)
+        self.assertEqual(rec_ir_fail["categories"]["retries"]["counts"]["local_failed_attempts"], 1)
+        self.assertEqual(rec_ir_fail["categories"]["retries"]["counts"]["total_retry_events"], 1)
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_failed_attempts" for u in rec_ir_fail["categories"]["retries"]["unknown_components"]))
+
+        # 6. Unknown-model invocation alongside known model marks author partial/unknown when granular rows cover only the known model!
+        prov_unk_inv = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [
+                    {"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                     "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]},
+                    {"role": "primary_author", "succeeded": [{"provider": "unknown", "model": "unknown"}],
+                     "attempts": [{"provider": "unknown", "model": "unknown", "outcome": "succeeded"}]},
+                ],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": None,
+            },
+            "revisions": [],
+        }
+        rec_unk_inv = dc.build_cost_record(_baseline_fixture(), public_pricing=pricing, billing_config=billing, ledger_rows=ledger_col, provenance_payload=prov_unk_inv)
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_unknown_model_invocation" for u in rec_unk_inv["categories"]["author"]["unknown_components"]))
+        self.assertEqual(rec_unk_inv["categories"]["author"]["status"], "partial")
+        self.assertFalse(rec_unk_inv["totals"]["scope_a_categories_complete"])
 
 
 if __name__ == "__main__":
