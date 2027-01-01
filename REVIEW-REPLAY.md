@@ -126,3 +126,17 @@ caller ownership (5.2). Keep the expected writes and approval results fixed for
 equivalent behavior. If a contract is intentionally changed, review the change
 and add a regression for the old failure before changing the expectation.
 Keep these fixtures outside the [prospective observation cohort](OBSERVATION_PROTOCOL.md).
+
+### Central discovery decisions (5.1)
+
+`scripts/central-review-routing.cjs` owns repository filtering, benchmark
+sampling, command normalization, risk-tier classification and ordered model
+lists. The central scan still owns GitHub reads, maintainer authorization,
+live PR eligibility and dispatch targets. The worker still owns credential and
+availability checks, inference and execution fallback.
+
+Run `python3 -B -m unittest discover -s tests -p test_central_review.py -v` for
+direct decision tests and the same scan scenarios used before extraction. The
+scan harness runs the actual workflow step against simulated GitHub data and
+checks the resulting targets, exclusions and model order. The 5.3 suite covers
+the subsequent ordered handoffs and approval boundaries.
