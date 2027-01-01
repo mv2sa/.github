@@ -1380,6 +1380,91 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 self.assertIn("human:tradeoff-review", intake.labels)
                 self.assertNotIn("human:tradeoff-approved", intake.labels)
 
+    def test_same_second_millisecond_invalidation_never_resurrects_earlier_approval(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        clean_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(clean_post["error"])
+        clean_body = clean_post["comments"][0]["body"]
+
+        for inv_ts in ("2026-12-31T00:05:00.500Z", "2026-12-31T00:05:00Z"):
+            with self.subTest(invalidated_at=inv_ts):
+                # 1. Ready PR label-only path: approval at 00:05:00Z must NOT beat invalidation at 00:05:00.500Z or 00:05:00Z.
+                intake = IntakeHarness(files=files, enable_review_gate=False)
+                intake.labels = ["review:needed", "human:tradeoff-approved"]
+                intake.timeline.append({
+                    "event": "labeled",
+                    "id": 90,
+                    "created_at": "2026-12-31T00:04:00Z",
+                    "label": {"name": "human:tradeoff-approved"},
+                    "actor": {"login": "mv2sa", "type": "User"},
+                })
+                intake.comments.append({
+                    "id": 101,
+                    "created_at": "2026-12-31T00:05:00Z",
+                    "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                    "body": clean_body,
+                })
+                intake.timeline.append({
+                    "event": "commented",
+                    "id": 101,
+                    "created_at": "2026-12-31T00:05:00Z",
+                    "actor": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                })
+                witness_payload = {
+                    "pr": 74,
+                    "base": "main",
+                    "head": HEAD_1,
+                    "state": "failure",
+                    "description": "#74@main | Re-review in progress; review:needed (trade-off approved)",
+                    "updatedAt": inv_ts,
+                    "invalidated": True,
+                    "invalidatedAt": inv_ts,
+                }
+                intake.comments.append({
+                    "id": 102,
+                    "created_at": "2026-12-31T00:05:00Z",
+                    "user": {"login": "github-actions[bot]", "type": "Bot"},
+                    "body": (
+                        "<!-- pr-intake:approval-witness -->\n"
+                        "SHA-bound label approval witness\n"
+                        f"<!-- pr-intake-witness {json.dumps(witness_payload)} -->"
+                    ),
+                })
+
+                intake.run(event_name="pull_request_target", action="edited")
+                self.assertIn("review:needed", intake.labels)
+                self.assertNotIn("review:approved", intake.labels)
+                self.assertIn("human:tradeoff-approved", intake.labels)
+
+                # 2. Draft synchronize path: same-second / tied approval must also be treated as invalidated.
+                draft_intake = IntakeHarness(files=files, draft=True, enable_review_gate=False)
+                draft_intake.labels = ["review:approved", "human:tradeoff-approved"]
+                draft_intake.comments = list(intake.comments)
+                draft_intake.run(event_name="pull_request_target", action="synchronize", event_head=HEAD_1)
+                self.assertNotIn("review:approved", draft_intake.labels)
+                self.assertIn("human:tradeoff-approved", draft_intake.labels)
+
+                # 3. A genuinely newer review at 00:05:01Z DOES clear technical review.
+                intake.comments.append({
+                    "id": 103,
+                    "created_at": "2026-12-31T00:05:01Z",
+                    "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                    "body": clean_body,
+                })
+                intake.timeline.append({
+                    "event": "commented",
+                    "id": 103,
+                    "created_at": "2026-12-31T00:05:01Z",
+                    "actor": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                })
+                intake.run(event_name="workflow_dispatch")
+                self.assertIn("review:approved", intake.labels)
+                self.assertIn("human:tradeoff-approved", intake.labels)
+
 
 if __name__ == "__main__":
     unittest.main()

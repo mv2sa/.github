@@ -456,6 +456,21 @@ jobs:
               return latest;
             };
 
+            // Compare ISO-8601 timestamps numerically (fail-closed on ties or unparseable values)
+            // so second-precision GitHub timestamps ("...00Z") never sort ahead of millisecond
+            // timestamps ("...00.500Z") from the same second.
+            const isTimestampStrictlyAfter = (later, earlier) => {
+              const laterMs = Date.parse(later || "");
+              const earlierMs = Date.parse(earlier || "");
+              return Number.isFinite(laterMs) && Number.isFinite(earlierMs) && laterMs > earlierMs;
+            };
+
+            const isTimestampAtOrAfter = (later, earlier) => {
+              const laterMs = Date.parse(later || "");
+              const earlierMs = Date.parse(earlier || "");
+              return Number.isFinite(laterMs) && Number.isFinite(earlierMs) && laterMs >= earlierMs;
+            };
+
             // Build and parse exact (PR, baseRef)-bound status prefixes that stay within GitHub's
             // 140-character Commit Status limit without truncating critical markers (such as
             // "Re-review in progress" or "(trade-off approved)") on long base branch names.
@@ -626,7 +641,7 @@ jobs:
                 if (stripped === null) continue;
                 if (!latest || s.id > latest.id) latest = s;
                 if (stripped.startsWith("Re-review in progress")) {
-                  if (!latestInvalidatedAt || s.created_at > latestInvalidatedAt) {
+                  if (!latestInvalidatedAt || isTimestampStrictlyAfter(s.created_at, latestInvalidatedAt)) {
                     latestInvalidatedAt = s.created_at;
                   }
                 }
@@ -961,10 +976,10 @@ jobs:
               const latestStatus = statusHistory.latest;
               const invalidatedAt = statusHistory.latestInvalidatedAt;
 
-              // Ignore any older bot verdict on this same SHA that predates a re-review invalidation.
+              // Ignore any older bot verdict on this same SHA that predates (or ties) a re-review invalidation.
               const latestBotReview =
                 rawLatestBotReview &&
-                (!invalidatedAt || rawLatestBotReview.createdAt > invalidatedAt)
+                (!invalidatedAt || isTimestampStrictlyAfter(rawLatestBotReview.createdAt, invalidatedAt))
                   ? rawLatestBotReview
                   : null;
 
@@ -1024,21 +1039,27 @@ jobs:
                 const lastOwnerTradeoffApproved = latestTimelineLabel(timeline, "labeled", TRADEOFF_APPROVED_NAME);
                 ownerApprovedAfterBot = Boolean(
                   lastOwnerTradeoffApproved &&
-                    (botIdx >= 0 ? lastOwnerTradeoffApproved._idx > botIdx : lastOwnerTradeoffApproved.created_at > latestBotReview.createdAt) &&
+                    (botIdx >= 0
+                      ? lastOwnerTradeoffApproved._idx > botIdx
+                      : isTimestampStrictlyAfter(lastOwnerTradeoffApproved.created_at, latestBotReview.createdAt)) &&
                     (await isOwnerAdmin(lastOwnerTradeoffApproved.actor?.login, lastOwnerTradeoffApproved.actor?.type)),
                 );
                 const lastHumanReviewApproved = latestTimelineLabel(timeline, "labeled", "review:approved");
                 reviewApprovedAfterBot = Boolean(
                   lastHumanReviewApproved &&
                     lastHumanReviewApproved.actor?.login !== "github-actions[bot]" &&
-                    (botIdx >= 0 ? lastHumanReviewApproved._idx > botIdx : lastHumanReviewApproved.created_at > latestBotReview.createdAt) &&
+                    (botIdx >= 0
+                      ? lastHumanReviewApproved._idx > botIdx
+                      : isTimestampStrictlyAfter(lastHumanReviewApproved.created_at, latestBotReview.createdAt)) &&
                     (await isMaintainerUser(lastHumanReviewApproved.actor?.login, "", lastHumanReviewApproved.actor?.type)),
                 );
                 const lastManualEvidenceRemoved = latestTimelineLabel(timeline, "unlabeled", "needs:evidence");
                 const evidenceRemovedAfterBot = Boolean(
                   lastManualEvidenceRemoved &&
                     lastManualEvidenceRemoved.actor?.login !== "github-actions[bot]" &&
-                    (botIdx >= 0 ? lastManualEvidenceRemoved._idx > botIdx : lastManualEvidenceRemoved.created_at > latestBotReview.createdAt),
+                    (botIdx >= 0
+                      ? lastManualEvidenceRemoved._idx > botIdx
+                      : isTimestampStrictlyAfter(lastManualEvidenceRemoved.created_at, latestBotReview.createdAt)),
                 );
 
                 // Blocker FIRST:
@@ -1065,7 +1086,9 @@ jobs:
                 // Reserve review:needs-changes for actual blockers; keep incomplete runs on review:needed.
                 const manualAfterBot = Boolean(
                   lastManualReviewEvent &&
-                    (botIdx >= 0 ? lastManualReviewEvent._idx > botIdx : lastManualReviewEvent.created_at >= latestBotReview.createdAt),
+                    (botIdx >= 0
+                      ? lastManualReviewEvent._idx > botIdx
+                      : isTimestampAtOrAfter(lastManualReviewEvent.created_at, latestBotReview.createdAt)),
                 );
                 if (!manualAfterBot) {
                   const incomplete = botCoverageIncomplete(latestBotReview.meta);
@@ -1755,7 +1778,10 @@ jobs:
                         draftReview.meta.coverage.toUpperCase() !== "COMPLETE"))),
               );
               const verdict = draftReview && !draftReview.meta.advisory && !draftIncomplete &&
-                (!history.latestInvalidatedAt || draftReview.createdAt > history.latestInvalidatedAt)
+                (!history.latestInvalidatedAt ||
+                  (Number.isFinite(Date.parse(draftReview.createdAt || "")) &&
+                    Number.isFinite(Date.parse(history.latestInvalidatedAt || "")) &&
+                    Date.parse(draftReview.createdAt) > Date.parse(history.latestInvalidatedAt)))
                 ? draftReview.meta.verdict : null;
               if (!/^(Approved\b|Code approved\b)/.test(status) && verdict !== "approved")
                 await removeLabel(currentLabels, "review:approved");
