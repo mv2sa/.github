@@ -240,9 +240,17 @@ def _snapshot() -> dict:
                 ],
                 actions_secret_names=["CENTRAL_REVIEW_APP_PRIVATE_KEY"],
                 actions_workflows=[
+                    {"path": ".github/workflows/central-pr-review.yml", "state": "active"},
                     {"path": ".github/workflows/self-intake.yml", "state": "active"},
                 ],
                 files={
+                    ".github/workflows/central-pr-review.yml": (
+                        "name: Central PR review\n"
+                        "on: workflow_dispatch\n"
+                        "jobs:\n"
+                        "  discover:\n"
+                        "    runs-on: ubuntu-latest\n"
+                    ),
                     ".github/workflows/self-intake.yml": (
                         "name: Maintainer PR provenance\n"
                         "on: pull_request_target\n"

@@ -361,8 +361,9 @@ class GhApiClient:
                 merged.append(entry)
         return ApiResult(ok=True, data=merged, status=200)
 
-    def list_actions_secret_names(self, slug: str) -> ApiResult:
-        res = self._get_paginated(f"repos/{slug}/actions/secrets?per_page=100")
+    def list_actions_secret_names(self, slug: str, *, environment: str | None = None) -> ApiResult:
+        base = f"repos/{slug}/environments/{quote(environment, safe='')}" if environment else f"repos/{slug}/actions"
+        res = self._get_paginated(f"{base}/secrets?per_page=100")
         if not res.ok:
             return res
         names: list[str] = []
@@ -491,8 +492,10 @@ class SnapshotClient:
         entry = self._repo_entry(slug)
         return self._to_result(entry.get("actions_variables"))
 
-    def list_actions_secret_names(self, slug: str) -> ApiResult:
+    def list_actions_secret_names(self, slug: str, *, environment: str | None = None) -> ApiResult:
         entry = self._repo_entry(slug)
+        if environment is not None:
+            return self._to_result((entry.get("environment_secret_names") or {}).get(environment))
         return self._to_result(entry.get("actions_secret_names"))
 
     def list_directory(self, slug: str, path: str, ref: str) -> ApiResult:
@@ -658,6 +661,39 @@ def _parse_benchmark_pct(raw: str | None) -> int:
     return min(100, int(floored))
 
 
+def _central_app_key_status(client: Any, slug: str, ref: str, unknowns: list[dict[str, Any]]) -> bool | str:
+    field = "central_review.has_private_key_secret"
+    workflow = client.get_file_text(slug, ".github/workflows/central-pr-review.yml", ref)
+    if not workflow.ok:
+        _add_unknown(unknowns, field, workflow.reason or "api_error", workflow.detail)
+        return "unknown"
+    try:
+        jobs = yaml.safe_load(workflow.data)["jobs"]
+        environment = jobs.get("discover", {}).get("environment")
+        if isinstance(environment, dict):
+            environment = environment.get("name", "unknown")
+    except (yaml.YAMLError, KeyError, TypeError, AttributeError):
+        _add_unknown(unknowns, field, "parse_error", "Central discovery workflow could not be parsed.")
+        return "unknown"
+    if environment not in (None, "central-review"):
+        _add_unknown(unknowns, field, "dynamic_value", "Central discovery credential scope is unverified.")
+        return "unknown"
+
+    secrets = client.list_actions_secret_names(slug, environment=environment)
+    if secrets.ok and isinstance(secrets.data, list):
+        if "CENTRAL_REVIEW_APP_PRIVATE_KEY" in secrets.data:
+            return True
+        if environment is not None:
+            # Jobs can still inherit a repository secret when the environment does not override it.
+            secrets = client.list_actions_secret_names(slug)
+            if secrets.ok and isinstance(secrets.data, list):
+                return "CENTRAL_REVIEW_APP_PRIVATE_KEY" in secrets.data
+        else:
+            return False
+    _add_unknown(unknowns, field, secrets.reason or "api_error", secrets.detail)
+    return "unknown"
+
+
 def collect_central_review_config(
     client: Any,
     owner: str,
@@ -693,17 +729,7 @@ def collect_central_review_config(
         vars_status = "unknown"
         _add_unknown(unknowns, "central_review.variables", vars_res.reason or "api_error", vars_res.detail)
 
-    secrets_res = client.list_actions_secret_names(source_slug)
-    has_private_key: Any = "unknown"
-    if secrets_res.ok and isinstance(secrets_res.data, list):
-        has_private_key = "CENTRAL_REVIEW_APP_PRIVATE_KEY" in secrets_res.data
-    else:
-        _add_unknown(
-            unknowns,
-            "central_review.has_private_key_secret",
-            secrets_res.reason or "api_error",
-            secrets_res.detail,
-        )
+    has_private_key = _central_app_key_status(client, source_slug, head_sha or default_branch, unknowns)
 
     if vars_status == "known":
         enabled_flag: Any = vars_map.get("CENTRAL_REVIEW_ENABLED", "").strip().lower() != "false"

@@ -1021,6 +1021,37 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(inv._parse_benchmark_pct("nan"), 0)
         self.assertEqual(inv._parse_benchmark_pct("25.9"), 25)
 
+    def test_central_discovery_uses_environment_secret_metadata(self):
+        for environment_names, repo_names, expected in (
+            (["CENTRAL_REVIEW_APP_PRIVATE_KEY"], [], True),
+            ([], ["CENTRAL_REVIEW_APP_PRIVATE_KEY"], True),
+            ([], [], False),
+            ({"__error__": {"status": 403, "message": "Forbidden"}}, [], "unknown"),
+        ):
+            with self.subTest(environment_names=environment_names, repo_names=repo_names):
+                snapshot = _sanitized_snapshot()
+                central = snapshot["repos"]["acme/.github"]
+                central["files"][".github/workflows/central-pr-review.yml"] += (
+                    "  discover:\n"
+                    "    environment: central-review\n"
+                )
+                central["actions_secret_names"] = repo_names
+                central["environment_secret_names"] = {"central-review": environment_names}
+                result = inv.collect_inventory(inv.SnapshotClient(snapshot), owner="acme", repos=["acme/app-strict"])
+                self.assertEqual(result["central_review"]["has_private_key_secret"], expected)
+                self.assertEqual(result["central_review"]["workflow_ready"], expected)
+                self.assertEqual(result["repositories"][0]["reviewers"]["central_review"]["policy_eligible"], expected)
+
+    def test_central_discovery_does_not_guess_a_dynamic_environment(self):
+        snapshot = _sanitized_snapshot()
+        central = snapshot["repos"]["acme/.github"]
+        central["files"][".github/workflows/central-pr-review.yml"] += (
+            "  discover:\n"
+            "    environment: ${{ vars.REVIEW_ENVIRONMENT }}\n"
+        )
+        result = inv.collect_inventory(inv.SnapshotClient(snapshot), owner="acme", repos=["acme/app-strict"])
+        self.assertEqual(result["central_review"]["workflow_ready"], "unknown")
+
     def test_error_extraction_prefers_stderr_over_partial_stdout_json(self):
         status, msg = inv._extract_http_status_and_message(
             '[{"name":"SECRET_VAR","value":"sensitive"}]',
