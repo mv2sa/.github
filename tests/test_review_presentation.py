@@ -18,9 +18,7 @@ POST_SCRIPT, = (
 START = "// --- BEGIN REVIEW PRESENTATION & INLINE FORMATTER ---"
 END = "// --- END REVIEW PRESENTATION & INLINE FORMATTER ---"
 PRESENTATION_JS = POST_SCRIPT.split(START, 1)[1].split(END, 1)[0]
-PROVENANCE_START = "// --- BEGIN REVIEW PROVENANCE FORMATTER ---"
-PROVENANCE_END = "// --- END REVIEW PROVENANCE FORMATTER ---"
-PROVENANCE_JS = POST_SCRIPT.split(PROVENANCE_START, 1)[1].split(PROVENANCE_END, 1)[0]
+PUBLICATION_HELPER = WORKFLOW.parents[2] / "scripts/review-publication.cjs"
 
 
 def run_js(expr, payload):
@@ -40,10 +38,9 @@ def run_js(expr, payload):
     return json.loads(res.stdout)
 
 
-def run_provenance_js(expr, payload):
+def run_publication_js(expr, payload):
     code = (
-        PRESENTATION_JS
-        + PROVENANCE_JS
+        f"const {{ attachReviewProvenance, parseReviewResponse }} = require({json.dumps(str(PUBLICATION_HELPER))});\n"
         + "\nconst payload = JSON.parse(process.env.PAYLOAD);\n"
         + f"const result = ({expr});\n"
         + "process.stdout.write(JSON.stringify(result));\n"
@@ -59,6 +56,32 @@ def run_provenance_js(expr, payload):
 
 
 class ReviewPresentationTests(unittest.TestCase):
+    def test_review_response_normalizes_coverage_and_keeps_exact_revision_checks(self):
+        head = "a" * 40
+        meta = {"head": head, "base": "main", "verdict": "approved", "coverage": "complete",
+                "tradeoff": False, "needsEvidence": False}
+        result = run_publication_js(
+            """(() => {
+              const options = { expectedHead: payload.head, baseRef: payload.base };
+              const render = (meta) => `**Verdict: APPROVED**\\r\\n**Trade-off check:** NONE\\r\\nReviewed HEAD: \\`${payload.head}\\`\\r\\n<!-- pr-review-meta ${JSON.stringify(meta)} -->`;
+              const invalid = [{ head: "wrong" }, { base: "wrong" }, { coverage: undefined },
+                { tradeoff: "false" }];
+              return { valid: parseReviewResponse(render(payload), options),
+                rejected: invalid.map(patch => {
+                  try { parseReviewResponse(render({ ...payload, ...patch }), options); }
+                  catch (error) { return error.message; }
+                  return null;
+                }) };
+            })()""",
+            meta,
+        )
+        self.assertEqual(result["valid"], {
+            "meta": meta, "coverage": "COMPLETE",
+            "bodyWithoutMarker": f"**Verdict: APPROVED**\n**Trade-off check:** NONE\nReviewed HEAD: `{head}`",
+        })
+        for error, phrase in zip(result["rejected"], ("metadata head", "metadata base", "explicit coverage", "boolean 'tradeoff'")):
+            self.assertIn(phrase, error)
+
     def test_svg_assets_exist_and_are_well_formed(self):
         assets = Path(__file__).resolve().parents[1] / "assets/spell-decomposer"
         for name in ("dissecting.svg", "approved.svg", "needs-changes.svg"):
@@ -468,7 +491,7 @@ class ReviewPresentationTests(unittest.TestCase):
             "tradeoff": False,
             "needsEvidence": False,
         }
-        output = run_provenance_js(
+        output = run_publication_js(
             "attachReviewProvenance({ ...payload, reviewFindings: Array.from({length: 200}, () => ({ ...payload.finding })) })",
             {**payload, "finding": finding},
         )

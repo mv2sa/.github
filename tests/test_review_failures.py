@@ -12,14 +12,7 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/pr-review.yml'
 STEPS = yaml.safe_load(WORKFLOW.read_text())['jobs']['review']['steps']
 SCRIPT, = (step['run'] for step in STEPS if step.get('name', '').startswith('Run read-only PR review agent'))
-POST_SCRIPT, = (
-    step['with']['script']
-    for step in STEPS
-    if step.get('name', '').startswith('Verify verdict, post signed review comment')
-)
-FORMATTER_START = '// --- BEGIN REVIEW PROVENANCE FORMATTER ---'
-FORMATTER_END = '// --- END REVIEW PROVENANCE FORMATTER ---'
-FORMATTER_JS = POST_SCRIPT.split(FORMATTER_START, 1)[1].split(FORMATTER_END, 1)[0]
+PUBLICATION_HELPER = WORKFLOW.parents[2] / 'scripts/review-publication.cjs'
 MARKER = 'SYNTHETIC-PRIVATE-DATA'
 REVIEW = '<h3>Code Review Summary</h3>\n<!-- pr-review-meta {} -->'
 
@@ -292,7 +285,7 @@ exit "$(cat "$n.exit")"
             'needsEvidence': False,
         }
         runner = (
-            FORMATTER_JS
+            f'const {{ attachReviewProvenance }} = require({json.dumps(str(PUBLICATION_HELPER))});\n'
             + '\nconst input = JSON.parse(process.argv[1]);\n'
             + 'process.stdout.write(attachReviewProvenance(input));\n'
         )

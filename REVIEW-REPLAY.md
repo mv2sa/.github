@@ -99,8 +99,8 @@ The fixture neither qualifies vendor plans nor measures cost or model quality.
 
 - **Implemented on `main`:** opt-in rotation ownership, guarded first-ready
   fallback, revision-pinned routing/publication, and retry based on durable
-  evidence give 5.3 a usable baseline even while [1.5/1.6](https://github.com/mv2sa/.github/issues/41)
-  stay open. The provisional legacy claim identifies the custom lane, not a
+  evidence support the replayed [1.5/1.6](https://github.com/mv2sa/.github/issues/41)
+  lifecycle. The provisional legacy claim identifies the custom lane, not a
   completed or uniquely accepted request. The tested legacy deduplication
   relies on existing job serialization and the recorded review/attempt. There
   is no universal restart proof when a legacy worker vanishes before a durable
@@ -115,11 +115,10 @@ The fixture neither qualifies vendor plans nor measures cost or model quality.
   The replay covers ordered API interleavings and denied writes, the mocked
   caller inputs, and status/evidence reconciliation. CodeRabbit's conversation
   assessment can fence a route, but the current collector doesn't grant
-  native-review coverage from it. [#76](https://github.com/mv2sa/.github/pull/76)
-  changes receipt publication from an edit to a separate durable confirmation;
-  its rollout will need to update the expected write trace without relaxing
-  the single-dispatch assertion. [#89](https://github.com/mv2sa/.github/pull/89)
-  extends provenance separately.
+  native-review coverage from it. The replay includes [#76](https://github.com/mv2sa/.github/pull/76)'s
+  separate durable dispatch confirmation and retains the single-dispatch
+  assertion. [#89](https://github.com/mv2sa/.github/pull/89) adds independently
+  verified workflow-revision provenance; it does not change those receipt semantics.
 
 Run these same sequences before and after extracting logic (5.1) or changing
 caller ownership (5.2). Keep the expected writes and approval results fixed for
@@ -151,3 +150,30 @@ Git diffs and writes context files. Run
 for real context-step replay, helper loading failures, and direct decisions.
 The offline loader test substitutes only the HTTP response; it never
 contacts GitHub or exercises production credential binding.
+
+### Reusable worker verdict and evidence decisions (5.1)
+
+`scripts/review-publication.cjs` validates the model's final verdict against
+the expected head and base ref, checks its coverage and visible verdict, and
+builds revision-bound provenance, findings and inspection-scope markers. It
+keeps the same escaping, byte budget, and explicit unknown evidence when a
+marker has to be compacted. The workflow still owns convergence escalation,
+path and diff verification, the live comparison recheck, and GitHub writes.
+The existing evidence and reviewer-integrity readers still interpret the
+published receipts. None of these decisions grants human approval.
+
+Run `python3 -B -m unittest discover -s tests -p test_review_presentation.py`
+and `python3 -B -m unittest discover -s tests -p test_review_failures.py` for
+direct verdict, coverage and evidence checks. The 5.3 replay and sensitive-gate
+suite run the real publisher with a simulated API and unchanged expectations
+for ordered writes, dispatch counts, and technical versus human approvals.
+
+### Handoff to workflow consolidation (5.2)
+
+Keep caller and ownership changes separate from these extractions. Before
+consolidating, inventory each deployed caller and vendor trigger, resolve
+incompatible overlap and caller-level serialization, and confirm which
+recovery and historical pin paths are still needed. Replay the cutover and
+rollback with single dispatch, stale-revision and human-approval assertions
+intact. A passing offline replay does not validate the Actions scheduler,
+vendor activation, or credential binding on a real runner.
