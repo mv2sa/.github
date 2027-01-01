@@ -919,6 +919,7 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
                             "outcome": "failed",
                             "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0},
                             "actual_cost_usd": 0.01,
+                            "invocations_covered": 2,
                             "requests": 2,
                         },
                     ]
@@ -1994,6 +1995,176 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertTrue(any(u["reason"] == "granular_ledger_omits_unknown_model_invocation" for u in rec_unk_inv["categories"]["author"]["unknown_components"]))
         self.assertEqual(rec_unk_inv["categories"]["author"]["status"], "partial")
         self.assertFalse(rec_unk_inv["totals"]["scope_a_categories_complete"])
+
+    def test_copilot_round6_all_six_findings(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "ci": {"default_runner_os": "linux", "default_runner_tier": "standard", "public_standard_runners_free": True, "rates_per_minute": {"linux": 0.008}},
+        })
+
+        # 1. Empty ledger payload (development=[], internal_review={mode:"none", passes:[]}) MUST NOT clear
+        #    prior_revision_attempt_history_unavailable when compact prior revision documents AI invocations!
+        base_emp = _baseline_fixture()
+        base_emp["revisions"] = [{"head_sha": H1}, {"head_sha": H2}]
+        prov_emp = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                                 "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": None,
+            },
+            "revisions": [{
+                "head_sha": H1,
+                "dev_succeeded": [{"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra"}],
+                "internal_review_mode": "none",
+                "internal_review_succeeded": [],
+                "coarse_tokens": None,
+            }],
+        }
+        ledger_emp = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H1,
+                "payload": {"current": {"head_sha": H1, "development": [], "internal_review": {"mode": "none", "passes": []}}},
+                "local_metrics": {"role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012}
+                ]},
+            },
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {"role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012}
+                ]},
+            },
+        ]
+        rec_emp = dc.build_cost_record(base_emp, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_emp, provenance_payload=prov_emp)
+        self.assertTrue(any(u["reason"] == "prior_revision_attempt_history_unavailable" for u in rec_emp["categories"]["retries"]["unknown_components"]))
+        self.assertFalse(rec_emp["totals"]["scope_a_categories_complete"])
+
+        # 2. Failed-attempt reconciliation checks (role, provider, model) + invocation count (NOT requests)!
+        #    1 free failed row with requests=2 MUST NOT cover an omitted paid failure!
+        prov_ff = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{
+                    "role": "primary_author",
+                    "succeeded": [{"provider": "openrouter", "model": "z-ai-free"}],
+                    "attempts": [
+                        {"provider": "openrouter", "model": "z-ai-free", "outcome": "failed"},
+                        {"provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed"},
+                        {"provider": "openrouter", "model": "z-ai-free", "outcome": "succeeded"},
+                    ],
+                }],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": None,
+            },
+            "revisions": [],
+        }
+        base_ff = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openrouter/z-ai-free"], "attempts_count": 3, "failed_attempts": 2}]
+        )
+        ledger_ff = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [
+                {"role": "primary_author", "provider": "openrouter", "model": "z-ai-free", "outcome": "succeeded",
+                 "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.0},
+                {"role": "primary_author", "provider": "openrouter", "model": "z-ai-free", "outcome": "failed", "requests": 2,
+                 "tokens": {"input": 500, "cache_read": 0, "cache_write": 0, "output": 50, "reasoning": 0}, "actual_cost_usd": 0.0},
+            ]},
+        }]
+        rec_ff = dc.build_cost_record(base_ff, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_ff, provenance_payload=prov_ff)
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_failed_attempt_invocation" for u in rec_ff["categories"]["retries"]["unknown_components"]))
+        self.assertFalse(rec_ff["totals"]["scope_a_categories_complete"])
+
+        # 3. No-ledger/no-provenance branch propagates internal_review_attempt_history_unavailable into retries!
+        base_nl = _baseline_fixture(
+            internal_review={"mode": "independent_subagent", "strategy": "single_pass_code", "pass_count": 1, "succeeded_models": ["openai/gpt-6-luna"]}
+        )
+        rec_nl = dc.build_cost_record(base_nl, public_pricing=pricing, billing_config=billing)
+        self.assertEqual(rec_nl["categories"]["retries"]["status"], "unknown")
+        self.assertTrue(any(u["reason"] == "internal_review_attempt_history_unavailable" for u in rec_nl["categories"]["retries"]["unknown_components"]))
+
+        # 4. Governance Actions check_run IS counted in runner accounting while governance commit_status stays excluded!
+        base_gov = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            check_refs=[
+                {"source": "check_run", "id": 9501, "head_sha": H2, "name": "provenance / PR provenance", "app": "github-actions",
+                 "category": "governance", "conclusion": "success", "started_at": "2026-01-01T10:00:00Z", "completed_at": "2026-01-01T10:01:00Z", "at_merge": True},
+                {"source": "commit_status", "id": 9502, "head_sha": H2, "context": "mv2sa/pr-provenance",
+                 "category": "governance", "state": "success", "at_merge": True},
+            ],
+        )
+        rec_gov = dc.build_cost_record(base_gov, billing_config=billing)
+        self.assertEqual(rec_gov["categories"]["ci"]["counts"]["effective_ci_runs"], 1)
+        self.assertEqual(rec_gov["categories"]["ci"]["counts"]["status_only_ci_refs"], 0)
+        self.assertEqual(rec_gov["categories"]["ci"]["equivalent_api_estimate"]["usd"], 0.008)
+
+        # 5. Uncertainty bounds round outward (FLOOR on usd_low, CEILING on usd_high)!
+        #    1k output on gpt-6-luna ($0.50/M): lo = 1*0.5/1M = 0.0000005 -> FLOOR 0.0; hi = 1499*0.5/1M = 0.0007495 -> CEIL 0.00075!
+        prov_bnd = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6-luna"}],
+                                 "attempts": [{"provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded"}]}],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": {"granularity": "1k", "input": 0, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+            },
+            "revisions": [],
+        }
+        base_bnd = _baseline_fixture(dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6-luna"], "attempts_count": 1, "failed_attempts": 0}])
+        rec_bnd = dc.build_cost_record(base_bnd, public_pricing=pricing, billing_config=billing, provenance_payload=prov_bnd)
+        # Midpoint is 1000*0.5/1M = 0.0005; exact lo = 500*0.5/1M = 0.00025 (or test tiny rate with sub-microdollar lo)!
+        tiny_pricing = dc.normalize_pricing_table({"unit": "USD per 1,000,000 tokens", "models": {"tiny-m": {"input": 0.001, "cache_read": 0.0, "cache_write": 0.0, "output": 0.001}}})
+        prov_bnd["current"]["development"][0]["succeeded"] = [{"provider": "openai", "model": "tiny-m"}]
+        prov_bnd["current"]["development"][0]["attempts"][0]["model"] = "tiny-m"
+        base_bnd["authorship"]["development"][0]["succeeded_models"] = ["openai/tiny-m"]
+        rec_tiny = dc.build_cost_record(base_bnd, public_pricing=tiny_pricing, billing_config=billing, provenance_payload=prov_bnd)
+        # exact lo = 500 * 0.001 / 1M = 0.0000005 -> FLOOR rounds down to 0.0 (never 0.000001!);
+        # exact hi = (499 + 1499 + 499) * 0.001 / 1M = 0.000002497 -> CEILING rounds up to 0.000003 (never down to 0.000002!)
+        self.assertEqual(rec_tiny["categories"]["author"]["equivalent_api_estimate"]["usd_low"], 0.0)
+        self.assertEqual(rec_tiny["categories"]["author"]["equivalent_api_estimate"]["usd_high"], 0.000003)
+
+        # 6. Granular row with role="internal_review" and no explicit category routes to specialist!
+        prov_ir_role = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                                 "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                "internal_review": {
+                    "mode": "independent_subagent",
+                    "passes": [{"independence": "independent_subagent", "succeeded": {"provider": "openai", "model": "gpt-6-luna"},
+                                "attempts": [{"provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded"}]}],
+                },
+                "coarse_tokens": None,
+            },
+            "revisions": [],
+        }
+        ledger_ir_role = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [
+                {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                 "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                {"role": "internal_review", "provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded",
+                 "tokens": {"input": 10000, "cache_read": 0, "cache_write": 0, "output": 2000, "reasoning": 0}, "actual_cost_usd": 0.002},
+            ]},
+        }]
+        rec_ir_role = dc.build_cost_record(base_nl, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_ir_role, provenance_payload=prov_ir_role)
+        self.assertEqual(rec_ir_role["categories"]["specialist"]["actual_incremental_spend"]["usd"], 0.002)
+        self.assertEqual(rec_ir_role["categories"]["author"]["actual_incremental_spend"]["usd"], 0.012)
+        self.assertTrue(rec_ir_role["totals"]["scope_a_categories_complete"])
 
 
 if __name__ == "__main__":

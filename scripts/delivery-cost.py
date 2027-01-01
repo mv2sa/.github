@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 from copy import deepcopy
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import hashlib
 import json
 import math
@@ -90,6 +90,7 @@ SPECIALIST_ROLES = frozenset({
     "code",
     "security",
     "reviewer",
+    "internal_review",
 })
 TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
 PRIVATE_ACTUAL_SOURCES = frozenset({
@@ -143,10 +144,10 @@ def _to_nonneg_int(val: Any, field: str, *, max_val: int = MAX_COUNT_VALUE) -> i
     return val
 
 
-def _dec_to_float(val: Decimal | None) -> float | None:
+def _dec_to_float(val: Decimal | None, *, rounding: str = ROUND_HALF_UP) -> float | None:
     if val is None:
         return None
-    return float(val.quantize(SIX_DP, rounding=ROUND_HALF_UP))
+    return float(val.quantize(SIX_DP, rounding=rounding))
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -903,8 +904,8 @@ class CategoryAccumulator:
             "equivalent_api_estimate": {
                 "status": est_status,
                 "usd": _dec_to_float(self.est_usd) if self.est_known_count > 0 else None,
-                "usd_low": _dec_to_float(self.est_low) if self.est_known_count > 0 else None,
-                "usd_high": _dec_to_float(self.est_high) if self.est_known_count > 0 else None,
+                "usd_low": _dec_to_float(self.est_low, rounding=ROUND_FLOOR) if self.est_known_count > 0 else None,
+                "usd_high": _dec_to_float(self.est_high, rounding=ROUND_CEILING) if self.est_known_count > 0 else None,
                 "basis": est_basis,
                 "sources": sorted(self.est_sources),
                 "pricing_digests": sorted(self.pricing_digests),
@@ -1195,8 +1196,10 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
     spec_roles: set[str] = set()
     author_invocations: dict[tuple[str, str, str], int] = {}
     spec_invocations: dict[tuple[str, str, str], int] = {}
+    failed_invocations: dict[tuple[str, str, str], int] = {}
     author_unknown_invocations = 0
     spec_unknown_invocations = 0
+    failed_unknown_invocations = 0
     spec_passes = 0
     failed = 0
     skipped = 0
@@ -1240,10 +1243,15 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
                 entry_had_model = True
                 if outc == "succeeded" and not is_human_only:
                     att_succ_counts[mk] = att_succ_counts.get(mk, 0) + 1
+                elif outc == "failed" and not is_human_only:
+                    fk = (role, mk[0], mk[1])
+                    failed_invocations[fk] = failed_invocations.get(fk, 0) + 1
             elif not is_human_only:
                 has_unknown_model = True
                 if outc == "succeeded":
                     att_unk_succ += 1
+                elif outc == "failed":
+                    failed_unknown_invocations += 1
         suc_list_counts: dict[tuple[str, str], int] = {}
         suc_unk_cnt = 0
         for s in (entry.get("succeeded") or []):
@@ -1317,10 +1325,15 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
                 pass_had_model = True
                 if outc == "succeeded" and is_spec_pass:
                     p_att_succ[mk] = p_att_succ.get(mk, 0) + 1
+                elif outc == "failed" and not is_human_pass:
+                    fk = ("internal_review", mk[0], mk[1])
+                    failed_invocations[fk] = failed_invocations.get(fk, 0) + 1
             elif not is_human_pass:
                 has_unknown_model = True
                 if outc == "succeeded" and is_spec_pass:
                     p_att_unk_succ += 1
+                elif outc == "failed":
+                    failed_unknown_invocations += 1
         p_suc_counts: dict[tuple[str, str], int] = {}
         p_suc_unk = 0
         psuc = p_entry.get("succeeded")
@@ -1375,8 +1388,10 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
         "spec_roles": spec_roles,
         "author_invocations": author_invocations,
         "spec_invocations": spec_invocations,
+        "failed_invocations": failed_invocations,
         "author_unknown_invocations": author_unknown_invocations,
         "spec_unknown_invocations": spec_unknown_invocations,
+        "failed_unknown_invocations": failed_unknown_invocations,
         "spec_passes": spec_passes,
         "has_detailed_passes": isinstance(raw_passes, list),
         "has_valid_dev_attempts": has_valid_dev_attempts,
@@ -1736,8 +1751,15 @@ def _account_author_specialist_and_local_retries(
         s_roles: set[str] = set()
         a_invs: dict[tuple[str, str, str], int] = {}
         s_invs: dict[tuple[str, str, str], int] = {}
+        f_invs: dict[tuple[str, str, str], int] = {}
+        full_a_invs: dict[tuple[str, str, str], int] = {}
+        full_s_invs: dict[tuple[str, str, str], int] = {}
+        full_a_roles: set[str] = set()
+        full_s_roles: set[str] = set()
+        full_spec_passes = 0
         a_unk_invs = 0
         s_unk_invs = 0
+        f_unk_invs = 0
         a_collapsed: set[str] = set()
         s_collapsed: set[str] = set()
         s_passes = 0
@@ -1751,7 +1773,7 @@ def _account_author_specialist_and_local_retries(
         has_detailed_passes = False
 
         def _absorb(info: dict[str, Any]) -> None:
-            nonlocal s_passes, failed_c, skipped_c, unk_model, a_unk_invs, s_unk_invs
+            nonlocal s_passes, failed_c, skipped_c, unk_model, a_unk_invs, s_unk_invs, f_unk_invs, full_spec_passes
             nonlocal has_full_attempt_source, has_valid_dev_attempts, has_valid_ir_attempts, has_compact_prior_only, has_detailed_passes
             all_m.update(info["all_models"])
             auth_m.update(info["author_models"])
@@ -1762,8 +1784,11 @@ def _account_author_specialist_and_local_retries(
                 a_invs[k] = max(a_invs.get(k, 0), cnt)
             for k, cnt in (info.get("spec_invocations") or {}).items():
                 s_invs[k] = max(s_invs.get(k, 0), cnt)
+            for k, cnt in (info.get("failed_invocations") or {}).items():
+                f_invs[k] = max(f_invs.get(k, 0), cnt)
             a_unk_invs = max(a_unk_invs, int(info.get("author_unknown_invocations") or 0))
             s_unk_invs = max(s_unk_invs, int(info.get("spec_unknown_invocations") or 0))
+            f_unk_invs = max(f_unk_invs, int(info.get("failed_unknown_invocations") or 0))
             s_passes = max(s_passes, info["spec_passes"])
             failed_c = max(failed_c, info["failed"])
             skipped_c = max(skipped_c, info["skipped"])
@@ -1778,6 +1803,13 @@ def _account_author_specialist_and_local_retries(
                 has_compact_prior_only = True
             else:
                 has_full_attempt_source = True
+                full_a_roles.update(info["author_roles"])
+                full_s_roles.update(info["spec_roles"])
+                full_spec_passes = max(full_spec_passes, info["spec_passes"])
+                for k, cnt in (info.get("author_invocations") or {}).items():
+                    full_a_invs[k] = max(full_a_invs.get(k, 0), cnt)
+                for k, cnt in (info.get("spec_invocations") or {}).items():
+                    full_s_invs[k] = max(full_s_invs.get(k, 0), cnt)
 
         if lrow is not None:
             payload = lrow.get("payload") if isinstance(lrow.get("payload"), dict) else {}
@@ -1826,8 +1858,24 @@ def _account_author_specialist_and_local_retries(
                 ir_attempt_history_unavailable = True
             elif not has_compact_prior_only:
                 has_full_attempt_source = True
+                full_a_roles.update(a_roles)
+                full_s_roles.update(s_roles)
+                full_spec_passes = max(full_spec_passes, s_passes)
+                for k, cnt in a_invs.items():
+                    full_a_invs[k] = max(full_a_invs.get(k, 0), cnt)
+                for k, cnt in s_invs.items():
+                    full_s_invs[k] = max(full_s_invs.get(k, 0), cnt)
 
-        attempt_history_unavailable = (has_compact_prior_only and not has_full_attempt_source) or ir_attempt_history_unavailable
+        # Full attempt source can ONLY clear a compact prior-revision history gap if it actually covers all documented contributors!
+        full_covers_all_documented = (
+            has_full_attempt_source
+            and a_roles.issubset(full_a_roles)
+            and s_roles.issubset(full_s_roles)
+            and full_spec_passes >= s_passes
+            and all(full_a_invs.get(k, 0) >= cnt for k, cnt in a_invs.items())
+            and all(full_s_invs.get(k, 0) >= cnt for k, cnt in s_invs.items())
+        )
+        attempt_history_unavailable = (has_compact_prior_only and not full_covers_all_documented) or ir_attempt_history_unavailable
         if attempt_history_unavailable:
             # Missing failed-attempt history (compact prior revision or summary-only internal review) leaves model/retry completeness unknown!
             unk_model = True
@@ -1840,8 +1888,10 @@ def _account_author_specialist_and_local_retries(
             "spec_roles": s_roles,
             "author_invocations": a_invs,
             "spec_invocations": s_invs,
+            "failed_invocations": f_invs,
             "author_unknown_invocations": a_unk_invs,
             "spec_unknown_invocations": s_unk_invs,
+            "failed_unknown_invocations": f_unk_invs,
             "author_collapsed_roles": a_collapsed,
             "spec_collapsed_roles": s_collapsed,
             "spec_passes": s_passes,
@@ -1870,8 +1920,10 @@ def _account_author_specialist_and_local_retries(
         head_spec_models_covered: set[tuple[str, str]] = set()
         head_author_invs_covered: dict[tuple[str, str, str], int] = {}
         head_spec_invs_covered: dict[tuple[str, str, str], int] = {}
+        head_failed_invs_covered: dict[tuple[str, str, str], int] = {}
         head_author_unk_covered = 0
         head_spec_unk_covered = 0
+        head_failed_unk_covered = 0
         head_spec_passes_covered = 0
         head_failed = 0
 
@@ -1909,7 +1961,16 @@ def _account_author_specialist_and_local_retries(
             )
 
             if outcome == "failed":
-                head_failed += max(1, reqs)
+                # Track failed invocations by explicit invocations_covered (default 1) + (role, provider, model), never requests!
+                inv_inc = explicit_invs if explicit_invs is not None else 1
+                head_failed += inv_inc
+                is_rev_role = role in ("code_reviewer", "security_reviewer", "code", "security", "reviewer", "internal_review")
+                if mk is not None:
+                    head_failed_invs_covered[(role, mk[0], mk[1])] = head_failed_invs_covered.get((role, mk[0], mk[1]), 0) + inv_inc
+                    if is_rev_role and role != "internal_review":
+                        head_failed_invs_covered[("internal_review", mk[0], mk[1])] = head_failed_invs_covered.get(("internal_review", mk[0], mk[1]), 0) + inv_inc
+                else:
+                    head_failed_unk_covered += inv_inc
                 target_acc, comp_prefix = retries_acc, "local_retry"
             elif role in SPECIALIST_ROLES or gr.get("category") == "specialist":
                 head_spec_roles_covered.add(role)
@@ -2020,6 +2081,15 @@ def _account_author_specialist_and_local_retries(
         if expected["spec_passes"] > head_spec_passes_covered:
             specialist_acc.add_actual_unknown(f"specialist_passes:{head_tag}", "granular_ledger_omits_review_pass")
             specialist_acc.add_estimate_unknown(f"specialist_passes:{head_tag}", "granular_ledger_omits_review_pass")
+        for inv_k, exp_cnt in sorted((expected.get("failed_invocations") or {}).items()):
+            cov_cnt = head_failed_invs_covered.get(inv_k, 0)
+            if cov_cnt < exp_cnt:
+                detail = f"{inv_k[0]}:{inv_k[1]}/{inv_k[2]}:{cov_cnt}/{exp_cnt}"
+                retries_acc.add_actual_unknown(f"local_retry:{head_tag}:{inv_k[0]}", "granular_ledger_omits_failed_attempt_invocation", detail)
+                retries_acc.add_estimate_unknown(f"local_retry:{head_tag}:{inv_k[0]}", "granular_ledger_omits_failed_attempt_invocation", detail)
+        if expected.get("failed_unknown_invocations", 0) > head_failed_unk_covered:
+            retries_acc.add_actual_unknown(f"local_retry_unknown_model:{head_tag}", "granular_ledger_omits_unknown_model_failed_attempt")
+            retries_acc.add_estimate_unknown(f"local_retry_unknown_model:{head_tag}", "granular_ledger_omits_unknown_model_failed_attempt")
         if expected["failed"] > head_failed:
             retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
             retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
@@ -2234,6 +2304,10 @@ def _account_author_specialist_and_local_retries(
                         current_head_failed_recorded += exp["failed"]
                     retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "local_retry_token_telemetry_not_supplied")
                     retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "local_retry_token_telemetry_not_supplied")
+                if exp.get("attempt_history_unavailable"):
+                    ah_rsn = exp.get("attempt_history_reason") or "prior_revision_attempt_history_unavailable"
+                    retries_acc.add_actual_unknown(f"local_retry:{head_tag}", ah_rsn)
+                    retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", ah_rsn)
                 if is_current:
                     for m_tok in sorted(author_models):
                         p, m, _e = _parse_model_token(m_tok)
@@ -2258,6 +2332,9 @@ def _account_author_specialist_and_local_retries(
             current_head_failed_recorded += baseline_current_failed
             retries_acc.add_actual_unknown("local_failed_attempts", "local_retry_token_telemetry_not_supplied")
             retries_acc.add_estimate_unknown("local_failed_attempts", "local_retry_token_telemetry_not_supplied")
+        if baseline_spec_passes > 0:
+            retries_acc.add_actual_unknown("local_retry:unknown_head", "internal_review_attempt_history_unavailable")
+            retries_acc.add_estimate_unknown("local_retry:unknown_head", "internal_review_attempt_history_unavailable")
 
     # Process any unheaded ledger rows cleanly.
     for u_idx, lrow in enumerate(unheaded_ledger):
@@ -2784,10 +2861,12 @@ def _account_ci_and_ci_retries(
     cutoff_excluded_ci_ids: set[int] = set()
     post_merge_excluded = 0
     for ref in refs:
-        if not isinstance(ref, dict) or ref.get("category") != "ci":
+        if not isinstance(ref, dict):
             continue
         src = ref.get("source")
-        if src == "check_run":
+        cat = ref.get("category")
+        # Include real Actions governance check runs in runner accounting while keeping governance commit statuses excluded!
+        if src == "check_run" and cat in ("ci", "governance"):
             s_check = _parse_ts(ref.get("started_at"))
             if (has_terminal_cutoff and ref.get("at_merge") is False) or (
                 cutoff_dt is not None and s_check is not None and s_check > cutoff_dt
@@ -2802,7 +2881,7 @@ def _account_ci_and_ci_retries(
             if app_k:
                 check_run_name_keys.add((sha_k, name_k.lower(), app_k))
             groups.setdefault((sha_k, name_k, str(ref.get("app") or "")), []).append(ref)
-        elif src == "commit_status":
+        elif src == "commit_status" and cat == "ci":
             s_ts = _parse_ts(ref.get("created_at") or ref.get("updated_at"))
             if (has_terminal_cutoff and ref.get("at_merge") is False) or (
                 cutoff_dt is not None and s_ts is not None and s_ts > cutoff_dt
@@ -3210,13 +3289,13 @@ def _aggregate_totals(categories: dict[str, dict[str, Any]], *, active_keys: tup
     elif est_known > 0 and est_unknown == 0:
         est_status = "known"
         est_out_usd = _dec_to_float(est_usd)
-        est_out_lo = _dec_to_float(est_low)
-        est_out_hi = _dec_to_float(est_high)
+        est_out_lo = _dec_to_float(est_low, rounding=ROUND_FLOOR)
+        est_out_hi = _dec_to_float(est_high, rounding=ROUND_CEILING)
     elif est_known > 0:
         est_status = "partial"
         est_out_usd = _dec_to_float(est_usd)
-        est_out_lo = _dec_to_float(est_low)
-        est_out_hi = _dec_to_float(est_high)
+        est_out_lo = _dec_to_float(est_low, rounding=ROUND_FLOOR)
+        est_out_hi = _dec_to_float(est_high, rounding=ROUND_CEILING)
     else:
         est_status = UNKNOWN
         est_out_usd = None
