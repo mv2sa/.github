@@ -155,33 +155,46 @@ jobs:
               if (tail === undefined || extra.length) return false;
 
               const lines = notice.split('\n').filter(line => line.trim() && line.trim() !== '>');
-              const hint = '> You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.';
-              if (lines.at(-3) === hint) lines.splice(-3, 1);
-              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
-              if (!matchesLines(lines, [
+              if (!matchesLines(lines.splice(0, 3), [
                 '<!-- coderabbit-ai-generated:v1 -->',
                 '<!-- This is an auto-generated comment: summarize by coderabbit.ai -->',
                 '<!-- This is an auto-generated comment: skip review by coderabbit.ai -->',
-                '> [!IMPORTANT]', '> ## Review skipped',
-                '> Auto reviews are limited based on label configuration.',
-                '> <details>',
-                '> <summary><strong>:label: Required labels (at least one): 1</strong></summary>',
-                '> <dl>', '> <dd>', '> <br>', `> * ${label}`,
-                '> </dd>', '> </dl>', '> </details>',
-                '> Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a single review, invoke the `@coderabbitai review` command.',
-                '> <details>',
-                `> <summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
-                '> <dl>', '> <dd>', '> <br>', '> - **Source mode**: Auto',
-                '> - **Repository**: Unavailable', '> - **Branch**: Unavailable',
-                '> - **File**: No configuration file from this repository applied',
-                '> - **Commit**: Unavailable', '> - **Layers**: Organization UI',
-                /^> - \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
-                /^> - \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
-                /^> - \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
-                '> </dd>', '> </dl>', '> </details>',
-                '> Use the checkbox below for a quick retry:',
-                /^> - \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/,
               ])) return false;
+
+              // CodeRabbit rewrites this notice in a plain layout when the draft is marked ready.
+              const quoted = lines.every(line => line.startsWith('> '));
+              const content = quoted ? lines.map(line => line.slice(2)) : lines;
+              const hint = 'You can disable this status message by setting the `reviews.output.walkthrough.review_status` to `false` in the CodeRabbit configuration file.';
+              if (quoted && content.at(-3) === hint) content.splice(-3, 1);
+              const labelFilter = [
+                '## Review skipped',
+                'Auto reviews are limited based on label configuration.',
+                '<details>',
+                '<summary><strong>:label: Required labels (at least one): 1</strong></summary>',
+                '<dl>', '<dd>', '<br>', `* ${label}`,
+                '</dd>', '</dl>', '</details>',
+              ];
+              const icons = 'https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1';
+              const runConfig = [
+                '<details>',
+                `<summary><strong><picture><source media="(prefers-color-scheme: dark)" srcset="${icons}/cog-dark.svg"><img src="${icons}/cog.svg" width="16" height="16" align="absmiddle" alt=""></picture> Run configuration</strong></summary>`,
+                '<dl>', '<dd>', '<br>', '- **Source mode**: Auto',
+                '- **Repository**: Unavailable', '- **Branch**: Unavailable',
+                '- **File**: No configuration file from this repository applied',
+                '- **Commit**: Unavailable', '- **Layers**: Organization UI',
+                /^- \*\*Review profile\*\*: (ASSERTIVE|CHILL)$/,
+                /^- \*\*Plan\*\*: (Advanced|Free|OSS|Pro)$/,
+                /^- \*\*Run ID\*\*: `[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}`$/,
+                '</dd>', '</dl>', '</details>',
+              ];
+              const settings = 'Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository.';
+              const checkbox = /^- \[ \] <!-- \{"checkboxId":"[a-f0-9-]+"\} --> Trigger review$/;
+              const expected = quoted ? [
+                '[!IMPORTANT]', ...labelFilter,
+                settings + ' To trigger a single review, invoke the `@coderabbitai review` command.',
+                ...runConfig, 'Use the checkbox below for a quick retry:', checkbox,
+              ] : [...labelFilter, settings, checkbox, ...runConfig];
+              if (!matchesLines(content, expected)) return false;
 
               return !tail.trim() || matchesLines(tail.trim().split('\n'), [
                 '<!-- autopilot:start -->',
