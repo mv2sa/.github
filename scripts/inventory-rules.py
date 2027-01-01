@@ -585,6 +585,350 @@ def _resolve_workflow_input(
     return {"value": str(raw), "source": "explicit"}
 
 
+def _normalize_caller_with(with_map: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(with_map, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_key in sorted(str(k) for k in with_map if isinstance(k, str) and k):
+        raw = with_map[raw_key]
+        if isinstance(raw, str) and EXPR_RE.search(raw):
+            normalized[raw_key] = {
+                "kind": "expression",
+                "expression": sanitize_detail(raw, max_len=240) or "",
+            }
+        elif raw is None or isinstance(raw, bool):
+            normalized[raw_key] = {"kind": "literal", "value": raw}
+        elif isinstance(raw, int):
+            normalized[raw_key] = {"kind": "literal", "value": raw}
+        elif isinstance(raw, float):
+            if math.isfinite(raw):
+                normalized[raw_key] = {"kind": "literal", "value": raw}
+            else:
+                normalized[raw_key] = {"kind": "complex"}
+        elif isinstance(raw, str):
+            has_control = any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            if (
+                len(raw) <= 512
+                and not has_control
+                and not TOKEN_LEAK_RE.search(raw)
+                and not PATH_LEAK_RE.search(raw)
+            ):
+                normalized[raw_key] = {"kind": "literal", "value": raw}
+            else:
+                normalized[raw_key] = {"kind": "redacted_literal"}
+        elif isinstance(raw, (list, dict)):
+            normalized[raw_key] = {"kind": "complex"}
+        else:
+            normalized[raw_key] = {"kind": "redacted_literal"}
+    return normalized
+
+
+def _normalize_caller_secrets(raw_secrets: Any) -> dict[str, Any]:
+    if isinstance(raw_secrets, str) and raw_secrets.strip().lower() == "inherit":
+        return {"mode": "inherit"}
+    if isinstance(raw_secrets, dict):
+        names = sorted(str(k) for k in raw_secrets if isinstance(k, str) and k)
+        return {"mode": "explicit" if names else "none", "names": names}
+    if raw_secrets is None:
+        return {"mode": "none", "names": []}
+    return {"mode": "unknown"}
+
+
+def _normalize_caller_permissions(doc: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    if "permissions" in job:
+        raw = job.get("permissions")
+    elif "permissions" in doc:
+        raw = doc.get("permissions")
+    else:
+        return {"mode": "default"}
+
+    if raw is None:
+        return {"mode": "unknown"}
+    if isinstance(raw, str):
+        token = raw.strip().lower()
+        if token in ("read-all", "write-all"):
+            return {"mode": token}
+        return {"mode": "unknown"}
+    if isinstance(raw, dict):
+        scopes: dict[str, str] = {}
+        for k, v in sorted(raw.items(), key=lambda item: str(item[0])):
+            if isinstance(k, str) and k and isinstance(v, str) and v.strip():
+                scopes[k.strip().lower()] = v.strip().lower()
+        return {"mode": "explicit", "scopes": scopes}
+    return {"mode": "unknown"}
+
+
+def _normalize_caller_triggers(doc: dict[str, Any]) -> dict[str, list[str]]:
+    raw_on = doc["on"] if "on" in doc else doc.get(True)
+    triggers: dict[str, list[str]] = {}
+    if isinstance(raw_on, str) and raw_on.strip():
+        triggers[raw_on.strip()] = []
+    elif isinstance(raw_on, list):
+        for item in raw_on:
+            if isinstance(item, str) and item.strip():
+                triggers[item.strip()] = []
+    elif isinstance(raw_on, dict):
+        for ev, cfg in sorted(raw_on.items(), key=lambda item: str(item[0])):
+            if not isinstance(ev, str) or not ev.strip():
+                continue
+            types: list[str] = []
+            if isinstance(cfg, dict):
+                raw_types = cfg.get("types")
+                if isinstance(raw_types, str) and raw_types.strip():
+                    types = [raw_types.strip()]
+                elif isinstance(raw_types, list):
+                    types = sorted({str(t).strip() for t in raw_types if isinstance(t, str) and t.strip()})
+            triggers[ev.strip()] = types
+    return dict(sorted(triggers.items()))
+
+
+MAX_OUTPUT_WALK_DEPTH = 32
+MAX_OUTPUT_WALK_NODES = 10_000
+_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _read_ident(text: str, pos: int) -> tuple[str | None, int]:
+    n = len(text)
+    start = pos
+    while pos < n and text[pos] in _IDENT_CHARS:
+        pos += 1
+    return (text[start:pos], pos) if pos > start else (None, start)
+
+
+def _read_member_access(text: str, pos: int) -> tuple[str, str | None, int]:
+    """Parse one member access (.ident, .*, ['literal'], or dynamic [...]).
+
+    Returns (kind, name, next_pos) where kind is 'static', 'wildcard', 'dynamic', or 'none'.
+    """
+    pos = _skip_ws(text, pos)
+    n = len(text)
+    if pos >= n:
+        return "none", None, pos
+    ch = text[pos]
+    if ch == ".":
+        pos = _skip_ws(text, pos + 1)
+        if pos < n and text[pos] == "*":
+            return "wildcard", None, pos + 1
+        ident, next_pos = _read_ident(text, pos)
+        if ident is not None:
+            return "static", ident, next_pos
+        return "dynamic", None, pos
+    if ch == "[":
+        inner = _skip_ws(text, pos + 1)
+        if inner < n and text[inner] == "'":
+            end_q = inner + 1
+            has_escaped = False
+            while end_q < n:
+                if text[end_q] == "'":
+                    if end_q + 1 < n and text[end_q + 1] == "'":
+                        has_escaped = True
+                        end_q += 2
+                        continue
+                    break
+                end_q += 1
+            if end_q < n:
+                after_q = _skip_ws(text, end_q + 1)
+                if after_q < n and text[after_q] == "]":
+                    if has_escaped:
+                        return "dynamic", None, after_q + 1
+                    literal = text[inner + 1 : end_q]
+                    return "static", literal, after_q + 1
+        return "dynamic", None, pos + 1
+    return "none", None, pos
+
+
+def _scan_output_refs_in_expr(expr: str, root_name: str, target_job_id: str, found: set[str]) -> bool:
+    """Linear O(N) scan of one GitHub Actions expression for root_name.<job>.outputs.<key>."""
+    low = expr.lower()
+    root_low = root_name.lower()
+    target_low = target_job_id.lower()
+    rlen = len(root_low)
+    n = len(expr)
+    idx = 0
+
+    while idx < n:
+        ch = expr[idx]
+        if ch == "'":
+            idx += 1
+            while idx < n:
+                if expr[idx] == "'":
+                    idx += 1
+                    if idx < n and expr[idx] == "'":
+                        idx += 1
+                        continue
+                    break
+                idx += 1
+            continue
+        if (
+            low.startswith(root_low, idx)
+            and (idx == 0 or (expr[idx - 1] not in _IDENT_CHARS and expr[idx - 1] != "."))
+            and (idx + rlen >= n or expr[idx + rlen] not in _IDENT_CHARS)
+        ):
+            idx += rlen
+            k1, job_name, p1 = _read_member_access(expr, idx)
+            if k1 in ("none", "wildcard", "dynamic"):
+                return True
+            assert job_name is not None
+            if job_name.lower() != target_low:
+                idx = p1
+                continue
+
+            k2, prop_name, p2 = _read_member_access(expr, p1)
+            if k2 in ("none", "wildcard", "dynamic"):
+                return True
+            assert prop_name is not None
+            prop_low = prop_name.lower()
+            if prop_low != "outputs":
+                idx = p2
+                continue
+
+            k3, out_name, p3 = _read_member_access(expr, p2)
+            if k3 != "static" or not out_name or not all(c in _IDENT_CHARS for c in out_name):
+                return True
+            found.add(out_name)
+            idx = p3
+            continue
+        idx += 1
+
+    return False
+
+
+def _extract_github_expressions(text: str) -> tuple[list[str], bool]:
+    """Quote-aware linear O(N) extraction of ${{ ... }} spans. Returns (exprs, unterminated)."""
+    exprs: list[str] = []
+    n = len(text)
+    idx = 0
+    while idx < n:
+        start = text.find("${{", idx)
+        if start < 0:
+            break
+        pos = start + 3
+        in_quote = False
+        closed = False
+        while pos < n:
+            ch = text[pos]
+            if in_quote:
+                if ch == "'":
+                    if pos + 1 < n and text[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    in_quote = False
+                pos += 1
+            else:
+                if ch == "'":
+                    in_quote = True
+                    pos += 1
+                elif ch == "}" and pos + 1 < n and text[pos + 1] == "}":
+                    exprs.append(text[start + 3 : pos])
+                    idx = pos + 2
+                    closed = True
+                    break
+                else:
+                    pos += 1
+        if not closed:
+            exprs.append(text[start + 3 :])
+            return exprs, True
+    return exprs, False
+
+
+def _scan_output_refs_in_string(
+    text: str, root_name: str, target_job_id: str, found: set[str], *, implicit_expr: bool = False
+) -> bool:
+    """Scan GitHub Actions expressions in a YAML string value."""
+    exprs, unterminated = _extract_github_expressions(text)
+    if exprs:
+        matched_dyn = any(_scan_output_refs_in_expr(e, root_name, target_job_id, found) for e in exprs)
+        return matched_dyn or unterminated
+    if implicit_expr:
+        return _scan_output_refs_in_expr(text, root_name, target_job_id, found)
+    return False
+
+
+def _walk_strings_bounded(roots: list[Any], root_name: str, target_job_id: str, found: set[str]) -> tuple[bool, bool]:
+    """Walk YAML nodes iteratively. Returns (dynamic_or_whole, truncated)."""
+    seen_containers: set[int] = set()
+    stack: list[tuple[Any, int, bool]] = [(r, 0, False) for r in roots]
+    nodes_visited = 0
+    dynamic_or_whole = False
+
+    while stack:
+        node, depth, implicit_expr = stack.pop()
+        nodes_visited += 1
+        if depth > MAX_OUTPUT_WALK_DEPTH or nodes_visited > MAX_OUTPUT_WALK_NODES:
+            return False, True
+        if isinstance(node, str):
+            if _scan_output_refs_in_string(node, root_name, target_job_id, found, implicit_expr=implicit_expr):
+                dynamic_or_whole = True
+        elif isinstance(node, list):
+            nid = id(node)
+            if nid in seen_containers:
+                continue
+            seen_containers.add(nid)
+            for item in node:
+                stack.append((item, depth + 1, False))
+        elif isinstance(node, dict):
+            nid = id(node)
+            if nid in seen_containers:
+                continue
+            seen_containers.add(nid)
+            for k, val in node.items():
+                stack.append((val, depth + 1, isinstance(k, str) and k == "if"))
+
+    return dynamic_or_whole, False
+
+
+def _collect_referenced_outputs(
+    doc: dict[str, Any], jobs: dict[str, Any], target_job_id: str
+) -> tuple[list[str] | None, bool]:
+    found: set[str] = set()
+    other_jobs = [other_job for other_id, other_job in jobs.items() if str(other_id) != target_job_id]
+    dyn_jobs, trunc_jobs = _walk_strings_bounded(other_jobs, "needs", target_job_id, found)
+    if trunc_jobs:
+        return None, True
+
+    raw_on = doc["on"] if "on" in doc else doc.get(True)
+    wc_outputs = (
+        raw_on.get("workflow_call", {}).get("outputs")
+        if isinstance(raw_on, dict) and isinstance(raw_on.get("workflow_call"), dict)
+        else None
+    )
+    dyn_wc = False
+    if wc_outputs is not None:
+        dyn_wc, trunc_wc = _walk_strings_bounded([wc_outputs], "jobs", target_job_id, found)
+        if trunc_wc:
+            return None, True
+
+    if dyn_jobs or dyn_wc:
+        return None, False
+    return sorted(found), False
+
+
+def _extract_caller_interface(
+    doc: dict[str, Any],
+    jobs: dict[str, Any],
+    job_id: str,
+    job: dict[str, Any],
+    triggers: dict[str, list[str]],
+) -> tuple[dict[str, Any], bool]:
+    ref_outputs, truncated = _collect_referenced_outputs(doc, jobs, job_id)
+    iface: dict[str, Any] = {
+        "with": _normalize_caller_with(job.get("with")),
+        "secrets": _normalize_caller_secrets(job.get("secrets")),
+        "permissions": _normalize_caller_permissions(doc, job),
+        "triggers": dict(triggers),
+    }
+    if ref_outputs is not None:
+        iface["referenced_outputs"] = ref_outputs
+    return iface, truncated
+
+
 def _is_job_statically_disabled(job: dict[str, Any]) -> bool:
     cond = job.get("if")
     if cond is False:
@@ -803,6 +1147,7 @@ def _inspect_workflows(
     watcher_workflows: list[str] = []
     enabled_watcher_workflows: list[str] = []
     parse_errors: list[str] = []
+    output_limit_files: set[str] = set()
     step_actions_total = 0
     step_actions_unpinned = 0
 
@@ -835,6 +1180,7 @@ def _inspect_workflows(
         jobs = doc.get("jobs")
         if not isinstance(jobs, dict):
             continue
+        wf_triggers = _normalize_caller_triggers(doc)
         if is_watcher and any(
             isinstance(j, dict) and not _is_job_statically_disabled(j) for j in jobs.values()
         ):
@@ -847,6 +1193,17 @@ def _inspect_workflows(
             parsed_uses = _parse_reusable_uses(uses, owner, slug) if isinstance(uses, str) else None
             if parsed_uses:
                 pin_status = _classify_pin(parsed_uses["ref_kind"], parsed_uses["ref"], source_head_sha)
+                caller_iface, iface_truncated = _extract_caller_interface(
+                    doc, jobs, str(job_id), job, wf_triggers
+                )
+                if iface_truncated and fname not in output_limit_files:
+                    output_limit_files.add(fname)
+                    _add_unknown(
+                        unknowns,
+                        f"workflows.{fname}.referenced_outputs",
+                        "yaml_complexity_limit",
+                        "Workflow YAML exceeded bounded output-reference traversal limit.",
+                    )
                 caller_entry = {
                     "caller_file": fpath,
                     "job": str(job_id),
@@ -856,6 +1213,7 @@ def _inspect_workflows(
                     "ref": parsed_uses["ref"],
                     "pin_status": pin_status,
                     "job_disabled": job_disabled,
+                    "caller_interface": caller_iface,
                 }
                 reusable_callers.append(caller_entry)
 
@@ -980,6 +1338,8 @@ def _annotate_caller_activation(
     workflow_states_status: str,
     workflow_states: dict[str, str],
     unknowns: list[dict[str, Any]],
+    *,
+    record_unknowns: bool = True,
 ) -> None:
     for caller in callers:
         fpath = caller["caller_file"].strip("/")
@@ -1003,12 +1363,13 @@ def _annotate_caller_activation(
                 else ("workflow_states_unknown" if workflow_states_status != "known" else "workflow_not_registered")
             )
             caller["inactive_reason"] = reason
-            _add_unknown(
-                unknowns,
-                f"workflows.activation.{fpath}",
-                reason,
-                f"Could not confirm executable activation state for {fpath}.",
-            )
+            if record_unknowns:
+                _add_unknown(
+                    unknowns,
+                    f"workflows.activation.{fpath}",
+                    reason,
+                    f"Could not confirm executable activation state for {fpath}.",
+                )
         else:
             caller["executable"] = True
             caller["inactive_reason"] = None
@@ -1847,6 +2208,14 @@ def inventory_repository(
     repo_review_vars = _collect_repo_review_vars(client, slug, unknowns)
 
     actions_enabled = actions_perms.get("enabled", "unknown")
+    _annotate_caller_activation(
+        workflow_info["reusable_callers"],
+        actions_enabled,
+        wf_states_status,
+        wf_states,
+        unknowns,
+        record_unknowns=False,
+    )
     _annotate_caller_activation(
         workflow_info["intake_callers"], actions_enabled, wf_states_status, wf_states, unknowns
     )

@@ -1,0 +1,308 @@
+{
+  "schema_version": 1,
+  "catalog_id": "mv2sa-workflow-compatibility",
+  "owner": "mv2sa",
+  "source_repo": "mv2sa/.github",
+  "workflows": {
+    "pr-intake.yml": {
+      "path": ".github/workflows/pr-intake.yml",
+      "dependencies": [],
+      "assessed_through": "36a667c5283f1d5cf91a267bbd55202c7de79b95",
+      "supported_revisions": [
+        {
+          "commit_sha": "a4ac250605c95b0cd95e9b7f6a2a682a0f4e46e5",
+          "status": "supported",
+          "applies_when": {"inputs": {"provenance-only": true}},
+          "rationale": "The prepare and provenance jobs are unchanged from a4ac2506 through 36a667c5; subsequent commits modify only the intake job, which is skipped when provenance-only is true.",
+          "evidence": ["mv2sa/.github#17", "mv2sa/.github#23", "mv2sa/.github#27"]
+        }
+      ],
+      "changes": [
+        {
+          "id": "pr-intake-gate-v1",
+          "commit_sha": "ab0582ae0791d8317fd889be0725894003382e4c",
+          "summary": "Added SHA-bound mv2sa/review-gate status publication, single-writer label reconciliation, and statuses:write permission requirement.",
+          "impact": "breaking_caller_change",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["permissions", "approval", "labels", "triggers"],
+          "prerequisites": [
+            "Caller job permissions must grant contents:read, pull-requests:write, issues:write, and statuses:write.",
+            "Repository Actions policy must allow pull_request_target and workflow_dispatch for .github/workflows/pr-intake.yml when review gate dispatch is enabled."
+          ],
+          "evidence": ["mv2sa/.github#3", "LABELS.md"]
+        },
+        {
+          "id": "pr-intake-soft-size-limit-6",
+          "commit_sha": "17790d8c365a771972f6b5d8abd5d0bd6b2172e8",
+          "summary": "Added advisory 4,000-line PR soft size limit (needs:split) with configurable soft-size-limit and size-limit-include-tests inputs.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "labels"],
+          "applies_when": {"inputs": {"provenance-only": false}},
+          "evidence": ["mv2sa/.github#6"]
+        },
+        {
+          "id": "pr-intake-provenance-v1-11",
+          "commit_sha": "38c7677fba31798607826d51507e354b70ce8682",
+          "summary": "Added optional pr-provenance:v1 validation and SHA-bound mv2sa/pr-provenance commit status publication.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "provenance"],
+          "evidence": ["mv2sa/.github#11", "PROVENANCE.md"]
+        },
+        {
+          "id": "pr-intake-fail-closed-lookup-12",
+          "commit_sha": "9fae7d113a04c174d9ba171c3c4ab247601b0e0c",
+          "summary": "Kept mv2sa/review-gate fail-closed when PR lookup fails and preserved the provenance witness of a sole closed PR.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["approval", "provenance", "dispatch_recovery"],
+          "evidence": ["mv2sa/.github#12"]
+        },
+        {
+          "id": "pr-intake-provenance-only-17",
+          "commit_sha": "76a63a496f402c29d233f953323f4d3e5f0d7dd5",
+          "summary": "Added provenance-only input to run advisory or strict provenance without label or review-gate intake.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "provenance"],
+          "evidence": ["mv2sa/.github#17"]
+        },
+        {
+          "id": "pr-intake-provenance-drift-16",
+          "commit_sha": "a6c817303d6f9812321d26ec638ba512848cd9a5",
+          "summary": "Aligned provenance profiles and added advisory visible-drift warnings without changing strict status digests.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["provenance"],
+          "applies_when": {"inputs": {"enable-provenance-gate": true}},
+          "evidence": ["mv2sa/.github#16", "PROVENANCE.md"]
+        },
+        {
+          "id": "pr-intake-departed-head-witness-23",
+          "commit_sha": "2ab366c291db56ea6878de2d7985bfc368b77f8b",
+          "summary": "Preserved prior commit provenance witnesses when the last open PR moves to a new head SHA.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["provenance"],
+          "applies_when": {"inputs": {"enable-provenance-gate": true}},
+          "required_triggers": {"pull_request_target": ["closed", "opened", "reopened", "synchronize"]},
+          "evidence": ["mv2sa/.github#23", "PROVENANCE.md"]
+        },
+        {
+          "id": "pr-intake-live-recheck-27",
+          "commit_sha": "a4ac250605c95b0cd95e9b7f6a2a682a0f4e46e5",
+          "summary": "Rechecked live open PR state under the SHA lock before publishing invalid provenance results.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["provenance", "dispatch_recovery"],
+          "applies_when": {"inputs": {"enable-provenance-gate": true}},
+          "evidence": ["mv2sa/.github#27", "PROVENANCE.md"]
+        },
+        {
+          "id": "pr-intake-central-bot-login-34",
+          "commit_sha": "8893e4993b9beef969dc6442873d4b9e97c5895b",
+          "summary": "Added optional review-bot-login input so intake recognizes centralized GitHub App review metadata.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "approval"],
+          "applies_when": {"inputs": {"provenance-only": false}},
+          "evidence": ["mv2sa/.github#34"]
+        },
+        {
+          "id": "pr-intake-ignore-benchmark-meta-38",
+          "commit_sha": "adcab7dbe8396d36310a00b61f2ccbcf0c2f1701",
+          "summary": "Ignored advisory benchmark review markers during review-gate reconciliation.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["approval", "provenance"],
+          "applies_when": {"inputs": {"provenance-only": false}},
+          "evidence": ["mv2sa/.github#38"]
+        },
+        {
+          "id": "pr-intake-sensitive-path-approval-72",
+          "commit_sha": "f428fbb6c4923e83042de64663fddb03311a34e8",
+          "summary": "Bound separate SHA-scoped owner approval (human:tradeoff-approved) on sensitive paths alongside technical review, fixed long-base truncation, and compared invalidation timestamps numerically.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["inputs", "approval", "sensitive_paths"],
+          "applies_when": {"inputs": {"provenance-only": false}},
+          "evidence": ["mv2sa/.github#72", "REVIEW-REPLAY.md", "tests/test_review_replay.py"]
+        },
+        {
+          "id": "pr-intake-draft-label-cleanup-90",
+          "commit_sha": "36a667c5283f1d5cf91a267bbd55202c7de79b95",
+          "summary": "Cleared review:needed when a PR transitions to draft before returning early on live draft state.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["labels", "dispatch_recovery"],
+          "applies_when": {"inputs": {"provenance-only": false}},
+          "evidence": ["mv2sa/.github#90", "REVIEW-REPLAY.md", "tests/test_review_replay.py"]
+        }
+      ]
+    },
+    "pr-review.yml": {
+      "path": ".github/workflows/pr-review.yml",
+      "dependencies": [],
+      "assessed_through": "9909dd57310b8c6123c20494ee6e1244824e7ae1",
+      "supported_revisions": [],
+      "changes": [
+        {
+          "id": "pr-review-permissions-fix-5",
+          "commit_sha": "34311340ee5daf1f2bf3897f6755e77ef93798ec",
+          "summary": "Updated required caller permissions to pull-requests:write and narrowed issues to read.",
+          "impact": "breaking_caller_change",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["permissions"],
+          "prerequisites": [
+            "Caller job permissions must grant contents:read, issues:read, pull-requests:write, and actions:write."
+          ],
+          "evidence": ["mv2sa/.github#5"]
+        },
+        {
+          "id": "pr-review-convergence-modes-7",
+          "commit_sha": "bc17c1b0e61f1196bfd4088647c1f8204eeb5654",
+          "summary": "Introduced exhaustive Round-1 audit, Round-2+ delta/base-sync modes, delta-models input, and convergence-cap escalation.",
+          "impact": "behavior_change",
+          "migration_necessity": "review_required",
+          "compatibility_of_older_revisions": "review_required",
+          "categories": ["inputs", "routing", "approval"],
+          "evidence": ["mv2sa/.github#7"]
+        },
+        {
+          "id": "pr-review-failure-classification-10",
+          "commit_sha": "60694ba3695f8ea2e4d42c754958802ef7abdad2",
+          "summary": "Added structured provider failure classification without printing raw model responses.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["dispatch_recovery"],
+          "evidence": ["mv2sa/.github#10", "tests/test_review_failures.py"]
+        },
+        {
+          "id": "pr-review-model-provenance-11",
+          "commit_sha": "38c7677fba31798607826d51507e354b70ce8682",
+          "summary": "Added workflow-verified pr-review-provenance:v1 markers and expanded the default sensitive-path-regex.",
+          "impact": "behavior_change",
+          "migration_necessity": "review_required",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["defaults", "provenance", "sensitive_paths"],
+          "evidence": ["mv2sa/.github#11", "PROVENANCE.md"]
+        },
+        {
+          "id": "pr-review-copilot-fallback-33",
+          "commit_sha": "4f03c2d4ba5bba3ed4dca927493a5ee068e368b4",
+          "summary": "Added optional workflow_run custom fallback when native Copilot review fails.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["routing", "triggers", "dispatch_recovery"],
+          "evidence": ["mv2sa/.github#33", "examples/copilot-review-watcher.yml"]
+        },
+        {
+          "id": "pr-review-spell-decomposer-37",
+          "commit_sha": "45f0e38128948f3b78c0486197de33b8804bd763",
+          "summary": "Switched to blocker-only P0/P1 review rubric, inline diff annotations, live progress banner, and cross-tier fallback.",
+          "impact": "behavior_change",
+          "migration_necessity": "review_required",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["routing", "approval"],
+          "evidence": ["mv2sa/.github#37", "tests/test_review_presentation.py"]
+        },
+        {
+          "id": "pr-review-opt-in-rotation-69",
+          "commit_sha": "f6629d4a92fbb12da7a8049197ca444e8786cbd5",
+          "summary": "Added opt-in reviewer rotation (rotate:true), retired CodeAnt from selection, and bound central-trigger jobs to the protected central-review environment.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "secrets", "routing", "dispatch_recovery"],
+          "evidence": ["mv2sa/.github#69", "mv2sa/.github#86", "REVIEW.md", "tests/test_rotation.py"]
+        },
+        {
+          "id": "pr-review-sensitive-technical-review-72",
+          "commit_sha": "f428fbb6c4923e83042de64663fddb03311a34e8",
+          "summary": "Always ran full technical reviews on sensitive/trust-boundary PRs while adding a separate human approval requirement instead of skipping technical review.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["approval", "sensitive_paths"],
+          "evidence": ["mv2sa/.github#72", "REVIEW-REPLAY.md", "tests/test_sensitive_review_gate.py", "tests/test_review_replay.py"]
+        },
+        {
+          "id": "pr-review-legacy-comment-token-74",
+          "commit_sha": "da8d6d4d46ea985647ec03cc18087597b606e069",
+          "summary": "Restored legacy PR comment write permissions for standalone /review callers.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["permissions", "dispatch_recovery"],
+          "applies_when": {"inputs": {"rotate": false}},
+          "evidence": ["mv2sa/.github#74", "tests/test_review_replay.py"]
+        },
+        {
+          "id": "pr-review-finding-normalization-68",
+          "commit_sha": "221a57523c1d79ca215331c7f9179464132adfda",
+          "summary": "Emitted normalized structured finding evidence across review rounds.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["provenance"],
+          "evidence": ["mv2sa/.github#68", "tests/test_review_findings.py"]
+        },
+        {
+          "id": "pr-review-coderabbit-plain-skip-84",
+          "commit_sha": "9909dd57310b8c6123c20494ee6e1244824e7ae1",
+          "summary": "Recognized plain CodeRabbit skip notices during opt-in reviewer rotation.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["routing", "dispatch_recovery"],
+          "applies_when": {"inputs": {"rotate": true}},
+          "evidence": ["mv2sa/.github#84", "tests/test_review_replay.py"]
+        }
+      ]
+    },
+    "issue-triage.yml": {
+      "path": ".github/workflows/issue-triage.yml",
+      "dependencies": [],
+      "assessed_through": "ab0582ae0791d8317fd889be0725894003382e4c",
+      "supported_revisions": [],
+      "changes": [
+        {
+          "id": "issue-triage-multi-provider-2",
+          "commit_sha": "19e3459598ef951adcfd0ec604ebe71ac4eb49a6",
+          "summary": "Added multi-provider fallback (models) and tightened secret isolation.",
+          "impact": "optional_feature",
+          "migration_necessity": "optional",
+          "compatibility_of_older_revisions": "compatible_missing_optional",
+          "categories": ["inputs", "secrets"],
+          "evidence": ["mv2sa/.github#2"]
+        },
+        {
+          "id": "issue-triage-auth-and-canonical-labels-3",
+          "commit_sha": "ab0582ae0791d8317fd889be0725894003382e4c",
+          "summary": "Verified repository collaborator write/maintain/admin permissions instead of trusting COLLABORATOR association and reconciled canonical triage labels.",
+          "impact": "required_fix",
+          "migration_necessity": "required",
+          "compatibility_of_older_revisions": "incompatible_missing_required",
+          "categories": ["approval", "labels"],
+          "evidence": ["mv2sa/.github#3", "LABELS.md"]
+        }
+      ]
+    }
+  }
+}
