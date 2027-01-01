@@ -1389,7 +1389,7 @@ jobs:
             if (process.env.CENTRAL_TRIGGER === "manual" && (pr.head.sha !== process.env.EXPECTED_HEAD ||
                 pr.base.sha !== process.env.EXPECTED_BASE_SHA || pr.base.ref !== process.env.EXPECTED_BASE_REF))
               throw Error("Legacy manual review snapshot changed while the review was queued");
-            const triggerCommentId = Number(process.env.CENTRAL_TRIGGER_COMMENT_ID || context.payload.comment?.id || 0);
+            const triggerCommentId = Number(process.env.CENTRAL_TRIGGER_COMMENT_ID) || Number(context.payload.comment?.id || 0);
             if (!rotation && triggerCommentId > 0) {
               if (process.env.CENTRAL_TRIGGER === "manual") {
                 const {data: request} = await github.rest.issues.getComment({owner,repo,comment_id:triggerCommentId});

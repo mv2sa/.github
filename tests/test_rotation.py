@@ -929,11 +929,19 @@ cat response"""
             ("clean_fallback", dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review"), [], [copilot_fail], [], "false"),
             ("local_manual_caller_blocked", {}, [], [], [{"user": {"login": "github-actions[bot]"},
                 "body": "<!-- mv2sa-assignment:42:1:v1:sourcery -->"}], "true"),
+            ("local_manual_already_handled", {"EVENT_COMMENT_ID": "50"}, [], [], [
+                {"id": 51, "user": {"login": "github-actions[bot]"},
+                 "body": '<h3>Code Review Summary</h3>\n'
+                         '<!-- pr-review-provenance:v1 {"handled_comment_id":50} -->\n'
+                         '<!-- pr-review-meta {"head":"abc","base":"main","baseSha":"def","verdict":"approved"} -->'},
+            ], "true"),
         ]:
             with self.subTest(case=label):
                 harness = f"""
                 const outputs = {{}}, dispatches = [];
-                const context = {{repo: {{owner: 'owner', repo: 'repo'}}, payload: {{repository: {{id:42,default_branch:'main'}}}}}};
+                const context = {{repo: {{owner: 'owner', repo: 'repo'}}, payload: {{
+                  repository: {{id:42,default_branch:'main'}}, comment: {{id:Number(process.env.EVENT_COMMENT_ID)}},
+                }}}};
                 const setTimeout = resolve => resolve();
                 const pr = {{state: 'open', draft: false, head: {{sha: 'abc', ref: 'feat'}}, base: {{sha: 'def', ref: 'main'}}, labels: {json.dumps(pr_labels)}, requested_reviewers: []}};
                 const reviews = {json.dumps(reviews)};
@@ -957,7 +965,7 @@ cat response"""
                 """
                 env = {
                     "PATH": os.environ["PATH"], "PR_NUMBER": "1", "ROTATE": "false", "COPILOT_FALLBACK": "false",
-                    "FALLBACK_EVENT": "",
+                    "FALLBACK_EVENT": "", "CENTRAL_TRIGGER_COMMENT_ID": "0",
                     "ROUTED_HEAD": "abc", "ROUTED_BASE_SHA": "def", "ROUTED_BASE_REF": "main",
                     "EXPECTED_HEAD": "abc", "EXPECTED_BASE_SHA": "def", "EXPECTED_BASE_REF": "main",
                     "GITHUB_RUN_ATTEMPT": "1", "ENABLE_REVIEW_GATE": "true",
