@@ -1254,7 +1254,10 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _markdown_cell(value: Any) -> str:
     text = str(value).replace("\r", " ").replace("\n", " ")
-    return escape(text, quote=False).replace("|", r"\|").replace("`", r"\`")
+    text = escape(text, quote=False).replace("\\", r"\\")
+    for character in ("|", "`", "[", "]", "(", ")"):
+        text = text.replace(character, "\\" + character)
+    return text
 
 
 def _markdown(report: dict[str, Any]) -> str:

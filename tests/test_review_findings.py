@@ -581,6 +581,13 @@ class ReviewFindings(unittest.TestCase):
             self.assertNotIn(secret, markdown_result.stdout)
             self.assertIn("Evidence digest", markdown_result.stdout)
 
+    def test_markdown_location_escapes_link_syntax_in_finding_paths(self):
+        fixture = load_records(FIXTURE)[0]
+        fixture["findings"][0]["path"] = "[click](https://example.com)"
+        markdown = MOD["_markdown"](analyze([fixture]))
+        self.assertIn(r"\[click\]\(https://example.com\)", markdown)
+        self.assertNotIn("[click](https://example.com)", markdown)
+
 
 if __name__ == "__main__":
     unittest.main()
