@@ -87,7 +87,7 @@ NEUTRAL_ONLY_REF_RE = re.compile(
 )
 FOLLOW_UP_FIX_RE = re.compile(r"(?i)\bfollow[- ]?up\s+(?:fix|patch|repair)\b")
 NEGATION_PREFIX_RE = re.compile(
-    r"(?i)\b(?:not|never|no|neither|nor|wasn['’]t|isn['’]t|aren['’]t|doesn['’]t|didn['’]t|without)\s+(?:a\s+|an\s+|the\s+)?$"
+    r"(?i)\b(?:not|never|no|neither|nor|wasn['’]t|isn['’]t|aren['’]t|doesn['’]t|didn['’]t|won['’]t|cannot|can['’]t|without)\b"
 )
 CLAUSE_DEFECT_RE = re.compile(
     r"(?i)\b(?:fix(?:es|ed|ing)?|bugfix|hotfix|repair(?:s|ed)?|patch(?:es|ed)?|crash(?:es)?|bug|defect|error|failure|regression|regressed|broke|broken)\b"
@@ -300,6 +300,8 @@ def _normalize_pr_urls(text: str) -> str:
 def _has_explicit_revert_pr_ref(text: str, repo: str, pr_number: int) -> bool:
     norm = _normalize_pr_urls(text)
     for m in REVERT_PR_REF_RE.finditer(norm):
+        if _is_negated_in_clause(norm, m.start()):
+            continue
         ref_repo = m.group("repo")
         if int(m.group("num")) == pr_number and (ref_repo is None or ref_repo.lower() == repo.lower()):
             return True
@@ -309,7 +311,11 @@ def _has_explicit_revert_pr_ref(text: str, repo: str, pr_number: int) -> bool:
 def _has_explicit_revert_sha(text: str, target_shas: set[str]) -> bool:
     if not target_shas:
         return False
-    return any(_sha_matches_any(m.group(1), target_shas) for m in REVERT_COMMIT_SHA_RE.finditer(text))
+    return any(
+        _sha_matches_any(m.group(1), target_shas)
+        for m in REVERT_COMMIT_SHA_RE.finditer(text)
+        if not _is_negated_in_clause(text, m.start())
+    )
 
 
 def _text_mentions_pr(text: str, repo: str, number: int, target_shas: set[str]) -> tuple[bool, bool]:
@@ -370,14 +376,38 @@ def _causal_match_targets(
 
 
 def _is_negated_in_clause(text: str, match_start: int) -> bool:
-    """Return True if the causal match is negated earlier in the same sentence/clause."""
+    """Return True if the match is negated earlier in the same sentence/clause."""
     clause_start = 0
     for sep in CLAUSE_SPLIT_RE.finditer(text, 0, match_start):
         clause_start = sep.end()
     prefix = text[clause_start:match_start]
-    # Check immediate negation before the causal phrase (within 32 chars inside the same clause).
-    tail = prefix[max(0, len(prefix) - 32):]
+    # Check negation inside the same clause before the causal/revert phrase (up to 64 chars).
+    tail = prefix[max(0, len(prefix) - 64):]
     return bool(NEGATION_PREFIX_RE.search(tail))
+
+
+def _has_negated_target_attribution(
+    text: str,
+    repo: str,
+    pr_number: int,
+    target_shas: set[str],
+) -> bool:
+    """Return True when a clause explicitly denies regression/causality against target PR/SHA."""
+    if not text:
+        return False
+    norm = _normalize_pr_urls(text)
+    for pat in (STRONG_CAUSAL_WITH_TARGET_RE, GENERIC_CAUSAL_WITH_TARGET_RE):
+        for m in pat.finditer(norm):
+            hit_t, _hit_o = _causal_match_targets(m, repo, pr_number, target_shas)
+            if hit_t and _is_negated_in_clause(norm, m.start()):
+                return True
+    for clause in CLAUSE_SPLIT_RE.split(norm):
+        gm = CAUSAL_GENERAL_RE.search(clause)
+        if gm and _is_negated_in_clause(clause, gm.start()):
+            mentions, neutral_only = _text_mentions_pr(clause, repo, pr_number, target_shas)
+            if mentions and not neutral_only:
+                return True
+    return False
 
 
 def _clause_around(text: str, start: int, end: int) -> str:
@@ -490,7 +520,9 @@ def _normalize_code_files(paths: Any) -> set[str]:
     for p in paths:
         if not isinstance(p, str):
             continue
-        norm = p.strip().replace("\\", "/").lstrip("./")
+        norm = p.strip().replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
         if not norm or norm.startswith("/") or ".." in norm.split("/"):
             continue
         if Path(norm).name.lower() in NON_CODE_OVERLAP_BASENAMES:
@@ -626,11 +658,14 @@ def _evaluate_revert_and_fix_candidates(
     correlated PR+commit pairs keeping the strongest supported classification and merged refs."""
     pr_by_merge_sha: dict[str, tuple[int, datetime | None]] = {}
     for p in pull_requests:
-        if isinstance(p, dict) and _is_int(p.get("number")) and isinstance(p.get("merge_commit_sha"), str):
-            msha = p["merge_commit_sha"].lower()
-            if SHA_RE.fullmatch(msha):
-                is_m = bool(p.get("merged")) or str(p.get("state") or "").lower() == "merged"
-                pr_by_merge_sha[msha] = (int(p["number"]), parse_ts(p.get("merged_at")) if is_m else None)
+        if not isinstance(p, dict) or not _is_int(p.get("number")) or not isinstance(p.get("merge_commit_sha"), str):
+            continue
+        if base_ref and p.get("base_ref") and str(p["base_ref"]) != base_ref:
+            continue
+        msha = p["merge_commit_sha"].lower()
+        if SHA_RE.fullmatch(msha):
+            is_m = bool(p.get("merged")) or str(p.get("state") or "").lower() == "merged"
+            pr_by_merge_sha[msha] = (int(p["number"]), parse_ts(p.get("merged_at")) if is_m else None)
 
     # Entity key -> best candidate link (correlated across PR and its merge commit).
     by_entity: dict[str, dict[str, Any]] = {}
@@ -666,7 +701,11 @@ def _evaluate_revert_and_fix_candidates(
         if not is_merged and pr_state == "closed":
             continue
         ev_dt = parse_ts(p.get("merged_at")) if is_merged else parse_ts(p.get("created_at"))
-        if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
+        if ev_dt is None:
+            if trunc_gaps is not None:
+                trunc_gaps.append("pull_requests:undated_entry")
+            continue
+        if not (merged_dt < ev_dt <= cutoff_dt):
             continue
         horizons = _horizons_for_event(merged_dt, ev_dt)
         if not horizons:
@@ -734,12 +773,15 @@ def _evaluate_revert_and_fix_candidates(
         contradicted = _has_contradictory_causal_attribution(
             combined, repo, pr_number, target_shas, has_corrective_signal=has_indep_fix
         )
+        negated_target = (not has_bound_causal) and _has_negated_target_attribution(
+            combined, repo, pr_number, target_shas
+        )
         has_followup_fix = bool(FOLLOW_UP_FIX_RE.search(combined))
 
         fix_conf: str | None = None
         fix_reason = ""
         fix_unc: str | None = None
-        if contradicted:
+        if contradicted or negated_target:
             fix_conf = None
         elif has_bound_causal or (explicit_ref and not neutral_only and has_reg_label and has_indep_fix):
             fix_conf = "confirmed" if is_merged else "probable"
@@ -792,7 +834,11 @@ def _evaluate_revert_and_fix_candidates(
             continue
         # For commits correlated to a merged PR, use the PR's merge delivery timestamp for horizon assignment!
         ev_dt = owner_merged_dt if owner_merged_dt is not None else parse_ts(c.get("committed_at"))
-        if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
+        if ev_dt is None:
+            if trunc_gaps is not None:
+                trunc_gaps.append("commits:undated_entry")
+            continue
+        if not (merged_dt < ev_dt <= cutoff_dt):
             continue
         horizons = _horizons_for_event(merged_dt, ev_dt)
         if not horizons:
@@ -851,12 +897,15 @@ def _evaluate_revert_and_fix_candidates(
         contradicted = _has_contradictory_causal_attribution(
             combined, repo, pr_number, target_shas, has_corrective_signal=has_fix
         )
+        negated_target = (not has_bound_causal) and _has_negated_target_attribution(
+            combined, repo, pr_number, target_shas
+        )
         c_files = _normalize_code_files(c.get("files"))
         overlap_files = sorted(target_files & c_files) if (target_files and c_files) else []
 
         c_fix_conf: str | None = None
         c_fix_reason = ""
-        if contradicted:
+        if contradicted or negated_target:
             c_fix_conf = None
         elif has_bound_causal:
             c_fix_conf = "confirmed"
@@ -947,7 +996,11 @@ def _link_reopened_issues(
             if not isinstance(ev, dict):
                 continue
             ev_dt = parse_ts(ev.get("created_at"))
-            if ev_dt is None or ev_dt > cutoff_dt:
+            if ev_dt is None:
+                if ev.get("event") in ("closed", "reopened"):
+                    missing_issues.append(f"issue_timeline:{issue_label}:undated_event")
+                continue
+            if ev_dt > cutoff_dt:
                 continue
             eid = int(ev["id"]) if _is_int(ev.get("id")) else 0
             dated_events.append((ev_dt, eid, ev))
@@ -1042,6 +1095,7 @@ def _link_deployment_failures(
     deployments: list[dict[str, Any]],
     deploy_check_runs: list[dict[str, Any]],
     incidents: list[dict[str, Any]],
+    undated_gaps: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Order-independent transitive correlation across deployments, deploy check runs, and incidents.
 
@@ -1061,7 +1115,11 @@ def _link_deployment_failures(
         if state not in FAILED_DEPLOY_STATES:
             continue
         ev_dt = parse_ts(dep.get("status_at")) or parse_ts(dep.get("created_at"))
-        if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
+        if ev_dt is None:
+            if undated_gaps is not None:
+                undated_gaps.append("deployments:undated_entry")
+            continue
+        if not (merged_dt < ev_dt <= cutoff_dt):
             continue
         horizons = _horizons_for_event(merged_dt, ev_dt)
         if not horizons:
@@ -1133,7 +1191,11 @@ def _link_deployment_failures(
         if not merge_sha or c_sha != merge_sha.lower():
             continue
         ev_dt = parse_ts(cr.get("completed_at")) or parse_ts(cr.get("started_at"))
-        if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
+        if ev_dt is None:
+            if undated_gaps is not None:
+                undated_gaps.append("deploy_check_runs:undated_entry")
+            continue
+        if not (merged_dt < ev_dt <= cutoff_dt):
             continue
         if not _horizons_for_event(merged_dt, ev_dt):
             continue
@@ -1183,7 +1245,11 @@ def _link_deployment_failures(
         is_allowlisted_confirmed = inc_status in CONFIRMED_INCIDENT_STATUSES
 
         ev_dt = parse_ts(inc.get("occurred_at"))
-        if ev_dt is None or not (merged_dt < ev_dt <= cutoff_dt):
+        if ev_dt is None:
+            if undated_gaps is not None:
+                undated_gaps.append("incidents:undated_entry")
+            continue
+        if not (merged_dt < ev_dt <= cutoff_dt):
             continue
         if not _horizons_for_event(merged_dt, ev_dt):
             continue
@@ -1493,6 +1559,10 @@ def evaluate_pr_regressions(
         missing_sources.append("merge_commit_sha:missing")
     if base_ref_missing:
         missing_sources.append("base_ref:missing_or_unknown")
+    # Propagate baseline PR timeline/issue-event collection gaps (which omit follow_up.cross_references).
+    for bgap in (baseline.get("missing_data") or []):
+        if isinstance(bgap, dict) and bgap.get("field") in ("timeline_events", "issue_events"):
+            missing_sources.append(f"baseline_{bgap['field']}:{_safe_token(bgap.get('reason'), 'unavailable')}")
     if eval_dt < merged_dt:
         raise LinkageError("evaluated_at_before_merge", "evaluated_at cannot precede merged_at")
 
@@ -1541,6 +1611,7 @@ def evaluate_pr_regressions(
             deployments=deployments,
             deploy_check_runs=deploy_checks,
             incidents=incidents,
+            undated_gaps=missing_sources,
         )
         all_links.extend(rev_fix_links)
         all_links.extend(issue_links)

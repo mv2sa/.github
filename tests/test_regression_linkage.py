@@ -902,6 +902,67 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertEqual(len(rec_unk["links"]["confirmed"]), 1)
         self.assertEqual(rec_unk["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
+    def test_copilot_round3_all_six_findings(self):
+        # 1. Negated revert (`This PR never reverts #42`) must produce 0 links!
+        snap_nr = _complete_snapshot(
+            pull_requests=[
+                {"number": 301, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "docs: clarify behavior", "body": "This PR never reverts #42; it updates documentation only."}
+            ]
+        )
+        rec_nr = rl.evaluate_pr_regressions(_baseline_pr(), snap_nr, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_nr["links"]["confirmed"], [])
+
+        # 2. Negated attribution with generic phrase AND regression label (`This is not a regression introduced in #42.` / `not a regression from #42.`) -> 0 links!
+        snap_na = _complete_snapshot(
+            pull_requests=[
+                {"number": 302, "state": "merged", "merged": True, "merged_at": "2026-01-03T12:00:00Z", "base_ref": "main",
+                 "title": "fix: unrelated bug", "body": "This is not a regression introduced in #42.", "labels": ["regression"], "files": ["src/auth.py"]},
+                {"number": 303, "state": "merged", "merged": True, "merged_at": "2026-01-04T12:00:00Z", "base_ref": "main",
+                 "title": "fix: other bug", "body": "This is not a regression from #42.", "labels": ["regression"], "files": ["src/auth.py"]},
+            ]
+        )
+        rec_na = rl.evaluate_pr_regressions(_baseline_pr(), snap_na, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_na["links"]["confirmed"], [])
+        self.assertEqual(rec_na["links"]["probable"], [])
+        self.assertEqual(rec_na["links"]["uncertain"], [])
+
+        # 3. Literal `./` prefix stripping preserves `.github/...` and rejects `/abs` and `../trav`!
+        norm = rl._normalize_code_files(["./.github/workflows/ci.yml", "github/workflows/ci.yml", "/etc/passwd", "../secret.py", "././src/a.py"])
+        self.assertEqual(norm, {".github/workflows/ci.yml", "github/workflows/ci.yml", "src/a.py"})
+
+        # 4. Undated commit / PR / issue event marks windows incomplete (None escapes, never mature 0)!
+        snap_ud = _complete_snapshot(
+            commits=[{"sha": "a" * 39 + "1", "subject": "Revert #42", "body": "Reverts #42", "branch": "main"}]
+        )
+        rec_ud = rl.evaluate_pr_regressions(_baseline_pr(), snap_ud, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertIn("commits:undated_entry", rec_ud["missing_sources"])
+        self.assertEqual(rec_ud["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 5. Merge-SHA index filters by base_ref: release/v1 PR sharing SHA with main commit does NOT hijack main commit's horizon!
+        shared_sha = "b" * 39 + "2"
+        snap_br = _complete_snapshot(
+            commits=[{"sha": shared_sha, "committed_at": "2026-01-03T12:00:00Z", "subject": "Revert", "body": "Reverts #42", "branch": "main"}],
+            pull_requests=[
+                {"number": 304, "state": "merged", "merged": True, "merged_at": "2026-01-25T12:00:00Z",
+                 "merge_commit_sha": shared_sha, "base_ref": "release/v1", "title": "Backport", "body": ""}
+            ],
+        )
+        rec_br = rl.evaluate_pr_regressions(_baseline_pr(), snap_br, evaluated_at="2026-04-05T00:00:00Z")
+        self.assertEqual(rec_br["windows"]["d7"]["confirmed_count"], 1)
+        self.assertEqual(rec_br["links"]["confirmed"][0]["occurred_at"], "2026-01-03T12:00:00Z")
+
+        # 6. Baseline missing_data timeline_events gap propagates into missing_sources (unrelated policy gap ignored)!
+        base_tl_gap = _baseline_pr()
+        base_tl_gap["missing_data"] = [
+            {"section": "timing", "field": "timeline_events", "reason": "unavailable"},
+            {"section": "policy", "field": "repository_inventory", "reason": "not_supplied"},
+        ]
+        rec_tl_gap = rl.evaluate_pr_regressions(base_tl_gap, _complete_snapshot(), evaluated_at="2026-04-05T00:00:00Z")
+        self.assertIn("baseline_timeline_events:unavailable", rec_tl_gap["missing_sources"])
+        self.assertFalse(any("inventory" in m for m in rec_tl_gap["missing_sources"]))
+        self.assertEqual(rec_tl_gap["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
 
 if __name__ == "__main__":
     unittest.main()
