@@ -218,6 +218,7 @@ class ComparisonTests(unittest.TestCase):
             ("head", "f" * 40, "different_revision", "incomplete_pair"),
             ("base", "release", "different_revision", "incomplete_pair"),
             ("baseSha", "f" * 40, "different_revision", "incomplete_pair"),
+            ("number", True, "unverified_scope", "incomplete_pair"),
             ("scope_digest", "f" * 64, "unverified_scope", "incomplete_pair"),
             ("coverage", "partial", "incomplete_result", "incomplete_pair"),
             ("risk_tier", "high", "different_treatment", "incomplete_pair"),
@@ -260,10 +261,22 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(status=status):
                 arm = analyze(bundle(case(attempts=requested)))["cohorts"]["baseline"]["pairs"][0]["arms"][1]
                 self.assertEqual((arm["status"], arm["execution"]["successful"]), (status, final))
+        unknown = case(attempts=[attempt(AZURE, "failed", "invalid_output")])
+        attempt_row = analyze(bundle(unknown))["cohorts"]["baseline"]["pairs"][0]["arms"][1]["execution"]["attempts"][0]
+        self.assertEqual(attempt_row["failure_category"], "invalid_output")
         rows["arms"][1].pop("witness")
         arm = analyze(bundle(rows))["cohorts"]["baseline"]["pairs"][0]["arms"][1]
         self.assertEqual(arm["status"], "unverified_scope")
         self.assertEqual(arm["execution"]["successful"], OPENAI)
+
+    def test_native_failure_retains_existing_kind_without_scope_credit(self):
+        c = case()
+        native = c["evidence"]["evidence"].pop(0)
+        c["evidence"]["failures"] = [dict(native, kind="unable_to_review")]
+        c["arms"][0] = {"review_ref": "failure:1"}
+        pair = analyze(bundle(c))["cohorts"]["baseline"]["pairs"][0]
+        self.assertEqual(pair["status"], "incomplete_pair")
+        self.assertEqual(pair["arms"][0]["failure_category"], "unable_to_review")
 
     def test_disputed_or_duplicate_route_cannot_upgrade_attribution(self):
         for key, value in (("status", "conflict"), ("fallback", True), ("succeeded", OPENAI),
@@ -292,8 +305,7 @@ class ComparisonTests(unittest.TestCase):
             for position, ref in enumerate(("comment:1", "comment:2")):
                 effort = ("medium", "high")[position]
                 c["arms"][position] = dict(review_ref=ref, witness=witness(ref, number, number, "fixture-response"),
-                                           response=fixture_response(ref, number, number, alias, version, effort,
-                                                                     model="fixture-family" if version else None))
+                                           response=fixture_response(ref, number, number, alias, version, effort))
             cases.append(c)
         sample = bundle(*cases, level="reasoning_effort", reviewers=("custom", "custom"))
         sample["cohorts"]["model-review"] = {**sample["cohorts"]["baseline"], "level": "model"}
@@ -302,6 +314,7 @@ class ComparisonTests(unittest.TestCase):
         cohort = report["cohorts"]["baseline"]
         self.assertEqual((cohort["eligible_starts"], cohort["valid_matched_pairs"]), (3, 2))
         self.assertEqual(cohort["pairs"][1]["status"], "insufficient_attribution")
+        self.assertIsNone(cohort["pairs"][1]["arms"][1]["execution"]["resolved"]["version"])
         self.assertEqual(len(cohort["matched_by_treatment"]), 2)
         self.assertEqual(report["cohorts"]["model-review"]["valid_matched_pairs"], 1)
         self.assertEqual(cohort["pairs"][0]["arms"][1]["attribution"]["reasoning_effort"],
@@ -440,6 +453,18 @@ class ComparisonTests(unittest.TestCase):
         for arm in c["arms"]:
             arm["witness"].update(repo=evidence["repo"], source="review_context_attestation")
         self.assertEqual(outcome()["status"], "matched")
+        report = c["integrity"]
+        for section, key, value, expected in (
+            (report["routes"], "unexplained", ["heydeer"], "unreconciled_pair"),
+            (report["routes"], "assignmentMismatch", ["custom"], "unreconciled_pair"),
+            (report["coverage"]["firstRound"], "head", None, "unverified_first_round"),
+        ):
+            with self.subTest(key=key):
+                original, section[key] = section[key], value
+                cohort = analyze(sample)["cohorts"]["baseline"]
+                self.assertEqual((cohort["eligible_starts"], cohort["valid_matched_pairs"], cohort["pair_rate"]), (1, 0, 0))
+                self.assertEqual(cohort["pairs"][0]["status"], expected)
+                section[key] = original
         record["pr"]["labels"] = evidence["labels"] = ["test:smoke"]
         record["record_digest"] = record_digest(record)
         self.assertEqual(outcome()["eligibility"], "eligible")

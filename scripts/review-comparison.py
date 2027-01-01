@@ -83,11 +83,8 @@ def get_result(evidence, ref):
 
 
 def witnesses_subject(witness, subject, ref):
-    return (witness.get("review_ref") == ref and witness.get("repo") == subject["repo"]
-            and type(witness.get("number")) is int and witness["number"] == subject["number"]
-            and revision(witness) == revision(subject)
-            and token(subject.get("scope_digest"), DIGEST)
-            and witness.get("scope_digest") == subject["scope_digest"] and token(witness.get("ref"), DIGEST))
+    return (type(witness.get("number")) is int and token(witness.get("ref"), DIGEST)
+            and witness.get("review_ref") == ref and all(witness.get(key) == value for key, value in subject.items()))
 
 
 def integrity_for(case, subject):
@@ -154,12 +151,9 @@ def reconcile_start(case, subject, spec, protocol, baseline):
     if any(eligibility["reviewerStates"].get(product) == "ineligible" for product in spec["reviewers"]):
         return "excluded"
     routes = report.get("routes")
-    first = report.get("coverage", {}).get("firstRound", {}) if isinstance(report.get("coverage"), dict) else {}
-    if (not isinstance(routes, dict) or routes.get("unexplained") != [] or routes.get("assignmentMismatch") != []
-            or routes.get("expectationStatus") not in ("policy", "assignment_evidence")
+    if (not isinstance(routes, dict) or routes.get("expectationStatus") not in ("policy", "assignment_evidence")
             or type(eligibility.get("eligiblePairDenominator")) is not int or eligibility["eligiblePairDenominator"] != 1
-            or any(eligibility["reviewerStates"].get(product) != "eligible" for product in spec["reviewers"])
-            or spec["phase"] == "blind" and (not isinstance(first, dict) or revision(first) != revision(subject))):
+            or any(eligibility["reviewerStates"].get(product) != "eligible" for product in spec["reviewers"])):
         return "unknown"
     return "eligible"
 
@@ -297,7 +291,7 @@ def review_arm(arm, product, case, subject, spec, registry, adapters):
 
     if source == "failure":
         category = row.get("failure_category", row.get("kind"))
-        output["failure_category"] = category if token(category, SLUG) else None
+        output["failure_category"] = category if token(category) else None
         return {**output, "status": "failed"}
     if isinstance(output["execution"], dict) and output["execution"]["successful"] is None:
         attempts = output["execution"]["attempts"]
@@ -444,6 +438,14 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
         return {**result, "status": "compromised_pair"}
     if any(arm["status"] != "completed" for arm in arms):
         return {**result, "status": "incomplete_pair"}
+    if spec["population"] != "synthetic":
+        report = integrity_for(case, subject)
+        if report["routes"].get("unexplained") != [] or report["routes"].get("assignmentMismatch") != []:
+            return {**result, "status": "unreconciled_pair"}
+        coverage = report.get("coverage")
+        first = coverage.get("firstRound") if isinstance(coverage, dict) else None
+        if spec["phase"] == "blind" and (not isinstance(first, dict) or revision(first) != revision(subject)):
+            return {**result, "status": "unverified_first_round"}
     if spec["population"] == "prospective" and any(
             not timestamp(baseline["window"]["start_utc"]) <= timestamp(arm["started_at"])
             <= timestamp(arm["submitted_at"]) < timestamp(baseline["window"]["end_utc"]) for arm in arms):
@@ -465,7 +467,7 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
     return {**result, "status": "matched", "treatment": treatment, "treatment_key": digest(treatment)}
 
 
-def alias_intervals(results, registry):
+def alias_intervals(results):
     observations = {}
     for spec, pairs in results:
         for pair in pairs:
@@ -477,22 +479,26 @@ def alias_intervals(results, registry):
                 if resolved is None:
                     continue
                 success = execution["successful"]
-                provider = registry["providers"].get(success["provider"], {})
-                if (success["model"] == resolved["model"]
-                        and not provider.get("models", {}).get(success["model"], {}).get("alias")):
-                    continue
                 key = (spec["population"], arm["protocol"], success["provider"], success["model"])
                 observations.setdefault(key, []).append(resolved)
     intervals = []
     for key, rows in sorted(observations.items()):
-        ordered = sorted(rows, key=lambda row: (timestamp(row["observed_at"]), row["ref"]))
-        for before, after in zip(ordered, ordered[1:]):
-            if before["model"] != after["model"] or (before["version"] and after["version"]
-                                                     and before["version"] != after["version"]):
+        ordered = sorted(rows, key=lambda row: (timestamp(row["observed_at"]), REG["canonical"](row)))
+        previous = known_version = None
+        for after in ordered:
+            before = None
+            if previous and previous["model"] != after["model"]:
+                before, known_version = previous, None
+            elif known_version and after["version"] and known_version["version"] != after["version"]:
+                before = known_version
+            if before:
                 population, protocol, provider, alias = key
                 intervals.append({"population": population, "protocol": protocol, "provider": provider,
                                   "alias": alias, "last_observed": before, "next_observed": after,
                                   "change_time": None})
+            previous = after
+            if after["version"]:
+                known_version = after
     return intervals
 
 
@@ -522,7 +528,9 @@ def analyze(registry, bundle, protocol, adapters=ADAPTERS):
                 or not token(case["cohort"], SLUG) or case["cohort"] not in cohorts
                 or not isinstance(case["arms"], list) or len(case["arms"]) != 2
                 or any(not fields(arm, (), ("review_ref", "witness", "response", "billing")) for arm in case["arms"])
-                or not isinstance(case["evidence"], dict)):
+                or not isinstance(case["evidence"], dict)
+                or any(key in case and type(case[key]) is not bool
+                       for key in ("synthetic", "compromised_pair", "pilot_or_synthetic"))):
             raise ValueError("Malformed comparison case")
         evidence = case["evidence"]
         for key in ("evidence", "failures", "invalid", "dismissedReviews", "hostedWrappers", "unresolvedWrappers"):
@@ -573,7 +581,7 @@ def analyze(registry, bundle, protocol, adapters=ADAPTERS):
         }
     return {
         "schema_version": 1, "record_kind": "reviewer_comparison", "cohorts": reports,
-        "alias_change_intervals": alias_intervals(((cohorts[name], pairs) for name, pairs in groups.items()), registry),
+        "alias_change_intervals": alias_intervals((cohorts[name], pairs) for name, pairs in groups.items()),
         "intervention_history_digest": history["history_digest"] if history is not None else None,
         "observation_baseline_digest": baseline["baseline_digest"] if baseline is not None else None,
         "observation_thresholds": thresholds, "controlled_comparison_ready": False,

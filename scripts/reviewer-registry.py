@@ -14,7 +14,6 @@ TOKEN = re.compile(r"[a-zA-Z0-9~][a-zA-Z0-9._~:/-]{0,159}\Z")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-ROUTE_KEYS = ("provider", "model", "effort")
 COVERAGE_MODES = {"free_tier", "trial", "subscription", "included_credits", "metered"}
 OPENCODE_EFFORTS = {None, "low", "medium", "high", "xhigh"}
 STATES = ("inactive", "unavailable", "retired")
@@ -93,7 +92,7 @@ def opencode_execution(route, revision, _response):
         outcome, reason = item.get("outcome"), item.get("failure_category")
         http, exit_code = item.get("http_status"), item.get("exit_code")
         if (outcome not in ("skipped", "failed", "succeeded")
-                or reason is not None and not token(reason, SLUG) and reason != "unknown"
+                or reason is not None and not token(reason) and reason != "unknown"
                 or http is not None and (type(http) is not int or not 400 <= http <= 599)
                 or exit_code is not None and type(exit_code) is not int):
             raise ValueError("Invalid attempt outcome")
