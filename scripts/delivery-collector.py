@@ -32,6 +32,7 @@ OBS = sibling("observation-protocol")
 INV = sibling("inventory-rules")
 LEDGER = sibling("delivery-ledger")
 HEALTH = sibling("delivery-health")
+EXCHANGE = OBS.EXCHANGE
 parse_ts, fmt_ts = BASE.parse_ts, BASE.fmt_ts
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAP = timedelta(days=2)
@@ -266,6 +267,9 @@ def preserve_history(previous, record, *, recovering=False):
     latest["source_watermark"] = list(BASE._raw_source_watermark(record))
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
+    projection = new.get("review_exchange")
+    if projection is not None:
+        EXCHANGE.retain_history(old.get("review_exchange"), projection)
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         prior_rows = old.get(field, [])
@@ -390,7 +394,7 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
         "base_ref": pr["base_ref"],
         "draft": pr["draft"],
     }
-    record["observation"] = {"convergence_cap_reached": bool(checkpoints)}
+    record.setdefault("observation", {})["convergence_cap_reached"] = bool(checkpoints)
     record["first_observed_at"] = record.get("first_observed_at") or fmt_ts(now)
     record["last_observed_at"] = fmt_ts(now)
     record["record_digest"] = BASE.record_digest(record)

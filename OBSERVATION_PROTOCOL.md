@@ -60,6 +60,43 @@ Optional `--require-prerequisites` on `baseline` and `--fail-on-inconclusive` on
 the verdict is not `ready_for_pilot_comparison` (default exit `0` after
 reporting).
 
+### Collector exchange evidence
+
+`report` uses the existing exchange counter on verified ledger exports. It
+separates observed reviewer evidence from the primary PR denominator and clips
+reviews to the eligible start, actual lifecycle outcome, and report cutoff.
+Identical replays count once; conflicting IDs, failed reviewers and uncertain
+scope remain visible. Head-only native reviews do not earn exact scope credit.
+An execution failure without an assessment has an unknown exchange outcome.
+A verified re-read can recover temporarily unavailable comment edit status;
+observed edits and conflicting platform identities remain unresolved.
+An earlier scoped result survives a base advance, but final coverage requires
+the cutoff head and base together.
+An explicit first-pass verdict is separate from a zero exchange count after a
+same-revision follow-up.
+
+The optional private `report --reviewer-expectations` JSON array can join an
+independently verified source of expected reviewers when one exists. Each row
+contains `record_id`, `window_start`, `protocol_digest` and `at` from the
+collector's frozen start, `reviewers` (the complete list of reviewer identities;
+use `custom` for the configured central reviewer), and a bounded `evidence_ref`
+to the verification. Use existing automated policy evidence, not a manual log.
+An expectation for another repository, start, or protocol does not match.
+Assignment labels, a current policy snapshot or one observed reviewer do not
+establish that the reviewer was the only one expected at the time.
+
+Use a verified sole expected reviewer when the evidence supports a PR outcome.
+Otherwise the PR result stays unknown unless an independent PR outcome already
+exists; aggregation across multiple reviewers is undefined. The report retains
+every eligible PR, as well as separately reported expected reviewers lacking an
+observed result, even when the current revision or review projection is unavailable.
+Unverifiable final coverage cannot improve record completeness.
+If the PR was retargeted and its base at review time cannot be verified, the
+earlier scoped outcome remains unknown. Older exports can still account for
+verified expected starts; they cannot supply missing exchange evidence.
+The current hosted APIs may leave reviewer expectations or exact scope unknown
+even when collection succeeds.
+
 ## Verification
 
 ```sh

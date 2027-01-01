@@ -891,6 +891,7 @@ def _workflow_marker_evidence(comments, review_bot=None):
             head=head,
             baseSha=base_sha,
             baseRef=base_ref,
+            trigger="benchmark" if payload.get("trigger") == "benchmark" else None,
         )
         if progress:
             started_at = payload.get("startedAt") or comment.get("created_at")
@@ -1045,19 +1046,20 @@ def _complete_paths(items):
     return sorted(paths)
 
 
-def _compare_scope_paths(repo, base_sha, head_sha):
+def _compare_scope_paths(repo, base_sha, head_sha, *, get_json=None):
     if (
         not isinstance(base_sha, str) or not GIT_SHA_RE.fullmatch(base_sha)
         or not isinstance(head_sha, str) or not GIT_SHA_RE.fullmatch(head_sha)
     ):
         return None
-    comparison = _json(
+    read = get_json or _json
+    comparison = read(
         f"repos/{repo}/compare/{base_sha}...{head_sha}?per_page=100&page=1"
     )
     if not isinstance(comparison, dict):
         return None
     base_commit = comparison.get("base_commit")
-    head_commit = _json(f"repos/{repo}/commits/{head_sha}")
+    head_commit = read(f"repos/{repo}/commits/{head_sha}")
     if (
         not isinstance(base_commit, dict)
         or base_commit.get("sha") != base_sha
@@ -1072,6 +1074,13 @@ def _compare_scope_paths(repo, base_sha, head_sha):
     if paths is None:
         return None
     return dict(files=files, paths=paths)
+
+
+def has_attested_scope(report, paths):
+    reviewed = _validated_scope_paths(report.get("reviewedPaths"))
+    return (reviewed is not None
+            and report.get("reviewedPathsSource") == "reviewer_inspection_attestation_v1"
+            and set(paths).issubset(reviewed))
 
 
 def _assignment(snapshot, events, comments, review_bot=None):
@@ -1383,7 +1392,7 @@ def _scope_for(
     complete_report = next(
         (
             report for report in attested_reports
-            if set(expected).issubset(set(report["reviewedPaths"]))
+            if has_attested_scope(report, expected)
         ),
         None,
     )
