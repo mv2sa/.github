@@ -530,6 +530,15 @@ class GitRevisionSource:
         sha = proc.stdout.strip().lower() if proc.returncode == 0 else ""
         return sha if INV.SHA_RE.fullmatch(sha) else None
 
+    def list_all_touching_commits(self, target_sha: str, paths: list[str]) -> list[str] | None:
+        if not self.has_commit(target_sha) or not paths:
+            return None
+        safe_paths = [_require_safe_rel_path(p, "path") for p in paths]
+        proc = self._run_git(["log", "--reverse", "--format=%H", target_sha, "--", *safe_paths])
+        if proc.returncode != 0:
+            return None
+        return [line.strip().lower() for line in proc.stdout.splitlines() if INV.SHA_RE.fullmatch(line.strip().lower())]
+
 
 class SnapshotRevisionSource:
     """Offline revision source backed by a deterministic JSON commit DAG snapshot."""
@@ -661,6 +670,11 @@ class SnapshotRevisionSource:
             if self._commit_touched_paths(sha, paths):
                 return sha
         return None
+
+    def list_all_touching_commits(self, target_sha: str, paths: list[str]) -> list[str] | None:
+        if not self.has_commit(target_sha) or not paths:
+            return None
+        return [sha for sha in self._topo_ancestors_oldest_first(target_sha, set()) if self._commit_touched_paths(sha, paths)]
 
 
 def _extract_permission_ceiling(doc: dict[str, Any]) -> dict[str, Any]:
@@ -1217,22 +1231,21 @@ def _diff_outputs_and_environments(
             _add_diff(diffs, "removed_output_referenced_by_caller", "breaking", f"Caller references output '{out_name}', which is absent in target workflow_call.outputs.", output=out_name)
             prereqs.append(f"Update downstream caller jobs that reference removed output '{out_name}'.")
     else:
-        if caller_interface is not None and (target_outputs or (pinned_contract is not None and pinned_contract["outputs"])):
+        if caller_interface is not None and (pinned_contract is None or target_outputs or pinned_contract["outputs"]):
             _add_uncertainty(uncertainty, "caller_outputs_unobserved", "Caller output references are dynamic, truncated, or unobserved.")
         if pinned_contract is not None:
             for out_name in sorted(set(pinned_contract["outputs"]) - target_outputs):
                 _add_diff(diffs, "workflow_output_removed", "unverified_breaking", f"Target workflow removed output '{out_name}' (caller references unobserved).", output=out_name)
 
-    if pinned_contract is None:
-        return
-    pinned_envs = {(e["name"], e["conditional"]) for e in pinned_contract["environments"]}
+    pinned_envs = {(e["name"], e["conditional"]) for e in pinned_contract["environments"]} if pinned_contract is not None else set()
     for env in target_contract["environments"]:
         if (env["name"], env["conditional"]) in pinned_envs:
             continue
         if env["conditional"]:
-            _add_diff(diffs, "conditional_environment_binding_added", "informational", "Target workflow added a conditional job environment binding.", environment=env["name"])
+            if pinned_contract is not None:
+                _add_diff(diffs, "conditional_environment_binding_added", "informational", "Target workflow added a conditional job environment binding.", environment=env["name"])
         else:
-            _add_diff(diffs, "environment_binding_added", "review", f"Target workflow added unconditional job environment '{env['name']}'.", environment=env["name"])
+            _add_diff(diffs, "environment_binding_added", "review", f"Target workflow requires unconditional job environment '{env['name']}'.", environment=env["name"])
             prereqs.append(f"Ensure GitHub Actions environment '{env['name']}' is configured before migrating.")
 
 
@@ -1540,16 +1553,22 @@ def _validate_target_for_non_sha_migration(
 
     has_breaking = any(d["severity"] == "breaking" for d in diffs)
     has_unverified_breaking = any(d["severity"] == "unverified_breaking" for d in diffs)
+    has_review_diff = any(d["severity"] == "review" for d in diffs)
     uncertainty_codes = {u.get("code") for u in rec["uncertainty"]}
     has_unverified_prereq = bool(uncertainty_codes & UNVERIFIED_PREREQ_CODES)
+    unverified_caller = caller_interface is None and (
+        any(s["required"] for s in target_contract["inputs"].values())
+        or any(s["required"] for s in target_contract["secrets"].values())
+        or bool(target_contract["permissions"].get("scopes") or target_contract["permissions"].get("shorthand"))
+    )
 
     if has_breaking:
         rec["compatibility"] = "incompatible_caller_requirements"
     target_unusable = target_unsup or target_pot_unsup or bool(missing_deps) or anc_failed
-    if target_unusable or has_breaking or has_unverified_breaking or has_unverified_prereq:
+    if target_unusable or has_breaking or has_unverified_breaking or has_review_diff or has_unverified_prereq or unverified_caller:
         rec["migration_recommendation"] = "review_required_before_migration"
         rec["recommended_target_revision"] = None if target_unusable else target_sha
-        rec["evidence_completeness"] = "insufficient" if (target_unusable or has_unverified_breaking) else "partial"
+        rec["evidence_completeness"] = "insufficient" if (target_unusable or has_unverified_breaking or unverified_caller) else "partial"
     else:
         rec["migration_recommendation"] = "migration_required"
         rec["recommended_target_revision"] = target_sha
@@ -1824,16 +1843,22 @@ def _assess_revision_changes(
 
 
 def _assign_recommended_target(
-    rec: dict[str, Any], target_sha: str | None, assessment: dict[str, Any], pinned_equals_target: bool
+    rec: dict[str, Any],
+    target_sha: str | None,
+    assessment: dict[str, Any],
+    pinned_equals_target: bool,
+    missing_deps: list[str] | None = None,
 ) -> None:
     action = rec["migration_recommendation"]
     if (
         not target_sha
         or pinned_equals_target
         or action in ("keep_pin", "not_applicable", "unknown_insufficient_evidence")
+        or bool(missing_deps)
         or assessment.get("target_unsupported")
         or assessment.get("target_potentially_unsupported")
         or assessment.get("reverted_changes")
+        or assessment.get("contradiction")
         or rec["revision_freshness"] in ("ahead", "diverged")
     ):
         rec["recommended_target_revision"] = None
@@ -2092,7 +2117,7 @@ def _evaluate_sha_caller(
             workflow_changed=False, changed_deps=[], missing_deps=missing_deps,
             wf_spec_present=wf_spec is not None, tree_changed=False, pinned_equals_target=True,
         )
-        _assign_recommended_target(rec, target_sha, {"reverted_changes": False, **sup}, pinned_equals_target=True)
+        _assign_recommended_target(rec, target_sha, {"reverted_changes": False, **sup}, pinned_equals_target=True, missing_deps=missing_deps)
         _evaluate_inactive_override(rec, is_retired)
         return
 
@@ -2159,7 +2184,7 @@ def _evaluate_sha_caller(
         rec=rec, diffs=diffs, assessment=assessment, workflow_changed=workflow_changed,
         changed_deps=changed_deps, missing_deps=missing_deps, wf_spec_present=wf_spec is not None, tree_changed=tree_changed,
     )
-    _assign_recommended_target(rec, target_sha, assessment, pinned_equals_target=False)
+    _assign_recommended_target(rec, target_sha, assessment, pinned_equals_target=False, missing_deps=missing_deps)
     _evaluate_inactive_override(rec, is_retired)
 
 
@@ -2527,6 +2552,34 @@ def validate_catalog_against_revisions(catalog: dict[str, Any], rev_source: Any,
     return errors
 
 
+def summarize_assessment_intervals(catalog: dict[str, Any], rev_source: Any, target_rev: str | None = None) -> dict[str, dict[str, Any]]:
+    """Enumerate unclassified commits up through assessed_through and unassessed commits after it."""
+    target_sha = rev_source.resolve_rev(target_rev) if target_rev else rev_source.resolve_rev("HEAD")
+    audit: dict[str, dict[str, Any]] = {}
+    for wf_name, spec in catalog["workflows"].items():
+        paths = [spec["path"], *spec["dependencies"]]
+        declared = {c["commit_sha"] for c in spec["changes"]}
+        assessed = spec.get("assessed_through")
+        unclassified_in_window: list[str] = []
+        if assessed and rev_source.has_commit(assessed):
+            through_commits = rev_source.list_all_touching_commits(assessed, paths) or []
+            unclassified_in_window = [sha for sha in through_commits if sha not in declared]
+        after_commits: list[str] = []
+        if assessed and target_sha and rev_source.has_commit(assessed) and rev_source.has_commit(target_sha):
+            delta = rev_source.list_touching_commits(assessed, target_sha, paths) or []
+            after_commits = [sha for sha in delta if sha not in declared]
+        elif not assessed and target_sha and rev_source.has_commit(target_sha):
+            all_commits = rev_source.list_all_touching_commits(target_sha, paths) or []
+            after_commits = [sha for sha in all_commits if sha not in declared]
+        audit[wf_name] = {
+            "assessed_through": assessed,
+            "declared_change_count": len(declared),
+            "unclassified_commits_in_assessed_window": unclassified_in_window,
+            "unassessed_commits_after_assessed_through": after_commits,
+        }
+    return audit
+
+
 def _short_ref(rec: dict[str, Any]) -> str:
     if rec["resolved_revision"]:
         return rec["resolved_revision"][:8]
@@ -2744,7 +2797,14 @@ def main(argv: list[str] | None = None) -> int:
                 for err in git_errors:
                     sys.stderr.write(f"ERROR: {INV.sanitize_detail(err)}\n")
                 return 1
-            sys.stdout.write(json.dumps({"valid": True, "catalog_id": validated["catalog_id"], "digest": catalog_digest(validated), "workflows": sorted(validated["workflows"])}, indent=2, sort_keys=True) + "\n")
+            payload = {
+                "valid": True,
+                "catalog_id": validated["catalog_id"],
+                "digest": catalog_digest(validated),
+                "workflows": sorted(validated["workflows"]),
+                "assessment_audit": summarize_assessment_intervals(validated, rev_source, target_rev=args.target_rev),
+            }
+            sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             return 0
 
         policy_catalog_raw = DR._decode_json_no_duplicates(DR._read_input_text(args.catalog), label="catalog") if args.catalog else None

@@ -303,12 +303,16 @@ sparse compatibility evidence for reusable workflows:
   `evidence`, and optional `applies_when`.
 - **Validation:** Run `python3 scripts/workflow-compatibility.py --validate-only
   --compatibility policy/workflow-compatibility.json` in a full-history Git
-  checkout (shallow clones lack historical commit objects). Validation fails
-  closed on unsupported future schema versions, duplicate JSON keys, unknown
-  keys, unsafe paths, schema-level contradictions, and missing commit SHAs or
-  declared dependency paths; evaluation also flags history-level contradictions
-  when a `supported` revision conflicts with a subsequent applicable
-  `required_fix`, and flags intervening reverted changes
+  checkout (shallow clones lack historical commit objects). Before advancing
+  `assessed_through`, inspect the emitted `assessment_audit` section
+  (`unclassified_commits_in_assessed_window` and
+  `unassessed_commits_after_assessed_through`) so every intervening workflow or
+  dependency commit without a `changes` entry is explicitly reviewed. Validation
+  fails closed on unsupported future schema versions, duplicate JSON keys,
+  unknown keys, unsafe paths, schema-level contradictions, and missing commit
+  SHAs or declared dependency paths; evaluation also flags history-level
+  contradictions when a `supported` revision conflicts with a subsequent
+  applicable `required_fix`, and flags intervening reverted changes
   (`reverted_workflow_changes`).
 
 ### Unknown and Incomplete Evidence

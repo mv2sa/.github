@@ -1052,6 +1052,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
             compatibility_catalog=cat_dep_req, rev_source=revs, inventory_source="synthetic_fixture",
         )["callers"][0]
         self.assertEqual(c_dep_req["migration_recommendation"], "review_required_before_migration")
+        self.assertIsNone(c_dep_req["recommended_target_revision"])
         self.assertIn("declared_dependency_missing", {u["code"] for u in c_dep_req["uncertainty"]})
 
         cat_dep_clean = _compat_catalog({"pr-intake.yml": _wf_spec(dependencies=["scripts/dep.py"], assessed_through=SHA_2)})
@@ -1191,6 +1192,7 @@ class WorkflowCompatibilityTests(unittest.TestCase):
             "${{ needs.intake.outputs['verdict'] }}",
             "${{ needs['intake'].outputs.verdict }}",
             "${{ needs['intake'].outputs['verdict'] }}",
+            "${{ format('{\"verdict\":\"{0}\",\"esc\":\"''}}\"}', needs.intake.outputs.verdict) }}",
         ):
             inv = wc.INV.collect_inventory(wc.INV.SnapshotClient(_snap_for(static_expr)), owner="acme", scope="public-participating")
             rec = wc.evaluate_workflow_compatibility(inv, compatibility_catalog=catalog, rev_source=revs, inventory_source="synthetic_fixture")["callers"][0]
@@ -1463,6 +1465,73 @@ class WorkflowCompatibilityTests(unittest.TestCase):
         self.assertEqual(c_red["compatibility"], "unknown")
         self.assertEqual(c_red["migration_recommendation"], "review_required_before_migration")
         self.assertEqual(c_red["interface_differences"], [])
+
+    def test_round3_non_sha_dynamic_outputs_on_output_free_target_unobserved_caller_and_assessment_audit(self):
+        wf_no_outputs = (
+            "name: NoOutputs\non:\n  workflow_call:\n    inputs:\n      pr-number: {required: true, type: number}\n"
+            "permissions: {contents: read}\njobs:\n  run:\n    runs-on: ubuntu-latest\n    steps: []\n"
+        )
+        wf_no_outputs_v2 = wf_no_outputs + "# unclassified tweak\n"
+        wf_no_outputs_v3 = wf_no_outputs_v2 + "# after assessed_through\n"
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": wf_no_outputs}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": wf_no_outputs_v2}},
+            SHA_3: {"parents": [SHA_2], "files": {".github/workflows/pr-intake.yml": wf_no_outputs_v3}},
+        })
+        catalog = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                changes=[_change("init-1", SHA_1, "Initial.", "optional_feature", "optional", "compatible_missing_optional", ["inputs"], ["acme/.github#1300"])],
+            )
+        })
+
+        # 1. Mutable & disallowed-local callers with dynamic output consumption targeting an output-free workflow must retain caller_outputs_unobserved and require review!
+        dyn_snap = {
+            "repos": {
+                "acme/.github": {"meta": {"name": ".github", "full_name": "acme/.github", "default_branch": "main", "private": False, "visibility": "public"}, "head_sha": SHA_1, "actions_variables": [], "actions_secret_names": []},
+                "acme/mut-dyn-out": {
+                    "meta": {"name": "mut-dyn-out", "full_name": "acme/mut-dyn-out", "default_branch": "main", "private": False, "visibility": "public"},
+                    "branch_rules": [], "rulesets": [], "actions_permissions": {"enabled": True, "sha_pinning_required": True},
+                    "actions_workflow_permissions": {"default_workflow_permissions": "read"},
+                    "actions_workflows": [{"path": ".github/workflows/pr-intake.yml", "state": "active"}], "actions_variables": [],
+                    "files": {
+                        ".github/workflows/pr-intake.yml": (
+                            "name: Mut\non: pull_request_target\npermissions: {contents: read}\njobs:\n"
+                            "  intake:\n    uses: acme/.github/.github/workflows/pr-intake.yml@main\n    with:\n      pr-number: 1\n"
+                            "  consumer:\n    needs: intake\n    runs-on: ubuntu-latest\n"
+                            "    steps:\n      - run: echo ${{ needs.intake.outputs[vars.KEY] }}\n"
+                        )
+                    },
+                },
+            }
+        }
+        inv_mut = wc.INV.collect_inventory(wc.INV.SnapshotClient(dyn_snap), owner="acme", scope="public-participating")
+        rec_mut = wc.evaluate_workflow_compatibility(inv_mut, compatibility_catalog=catalog, rev_source=revs, inventory_source="synthetic_fixture")["callers"][0]
+        self.assertEqual(rec_mut["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("caller_outputs_unobserved", {u["code"] for u in rec_mut["uncertainty"]})
+
+        # Disallowed-local caller with unobserved outputs (omitted referenced_outputs) against output-free target -> review_required_before_migration!
+        loc_caller = _caller(ref_kind="local", ref=None, pin_status="local", with_map={"pr-number": {"kind": "literal", "value": 1}}, permissions={"mode": "explicit", "scopes": {"contents": "read"}})
+        del loc_caller["caller_interface"]["referenced_outputs"]
+        rec_loc = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/loc-dyn", [loc_caller])], head_sha=SHA_1),
+            compatibility_catalog=catalog, policy=_policy({"acme/loc-dyn": {"allow_local": False}}),
+            rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(rec_loc["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("caller_outputs_unobserved", {u["code"] for u in rec_loc["uncertainty"]})
+
+        # Older snapshot mutable caller missing caller_interface against target with required input -> review_required_before_migration!
+        rec_unobs = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/mut-unobs", [_caller(ref_kind="tag_or_branch", ref="main", pin_status="unpinned", include_interface=False)])], head_sha=SHA_1),
+            compatibility_catalog=catalog, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(rec_unobs["migration_recommendation"], "review_required_before_migration")
+
+        # 2. Assessment interval audit enumerates unclassified commits inside assessed_through and unassessed commits after it.
+        audit = wc.summarize_assessment_intervals(catalog, revs, target_rev=SHA_3)
+        self.assertEqual(audit["pr-intake.yml"]["unclassified_commits_in_assessed_window"], [SHA_2])
+        self.assertEqual(audit["pr-intake.yml"]["unassessed_commits_after_assessed_through"], [SHA_3])
 
 
 if __name__ == "__main__":

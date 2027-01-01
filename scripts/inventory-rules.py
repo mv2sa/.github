@@ -724,11 +724,20 @@ def _read_member_access(text: str, pos: int) -> tuple[str, str | None, int]:
         inner = _skip_ws(text, pos + 1)
         if inner < n and text[inner] == "'":
             end_q = inner + 1
-            while end_q < n and text[end_q] != "'":
+            has_escaped = False
+            while end_q < n:
+                if text[end_q] == "'":
+                    if end_q + 1 < n and text[end_q + 1] == "'":
+                        has_escaped = True
+                        end_q += 2
+                        continue
+                    break
                 end_q += 1
             if end_q < n:
                 after_q = _skip_ws(text, end_q + 1)
                 if after_q < n and text[after_q] == "]":
+                    if has_escaped:
+                        return "dynamic", None, after_q + 1
                     literal = text[inner + 1 : end_q]
                     return "static", literal, after_q + 1
         return "dynamic", None, pos + 1
@@ -791,13 +800,52 @@ def _scan_output_refs_in_expr(expr: str, root_name: str, target_job_id: str, fou
     return False
 
 
+def _extract_github_expressions(text: str) -> tuple[list[str], bool]:
+    """Quote-aware linear O(N) extraction of ${{ ... }} spans. Returns (exprs, unterminated)."""
+    exprs: list[str] = []
+    n = len(text)
+    idx = 0
+    while idx < n:
+        start = text.find("${{", idx)
+        if start < 0:
+            break
+        pos = start + 3
+        in_quote = False
+        closed = False
+        while pos < n:
+            ch = text[pos]
+            if in_quote:
+                if ch == "'":
+                    if pos + 1 < n and text[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    in_quote = False
+                pos += 1
+            else:
+                if ch == "'":
+                    in_quote = True
+                    pos += 1
+                elif ch == "}" and pos + 1 < n and text[pos + 1] == "}":
+                    exprs.append(text[start + 3 : pos])
+                    idx = pos + 2
+                    closed = True
+                    break
+                else:
+                    pos += 1
+        if not closed:
+            exprs.append(text[start + 3 :])
+            return exprs, True
+    return exprs, False
+
+
 def _scan_output_refs_in_string(
     text: str, root_name: str, target_job_id: str, found: set[str], *, implicit_expr: bool = False
 ) -> bool:
     """Scan GitHub Actions expressions in a YAML string value."""
-    exprs = [m.group(0)[3:-2] for m in EXPR_RE.finditer(text)]
+    exprs, unterminated = _extract_github_expressions(text)
     if exprs:
-        return any(_scan_output_refs_in_expr(e, root_name, target_job_id, found) for e in exprs)
+        matched_dyn = any(_scan_output_refs_in_expr(e, root_name, target_job_id, found) for e in exprs)
+        return matched_dyn or unterminated
     if implicit_expr:
         return _scan_output_refs_in_expr(text, root_name, target_job_id, found)
     return False
