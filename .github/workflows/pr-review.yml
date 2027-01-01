@@ -1937,6 +1937,12 @@ jobs:
               runs = []
               cursor = 0
               while cursor < len(body):
+                  if body.startswith("<!--", cursor):
+                      comment_end = body.find("-->", cursor + 4)
+                      if comment_end < 0:
+                          break
+                      cursor = comment_end + 3
+                      continue
                   if body[cursor] != "`":
                       cursor += 1
                       continue
@@ -1954,6 +1960,12 @@ jobs:
               masked = list(body)
               cursor = 0
               while cursor < len(body):
+                  if body.startswith("<!--", cursor):
+                      comment_end = body.find("-->", cursor + 4)
+                      if comment_end < 0:
+                          break
+                      cursor = comment_end + 3
+                      continue
                   if body[cursor] != "`":
                       cursor += 1
                       continue
@@ -2801,6 +2813,12 @@ jobs:
               const runs = [];
               let cursor = 0;
               while (cursor < fenced.length) {
+                if (fenced.startsWith("<!--", cursor)) {
+                  const commentEnd = fenced.indexOf("-->", cursor + 4);
+                  if (commentEnd < 0) break;
+                  cursor = commentEnd + 3;
+                  continue;
+                }
                 if (fenced[cursor] !== "`") {
                   cursor += 1;
                   continue;
@@ -2820,6 +2838,12 @@ jobs:
               const masked = fenced.split("");
               cursor = 0;
               while (cursor < fenced.length) {
+                if (fenced.startsWith("<!--", cursor)) {
+                  const commentEnd = fenced.indexOf("-->", cursor + 4);
+                  if (commentEnd < 0) break;
+                  cursor = commentEnd + 3;
+                  continue;
+                }
                 if (fenced[cursor] !== "`") {
                   cursor += 1;
                   continue;

@@ -260,9 +260,12 @@ class Rotation(unittest.TestCase):
         self.assertNotIn("evidence", findings[0])
         embedded_payload = dict(payload)
         embedded_payload["findings"] = [dict(payload["findings"][0])]
-        embedded_payload["findings"][0]["title"] = "Literal <!-- pr-review-findings:v1 text with `subjectId`"
+        embedded_payload["findings"][0]["title"] = "Literal <!-- pr-review-findings:v1 text with `subjectId"
         embedded_payload["findings"][0]["evidence"] = "The `verifyA()` guard is skipped."
-        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(embedded_payload) + " -->"
+        item["body"] = (
+            "<!-- pr-review-findings:v1 " + json.dumps(embedded_payload)
+            + " -->\nProse outside the marker includes `code`."
+        )
         extracted = scope["prior_findings"](item)
         self.assertEqual(len(extracted), 1)
         digest_payload = {

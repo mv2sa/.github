@@ -197,7 +197,12 @@ class ReviewPresentationTests(unittest.TestCase):
             "evidence": "A non-blocking observation involving `verifyA()`.",
         }
         marker = {"schema_version": 1, "status": "present", "findings": [finding]}
-        body = "<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
+        finding["title"] = "Literal <!-- pr-review-findings:v1 text and `subjectId"
+        body = (
+            "<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 "
+            + json.dumps(marker)
+            + " -->\nProse outside the marker includes `code`."
+        )
         out = run_js(
             "extractInlineAnnotations(payload.body, 'approved')",
             {"body": body},

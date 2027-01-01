@@ -258,6 +258,12 @@ def _finding_digest(item):
 def _mask_inline_code(text):
     runs, cursor = [], 0
     while cursor < len(text):
+        if text.startswith("<!--", cursor):
+            comment_end = text.find("-->", cursor + 4)
+            if comment_end < 0:
+                break
+            cursor = comment_end + 3
+            continue
         if text[cursor] != "`":
             cursor += 1
             continue
@@ -275,6 +281,12 @@ def _mask_inline_code(text):
     masked = list(text)
     cursor = 0
     while cursor < len(text):
+        if text.startswith("<!--", cursor):
+            comment_end = text.find("-->", cursor + 4)
+            if comment_end < 0:
+                break
+            cursor = comment_end + 3
+            continue
         if text[cursor] != "`":
             cursor += 1
             continue

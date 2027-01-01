@@ -288,14 +288,17 @@ class RouteEvidence(unittest.TestCase):
             line=42,
             severity="P2",
             category="security",
-            title="Validate `subjectId` before use.",
+            title="Fix `handler before use.",
             evidence="The `verifyA()` call accepts an untrusted value.",
             suggestion="Call `verifyA()` after checking the subject.",
         )
         marker = "<!-- pr-review-findings:v1 " + json.dumps(
             dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
         ) + " -->"
-        row["body"] = row["body"].replace("<!-- pr-review-meta ", marker + "\n<!-- pr-review-meta ")
+        row["body"] = row["body"].replace(
+            "<!-- pr-review-meta ",
+            marker + "\nProse outside the marker includes `code`.\n<!-- pr-review-meta ",
+        )
         result = run_collect([row])
         self.assertEqual(result["findingCoverage"][0]["status"], "present")
         self.assertEqual(result["findings"][0]["evidence_digest"], MOD["_finding_digest"](finding))
