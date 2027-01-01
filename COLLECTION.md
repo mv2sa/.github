@@ -82,3 +82,5 @@ For private reporting, `--export-records` outputs an array accepted by
 `observation-protocol.py report --records`. Export only to a private destination and apply the same
 retention. Unverified repository or PR history blocks the entire export. This is not needed for
 routine collection.
+An observed start or merge conflict continues to block export until a successful, compatible read
+resolves it. The retained evidence remains unchanged while the conflict is pending.

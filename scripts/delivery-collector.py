@@ -466,7 +466,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             counts["repositories_with_unverified_history"] += 1
-        pending = set(bucket.get("pending_pulls", []))
+        conflicts = integrity.pending_conflicts
+        pending = set(bucket.get("pending_pulls", [])) | conflicts
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
         replay = backfill or bucket.get("backfill_pending", False)
@@ -517,6 +518,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             if established_merge is not None and parse_ts(record["pr"].get("merged_at")) != established_merge:
                 collection_failed = True
                 pending.add(number)
+                conflicts.add(number)
                 counts["conflicting_pulls"] += 1
                 continue
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
@@ -540,10 +542,12 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             except CollectionError:
                 collection_failed = True
                 pending.add(number)
+                conflicts.add(number)
                 counts["conflicting_pulls"] += 1
                 continue
-            if not partial:
+            if not partial and (observation is not None or number not in conflicts):
                 pending.discard(number)
+                conflicts.discard(number)
             if observation is not None:
                 # A later read cannot recreate a milestone. Captures belong to the ledger,
                 # independently of current record integrity or eligibility.
@@ -562,11 +566,16 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         # Quarantine blocks health and export without replaying a successful scan.
         if should_scan and not collection_failed:
             bucket["scanned_through"] = fmt_ts(now)
-        bucket["failed"] = collection_failed or bool(unverified_history)
+        bucket["failed"] = collection_failed or bool(unverified_history or conflicts)
         if not bucket["failed"]:
             bucket["last_success_at"] = fmt_ts(now)
         bucket["last_attempt_at"] = fmt_ts(now)
         bucket["pending_pulls"] = sorted(pending, key=int)
+        if conflicts:
+            bucket["pending_conflicts"] = sorted(conflicts, key=int)
+            counts["repositories_with_pending_conflicts"] += 1
+        else:
+            bucket.pop("pending_conflicts", None)
         bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
         persist(state)
     return counts
@@ -623,7 +632,7 @@ def main(argv=None):
                        for bucket in state["repositories"].values()):
                     raise CollectionError("state_repository_history_not_verified")
                 if any(LEDGER.repository_integrity(repo, bucket, window, BASE.record_digest, valid_capture,
-                                                   parse_ts).unverified_history
+                                                   parse_ts).unresolved_history
                        for repo, bucket in state["repositories"].items()):
                     raise CollectionError("state_pull_history_not_verified")
                 print(json.dumps([item["record"] for repo in state["repositories"].values()
