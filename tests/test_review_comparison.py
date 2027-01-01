@@ -477,11 +477,12 @@ class ComparisonTests(unittest.TestCase):
         c["observation"] = record
         history_module = COMPARE["evidence_module"]("intervention-history.py")
 
-        def history(repo, policy_by_day=None):
+        def history(repo, policy_by_day=None, *, earlier_snapshots=(), later_snapshots=()):
             policy_by_day = policy_by_day or {day: {"required_checks": [], "copilot": False} for day in (1, 8, 15, 22, 29)}
+            snapshots = [dict(timestamp_utc=utc(day), repositories={repo: policy}) for day, policy in policy_by_day.items()]
             return history_module["build_intervention_history"](
                 window_start_utc=baseline["window"]["start_utc"], window_end_utc=baseline["window"]["end_utc"],
-                policy_snapshots=[dict(timestamp_utc=utc(day), repositories={repo: policy}) for day, policy in policy_by_day.items()],
+                policy_snapshots=[*earlier_snapshots, *snapshots, *later_snapshots],
                 platform_evidence=[dict(repo=repo, reviewer="copilot", timestamp_utc=utc(2, 3))],
             )
 
@@ -523,12 +524,26 @@ class ComparisonTests(unittest.TestCase):
         })
         self.assertEqual(outcome()["status"], "uncertain_intervention")
         legacy = history(evidence["repo"])
-        legacy.pop("policy_coverage")
+        legacy.pop("policy_coverage_version")
         legacy["history_digest"] = history_module["_canonical_digest"]({k: v for k, v in legacy.items() if k != "history_digest"})
         sample["intervention_history"] = legacy
         self.assertEqual(outcome()["status"], "uncertain_intervention")
         sample["intervention_history"] = history(evidence["repo"])
         self.assertEqual(outcome()["status"], "matched")
+        for later_model, expected in (("earlier", "matched"), ("later", "uncertain_intervention")):
+            with self.subTest(later_model=later_model):
+                sample["intervention_history"] = history(evidence["repo"], {
+                    1: {"copilot": False, "model": "earlier"}, 3: {"copilot": False, "model": later_model},
+                    8: {"copilot": False, "model": later_model}, 15: {"copilot": False, "model": later_model},
+                    22: {"copilot": False, "model": later_model}, 29: {"copilot": False, "model": later_model},
+                })
+                self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", expected))
+        discovery_failure = dict(timestamp_utc=utc(1), repositories={}, discovery_unknowns=["listing_incomplete"])
+        for placement in ("earlier_snapshots", "later_snapshots"):
+            with self.subTest(placement=placement):
+                sample["intervention_history"] = history(evidence["repo"], **{placement: [discovery_failure]})
+                self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", "uncertain_intervention"))
+        sample["intervention_history"] = history(evidence["repo"])
         record["pr"]["ready_for_review_at"] = utc(2, 1)
         record["collection_evidence"]["start"]["at"] = utc(2, 1)
         record["record_digest"] = record_digest(record)

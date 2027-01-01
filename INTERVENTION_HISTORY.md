@@ -44,11 +44,12 @@ paths, tokens, or session IDs.
   provenance, unknown policy snapshot fields, missing evidence sources, and
   snapshot gaps exceeding `--max-gap-hours` (default `168` hours / 7 days) are
   explicitly flagged under `uncertain_intervals` and on overlapping segments.
-  `policy_coverage` lists half-open policy intervals per concrete repository.
-  A known observation covers forward until a missing or unknown snapshot, the
-  configured snapshot age limit, or window close. Adjacent intervals are
-  merged; a late first observation cannot cover earlier work. Older manifests
-  remain valid but cannot establish policy coverage for prospective comparisons.
+  `policy_coverage` (semantics version `2`) lists half-open policy intervals per
+  concrete repository. Snapshots at the same time are reconciled together.
+  Coverage stops at missing evidence, the snapshot age limit, or window close.
+  When the next known policy differs, the period from the last known observation
+  to the detection is left uncovered; the actual change time may be earlier.
+  Older manifests remain readable but cannot prove prospective policy coverage.
 
 ## Usage
 

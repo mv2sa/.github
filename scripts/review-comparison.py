@@ -481,6 +481,7 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
     if any(level not in arm["attribution"] for arm, level in zip(arms, levels)):
         return {**result, "status": "insufficient_attribution"}
     if spec["population"] == "prospective" and (history is None
+            or history.get("policy_coverage_version") != evidence_module("intervention-history.py")["POLICY_COVERAGE_VERSION"]
             or history["window"]["start_utc"] != baseline["window"]["start_utc"]
             or history["window"]["end_utc"] != baseline["window"]["end_utc"]):
         return {**result, "status": "uncertain_intervention"}

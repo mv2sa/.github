@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timedelta
+from itertools import groupby, pairwise
 import hashlib
 import importlib.util
 import json
@@ -54,6 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
+POLICY_COVERAGE_VERSION = 2
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -460,33 +462,41 @@ def _derive_policy_snapshot_interventions(
     interventions: list[dict[str, Any]] = []
     uncertain: list[dict[str, Any]] = []
     in_window_count = 0
-    policy_samples: dict[str, dict[datetime, bool]] = {}
+    policy_samples: dict[str, dict[datetime, str | None]] = {}
 
     prev_ts: datetime | None = None
     last_known_repos: dict[str, dict[str, Any]] = {}
-    last_seen_ts_by_repo: dict[str, datetime] = {}
-    sample_counts = Counter((ts, slug) for ts, repos, _ in parsed for slug in repos)
 
     # Per-repository observation timestamps for true per-repo gap detection
     obs_ts_by_repo: dict[str, list[datetime]] = {}
     slug_by_low: dict[str, str] = {}
 
-    for ts, repo_states, missing_fields in parsed:
+    for ts, snapshots_at_time in groupby(parsed, key=lambda row: row[0]):
+        # A timestamp supplies one observation. Missing discovery or conflicting
+        # repository records at that time cannot depend on input ordering.
+        repo_states = {}
+        missing_fields = set()
+        duplicates = set()
+        for _, observed_repos, missing in snapshots_at_time:
+            duplicates.update(repo_states.keys() & observed_repos.keys())
+            repo_states.update(observed_repos)
+            missing_fields.update(missing)
+        for slug in duplicates:
+            del repo_states[slug]
+            missing_fields.add(f"{slug}:duplicate_policy_observation")
+
         if window_start_dt is not None and window_end_dt is not None and ts < window_end_dt:
             in_window_count += int(ts >= window_start_dt)
             missing_repos = {field.split(":", 1)[0].lower() for field in missing_fields}
             disappeared = last_known_repos.keys() - repo_states.keys()
             affected = repo_states.keys() | disappeared
-            for slug in affected:
-                if slug == "*":
-                    continue
-                values = [value for key, value in repo_states.get(slug, {}).get("review_policy", {}).items()
-                          if key != "category"]
-                usable = (any(value is not None for value in values)
-                          and sample_counts[ts, slug] == 1
-                          and "*" not in missing_repos and slug not in missing_repos)
-                samples = policy_samples.setdefault(slug, {})
-                samples[ts] = usable and samples.get(ts, True)
+            for slug in affected - {"*"}:
+                state = repo_states.get(slug, {})
+                policy = {key: value for key, value in state.get("review_policy", {}).items() if key != "category"}
+                usable = bool(policy) and "*" not in missing_repos and slug not in missing_repos
+                policy_samples.setdefault(slug, {})[ts] = (
+                    json.dumps([policy, state["routing_cfg"]], sort_keys=True) if usable else None
+                )
 
         if missing_fields:
             uncertain.append(
@@ -566,7 +576,6 @@ def _derive_policy_snapshot_interventions(
         prev_ts = ts
         for low, state in repo_states.items():
             last_known_repos[low] = state
-            last_seen_ts_by_repo[low] = ts
             slug_by_low[low] = state["slug"]
             obs_ts_by_repo.setdefault(low, []).append(ts)
 
@@ -625,11 +634,15 @@ def _derive_policy_snapshot_interventions(
     if window_start_dt is not None and window_end_dt is not None:
         for repo, samples in sorted(policy_samples.items()):
             points = sorted(samples)
+            known_points = [point for point in points if samples[point] is not None]
+            # A change is first observed at the new sample. The preceding
+            # trustworthy sample cannot prove coverage up to that observation.
+            uncertain_starts = {before for before, after in pairwise(known_points) if samples[before] != samples[after]}
             spans: list[dict[str, str]] = []
             for ts, next_ts in zip(points, points[1:] + [window_end_dt]):
                 low = max(ts, window_start_dt)
                 high = min(next_ts, ts + timedelta(hours=max_gap_hours))
-                if not samples[ts] or high <= low:
+                if samples[ts] is None or ts in uncertain_starts or high <= low:
                     continue
                 if spans and spans[-1]["end_utc"] == _fmt_utc(low):
                     spans[-1]["end_utc"] = _fmt_utc(high)
@@ -1575,6 +1588,7 @@ def build_intervention_history(
             "toolkit_versions": len(toolkit_versions or []),
             "platform_evidence_records": len(platform_evidence or []),
         },
+        "policy_coverage_version": POLICY_COVERAGE_VERSION,
         "policy_coverage": policy_coverage,
         "summary": {
             "total_interventions": len(interventions),
@@ -1630,6 +1644,11 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
 
     summary = _require_dict(mapping.get("summary"), "history.summary")
     window = _require_dict(mapping.get("window"), "history.window")
+    if "policy_coverage_version" in mapping and (
+            not _is_int(mapping["policy_coverage_version"])
+            or mapping["policy_coverage_version"] != POLICY_COVERAGE_VERSION
+            or "policy_coverage" not in mapping):
+        raise HistoryError("Unsupported policy coverage version")
     coverage = _require_dict(mapping.get("policy_coverage", {}), "history.policy_coverage")
     if coverage:
         low = _parse_utc(window.get("start_utc"), "history.window.start_utc")

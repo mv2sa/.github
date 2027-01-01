@@ -345,6 +345,32 @@ class InterventionHistoryTests(unittest.TestCase):
         )
         self.assertIn("telemetry_gap", {u["reason"] for u in stale_hist["uncertain_intervals"]})
 
+    def test_policy_coverage_is_order_independent_and_stops_before_detected_change(self) -> None:
+        repo = "mv2sa/example"
+
+        def instant(day):
+            return f"2027-01-{day:02d}T00:00:00Z"
+
+        def snapshot(day, model):
+            return {"timestamp_utc": instant(day), "repositories": {repo: {"copilot": False, "model": model}}}
+
+        healthy = snapshot(1, "a")
+        gap = {"timestamp_utc": instant(1), "repositories": {}, "discovery_unknowns": ["incomplete_listing"]}
+        runs = []
+        for tied in ([healthy, gap], [gap, healthy]):
+            doc = IH.build_intervention_history(
+                policy_snapshots=[*tied, snapshot(2, "a"), snapshot(3, "a"), snapshot(5, "unknown"),
+                                  snapshot(7, "b"), snapshot(8, "b")],
+                window_start_utc=instant(1), window_end_utc=instant(10),
+            )
+            IH.verify_history_manifest(doc)
+            self.assertEqual(doc["policy_coverage"], {repo: [
+                {"start_utc": instant(2), "end_utc": instant(3)},
+                {"start_utc": instant(7), "end_utc": instant(10)},
+            ]})
+            runs.append(doc["history_digest"])
+        self.assertEqual(runs[0], runs[1])
+
     def test_validate_rejects_semantically_inconsistent_digested_manifests(self) -> None:
         fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
         base_hist = IH.build_intervention_history(
