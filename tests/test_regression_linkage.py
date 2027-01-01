@@ -963,6 +963,224 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertFalse(any("inventory" in m for m in rec_tl_gap["missing_sources"]))
         self.assertEqual(rec_tl_gap["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
+    def test_live_collector_happy_path_truncation_security_and_observation_export(self):
+        # 1. API path allowlist rejects traversal, control chars, and arbitrary write/non-allowlisted endpoints!
+        for bad_path in (
+            "repos/mv2sa/example/../other/commits",
+            "repos/mv2sa/example/pulls\nGET /user",
+            "repos/mv2sa/example/settings",
+            "user",
+            "orgs/mv2sa/repos",
+            "",
+        ):
+            with self.assertRaises(rl.LinkageError):
+                rl._validate_api_path(bad_path)
+        self.assertEqual(
+            rl._validate_api_path("repos/mv2sa/example/commits?sha=release%2Fv1&since=2026-01-01T12:00:00Z&per_page=100&page=1"),
+            "repos/mv2sa/example/commits?sha=release%2Fv1&since=2026-01-01T12:00:00Z&per_page=100&page=1",
+        )
+
+        # 2. Happy path read-only live GitHub collection with same-repo & cross-repo issues, revert PR, deploy failure, check run, and incidents!
+        base = _baseline_pr(
+            linked_issues=[
+                {"repo": "mv2sa/example", "number": 100, "keyword": "fixes"},
+                {"repo": "mv2sa/tracker", "number": 55, "keyword": "closes"},
+            ]
+        )
+        seen_paths: list[str] = []
+
+        def fake_api_get(path: str):
+            rl._validate_api_path(path)
+            seen_paths.append(path)
+            if path.startswith("repos/mv2sa/example/commits?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([
+                    {
+                        "number": 99,
+                        "state": "closed",
+                        "merged_at": "2026-01-04T12:00:00Z",
+                        "created_at": "2026-01-04T10:00:00Z",
+                        "updated_at": "2026-01-04T12:00:00Z",
+                        "merge_commit_sha": "c" * 40,
+                        "base": {"ref": "main"},
+                        "title": "Revert \"feature #42\"",
+                        "body": f"Reverts mv2sa/example#42\nThis reverts commit {MERGE_SHA}.",
+                        "labels": [],
+                    },
+                    {
+                        "number": 105,
+                        "state": "closed",
+                        "merged_at": "2026-01-12T12:00:00Z",
+                        "created_at": "2026-01-12T09:00:00Z",
+                        "updated_at": "2026-01-12T12:00:00Z",
+                        "merge_commit_sha": "d" * 40,
+                        "base": {"ref": "main"},
+                        "title": "fix(auth): handle null session",
+                        "body": "Follow-up fix for #42",
+                        "labels": [{"name": "bug"}],
+                    },
+                ], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/pulls/99/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/pulls/105/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/issues/100/events?"):
+                return ([
+                    {"id": 1, "event": "closed", "created_at": "2026-01-01T12:00:00Z", "commit_id": MERGE_SHA},
+                ], None)
+            if path.startswith("repos/mv2sa/tracker/issues/55/events?"):
+                return ([
+                    {"id": 2, "event": "closed", "created_at": "2026-01-01T12:00:00Z", "commit_id": MERGE_SHA},
+                    {"id": 3, "event": "reopened", "created_at": "2026-01-05T12:00:00Z"},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/deployments?sha={MERGE_SHA}"):
+                return ([
+                    {"id": 8801, "sha": MERGE_SHA, "environment": "production", "created_at": "2026-01-01T12:15:00Z"},
+                ], None)
+            if path.startswith("repos/mv2sa/example/deployments/8801/statuses?"):
+                return ([
+                    {"id": 9001, "state": "failure", "environment": "production", "created_at": "2026-01-01T12:20:00Z"},
+                ], None)
+            if path.startswith(f"repos/mv2sa/example/commits/{MERGE_SHA}/check-runs?"):
+                return ({"total_count": 1, "check_runs": [
+                    {"id": 7701, "name": "Deploy to Production", "conclusion": "failure",
+                     "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
+                ]}, None)
+            raise AssertionError(f"Unexpected API path: {path}")
+
+        live_snap = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base],
+            evaluated_at="2026-01-20T00:00:00Z",
+            api_get=fake_api_get,
+        )
+        rec = rl.evaluate_pr_regressions(base, live_snap, evaluated_at="2026-01-20T00:00:00Z")
+        # d7 is mature & complete: confirmed revert (#99) + cross-repo reopened issue (#55)
+        # + failed deployment (8801, production) + failed deploy check run (7701, unknown env) = 4!
+        # d30 and d90 stay immature_open -> None escapes; PR #105 is probable regression_fix (kept separate!).
+        self.assertEqual(rec["windows"]["d7"]["status"], "mature_complete")
+        self.assertEqual(rec["windows"]["d7"]["confirmed_count"], 4)
+        self.assertEqual(rec["windows"]["d30"]["status"], "immature_open")
+        self.assertEqual(rec["follow_up_escapes"], {"7d": 4, "30d": None, "90d": None})
+        self.assertEqual(len(rec["links"]["probable"]), 1)
+        self.assertTrue(any("mv2sa/tracker/issues/55/events" in p for p in seen_paths))
+
+        # 3. observation-escapes export envelope separates probable/uncertain from confirmed follow_up_escapes!
+        env = rl.export_observation_escapes([rec])
+        self.assertEqual(env["record_kind"], "observation_follow_up_escapes")
+        self.assertEqual(env["evaluated_at"], "2026-01-20T00:00:00Z")
+        entry = env["by_pr"]["mv2sa/example#42"]
+        self.assertEqual(entry["follow_up_escapes"], {"7d": 4, "30d": None, "90d": None})
+        self.assertEqual(entry["probable_counts"]["30d"], 1)
+        self.assertEqual(entry["immature_windows"], ["d30", "d90"])
+
+        # 4. API failure and max_pages truncation both fail closed -> incomplete windows with None escapes!
+        def failing_commits_api(path: str):
+            if path.startswith("repos/mv2sa/example/commits?"):
+                return (None, "forbidden")
+            return fake_api_get(path)
+
+        snap_err = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=failing_commits_api
+        )
+        rec_err = rl.evaluate_pr_regressions(base, snap_err, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("commits:unavailable", rec_err["missing_sources"])
+        self.assertEqual(rec_err["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        def truncated_commits_api(path: str):
+            if path.startswith("repos/mv2sa/example/commits?"):
+                full_page = [
+                    {"sha": f"{i:040x}", "commit": {"committer": {"date": "2026-01-03T00:00:00Z"}, "message": "chore: noise"}}
+                    for i in range(1, 101)
+                ]
+                return (full_page, None)
+            return fake_api_get(path)
+
+        snap_tr = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=truncated_commits_api
+        )
+        rec_tr = rl.evaluate_pr_regressions(base, snap_tr, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("commits:truncated", rec_tr["missing_sources"])
+        self.assertEqual(rec_tr["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        # 5. evaluated_at before merged_at OR in the future both fail closed in live collector!
+        with self.assertRaises(rl.LinkageError) as ctx_early:
+            rl.collect_repo_followup_live(
+                "mv2sa/example", [base], evaluated_at="2025-12-31T00:00:00Z", api_get=fake_api_get
+            )
+        self.assertEqual(ctx_early.exception.code, "evaluated_at_before_merge")
+        with self.assertRaises(rl.LinkageError) as ctx_fut:
+            rl.collect_repo_followup_live(
+                "mv2sa/example", [base], evaluated_at="2099-01-01T00:00:00Z", api_get=fake_api_get
+            )
+        self.assertEqual(ctx_fut.exception.code, "evaluated_at_in_future")
+
+        # 6. CLI --live --incidents --format observation-escapes works end-to-end with patched _gh_api_get,
+        #    and rejects future --evaluated-at AND --incidents with --snapshot!
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_path = Path(tmp) / "baseline.json"
+            inc_path = Path(tmp) / "incidents.json"
+            snap_path = Path(tmp) / "snap.json"
+            rec_path.write_text(json.dumps(base), encoding="utf-8")
+            snap_path.write_text(json.dumps(_complete_snapshot()), encoding="utf-8")
+            inc_path.write_text(
+                json.dumps([
+                    {
+                        "repo": "mv2sa/example",
+                        "id": "INC-900",
+                        "occurred_at": "2026-01-02T06:00:00Z",
+                        "status": "confirmed",
+                        "causal_pr": 42,
+                        "environment": "staging",
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            orig_get = rl._gh_api_get
+            try:
+                rl._gh_api_get = fake_api_get  # type: ignore[assignment]
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    rc = rl.main([
+                        "--records", str(rec_path),
+                        "--live",
+                        "--incidents", str(inc_path),
+                        "--evaluated-at", "2026-01-20T00:00:00Z",
+                        "--format", "observation-escapes",
+                    ])
+                self.assertEqual(rc, 0, err_buf.getvalue())
+                cli_env = json.loads(out_buf.getvalue())
+                # 4 original + 1 staging incident = 5 confirmed escapes in mature 7d window!
+                self.assertEqual(cli_env["by_pr"]["mv2sa/example#42"]["follow_up_escapes"], {"7d": 5, "30d": None, "90d": None})
+
+                # Future --evaluated-at in --live mode MUST fail closed with exit 2 (never certify future maturity!)
+                out_f, err_f = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_f), contextlib.redirect_stderr(err_f):
+                    rc_f = rl.main([
+                        "--records", str(rec_path),
+                        "--live",
+                        "--evaluated-at", "2099-01-01T00:00:00Z",
+                    ])
+                self.assertEqual(rc_f, 2)
+                self.assertIn("evaluated_at_in_future", err_f.getvalue())
+
+                # --incidents with --snapshot MUST fail closed with exit 2
+                out_s, err_s = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err_s):
+                    rc_s = rl.main([
+                        "--records", str(rec_path),
+                        "--snapshot", str(snap_path),
+                        "--incidents", str(inc_path),
+                        "--evaluated-at", "2026-01-20T00:00:00Z",
+                    ])
+                self.assertEqual(rc_s, 2)
+                self.assertIn("incidents_requires_live", err_s.getvalue())
+            finally:
+                rl._gh_api_get = orig_get  # type: ignore[assignment]
+
 
 if __name__ == "__main__":
     unittest.main()

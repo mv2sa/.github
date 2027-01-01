@@ -82,9 +82,20 @@ python3 scripts/delivery-baseline.py mv2sa/.github 50 --format markdown
 python3 scripts/delivery-baseline.py mv2sa/agent-toolkit --limit 30 --inventory inventory.json --format jsonl
 ```
 
-See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, explicit unknown-time rules, and deferred items (`4.3` cost accounting and `4.4` 7/30/90-day regression linkage).
+See [`BASELINE.md`](BASELINE.md) for the record schema, deduplication semantics, and explicit unknown-time rules.
 
 See [`COLLECTION.md`](COLLECTION.md) for scheduled evidence collection, restart and backfill, and the private ledger's retention rules.
+
+## Post-merge regression linkage
+
+Link merged PR baseline records to post-merge reverts, regression fixes, reopened issues, and deployment failures over 7, 30, and 90 UTC days with explicit confidence tiers (`confirmed`, `probable`, `uncertain`) and window maturity states (`mature_complete`, `immature_open`, `incomplete`):
+
+```sh
+python3 scripts/regression-linkage.py --records baseline.jsonl --snapshot followup-snapshot.json --evaluated-at 2026-04-15T00:00:00Z --format markdown
+python3 scripts/regression-linkage.py --records baseline.jsonl --live --format observation-escapes
+```
+
+See [`REGRESSIONS.md`](REGRESSIONS.md) for signal rules, privacy boundaries, live read-only collection guarantees, and `scripts/observation-protocol.py report --regressions` integration.
 
 ## 30-day observation protocol
 

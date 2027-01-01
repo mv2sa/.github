@@ -1486,6 +1486,143 @@ class ObservationReportTests(unittest.TestCase):
         self.assertTrue(cli_report["historical_feasibility"]["excluded_from_prospective_metrics"])
         self.assertEqual(cli_report["sample_and_completeness"]["eligible_starts"], 4)
 
+    def test_regression_linkage_bridge_populates_mature_escapes_and_rejects_mismatches(self) -> None:
+        # PR 1 merged 2027-01-05 (7d mature at 2027-01-31, 30d/90d immature)
+        # PR 2 merged 2027-01-28 (7d/30d/90d all immature at 2027-01-31)
+        # PR 3 open (unmerged)
+        empty_esc = {"7d": None, "30d": None, "90d": None}
+        pr1 = _make_eligible_pr(1, repo="mv2sa/agent-toolkit", start="2027-01-02T10:00:00Z", merged_at="2027-01-05T10:00:00Z", follow_up_escapes=empty_esc)
+        pr2 = _make_eligible_pr(2, repo="mv2sa/agent-toolkit", start="2027-01-26T10:00:00Z", merged_at="2027-01-28T10:00:00Z", follow_up_escapes=empty_esc)
+        pr3 = _make_eligible_pr(3, repo="mv2sa/agent-toolkit", state="open", start="2027-01-29T10:00:00Z", merged_at=None, exchanges=None, first_clean=False, complete=False, follow_up_escapes=empty_esc)
+
+        # 1. observation-escapes envelope populates mature 7d escapes while keeping immature open and probable/uncertain separate!
+        envelope = {
+            "schema_version": 1,
+            "record_kind": "observation_follow_up_escapes",
+            "evaluated_at": "2027-01-31T00:00:00Z",
+            "by_pr": {
+                "mv2sa/agent-toolkit#1": {
+                    "repo": "mv2sa/agent-toolkit",
+                    "pr_number": 1,
+                    "evaluated_at": "2027-01-31T00:00:00Z",
+                    "follow_up_escapes": {"7d": 2, "30d": None, "90d": None},
+                    "probable_counts": {"7d": 1, "30d": 1, "90d": 1},
+                    "uncertain_counts": {"7d": 0, "30d": 2, "90d": 2},
+                    "incomplete_windows": [],
+                    "immature_windows": ["d30", "d90"],
+                },
+                "mv2sa/agent-toolkit#2": {
+                    "repo": "mv2sa/agent-toolkit",
+                    "pr_number": 2,
+                    "evaluated_at": "2027-01-31T00:00:00Z",
+                    "follow_up_escapes": {"7d": None, "30d": None, "90d": None},
+                    "probable_counts": {"7d": 0, "30d": 0, "90d": 0},
+                    "uncertain_counts": {"7d": 0, "30d": 0, "90d": 0},
+                    "incomplete_windows": [],
+                    "immature_windows": ["d7", "d30", "d90"],
+                },
+            },
+        }
+        report = OP.build_report(
+            self.protocol,
+            day_zero_utc="2027-01-01T00:00:00Z",
+            evaluated_at_utc="2027-01-31T00:00:00Z",
+            records=[pr1, pr2, pr3],
+            regression_records=envelope,
+            prerequisites_verified=True,
+        )
+        self.assertEqual(report["follow_up_windows"]["7d"]["evaluated_escapes"], 2)
+        self.assertEqual(report["follow_up_windows"]["7d"]["mature_evaluated_count"], 1)
+        self.assertEqual(report["follow_up_windows"]["7d"]["immature_open_count"], 1)
+        self.assertEqual(report["follow_up_windows"]["30d"]["status"], "open_immature")
+        self.assertEqual(report["regression_linkage_summary"], {
+            "records_supplied": 2,
+            "records_matched_eligible": 2,
+            "probable_links_total": 1,
+            "uncertain_links_total": 2,
+            "incomplete_window_prs": 0,
+        })
+        md = OP._render_report_markdown(report)
+        self.assertIn("Regression linkage joined:", md)
+
+        # 2. Raw regression_linkage v1 JSON records also join via CLI --regressions!
+        raw_reg = {
+            "schema_version": 1,
+            "record_kind": "regression_linkage",
+            "evaluated_at": "2027-01-31T00:00:00Z",
+            "repository": {"repo": "mv2sa/agent-toolkit"},
+            "pr": {"number": 1, "merged": True, "merged_at": "2027-01-05T10:00:00Z"},
+            "links": {"confirmed": [{"id": 1}], "probable": [{"id": 2}], "uncertain": []},
+            "windows": {
+                "d7": {"status": "mature_complete"},
+                "d30": {"status": "immature_open"},
+                "d90": {"status": "immature_open"},
+            },
+            "incomplete_windows": [],
+            "follow_up_escapes": {"7d": 1, "30d": None, "90d": None},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_file = Path(tmp) / "recs.json"
+            reg_file = Path(tmp) / "regs.jsonl"
+            rec_file.write_text(json.dumps([pr1]), encoding="utf-8")
+            reg_file.write_text(json.dumps(raw_reg) + "\n", encoding="utf-8")
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf_out), redirect_stderr(buf_err):
+                rc = OP.main([
+                    "report",
+                    "--protocol", str(PROTOCOL_PATH),
+                    "--day-zero", "2027-01-01T00:00:00Z",
+                    "--evaluated-at", "2027-01-31T00:00:00Z",
+                    "--records", str(rec_file),
+                    "--regressions", str(reg_file),
+                    "--format", "json",
+                ])
+            self.assertEqual(rc, 0, buf_err.getvalue())
+            cli_rep = json.loads(buf_out.getvalue())
+            self.assertEqual(cli_rep["follow_up_windows"]["7d"]["evaluated_escapes"], 1)
+
+        # 3. Fail-closed rejections: mismatched evaluated_at, tampered immature/incomplete count, unmerged PR escape!
+        bad_eval = json.loads(json.dumps(envelope))
+        bad_eval["by_pr"]["mv2sa/agent-toolkit#1"]["evaluated_at"] = "2027-01-30T00:00:00Z"
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_report(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                evaluated_at_utc="2027-01-31T00:00:00Z",
+                records=[pr1],
+                regression_records=bad_eval,
+            )
+
+        bad_imm = json.loads(json.dumps(envelope))
+        bad_imm["by_pr"]["mv2sa/agent-toolkit#2"]["follow_up_escapes"]["7d"] = 0
+        bad_imm["by_pr"]["mv2sa/agent-toolkit#2"]["immature_windows"] = ["d30", "d90"]
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_report(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                evaluated_at_utc="2027-01-31T00:00:00Z",
+                records=[pr2],
+                regression_records=bad_imm,
+            )
+
+        bad_unmerged = json.loads(json.dumps(envelope))
+        bad_unmerged["by_pr"]["mv2sa/agent-toolkit#3"] = {
+            "repo": "mv2sa/agent-toolkit",
+            "pr_number": 3,
+            "evaluated_at": "2027-01-31T00:00:00Z",
+            "follow_up_escapes": {"7d": 0, "30d": None, "90d": None},
+            "incomplete_windows": [],
+            "immature_windows": [],
+        }
+        with self.assertRaises(OP.ProtocolError):
+            OP.build_report(
+                self.protocol,
+                day_zero_utc="2027-01-01T00:00:00Z",
+                evaluated_at_utc="2027-01-31T00:00:00Z",
+                records=[pr3],
+                regression_records=bad_unmerged,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

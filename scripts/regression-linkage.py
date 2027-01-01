@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline 7/30/90-day post-merge regression linkage engine (item 4.4 Scope A).
+"""7/30/90-day post-merge regression linkage engine (item 4.4).
 
 Links merged pull requests to post-merge reverts, regression fixes, reopened
 issues, and known deployment failures over exact 7, 30, and 90 UTC day windows.
@@ -10,8 +10,9 @@ Strictly separates:
   - privacy boundaries: inspects commit/PR/incident metadata only in memory and
     emits strictly structural references, reason codes, and SHA-256 digests.
 
-Strictly offline and read-only in Scope A (live read-only GitHub collection and
-observation-protocol.py integration are added in Scope B).
+Supports offline sanitized snapshots (--snapshot), strictly read-only live
+GitHub API collection (--live), and observation-protocol.py follow_up_escapes
+export (--format observation-escapes).
 """
 
 from __future__ import annotations
@@ -24,9 +25,11 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import quote
 
 
 SCHEMA_VERSION = 1
@@ -114,6 +117,15 @@ UNCERTAIN_INCIDENT_STATUSES = frozenset({"uncertain", "suspected", "unverified"}
 DISMISSED_INCIDENT_STATUSES = frozenset({"rejected", "dismissed", "false_positive", "invalid", "cancelled"})
 REQUIRED_SOURCE_KEYS = ("commits", "pull_requests", "issue_timelines", "deployments")
 CONF_RANK = {"confirmed": 3, "probable": 2, "uncertain": 1}
+DEFAULT_MAX_PAGES = 10
+API_TIMEOUT_SECONDS = 30
+API_PATH_RE = re.compile(
+    r"^repos/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+/"
+    r"(?:commits(?:/[0-9a-f]{40}/check-runs)?|pulls(?:/[1-9][0-9]{0,9}/files)?|"
+    r"issues/[1-9][0-9]{0,9}/events|deployments(?:/[1-9][0-9]{0,12}/statuses)?)"
+    r"(?:\?[A-Za-z0-9_=&%.:+-]+)?$"
+)
+DEPLOY_CHECK_NAME_RE = re.compile(r"(?i)\b(?:deploy|release|publish|rollout|promote|ship)\b")
 
 
 class LinkageError(RuntimeError):
@@ -1710,6 +1722,460 @@ def evaluate_pr_regressions(
 
 
 # ---------------------------------------------------------------------------
+# Read-only live GitHub collector & observation-protocol bridge (4.4 Scope B)
+# ---------------------------------------------------------------------------
+
+def _validate_api_path(path: str) -> str:
+    if (
+        not isinstance(path, str)
+        or not path
+        or ".." in path
+        or "\x00" in path
+        or any(ord(ch) < 32 for ch in path)
+        or not API_PATH_RE.fullmatch(path)
+    ):
+        raise LinkageError("invalid_api_path", "Refusing unsafe GitHub API path")
+    return path
+
+
+def _gh_api_get(path: str) -> tuple[Any, str | None]:
+    """Execute a strictly read-only GET via gh api; return (data, error_reason)."""
+    safe_path = _validate_api_path(path)
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--method", "GET", "--", safe_path],
+            capture_output=True,
+            text=True,
+            timeout=API_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "api_timeout"
+    except OSError:
+        return None, "gh_exec_error"
+    if proc.returncode != 0:
+        err = (proc.stderr or "").lower()
+        if "403" in err or "401" in err:
+            return None, "forbidden"
+        if "404" in err:
+            return None, "not_found"
+        return None, "api_error"
+    if len(proc.stdout.encode("utf-8")) > MAX_INPUT_BYTES:
+        return None, "response_too_large"
+    try:
+        return json.loads(proc.stdout), None
+    except (json.JSONDecodeError, RecursionError):
+        return None, "invalid_json"
+
+
+def _paginate_list(
+    path_template: str,
+    *,
+    max_pages: int,
+    api_get: Callable[[str], tuple[Any, str | None]],
+    stop_check: Callable[[list[dict[str, Any]]], bool] | None = None,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Paginate a GitHub REST list endpoint; return (items, available, truncated)."""
+    items: list[dict[str, Any]] = []
+    for page in range(1, max_pages + 1):
+        data, err = api_get(path_template.format(page=page))
+        if err is not None or not isinstance(data, list):
+            return items, False, False
+        page_objs = [row for row in data if isinstance(row, dict)]
+        items.extend(page_objs)
+        if len(data) < 100:
+            return items, True, False
+        if stop_check is not None and stop_check(page_objs):
+            return items, True, False
+    # Reached max_pages with a full 100-item page -> explicitly mark truncated!
+    return items, True, True
+
+
+def collect_repo_followup_live(
+    repo: str,
+    baselines: list[dict[str, Any]],
+    *,
+    evaluated_at: str,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    incidents: list[dict[str, Any]] | None = None,
+    api_get: Callable[[str], tuple[Any, str | None]] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Collect a sanitized post-merge repository follow-up snapshot via strictly read-only GitHub GETs."""
+    fetcher = api_get or _gh_api_get
+    collected_at = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    repo = validate_repo_slug(repo)
+    eval_dt = parse_ts(evaluated_at)
+    if eval_dt is None:
+        raise LinkageError("invalid_evaluated_at", "evaluated_at must be a valid UTC ISO-8601 timestamp")
+    if eval_dt > collected_at + timedelta(seconds=5):
+        raise LinkageError("evaluated_at_in_future", "Live evaluated_at cannot exceed current UTC collection time")
+    if not _is_int(max_pages) or max_pages < 1 or max_pages > 100:
+        raise LinkageError("invalid_max_pages", "max_pages must be between 1 and 100")
+
+    merged_targets = [
+        b for b in baselines
+        if isinstance(b, dict)
+        and str((b.get("repository") or {}).get("repo") or "").lower() == repo.lower()
+        and bool((b.get("pr") or {}).get("merged"))
+        and parse_ts((b.get("pr") or {}).get("merged_at")) is not None
+    ]
+    if not merged_targets:
+        return {
+            "schema_version": 1,
+            "repositories": {
+                repo: {
+                    "sources_available": {"commits": True, "pull_requests": True, "issue_timelines": True, "deployments": True},
+                    "truncated": {"commits": False, "pull_requests": False, "issue_timelines": False, "deployments": False},
+                    "target_pr_files": {},
+                    "commits": [],
+                    "pull_requests": [],
+                    "issue_timelines": {},
+                    "deployments": [],
+                    "deploy_check_runs": [],
+                    "incidents": list(incidents or []),
+                }
+            },
+        }
+
+    merged_dts: list[datetime] = []
+    for b in merged_targets:
+        mdt = parse_ts(b["pr"]["merged_at"])
+        assert mdt is not None
+        if eval_dt < mdt:
+            raise LinkageError("evaluated_at_before_merge", "evaluated_at cannot precede merged_at")
+        merged_dts.append(mdt)
+    earliest_merge = min(merged_dts)
+    latest_cutoff = min(
+        eval_dt,
+        max(mdt + timedelta(days=max(HORIZONS_DAYS)) for mdt in merged_dts),
+    )
+    since_iso = fmt_ts(earliest_merge) or ""
+    until_iso = fmt_ts(latest_cutoff) or ""
+
+    target_merge_shas = {
+        str(msha).lower()
+        for b in merged_targets
+        for msha in ((b.get("pr") or {}).get("merge_commit_sha"), (b.get("merge") or {}).get("merge_commit_sha"))
+        if isinstance(msha, str) and SHA_RE.fullmatch(msha.lower())
+    }
+    target_sha_prefixes: set[str] = {s[:7] for s in target_merge_shas}
+    for b in merged_targets:
+        hsha = (b.get("pr") or {}).get("head_sha")
+        if isinstance(hsha, str) and SHA_RE.fullmatch(hsha.lower()):
+            target_sha_prefixes.add(hsha.lower()[:7])
+        for rev in (b.get("revisions") or []):
+            if isinstance(rev, dict):
+                rsha = rev.get("head_sha")
+                if isinstance(rsha, str) and SHA_RE.fullmatch(rsha.lower()):
+                    target_sha_prefixes.add(rsha.lower()[:7])
+
+    # Determine target base branches (unique non-unknown base_refs).
+    base_refs = sorted({
+        str(b["pr"]["base_ref"]).strip()
+        for b in merged_targets
+        if isinstance((b.get("pr") or {}).get("base_ref"), str)
+        and str(b["pr"]["base_ref"]).strip()
+        and str(b["pr"]["base_ref"]).strip().lower() != UNKNOWN
+    })
+    if not base_refs:
+        default_br = (merged_targets[0].get("repository") or {}).get("default_branch")
+        if isinstance(default_br, str) and default_br.strip() and default_br.strip().lower() != UNKNOWN:
+            base_refs = [default_br.strip()]
+
+    # 1. Default-branch post-merge commits
+    commits_out: list[dict[str, Any]] = []
+    commits_avail = bool(base_refs)
+    commits_trunc = False
+    seen_commit_shas: set[str] = set()
+    for br in base_refs:
+        br_q = quote(br, safe="")
+        rows, ok, tr = _paginate_list(
+            f"repos/{repo}/commits?sha={br_q}&since={quote(since_iso, safe=':')}&until={quote(until_iso, safe=':')}&per_page=100&page={{page}}",
+            max_pages=max_pages,
+            api_get=fetcher,
+        )
+        if not ok:
+            commits_avail = False
+        if tr:
+            commits_trunc = True
+        for c in rows:
+            sha = c.get("sha")
+            if not isinstance(sha, str) or not SHA_RE.fullmatch(sha.lower()) or sha.lower() in seen_commit_shas:
+                continue
+            seen_commit_shas.add(sha.lower())
+            c_obj = c.get("commit") if isinstance(c.get("commit"), dict) else {}
+            committer = c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
+            author = c_obj.get("author") if isinstance(c_obj.get("author"), dict) else {}
+            msg = str(c_obj.get("message") or "")
+            subj, _, body = msg.partition("\n")
+            commits_out.append({
+                "sha": sha.lower(),
+                "committed_at": committer.get("date") or author.get("date"),
+                "subject": subj,
+                "body": body.lstrip("\n"),
+                "branch": br,
+            })
+
+    # 2. Pull requests updated since earliest_merge - 2d (2-day buffer protects moving sort boundaries)
+    pr_floor = earliest_merge - timedelta(days=2)
+    prs_raw, prs_avail, prs_trunc = _paginate_list(
+        f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={{page}}",
+        max_pages=max_pages,
+        api_get=fetcher,
+        stop_check=lambda page: bool(page) and (parse_ts(page[-1].get("updated_at")) or latest_cutoff) < pr_floor,
+    )
+    target_pr_nums = {int(b["pr"]["number"]) for b in merged_targets}
+    target_pr_files: dict[str, list[str]] = {}
+    for pnum in sorted(target_pr_nums):
+        f_rows, f_ok, _f_tr = _paginate_list(
+            f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
+            max_pages=min(max_pages, 5),
+            api_get=fetcher,
+        )
+        if f_ok:
+            target_pr_files[str(pnum)] = [
+                str(f["filename"]) for f in f_rows if isinstance(f.get("filename"), str)
+            ]
+
+    prs_out: list[dict[str, Any]] = []
+    seen_pr_nums: set[int] = set()
+    for p in prs_raw:
+        pnum = p.get("number")
+        if not _is_int(pnum) or pnum < 1 or pnum in seen_pr_nums:
+            continue
+        seen_pr_nums.add(pnum)
+        base_obj = p.get("base") if isinstance(p.get("base"), dict) else {}
+        p_merged_at = p.get("merged_at")
+        is_merged = bool(p_merged_at)
+        p_labels = [
+            str(lbl["name"]) for lbl in (p.get("labels") or [])
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+        ]
+        pr_entry: dict[str, Any] = {
+            "number": pnum,
+            "state": "merged" if is_merged else str(p.get("state") or "open").lower(),
+            "merged": is_merged,
+            "created_at": p.get("created_at"),
+            "merged_at": p_merged_at,
+            "merge_commit_sha": p.get("merge_commit_sha"),
+            "base_ref": base_obj.get("ref"),
+            "title": str(p.get("title") or ""),
+            "body": str(p.get("body") or ""),
+            "labels": p_labels,
+            "files": [],
+        }
+        # Fetch files for candidate non-target fix/revert PRs within window when PRs are bounded.
+        ev_t = parse_ts(p_merged_at) if is_merged else parse_ts(p.get("created_at"))
+        if pnum not in target_pr_nums and ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
+            combined_hint = f"{pr_entry['title']}\n{pr_entry['body']}"
+            combined_lower = combined_hint.lower()
+            if (
+                REVERT_TITLE_RE.match(pr_entry["title"])
+                or FIX_TITLE_RE.match(pr_entry["title"])
+                or bool(CAUSAL_GENERAL_RE.search(combined_hint))
+                or bool(FOLLOW_UP_FIX_RE.search(combined_hint))
+                or (set(lbl.lower() for lbl in p_labels) & (REGRESSION_LABELS | FIX_LABELS))
+                or any(f"#{tn}" in combined_hint for tn in target_pr_nums)
+                or any(pref in combined_lower for pref in target_sha_prefixes)
+            ):
+                pf_rows, pf_ok, _pf_tr = _paginate_list(
+                    f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
+                    max_pages=min(max_pages, 3),
+                    api_get=fetcher,
+                )
+                if pf_ok:
+                    pr_entry["files"] = [
+                        str(f["filename"]) for f in pf_rows if isinstance(f.get("filename"), str)
+                    ]
+        prs_out.append(pr_entry)
+
+    # 3. Linked issue timelines (same-repo and cross-repo!)
+    issue_candidates: set[tuple[str, int]] = set()
+    for b in merged_targets:
+        fu = b.get("follow_up") or {}
+        for li in (fu.get("linked_issues") or []):
+            if isinstance(li, dict) and _is_int(li.get("number")):
+                t_repo = str(li.get("repo") or repo).strip()
+                if REPO_SLUG_RE.fullmatch(t_repo):
+                    issue_candidates.add((t_repo, int(li["number"])))
+        for xr in (fu.get("cross_references") or []):
+            if isinstance(xr, dict) and xr.get("kind") == "issue" and _is_int(xr.get("number")):
+                t_repo = str(xr.get("repo") or repo).strip()
+                if REPO_SLUG_RE.fullmatch(t_repo):
+                    issue_candidates.add((t_repo, int(xr["number"])))
+
+    issue_timelines: dict[str, dict[str, Any]] = {}
+    for t_repo, inum in sorted(issue_candidates, key=lambda x: (x[0].lower(), x[1])):
+        ev_rows, ev_ok, ev_tr = _paginate_list(
+            f"repos/{t_repo}/issues/{inum}/events?per_page=100&page={{page}}",
+            max_pages=max_pages,
+            api_get=fetcher,
+        )
+        t_key = str(inum) if t_repo.lower() == repo.lower() else f"{t_repo.lower()}#{inum}"
+        filtered_evs = [
+            {
+                "id": e.get("id"),
+                "event": e.get("event"),
+                "created_at": e.get("created_at"),
+                "commit_id": e.get("commit_id"),
+            }
+            for e in ev_rows
+            if e.get("event") in ("closed", "reopened")
+        ]
+        issue_timelines[t_key] = {
+            "available": ev_ok,
+            "truncated": ev_tr,
+            "events": filtered_evs,
+        }
+
+    # 4. Deployments and their statuses scoped directly to target merge commit SHAs
+    deps_avail = True
+    deps_trunc = False
+    deps_out: list[dict[str, Any]] = []
+    seen_dep_ids: set[int] = set()
+    for msha in sorted(target_merge_shas):
+        deps_raw, ok_d, tr_d = _paginate_list(
+            f"repos/{repo}/deployments?sha={msha}&per_page=100&page={{page}}",
+            max_pages=max_pages,
+            api_get=fetcher,
+        )
+        if not ok_d:
+            deps_avail = False
+        if tr_d:
+            deps_trunc = True
+        for dep in deps_raw:
+            did = dep.get("id")
+            if not _is_int(did) or int(did) in seen_dep_ids:
+                continue
+            seen_dep_ids.add(int(did))
+            dsha = str(dep.get("sha") or msha).lower()
+            st_rows, st_ok, st_tr = _paginate_list(
+                f"repos/{repo}/deployments/{did}/statuses?per_page=100&page={{page}}",
+                max_pages=min(max_pages, 3),
+                api_get=fetcher,
+            )
+            if not st_ok:
+                deps_avail = False
+            if st_tr:
+                deps_trunc = True
+            for st in st_rows:
+                state = str(st.get("state") or "").lower()
+                if state in FAILED_DEPLOY_STATES:
+                    deps_out.append({
+                        "id": did,
+                        "sha": dsha,
+                        "environment": dep.get("environment") or st.get("environment") or UNKNOWN,
+                        "created_at": dep.get("created_at"),
+                        "status": state,
+                        "status_at": st.get("created_at") or st.get("updated_at") or dep.get("created_at"),
+                    })
+
+    # 5. Post-merge deploy/release check runs on target merge commit SHAs (paginated)
+    deploy_checks_out: list[dict[str, Any]] = []
+    dcr_avail = True
+    dcr_trunc = False
+    for msha in sorted(target_merge_shas):
+        fetched = 0
+        total_reported: int | None = None
+        for page in range(1, max_pages + 1):
+            data, err = fetcher(f"repos/{repo}/commits/{msha}/check-runs?per_page=100&page={page}")
+            if err is not None or not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
+                dcr_avail = False
+                break
+            if _is_int(data.get("total_count")):
+                total_reported = int(data["total_count"])
+            runs = [r for r in data["check_runs"] if isinstance(r, dict)]
+            fetched += len(runs)
+            for cr in runs:
+                concl = str(cr.get("conclusion") or "").lower()
+                name = str(cr.get("name") or "")
+                if concl in FAILED_CHECK_CONCLUSIONS and DEPLOY_CHECK_NAME_RE.search(name):
+                    deploy_checks_out.append({
+                        "id": cr.get("id"),
+                        "head_sha": msha,
+                        "name": name,
+                        "conclusion": concl,
+                        "started_at": cr.get("started_at"),
+                        "completed_at": cr.get("completed_at"),
+                    })
+            if len(runs) < 100 or (total_reported is not None and fetched >= total_reported):
+                break
+        else:
+            if total_reported is None or fetched < total_reported:
+                dcr_trunc = True
+
+    sources_available: dict[str, bool] = {
+        "commits": commits_avail,
+        "pull_requests": prs_avail,
+        "issue_timelines": True,
+        "deployments": deps_avail,
+        "deploy_check_runs": dcr_avail,
+    }
+    truncated_map: dict[str, bool] = {
+        "commits": commits_trunc,
+        "pull_requests": prs_trunc,
+        "issue_timelines": False,
+        "deployments": deps_trunc,
+        "deploy_check_runs": dcr_trunc,
+    }
+    return {
+        "schema_version": 1,
+        "repositories": {
+            repo: {
+                "sources_available": sources_available,
+                "truncated": truncated_map,
+                "target_pr_files": target_pr_files,
+                "commits": commits_out,
+                "pull_requests": prs_out,
+                "issue_timelines": issue_timelines,
+                "deployments": deps_out,
+                "deploy_check_runs": deploy_checks_out,
+                "incidents": list(incidents or []),
+            }
+        },
+    }
+
+
+def export_observation_escapes(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Export observation-protocol.py compatible follow_up_escapes envelope with separate uncertainty counts."""
+    eval_values = sorted({str(r.get("evaluated_at") or "") for r in records if r.get("evaluated_at")})
+    by_pr: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        repo = rec["repository"]["repo"]
+        num = rec["pr"]["number"]
+        pr_key = f"{repo.lower()}#{num}"
+        entry = {
+            "repo": repo,
+            "pr_number": num,
+            "evaluated_at": rec["evaluated_at"],
+            "follow_up_escapes": dict(rec["follow_up_escapes"]),
+            "probable_counts": {
+                f"{d}d": rec["windows"][f"d{d}"]["probable_count"] for d in HORIZONS_DAYS
+            },
+            "uncertain_counts": {
+                f"{d}d": rec["windows"][f"d{d}"]["uncertain_count"] for d in HORIZONS_DAYS
+            },
+            "incomplete_windows": list(rec["incomplete_windows"]),
+            "immature_windows": list(rec["immature_windows"]),
+            "regression_record_digest": rec["record_digest"],
+        }
+        if pr_key in by_pr:
+            if by_pr[pr_key] != entry:
+                raise LinkageError("duplicate_pr_record", f"Conflicting regression records for {pr_key}")
+            continue
+        by_pr[pr_key] = entry
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "record_kind": "observation_follow_up_escapes",
+        "evaluated_at": eval_values[0] if len(eval_values) == 1 else None,
+        "by_pr": by_pr,
+    }
+    _assert_no_privacy_leak(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Markdown formatting & CLI
 # ---------------------------------------------------------------------------
 
@@ -1762,14 +2228,44 @@ def _load_baseline_records(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _load_incidents_by_repo(path: Path) -> dict[str, list[dict[str, Any]]]:
+    raw = read_json_or_jsonl(path)
+    if isinstance(raw, dict):
+        out: dict[str, list[dict[str, Any]]] = {}
+        for k, v in raw.items():
+            rk = validate_repo_slug(k).lower()
+            if not isinstance(v, list) or any(not isinstance(x, dict) for x in v):
+                raise LinkageError("invalid_incidents_file", "Incidents map values must be lists of objects")
+            out[rk] = v
+        return out
+    if isinstance(raw, list):
+        out = {}
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict) or not isinstance(item.get("repo"), str):
+                raise LinkageError("invalid_incidents_file", f"incidents[{idx}] must be an object with repo")
+            rk = validate_repo_slug(item["repo"]).lower()
+            out.setdefault(rk, []).append(item)
+        return out
+    raise LinkageError("invalid_incidents_file", "Incidents file must be a JSON object or list")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Link post-merge reverts, regression fixes, reopened issues, and deployment failures over 7/30/90 days."
     )
     p.add_argument("--records", required=True, help="Path to delivery-baseline.py v1 JSON or JSONL records.")
-    p.add_argument("--snapshot", required=True, help="Path to sanitized post-merge repository follow-up snapshot JSON.")
-    p.add_argument("--evaluated-at", required=True, help="Explicit UTC ISO-8601 evaluation cutoff timestamp.")
-    p.add_argument("--format", choices=("json", "jsonl", "markdown"), default="json", help="Output format.")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--snapshot", help="Path to offline sanitized post-merge repository follow-up snapshot JSON.")
+    src.add_argument("--live", action="store_true", help="Collect follow-up snapshots via strictly read-only GitHub API calls.")
+    p.add_argument("--incidents", help="Optional sanitized deployment-incidents JSON/JSONL file (used with --live).")
+    p.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="Max 100-item API pages per source in --live mode (default 10).")
+    p.add_argument("--evaluated-at", help="Explicit UTC ISO-8601 cutoff (required with --snapshot; defaults to current UTC in --live mode).")
+    p.add_argument(
+        "--format",
+        choices=("json", "jsonl", "markdown", "observation-escapes"),
+        default="json",
+        help="Output format.",
+    )
     return p
 
 
@@ -1778,9 +2274,41 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         baselines = _load_baseline_records(Path(args.records))
-        snapshot = read_json_or_jsonl(Path(args.snapshot))
+        if args.live:
+            # Capture wall-clock collection time BEFORE reading live GitHub state and reject future cutoffs!
+            collected_now = datetime.now(timezone.utc)
+            evaluated_at = args.evaluated_at or fmt_ts(collected_now)
+            assert evaluated_at is not None
+            eval_parsed = parse_ts(evaluated_at)
+            if eval_parsed is None:
+                raise LinkageError("invalid_evaluated_at", "evaluated_at must be a valid UTC ISO-8601 timestamp")
+            if eval_parsed > collected_now + timedelta(seconds=5):
+                raise LinkageError("evaluated_at_in_future", "Live evaluated_at cannot exceed current UTC collection time")
+            incidents_by_repo = _load_incidents_by_repo(Path(args.incidents)) if args.incidents else {}
+            repos_seen = sorted({b["repository"]["repo"] for b in baselines}, key=str.lower)
+            combined_repos: dict[str, Any] = {}
+            for repo in repos_seen:
+                repo_baselines = [b for b in baselines if b["repository"]["repo"].lower() == repo.lower()]
+                snap_one = collect_repo_followup_live(
+                    repo,
+                    repo_baselines,
+                    evaluated_at=evaluated_at,
+                    max_pages=args.max_pages,
+                    incidents=incidents_by_repo.get(repo.lower()),
+                    now_utc=collected_now,
+                )
+                combined_repos.update(snap_one["repositories"])
+            snapshot: Any = {"schema_version": 1, "repositories": combined_repos}
+        else:
+            if args.incidents:
+                raise LinkageError("incidents_requires_live", "--incidents is only supported with --live")
+            if not args.evaluated_at:
+                raise LinkageError("missing_evaluated_at", "--evaluated-at is required with --snapshot")
+            evaluated_at = args.evaluated_at
+            snapshot = read_json_or_jsonl(Path(args.snapshot))
+
         results = [
-            evaluate_pr_regressions(base, snapshot, evaluated_at=args.evaluated_at)
+            evaluate_pr_regressions(base, snapshot, evaluated_at=evaluated_at)
             for base in baselines
         ]
         if args.format == "markdown":
@@ -1788,6 +2316,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.format == "jsonl":
             for rec in results:
                 sys.stdout.write(json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+        elif args.format == "observation-escapes":
+            sys.stdout.write(json.dumps(export_observation_escapes(results), indent=2, sort_keys=True, ensure_ascii=False) + "\n")
         else:
             payload: Any = results[0] if len(results) == 1 else results
             sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
