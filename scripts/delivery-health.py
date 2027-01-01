@@ -7,6 +7,8 @@ import subprocess
 
 
 HEARTBEAT_LIMIT = timedelta(hours=12)
+WEEKLY_CHECKPOINTS = tuple(f"week_{week}" for week in range(1, 5))
+CHECKPOINTS = ("preflight", "day_zero", *WEEKLY_CHECKPOINTS, "window_close")
 QUERY = """
 query CollectionHealth($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -137,16 +139,42 @@ def enumerate_repository(repo, protocol, start, cutoff, inclusive, obs, parse, g
         raise EnumerationError("invalid_independent_payload") from exc
 
 
-def due_checkpoint(state, now, parse, fmt):
-    start, end = parse(state["window"]["start"]), parse(state["window"]["end"])
-    history = state.get("health", {})
+def verified_history(history, parse):
+    """Read usable reports while leaving malformed checkpoint evidence in the ledger."""
+    if not isinstance(history, dict):
+        return {}, False
+
+    def readable(report):
+        if not isinstance(report, dict) or report.get("status") not in ("complete", "blocked"):
+            return False
+        if any(key in report and parse(report[key]) is None for key in ("due_at", "first_evaluated_at")):
+            return False
+        for key in ("stale_before_recovery", "missing_collectors_before_recovery"):
+            repos = report.get(key, [])
+            if not isinstance(repos, list) or any(not isinstance(repo, str) for repo in repos):
+                return False
+        attempted = report.get("repair_attempted", {})
+        return isinstance(attempted, dict) and all(
+            isinstance(numbers, list) and all(
+                isinstance(number, str) and 1 <= len(number) <= 10
+                and number.isascii() and number.isdecimal() and not number.startswith("0")
+                for number in numbers
+            ) for numbers in attempted.values()
+        )
+
+    usable = {name: report for name, report in history.items() if name in CHECKPOINTS and readable(report)}
+    return usable, len(usable) == len(history)
+
+
+def due_checkpoint(window, history, now, parse, fmt):
+    start, end = parse(window["start"]), parse(window["end"])
     if now < start:
         previous = history.get("preflight", {})
         if previous.get("status") == "complete":
             return None
         return {"checkpoint": "preflight", "due_at": previous.get("due_at", fmt(now)), "missed_checkpoints": []}
     schedule = [("day_zero", start)]
-    schedule.extend((f"week_{day // 7}", start + timedelta(days=day)) for day in (7, 14, 21, 28))
+    schedule.extend((name, start + timedelta(weeks=week)) for week, name in enumerate(WEEKLY_CHECKPOINTS, 1))
     schedule.append(("window_close", end))
     due = {name: fmt(at) for name, at in schedule if at <= now}
     if not due:
@@ -349,15 +377,20 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         observed = _observed_starts(bucket["pulls"], protocol, cutoff, inclusive, obs, parse, unavailable)
         if source is None:
             defects["independent_enumeration_failed"] = True
+            incomplete_total |= primary
         else:
             frozen_conflicts = {number for number, at in source["starts"].items()
                                  if number not in unavailable
                                  and _confirmed_exclusion(bucket["pulls"].get(number), at, state["window"], parse)}
             unknown["frozen_eligibility_conflicts"] += len(frozen_conflicts)
             known = {number: at for number, at in source["starts"].items() if number not in frozen_conflicts}
+            # A record frozen before a later label/scope change need not match current metadata.
+            unconfirmed = observed.keys() - known.keys()
             if primary:
                 independent_total += len(known)
+                incomplete_total |= bool(frozen_conflicts or source["unknown"] or unconfirmed)
             unknown["independent_eligibility"] += len(source["unknown"])
+            unknown["collector_starts_not_confirmed_independently"] += len(unconfirmed)
             missing = set(known) - set(observed)
             if missing:
                 defects["missing_starts"] = sorted(missing, key=int)
@@ -369,8 +402,6 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
             if mismatches:
                 defects["start_time_discrepancies"] = sorted(mismatches, key=int)
                 repair.setdefault(repo, set()).update(mismatches)
-            # A record frozen before a later label/scope change need not match current metadata.
-            unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
         for number, entry in bucket["pulls"].items():
             gaps = _record_gaps(entry, bucket, record_failure=corrupt.get(number), bad_capture=number in bad_captures)
@@ -402,8 +433,7 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
         "blockers": blockers,
         "expected_unknowns": dict(unknown),
         "independent_primary_starts": independent_total,
-        "independent_total_is_lower_bound": incomplete_total or bool(unknown["frozen_eligibility_conflicts"]) or
-        any(source is None or source["unknown"] for source in independent.values()),
+        "independent_total_is_lower_bound": incomplete_total,
         "sample_size_risk": independent_total < minimums["min_eligible_starts_total"] if now >= parse(state["window"]["start"]) else None,
         "cohorts": cohort_report,
     }, repair

@@ -705,6 +705,83 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(recovered["evaluated_at"], C.fmt_ts(restored_at))
         self.assertEqual(recovered["repair_attempted"], {REPO: ["1"]})
 
+    def test_malformed_checkpoint_history_isolated_across_restarts(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.window = C._window(self.protocol, START)
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        preflight = {"status": "complete"}
+        enumeration = {repo: {"starts": {}, "unknown": set()} for repo in (REPO, other)}
+        malformed = (None, [], {"preflight": preflight, "day_zero": None},
+                     {"preflight": preflight, "day_zero": {"status": "blocked", "first_evaluated_at": None}},
+                     {"preflight": preflight, "day_zero": {"status": "blocked", "repair_attempted": {REPO: [None]}}})
+        for history in malformed:
+            with self.subTest(history=history), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "ledger"
+                state = C.new_state(self.window, [REPO, other])
+                state["health"] = history
+                with C.locked_directory(path) as fd:
+                    C.save_state(path, fd, state)
+                args = ["--day-zero", START, "--state-dir", str(path)]
+                with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                        patch.object(C.INV, "collect_inventory", return_value=self.inventory), \
+                        patch.object(C, "datetime", Mock(wraps=datetime)) as clock, \
+                        patch.object(C, "updated_pulls", return_value={}), \
+                        patch.object(C.HEALTH, "collect_independent", return_value=enumeration) as enumerate_independent:
+                    for now in (NOW, NOW + timedelta(hours=1)):
+                        clock.now.return_value = now
+                        with redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(C.main(args), 2)
+                        self.assertTrue(json.loads(output.getvalue())["checkpoint_history_not_verified"])
+                        with C.locked_directory(path) as fd:
+                            current = C.read_state(fd)
+                        self.assertEqual(current["health"], history)
+                        for bucket in current["repositories"].values():
+                            self.assertEqual(bucket["scanned_through"], C.fmt_ts(now))
+                    enumerate_independent.assert_not_called()
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(C.main(args + ["--export-health"]), 0)
+                    expected = {"checkpoint_history_not_verified": True}
+                    if isinstance(history, dict):
+                        expected["preflight"] = preflight
+                        clock.now.return_value = C.parse_ts(START) + timedelta(days=7)
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(C.main(args), 2)
+                        with C.locked_directory(path) as fd:
+                            resumed_history = C.read_state(fd)["health"]
+                        self.assertEqual(resumed_history["day_zero"], history["day_zero"])
+                        self.assertEqual(resumed_history["week_1"]["missed_checkpoints"], ["day_zero"])
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+
+    def test_primary_lower_bound_ignores_uncertainty_outside_primary_scope(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = dict(
+            self.config, primary_exchange_cohort=False)
+        self.window = C._window(self.protocol, START)
+        state = C.new_state(self.window, [REPO, other])
+        state["repositories"][REPO]["pulls"]["1"] = self.observe(record(1))
+        primary = {"starts": {"1": START}, "unknown": set()}
+        for secondary in (None, {"starts": {}, "unknown": {"1"}}):
+            with self.subTest(secondary=secondary):
+                report, _ = C.HEALTH.reconcile(
+                    state, self.protocol, {REPO: primary, other: secondary}, NOW,
+                    C.OBS, C.BASE, C.LEDGER, C.valid_capture, C.parse_ts, C.fmt_ts)
+                self.assertEqual(report["independent_primary_starts"], 1)
+                self.assertFalse(report["independent_total_is_lower_bound"])
+                if secondary is None:
+                    self.assertTrue(report["blockers"][other]["independent_enumeration_failed"])
+                else:
+                    self.assertEqual(report["expected_unknowns"]["independent_eligibility"], 1)
+
+    def test_unconfirmed_frozen_primary_start_makes_count_a_lower_bound(self):
+        cutoff = C.parse_ts(START) + timedelta(hours=1)
+        report, repairs = self.health_report([self.observe(record(at=cutoff), now=cutoff)], cutoff, starts={})
+        self.assertEqual(report["independent_primary_starts"], 0)
+        self.assertTrue(report["independent_total_is_lower_bound"])
+        self.assertEqual(report["expected_unknowns"]["collector_starts_not_confirmed_independently"], 1)
+        self.assertEqual(report["blockers"], {})
+        self.assertEqual(repairs, {})
+
     def test_health_reports_digests_missing_repositories_and_cohort_attrition(self):
         state = C.new_state(self.window, [REPO])
         other = "mv2sa/other-fixture"
@@ -755,7 +832,8 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(report["sample_size_risk"])
         self.assertEqual(report["cohorts"], [])
         self.assertIsNone(state["repositories"][REPO]["scanned_through"])
-        self.assertEqual(C.HEALTH.due_checkpoint(state, NOW, C.parse_ts, C.fmt_ts)["checkpoint"], "day_zero")
+        self.assertEqual(C.HEALTH.due_checkpoint(self.window, state["health"], NOW,
+                                                 C.parse_ts, C.fmt_ts)["checkpoint"], "day_zero")
 
     def test_frozen_exclusion_does_not_mask_genuine_missing_start(self):
         synthetic = self.observe(record(labels=[{"name": "pilot:synthetic"}]))

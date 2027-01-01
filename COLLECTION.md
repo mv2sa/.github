@@ -111,6 +111,8 @@ PR's revision at the cutoff, and a later read cannot verify a closed PR's close-
 Interim checks can assess an open PR's pair at the time of its fresh snapshot, before window close.
 Current GitHub metadata cannot always confirm eligibility frozen before a
 retarget or label change, so those cases stay unknown rather than becoming false missing starts.
+The independent primary-start count is a lower bound when eligibility or enumeration is uncertain
+in a repository counted toward that total, including when a frozen start cannot be confirmed.
 Recorded benchmark failures without a matching successful retry count toward attrition. A new
 snapshot cannot re-certify historical references from a digest-invalid record.
 Sample risk and expected unknowns are reported without failing the run.
@@ -118,5 +120,7 @@ Sample risk and expected unknowns are reported without failing the run.
 `--export-health` emits checkpoint reports for private inspection. The report data shares the
 ledger's existing expiry. Every collector run checks retained digests, even after the final
 checkpoint. The export includes unresolved integrity failures found between checkpoints.
+A malformed checkpoint is retained privately and omitted from the export. The collector reports
+`checkpoint_history_not_verified` and continues ordinary repository scans and unaffected checkpoints.
 A recreated repository ledger or a later PR read cannot certify missing historical evidence.
 No additional scheduler, storage, or review dispatch is required.
