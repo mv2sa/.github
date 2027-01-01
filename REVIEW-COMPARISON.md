@@ -72,7 +72,8 @@ the report checks bindings, not the authenticity of user-supplied files.
   exact eligibility and result identity are necessary; heads or check success
   alone cannot establish scope. For prospective cases also supply the frozen
   `observation_baseline` from item 3.7 and the collector's `observation` delivery
-  record for each case, including the protocol-bound start. A `compromised_pair`
+  record for each case, including the protocol-bound start. Later labels do not
+  rewrite the frozen start. A `compromised_pair`
   stays in attrition. Pilots, fixtures, pre-window starts and retired CodeAnt do
   not contribute prospective pairs. CodeAnt remains identifiable in history.
 - Optional `response` and `billing` carry the same result and subject binding
@@ -102,7 +103,7 @@ configured and requested routes. A resolved alias change makes new strata; the
 last and next observations bound an uncertain change interval without backfilling
 any intervening observations. An optional `intervention_history` manifest from
 [3.8](INTERVENTION_HISTORY.md) contributes dated, applicable policy, prompt,
-routing and effort changes. Pairs spanning a material change or telemetry gap
+routing and effort changes. Prospective pairs need that manifest. Pairs spanning a material change or telemetry gap
 stay uncertain. Unrelated revisions do not split the treatment.
 
 Finding counts use 3.2's coverage and event IDs; excluded or missing markers

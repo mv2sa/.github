@@ -116,25 +116,26 @@ def prospective_start(case, subject, protocol, baseline):
     window = baseline["window"]
     start, end = timestamp(window["start_utc"]), timestamp(window["end_utc"])
     at = timestamp(obs["eligible_start_at"])
-    if OP["start_exclusion"](obs, protocol["eligible_starts"], set(protocol["exclusions"]["excluded_labels"]), cutoff=end):
-        return "excluded"
-    if (at is None or obs["start_ambiguous"] or obs["base_branch_unknown"]
-            or obs["changed_files"] is None or obs["total_lines"] is None):
+    if at is None or obs["start_ambiguous"]:
         return "unknown"
     if not start <= at < end:
         return "excluded"
     frozen = (record.get("collection_evidence") or {}).get("start") or {}
     if (frozen.get("protocol_digest") != baseline["protocol_digest"] or frozen.get("window_start") != window["start_utc"]
-            or frozen.get("eligibility") != "eligible" or timestamp(frozen.get("at")) != at):
+            or timestamp(frozen.get("at")) != at):
         return "unknown"
-    return "eligible"
+    if frozen.get("eligibility") == "eligible":
+        return "eligible"
+    return "excluded" if frozen.get("eligibility") in {
+        "pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff",
+        "observed_non_primary", "historical_feasibility", "post_window",
+    } else "unknown"
 
 
 def reconcile_start(case, subject, spec, protocol, baseline):
     """Reuse #63 eligibility; scope/independence still need per-result evidence."""
     synthetic = spec["population"] == "synthetic"
-    pilot = (spec["trigger"] == "qualification" or case.get("pilot_or_synthetic", False) is not False
-             or set(case["evidence"].get("labels", [])) & {"pilot:synthetic", "test:smoke"})
+    pilot = spec["trigger"] == "qualification" or case.get("pilot_or_synthetic", False) is not False
     if synthetic:
         return "eligible" if case.get("synthetic") is True else "unknown"
     if case.get("synthetic", False) is not False or spec["population"] == "prospective" and pilot:
@@ -351,12 +352,12 @@ def intervention_regime(history, subject, spec, arms):
     def affected(repos):
         return any(item.lower() in (repo, "*") for item in repos)
 
-    relevant_scopes = {f"policy:{spec['policy_cohort']}", *(f"reviewer:{arm['reviewer']}" for arm in arms)}
+    reviewers = {f"reviewer:{arm['reviewer']}" for arm in arms}
     relevant = []
     for change in history["interventions"]:
-        scoped = {name for name in change["affected_cohorts"] if name.startswith(("policy:", "reviewer:"))}
+        scoped = {name for name in change["affected_cohorts"] if name.startswith("reviewer:")}
         if (change["splits_window"] and affected(change["affected_repositories"])
-                and (not scoped or scoped & relevant_scopes)
+                and (not scoped or scoped & reviewers)
                 and MATERIAL_CHANGES.intersection(change["change_categories"])):
             relevant.append(change)
     uncertain = any(affected(gap["affected_repositories"]) and timestamp(gap["start_utc"]) <= end
@@ -452,6 +453,10 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
     levels = (spec.get("control_level", spec["level"]), spec["level"])
     if any(level not in arm["attribution"] for arm, level in zip(arms, levels)):
         return {**result, "status": "insufficient_attribution"}
+    if spec["population"] == "prospective" and (history is None
+            or history["window"]["start_utc"] != baseline["window"]["start_utc"]
+            or history["window"]["end_utc"] != baseline["window"]["end_utc"]):
+        return {**result, "status": "uncertain_intervention"}
     regime, uncertain = intervention_regime(history, subject, spec, arms)
     if uncertain:
         return {**result, "status": "uncertain_intervention"}

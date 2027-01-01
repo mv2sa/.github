@@ -373,7 +373,7 @@ class ComparisonTests(unittest.TestCase):
     def test_material_intervention_splits_matching_without_relabeling_history(self):
         history = runpy.run_path(str(ROOT / "scripts/intervention-history.py"))
         revision = dict(workflow="pr-review.yml", affected_repositories=["mv2sa/example"],
-                        affected_cohorts=["policy:frozen"])
+                        affected_cohorts=["policy:infrastructure"])
         unrelated = dict(revision, affected_repositories=["mv2sa/unrelated"])
         sample = bundle(case(1, 1), case(2, 2), case(3, 3))
         sample["intervention_history"] = history["build_intervention_history"](workflow_revisions=[
@@ -426,6 +426,12 @@ class ComparisonTests(unittest.TestCase):
         record_digest = COMPARE["evidence_module"]("delivery-baseline.py")["record_digest"]
         record["record_digest"] = record_digest(record)
         c["observation"] = record
+        sample["intervention_history"] = COMPARE["evidence_module"]("intervention-history.py")["build_intervention_history"](
+            window_start_utc=baseline["window"]["start_utc"], window_end_utc=baseline["window"]["end_utc"],
+            policy_snapshots=[dict(timestamp_utc=utc(day), repositories={"mv2sa/.github": dict(
+                review_policy="frozen", workflow_pins={"pr-review.yml": "a" * 40})}) for day in (1, 8, 15, 22, 29)],
+            platform_evidence=[dict(repo="mv2sa/.github", reviewer="copilot", timestamp_utc=utc(2, 3))],
+        )
 
         def outcome():
             return analyze(sample)["cohorts"]["baseline"]["pairs"][0]
@@ -434,6 +440,14 @@ class ComparisonTests(unittest.TestCase):
         for arm in c["arms"]:
             arm["witness"].update(repo=evidence["repo"], source="review_context_attestation")
         self.assertEqual(outcome()["status"], "matched")
+        record["pr"]["labels"] = evidence["labels"] = ["test:smoke"]
+        record["record_digest"] = record_digest(record)
+        self.assertEqual(outcome()["eligibility"], "eligible")
+        record["collection_evidence"]["start"]["eligibility"] = "pilot_or_synthetic"
+        record["record_digest"] = record_digest(record)
+        self.assertEqual(outcome()["eligibility"], "excluded")
+        record["collection_evidence"]["start"]["eligibility"] = "eligible"
+        record["record_digest"] = record_digest(record)
         c["integrity"]["headOnlyEvidence"]["nativeReviews"] = []
         self.assertEqual(outcome()["arms"][0]["status"], "unreconciled_result")
         record["pr"]["draft"] = True
