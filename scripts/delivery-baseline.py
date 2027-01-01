@@ -961,6 +961,21 @@ def _resolve_bot_login(review_bot: str | None, central_reviewer: dict[str, Any] 
     return None
 
 
+def _comment_edited_at(comment: dict[str, Any]) -> str | None:
+    submitted = comment.get("created_at")
+    edited_at = comment.get("_graphql_last_edited_at") or comment.get("last_edited_at")
+    if isinstance(edited_at, str) and edited_at:
+        return edited_at
+    updated_at = comment.get("updated_at")
+    if (
+        isinstance(submitted, str)
+        and isinstance(updated_at, str)
+        and updated_at != submitted
+    ):
+        return updated_at
+    return None
+
+
 def _parse_trusted_review_comment_meta(
     comment: dict[str, Any],
     trusted_bots: set[str],
@@ -1059,19 +1074,18 @@ def collect_review_evidence_from_payloads(
         if status == "none":
             continue
         if status == "invalid" or meta is None:
-            invalid.append(dict(id=comment.get("id"), reason="malformed_review_meta"))
+            submitted = comment.get("created_at")
+            edited_at = _comment_edited_at(comment)
+            invalid.append(dict(
+                id=comment.get("id"),
+                actor="custom",
+                submitted=submitted,
+                **({"editedAt": edited_at} if isinstance(edited_at, str) and edited_at else {}),
+                reason="malformed_review_meta",
+            ))
             continue
         head, verdict = meta["head"], meta["verdict"]
-        prov_match = re.search(
-            r"\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$",
-            body,
-        )
-        prov: Any = None
-        if prov_match:
-            try:
-                prov = json.loads(prov_match[1])
-            except json.JSONDecodeError:
-                prov = ""
+        prov: Any = REV._comment_provenance(body)
         path = REV.route(prov, meta)
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
@@ -1100,6 +1114,28 @@ def collect_review_evidence_from_payloads(
             provenance=path["status"],
             route=path,
         )
+        complete_metadata_revision = all(
+            isinstance(value, str) and value
+            for value in (row.get("head"), row.get("baseSha"), row.get("base"))
+        )
+        invalid_route = path["status"] not in ("absent", "present")
+        unbound_route = (
+            path["status"] == "present"
+            and complete_metadata_revision
+            and not REV._positive_decision_route_valid(row)
+        )
+        if invalid_route or unbound_route:
+            edited_at = _comment_edited_at(comment)
+            invalid.append(dict(
+                id=comment.get("id"),
+                actor="custom",
+                submitted=comment.get("created_at"),
+                **({"editedAt": edited_at} if edited_at else {}),
+                reason=(
+                    f"invalid_review_provenance_{path['status']}"
+                    if invalid_route else "unbound_review_provenance"
+                ),
+            ))
         if cov is not None:
             row["coverage"] = cov
         if bound.get("handled_comment_id"):

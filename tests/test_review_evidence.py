@@ -322,6 +322,21 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(result["reportRevisionTuples"], [])
         self.assertEqual(result["invalid"][0]["reason"], "edited_publisher_comment")
 
+    def test_markerless_edited_publisher_comment_remains_invalid(self):
+        edited = comment(55, meta(), prov())
+        edited["body"] = "Review content removed"
+        edited["updated_at"] = AFTER
+        edited["_graphql_last_edited_at"] = AFTER
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["invalid"], [{
+            "id": 55,
+            "actor": "custom",
+            "submitted": BEFORE,
+            "editedAt": AFTER,
+            "reason": "edited_publisher_comment",
+        }])
+
     def test_identity_conflict_rejects_provenance_credit_and_retains_declared_model(self):
         row = run_collect([comment(1, meta(succeededModel="azure/sol"),
                                    prov(trigger="benchmark", handled_comment_id=5))])["evidence"][0]
@@ -335,6 +350,73 @@ class RouteEvidence(unittest.TestCase):
         self.assertNotIn("trigger", row)
         self.assertNotIn("handledCommentId", row)
         self.assertIsNot(row["benchmark"], True)
+
+    def test_provenance_coverage_conflicts_reject_approval_in_both_directions(self):
+        for metadata_coverage, provenance_coverage in (
+            ("COMPLETE", "INCOMPLETE"),
+            ("INCOMPLETE", "COMPLETE"),
+        ):
+            with self.subTest(
+                metadata_coverage=metadata_coverage,
+                provenance_coverage=provenance_coverage,
+            ):
+                result = run_collect([comment(
+                    60,
+                    meta(coverage=metadata_coverage),
+                    prov(coverage=provenance_coverage),
+                )])
+                row = result["evidence"][0]
+                self.assertEqual(row["route"]["status"], "conflict")
+                self.assertIn(
+                    "coverage_differs_from_meta",
+                    row["route"]["conflicts"],
+                )
+                self.assertFalse(
+                    reconstruct(result, [], [])["atMerge"]["approvedOnFinal"]
+                )
+
+    def test_invalid_route_approvals_cannot_establish_or_clear_approval(self):
+        malformed_approval = comment(
+            2, meta(), "{not-json}", created="2026-01-01T18:00:00Z"
+        )
+        invalid_approvals = (
+            comment(
+                3,
+                meta(verdict="approved"),
+                prov(verdict="needs-changes"),
+                created="2026-01-01T20:00:00Z",
+            ),
+            comment(
+                4,
+                meta(),
+                prov(base_sha="e" * 40),
+                created="2026-01-01T20:00:00Z",
+            ),
+            comment(
+                5,
+                meta(),
+                prov(head_sha=None),
+                created="2026-01-01T20:00:00Z",
+            ),
+        )
+        for invalid_approval in invalid_approvals:
+            with self.subTest(comment_id=invalid_approval["id"]):
+                evidence = run_collect([
+                    comment(1, meta(), prov(), created=BEFORE),
+                    malformed_approval,
+                    invalid_approval,
+                ])
+                reconstruction = reconstruct(evidence, [], [])
+                self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+                invalid_row = next(
+                    row for row in evidence["evidence"]
+                    if row["id"] == invalid_approval["id"]
+                )
+                self.assertIn(
+                    invalid_row["provenance"],
+                    ("conflict", "unbound"),
+                )
 
     def test_malformed_route_types_mark_provenance_malformed(self):
         for bad in (prov(attempts=3), prov(configured="x"), prov(attempts=["bad"]), prov(succeeded="openai/astra")):
@@ -1227,6 +1309,59 @@ class BlockerRegressions(unittest.TestCase):
         # Config lookup error -> unverified
         with patch("subprocess.check_output", side_effect=[json.dumps([]), subprocess.CalledProcessError(1, "gh")]):
             self.assertEqual(resolve_review_bot("mv2sa/a")["status"], "unverified")
+
+    def test_single_pr_cli_resolves_default_publisher_and_surfaces_identity_gap(self):
+        globals_ = MOD["main"].__globals__
+        calls = []
+        output = {}
+
+        def collect_for_bot(repo, number, review_bot):
+            calls.append((repo, number, review_bot))
+            return dict(repo=repo, number=number, evidence=[])
+
+        def capture_print(value, **_kwargs):
+            output["json"] = value
+
+        for central, expected_gap in (
+            (
+                dict(
+                    status="configured",
+                    login="spell-decomposer[bot]",
+                    source="repo_workflow",
+                ),
+                None,
+            ),
+            (
+                dict(
+                    status="unverified",
+                    login=None,
+                    source="central_variable",
+                    reason="central_app_client_id_without_verified_login",
+                ),
+                "central_reviewer_identity_unverified",
+            ),
+        ):
+            with self.subTest(status=central["status"]):
+                calls.clear()
+                output.clear()
+                with patch.dict(
+                    globals_,
+                    {
+                        "resolve_review_bot": lambda _repo, _login, central=central: central,
+                        "collect": collect_for_bot,
+                    },
+                ), patch("sys.argv", ["review-evidence.py", "mv2sa/example", "7"]), patch(
+                    "builtins.print", capture_print
+                ):
+                    MOD["main"]()
+                result = json.loads(output["json"])
+                self.assertEqual(calls, [("mv2sa/example", 7, central["login"])])
+                self.assertEqual(result["centralReviewer"], central)
+                if expected_gap:
+                    self.assertEqual(result["evidenceGaps"], [expected_gap])
+                    self.assertTrue(result["incomplete"])
+                else:
+                    self.assertNotIn("evidenceGaps", result)
 
     def test_blocker6_and_7_invalid_unverified_and_stale_gaps_propagate_to_report(self):
         # Conflict in route evidence is not credited as modelKnown

@@ -22,6 +22,12 @@ INLINE_WRAPPER = re.compile(
     r"^Spell Decomposer attached \d+ inline blocker annotation\(s\) for HEAD `[0-9a-f]{7,40}`\.?$"
 )
 FINDINGS_MARKER_PREFIX = "pr-review-findings:v1"
+ASSIGNMENT_RECEIPT_RE = re.compile(
+    r"^<!-- mv2sa-assignment:\d+:\d+:v1:[a-z0-9-]+ -->"
+)
+DISPATCH_RECEIPT_RE = re.compile(
+    r"^<!-- mv2sa-dispatch:\d+:\d+:v1:[a-z0-9-]+:[0-9a-f]{64} -->"
+)
 FINDING_CATEGORIES = {
     "correctness",
     "security",
@@ -94,7 +100,37 @@ def _configured_review_bot(value, source):
 
 
 def approved(row):
-    return str(row["state"]).lower() == "approved" and not _is_incomplete_row(row)
+    return (
+        str(row["state"]).lower() == "approved"
+        and not _is_incomplete_row(row)
+        and _positive_decision_route_valid(row)
+    )
+
+
+def _positive_decision_route_valid(row):
+    """Allow absent legacy routes, but never credit disputed custom provenance."""
+    if row.get("source") != "comment" and row.get("actor") != "custom":
+        return True
+    if "provenance" not in row and "route" not in row:
+        return True
+    route_data = row.get("route")
+    route_status = route_data.get("status") if isinstance(route_data, dict) else None
+    provenance = row.get("provenance")
+    if route_status == "absent" and provenance in (None, "absent"):
+        return True
+    if route_status != "present" or provenance not in (None, "present"):
+        return False
+    binding = route_data.get("revisionBinding")
+    return (
+        isinstance(binding, dict)
+        and all(
+            isinstance(row.get(key), str) and bool(row[key])
+            for key in ("head", "baseSha", "base")
+        )
+        and binding.get("headSha") == row.get("head")
+        and binding.get("baseSha") == row.get("baseSha")
+        and binding.get("baseRef") == row.get("base")
+    )
 
 
 def approved_on(final, unresolved_dismissals=False):
@@ -112,6 +148,10 @@ def approved_on(final, unresolved_dismissals=False):
             and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
             and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
+            and (
+                str(r["state"]).lower() in BLOCKING_STATES
+                or _positive_decision_route_valid(r)
+            )
         ),
         key=lambda r: (r["submitted"], r["id"]),
     ):
@@ -189,6 +229,11 @@ def route(prov, meta):
             status = "malformed"
         elif suc is not None and not _valid_model_dict(suc):
             status = "malformed"
+        elif prov.get("coverage") is not None and (
+            not isinstance(prov.get("coverage"), str)
+            or prov["coverage"].upper() not in ("COMPLETE", "INCOMPLETE")
+        ):
+            status = "malformed"
 
     configured, attempts, succeeded = [], [], None
     if status == "present":
@@ -198,9 +243,23 @@ def route(prov, meta):
         if succeeded and declared and succeeded["provider"] != UNKNOWN and succeeded["model"] != UNKNOWN:
             if declared != f"{succeeded['provider']}/{succeeded['model']}":
                 conflicts.append("succeeded_model_differs_from_meta")
-        for prov_key, meta_key in (("round", "round"), ("mode", "mode"), ("verdict", "verdict")):
+        for prov_key, meta_key in (
+            ("base_ref", "base"),
+            ("base_sha", "baseSha"),
+            ("round", "round"),
+            ("mode", "mode"),
+            ("verdict", "verdict"),
+        ):
             if prov.get(prov_key) is not None and meta.get(meta_key) is not None and prov[prov_key] != meta[meta_key]:
                 conflicts.append(f"{prov_key}_differs_from_meta")
+        prov_coverage = prov.get("coverage")
+        meta_coverage = meta.get("coverage")
+        if (
+            isinstance(prov_coverage, str)
+            and isinstance(meta_coverage, str)
+            and prov_coverage.upper() != meta_coverage.upper()
+        ):
+            conflicts.append("coverage_differs_from_meta")
         if conflicts:
             status = "conflict"
             configured, attempts, succeeded = [], [], None
@@ -238,6 +297,26 @@ def route(prov, meta):
         fallback=fallback,
         conflicts=conflicts,
     )
+
+
+def _comment_provenance(body):
+    """Parse one workflow provenance footer; distinguish absence from malformed evidence."""
+    if not isinstance(body, str):
+        return None
+    marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
+    if not marker_count:
+        return None
+    match = re.search(
+        r'\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n'
+        r'<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$',
+        body,
+    )
+    if marker_count != 1 or not match:
+        return ""
+    try:
+        return json.loads(match[1])
+    except (json.JSONDecodeError, RecursionError):
+        return ""
 
 
 def _canon(value):
@@ -741,6 +820,48 @@ def _recognizable_review_report(body):
     )
 
 
+def _independently_identified_receipt(body):
+    if not isinstance(body, str):
+        return False
+    body = body.replace("\r\n", "\n")
+    return bool(
+        ASSIGNMENT_RECEIPT_RE.match(body)
+        or DISPATCH_RECEIPT_RE.match(body)
+    )
+
+
+def _comment_has_edit_signal(comment):
+    if not isinstance(comment, dict):
+        return False
+    if comment.get("_commentEditStatusKnown") is True:
+        if isinstance(comment.get("_commentLastEditedAt"), str) and comment[
+            "_commentLastEditedAt"
+        ]:
+            return True
+    created = comment.get("created_at")
+    updated = comment.get("updated_at")
+    return (
+        isinstance(created, str)
+        and isinstance(updated, str)
+        and created != updated
+    )
+
+
+def _comment_edit_time(comment, edit_statuses, comment_key):
+    if (
+        edit_statuses is not None
+        and comment_key in edit_statuses
+        and isinstance(edit_statuses[comment_key], str)
+        and edit_statuses[comment_key]
+    ):
+        return edit_statuses[comment_key]
+    if _comment_has_edit_signal(comment):
+        updated = comment.get("updated_at")
+        if isinstance(updated, str) and updated:
+            return updated
+    return None
+
+
 def _comment_edit_statuses(repo, number):
     """Return authoritative GraphQL edit timestamps keyed by opaque REST node ID."""
     owner, name = repo.split("/", 1)
@@ -867,32 +988,38 @@ def collect(repo, number, review_bot=None):
         comment_key = comment.get("node_id")
         if not isinstance(comment_key, str) or not comment_key:
             comment_key = None
-        if not _comment_is_unedited(
-            dict(
-                comment,
-                _commentEditStatusKnown=(
-                    comment_edit_statuses is not None and comment_key in comment_edit_statuses
-                ),
-                _commentLastEditedAt=(
-                    comment_edit_statuses.get(comment_key)
-                    if comment_edit_statuses is not None and comment_key in comment_edit_statuses
-                    else None
-                ),
-            )
-        ):
-            if recognizable_report:
+        edit_status_known = (
+            comment_edit_statuses is not None and comment_key in comment_edit_statuses
+        )
+        annotated_comment = dict(
+            comment,
+            _commentEditStatusKnown=edit_status_known,
+            _commentLastEditedAt=(
+                comment_edit_statuses.get(comment_key)
+                if edit_status_known else None
+            ),
+        )
+        if not _comment_is_unedited(annotated_comment):
+            if recognizable_report or (
+                not _independently_identified_receipt(body)
+                and _comment_has_edit_signal(annotated_comment)
+            ):
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
                     submitted=comment.get("created_at"),
-                    editedAt=(
-                        comment_edit_statuses.get(comment_key)
-                        if comment_edit_statuses is not None and comment_key in comment_edit_statuses
-                        else None
+                    **(
+                        {"editedAt": edited_at}
+                        if (
+                            edited_at := _comment_edit_time(
+                                comment, comment_edit_statuses, comment_key
+                            )
+                        )
+                        else {}
                     ),
                     reason=(
                         "comment_edit_status_unavailable"
-                        if comment_edit_statuses is None or comment_key not in comment_edit_statuses
+                        if not edit_status_known
                         else "edited_publisher_comment"
                     ),
                 ))
@@ -921,22 +1048,7 @@ def collect(repo, number, review_bot=None):
                 reason="malformed_review_meta",
             ))
             continue
-        provenance_marker_count = len(re.findall(
-            r"<!--\s*pr-review-provenance:v1\b", body
-        ))
-        prov_match = re.search(
-            r'\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^\n]*\} -->\s*$',
-            body,
-        )
-        prov = None
-        if provenance_marker_count:
-            if provenance_marker_count != 1 or not prov_match:
-                prov = ""
-            else:
-                try:
-                    prov = json.loads(prov_match[1])
-                except (json.JSONDecodeError, RecursionError):
-                    prov = ""
+        prov = _comment_provenance(body)
         path = route(prov, meta)
         metadata_revision = (
             meta.get("head"), meta.get("baseSha"), meta.get("base")
@@ -970,7 +1082,27 @@ def collect(repo, number, review_bot=None):
                     kind=meta.get("kind"),
                     benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,
-                   provenance=path["status"], route=path)
+                    provenance=path["status"], route=path)
+        complete_metadata_revision = all(
+            isinstance(value, str) and value
+            for value in (row.get("head"), row.get("baseSha"), row.get("base"))
+        )
+        invalid_route = path["status"] not in ("absent", "present")
+        unbound_route = (
+            path["status"] == "present"
+            and complete_metadata_revision
+            and not _positive_decision_route_valid(row)
+        )
+        if invalid_route or unbound_route:
+            invalid.append(dict(
+                id=comment["id"],
+                actor="custom",
+                submitted=comment.get("created_at"),
+                reason=(
+                    f"invalid_review_provenance_{path['status']}"
+                    if invalid_route else "unbound_review_provenance"
+                ),
+            ))
         if cov is not None:
             row["coverage"] = cov
         if bound.get("handled_comment_id"):
@@ -1340,10 +1472,11 @@ def reconstruct(evidence, statuses, label_events):
             ),
             invalidPublisherComments=invalid_publisher_comments,
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
-                                                  for r in scoped if r["head"] == h])
+                                                   for r in scoped if r["head"] == h])
                             for h in dict.fromkeys(r["head"] for r in scoped if r["head"] != head)],
             staleApprovals=[_ref(r) for r in scoped
-                            if approved(r) and (r["head"] != head or r["current"] is False)])
+                            if str(r["state"]).lower() == "approved"
+                            and (r["head"] != head or r["current"] is False)])
 
     latest = view(None, base_ref)
     if not merged_at:
@@ -1692,7 +1825,19 @@ def main():
             entries.append((result, result["reconstruction"]))
         print(json.dumps(report(entries, central_reviewer=central), indent=2))
     else:
-        print(json.dumps((at_merge if args.at_merge else collect)(args.repo, args.number, args.review_bot), indent=2))
+        central = resolve_review_bot(args.repo, args.review_bot)
+        result = (at_merge if args.at_merge else collect)(
+            args.repo, args.number, central.get("login")
+        )
+        result["centralReviewer"] = central
+        if central.get("status") != "configured":
+            result["evidenceGaps"] = [
+                "central_reviewer_identity_unverified"
+                if central.get("status") == "unverified"
+                else "central_reviewer_not_configured"
+            ]
+            result["incomplete"] = True
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

@@ -117,17 +117,23 @@ never prints PR, review, annotation or check text.
   Native review IDs, actors, commits and states are checked against a later read; failure evidence
   from both report reads is reconciled by stable ID against that final read. Unmatched or conflicting
   failures remain visible with an evidence-gap reason rather than being dropped or duplicated.
-  Report identities seen on only one of the two collector reads are retained as an evidence gap; a
-  newly observed same-revision blocker or later malformed/edited publisher report also invalidates
-  older current-head approval and scope credit. Native reviews appearing only on the second read
-  are retained as head-only evidence and cannot earn exact-revision completion.
+  Report identities seen on only one of the two collector reads are retained as an evidence gap.
+  Recognizable reports and unclassified edited comments from the intermediate raw comment snapshot
+  are also kept as unverified observations; a newly observed same-revision blocker or later
+  malformed/edited publisher report invalidates older current-head approval and scope credit.
+  Independently identified assignment and dispatch receipts are not review blockers. Native review
+  IDs from both parser reads are checked against the final platform read, including publisher,
+  commit, state, wrapper and failure identity. Missing, dismissed or conflicting final records do
+  not count as completions. Native reviews seen only on a later read are retained as head-only
+  evidence and cannot earn exact-revision completion.
 - **Report identity is rechecked against the platform comment.** The report/advisory marker,
   verdict, head, base ref, base SHA, mode and round must match the upstream evidence parsed from the
   same comment ID. Only supported verdicts and well-typed optional revision metadata are accepted.
   The upstream parser is run again on a later read, so a removed report heading,
   changed route provenance or changed PR head/base tuple also invalidates credit. A malformed
-  provenance footer is not treated as legacy absence. When route provenance is present, its head,
-  base SHA and base ref must match the report and remain stable across reads. Missing or edited
+  provenance footer, duplicate footer or provenance/metadata coverage conflict is not treated as
+  legacy absence. When route provenance is present, its head, base SHA, base ref and any declared
+  coverage must match the report and remain stable across reads. Missing or edited
   metadata is excluded from completion and scope credit. The collector joins GraphQL comment IDs
   to REST `node_id` values and requires a present, null `lastEditedAt` field with no GraphQL errors,
   in addition to matching REST `created_at` and `updated_at`, before trusting an App comment. This
@@ -167,13 +173,16 @@ checks are exposed separately as `unboundChecks`; check annotations are used onl
 verified check identity and advertised annotation count reconcile. Native reviews, checks, failures
 and starts that lack review-time base evidence are listed under `headOnlyEvidence`. Failed reports
 with unconfirmed native-review identity carry an evidence-gap reason. `routes` compares assignments,
-successful final reviewers, missing/extra reviewers and
-third-reviewer candidates. `coverage.firstRound` and `coverage.final` count only pairs whose
+successful final reviewers, missing/extra reviewers and third-reviewer candidates.
+`coverage.firstRound` and `coverage.final` count only pairs whose
 reviewer expectations and eligibility are known. Each numerator is shown with its eligible-start
 denominator; `unknownStarts` and first-round-only `notExpected` cases are separate. A pair counts as
 complete only when every expected reviewer has a verified review bound to the same head, base SHA
 and base ref with complete full-scope attestation. Completion-only reports remain visible in
-reviewer-level results but do not increment pair coverage. Native head-only reviews are listed
+reviewer-level results but do not increment pair coverage. Incomplete passes appear in
+`incompleteReviewIds` and the decision list, but cannot anchor rounds or count as completed
+reviewers; incomplete blocking decisions remain separately listed in `incompleteBlockerReviewIds`.
+Native head-only reviews are listed
 separately and do not satisfy that pair. `ineligiblePairStarts` and `unknownPairStarts` remain distinct from the eligible
 denominator. `incomplete: true` is expected when policy, scope, request binding or history is
 unavailable.

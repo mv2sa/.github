@@ -1040,6 +1040,114 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
         self.assertEqual(verified, set())
         self.assertEqual(unverified, {"717"})
 
+    def test_intermediate_invalid_or_edited_approval_withholds_older_credit(self):
+        submitted = "2026-12-31T12:00:00Z"
+        later = "2026-12-31T12:10:00Z"
+        route_provenance = {
+            "head_sha": "h2",
+            "base_sha": "base",
+            "base_ref": "main",
+        }
+        valid_meta = {
+            "head": "h2",
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": "base",
+            "round": 2,
+        }
+        report = dict(
+            source="comment",
+            id=720,
+            actor="custom",
+            head="h2",
+            submitted=submitted,
+            state="approved",
+            mode="full",
+            base="main",
+            baseSha="base",
+            round=2,
+            provenance="present",
+            route=MOD["REV"]["route"](route_provenance, valid_meta),
+        )
+        valid_comment = {
+            "id": 720,
+            "created_at": submitted,
+            "updated_at": submitted,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n<!-- pr-review-provenance:v1 "
+                + json.dumps(route_provenance)
+                + " -->\n<!-- pr-review-meta "
+                + json.dumps(valid_meta)
+                + " -->"
+            ),
+        }
+        def intermediate_comment(
+            comment_id,
+            metadata=valid_meta,
+            provenance=route_provenance,
+            *,
+            footer_mode="valid",
+            edited=False,
+        ):
+            if footer_mode == "malformed":
+                footers = "<!-- pr-review-provenance:v1 {not-json} -->\n"
+            else:
+                footer = (
+                    "<!-- pr-review-provenance:v1 "
+                    + json.dumps(provenance)
+                    + " -->\n"
+                )
+                footers = footer * (2 if footer_mode == "duplicate" else 1)
+            created = submitted if edited else later
+            return {
+                "id": comment_id,
+                "created_at": created,
+                "updated_at": later if edited else created,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    + footers
+                    + "<!-- pr-review-meta "
+                    + json.dumps(metadata)
+                    + " -->"
+                ),
+            }
+
+        coverage_meta = dict(valid_meta, coverage="COMPLETE")
+        coverage_provenance = dict(route_provenance, coverage="INCOMPLETE")
+        intermediate_rows = (
+            intermediate_comment(
+                721,
+                metadata=dict(valid_meta, verdict="not-a-verdict"),
+            ),
+            intermediate_comment(
+                722,
+                metadata=dict(valid_meta, benchmark="false"),
+            ),
+            intermediate_comment(723, footer_mode="malformed"),
+            intermediate_comment(724, footer_mode="duplicate"),
+            intermediate_comment(
+                725,
+                metadata=coverage_meta,
+                provenance=coverage_provenance,
+            ),
+            intermediate_comment(726, edited=True),
+        )
+        for intermediate in intermediate_rows:
+            with self.subTest(comment_id=intermediate["id"]):
+                verified, unverified, _ = MOD["_verified_comment_report_ids"](
+                    [report],
+                    with_graphql_edit_status([valid_comment, intermediate]),
+                    True,
+                    [copy.deepcopy(report)],
+                    review_bot=REVIEW_BOT,
+                    current_head="h2",
+                )
+                self.assertNotIn("720", verified)
+                self.assertIn("720", unverified)
+
     def test_shared_actions_comment_cannot_supply_report_or_workflow_marker_evidence(self):
         report = dict(
             source="comment",
@@ -2134,6 +2242,56 @@ class ReadOnlyCollector(unittest.TestCase):
                 self.assertNotEqual(custom[phase]["scope"]["status"], "complete")
                 self.assertIn("exact_scope", result["unknowns"])
 
+    def test_incomplete_reports_do_not_anchor_or_complete_but_blockers_remain_visible(self):
+        incomplete_verdict = CoverageAndCorrectionJoins().snapshot()
+        final_report = incomplete_verdict["evidence"]["evidence"][2]
+        final_report.update(state="incomplete", coverage="INCOMPLETE")
+        result = analyze(incomplete_verdict)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["status"], "incomplete")
+        self.assertEqual(custom["final"]["incompleteReviewIds"], [3])
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("custom", result["routes"]["missing"])
+
+        incomplete_first_round = CoverageAndCorrectionJoins().snapshot()
+        incomplete_first_round.pop("firstRoundHead")
+        incomplete_first_round.pop("firstRoundBaseSha")
+        incomplete_first_round.pop("firstRoundBaseRef")
+        first_report = incomplete_first_round["evidence"]["evidence"][0]
+        first_report.update(state="incomplete", coverage="INCOMPLETE")
+        result = analyze(incomplete_first_round)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["firstRound"]["revisionKnown"])
+        self.assertFalse(custom["firstRound"]["completed"])
+        self.assertEqual(custom["firstRound"]["incompleteReviewIds"], [1])
+
+        partial_blocker = CoverageAndCorrectionJoins().snapshot()
+        final_report = partial_blocker["evidence"]["evidence"][2]
+        final_report.update(state="needs-changes", coverage="INCOMPLETE")
+        result = analyze(partial_blocker)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertFalse(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["incompleteBlockerReviewIds"], [3])
+        self.assertIn(
+            {"id": 3, "state": "needs-changes", "mode": "full"},
+            custom["final"]["decisions"],
+        )
+
+        retry = dict(
+            final_report,
+            id=5,
+            state="approved",
+            coverage="COMPLETE",
+            submitted="t3",
+        )
+        partial_blocker["evidence"]["evidence"].append(retry)
+        result = analyze(partial_blocker)
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertTrue(custom["final"]["completed"])
+        self.assertEqual(custom["final"]["reviewIds"], [5])
+        self.assertEqual(custom["final"]["incompleteBlockerReviewIds"], [3])
+
     def test_size_limited_scope_attestation_is_explicitly_unknown(self):
         result, _ = self.collect(2, report_scope_status="unknown_size_limit")
         custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
@@ -2397,6 +2555,100 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertIn("comment_report_reconciliation", result["unknowns"])
         self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
 
+    def test_intermediate_raw_blocker_and_markerless_edit_withhold_older_approval(self):
+        submitted = "2026-12-31T12:00:00Z"
+        blocker_time = "2026-12-31T12:10:00Z"
+
+        def raw_report(report_id, state, at, *, edited=False):
+            metadata = {
+                "head": H2,
+                "verdict": state,
+                "mode": "full",
+                "base": "main",
+                "baseSha": BASE,
+                "round": None,
+                "reviewedPaths": ["src/a.py", "src/b.py"],
+            }
+            body = (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta "
+                + json.dumps(metadata, separators=(",", ":"))
+                + " -->"
+            )
+            updated = blocker_time if edited else at
+            return {
+                "id": report_id,
+                "node_id": f"IC_kw_{report_id}",
+                "created_at": at,
+                "updated_at": updated,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": body,
+            }
+
+        approval = raw_report(1, "approved", submitted)
+        intermediate_blocker = raw_report(2, "needs-changes", blocker_time)
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, intermediate_blocker],
+        )
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+
+        markerless_edit = raw_report(3, "approved", submitted, edited=True)
+        markerless_edit["body"] = "Review content removed"
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, markerless_edit],
+        )
+        self.assertNotIn("custom", result["routes"]["successfulFinal"])
+        self.assertIn("invalid_publisher_comment_evidence", result["unknowns"])
+
+    def test_intermediate_edited_dispatch_receipt_is_not_a_review_blocker(self):
+        submitted = "2026-12-31T12:00:00Z"
+        approval = {
+            "id": 1,
+            "node_id": "IC_kw_1",
+            "created_at": submitted,
+            "updated_at": submitted,
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta "
+                + json.dumps({
+                    "head": H2,
+                    "verdict": "approved",
+                    "mode": "full",
+                    "base": "main",
+                    "baseSha": BASE,
+                    "round": None,
+                    "reviewedPaths": ["src/a.py", "src/b.py"],
+                }, separators=(",", ":"))
+                + " -->"
+            ),
+        }
+        receipt = {
+            "id": 2,
+            "node_id": "IC_kw_2",
+            "created_at": submitted,
+            "updated_at": "2026-12-31T12:10:00Z",
+            "user": {"login": REVIEW_BOT, "type": "Bot"},
+            "body": (
+                "<!-- mv2sa-dispatch:123:7:v1:custom:"
+                + ("a" * 64)
+                + " -->\nDispatch recorded."
+            ),
+        }
+        result, _ = self.collect(
+            2,
+            report_submitted=submitted,
+            raw_comment_rows=[approval, receipt],
+        )
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertTrue(custom["final"]["completed"])
+        self.assertNotIn("invalid_publisher_comment_evidence", result["unknowns"])
+
     def test_unreconciled_first_read_blocker_revokes_older_approval_by_event_time(self):
         def make_report(report_id, state, submitted):
             return dict(
@@ -2496,6 +2748,69 @@ class ReadOnlyCollector(unittest.TestCase):
             {
                 "reviewer": "heydeer",
                 "id": 91,
+                "head": H2,
+                "submitted": "2026-12-31T12:10:00Z",
+            },
+            result["headOnlyEvidence"]["nativeReviews"],
+        )
+        heydeer = next(item for item in result["reviewers"] if item["reviewer"] == "heydeer")
+        self.assertFalse(heydeer["final"]["completed"])
+
+    def test_second_read_native_review_requires_matching_final_platform_state(self):
+        later_review = {
+            "source": "review",
+            "id": 92,
+            "actor": "heydeer[bot]",
+            "head": H2,
+            "submitted": "2026-12-31T12:10:00Z",
+            "state": "COMMENTED",
+            "current": True,
+        }
+        matching = {
+            "id": 92,
+            "user": {"type": "Bot", "login": "heydeer[bot]"},
+            "commit_id": H2,
+            "state": "COMMENTED",
+            "submitted_at": "2026-12-31T12:10:00Z",
+            "body": "Review completed.",
+        }
+        conflicting = dict(matching, body="A different review body.")
+        cases = (
+            ("missing", []),
+            ("dismissed", [dict(matching, state="DISMISSED")]),
+            ("conflicting", [matching, conflicting]),
+        )
+        for name, raw_reviews in cases:
+            with self.subTest(state=name):
+                result, _ = self.collect(
+                    2,
+                    native_reviews=raw_reviews,
+                    reparsed_extra_rows=[later_review],
+                )
+                self.assertIn("native_review_reconciliation_incomplete", result["unknowns"])
+                self.assertNotIn(
+                    92,
+                    [item["id"] for item in result["headOnlyEvidence"]["nativeReviews"]],
+                )
+                self.assertNotIn("heydeer", result["routes"]["successfulFinal"])
+
+    def test_native_review_seen_only_in_final_raw_read_is_head_only_gap(self):
+        result, _ = self.collect(
+            2,
+            native_reviews=[{
+                "id": 93,
+                "user": {"type": "Bot", "login": "heydeer[bot]"},
+                "commit_id": H2,
+                "state": "COMMENTED",
+                "submitted_at": "2026-12-31T12:10:00Z",
+                "body": "Review completed.",
+            }],
+        )
+        self.assertIn("native_review_reconciliation_incomplete", result["unknowns"])
+        self.assertIn(
+            {
+                "reviewer": "heydeer",
+                "id": 93,
                 "head": H2,
                 "submitted": "2026-12-31T12:10:00Z",
             },

@@ -33,6 +33,7 @@ H2 = "2" * 40
 H3 = "3" * 40
 BASE = "b" * 40
 MERGE_COMMIT = "c" * 40
+MERGED = "2026-01-02T00:00:00Z"
 
 
 def _make_provenance_block(
@@ -453,6 +454,157 @@ def _full_snapshot(*, with_agent_spans: bool = False) -> dict:
 
 class DeliveryBaselineRecordTests(unittest.TestCase):
     """Item 4.1: Versioned record join by reference, privacy, deduplication, and missing data."""
+
+    def test_malformed_or_duplicate_review_provenance_is_not_legacy_absence(self):
+        for mutation in ("malformed", "duplicate"):
+            with self.subTest(mutation=mutation):
+                review = _custom_review_comment(
+                    5001,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T12:00:00Z",
+                )
+                marker = "<!-- pr-review-provenance:v1 "
+                if mutation == "malformed":
+                    start = review["body"].index(marker)
+                    end = review["body"].index(" -->", start) + len(" -->")
+                    review["body"] = (
+                        review["body"][:start]
+                        + marker
+                        + "{not-json} -->"
+                        + review["body"][end:]
+                    )
+                else:
+                    review["body"] = review["body"].replace(
+                        "<!-- pr-review-meta ",
+                        marker + "{} -->\n<!-- pr-review-meta ",
+                        1,
+                    )
+                pr = {
+                    "head": {"sha": H2},
+                    "base": {"sha": BASE, "ref": "main"},
+                    "state": "closed",
+                    "merged_at": MERGED,
+                    "merge_commit_sha": MERGE_COMMIT,
+                    "commits": 1,
+                    "user": {"type": "User"},
+                }
+                evidence, reconstruction = db.collect_review_evidence_from_payloads(
+                    "mv2sa/example",
+                    42,
+                    pr,
+                    reviews=[],
+                    comments=[review],
+                    statuses=[],
+                    events=[],
+                    review_bot="spell-decomposer[bot]",
+                    merge_base_sha=BASE,
+                )
+                self.assertEqual(evidence["invalid"][0]["reason"], "invalid_review_provenance_malformed")
+                self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
+    def test_invalid_provenance_edit_time_orders_merge_state(self):
+        approval = _custom_review_comment(
+            5002,
+            head=H2,
+            verdict="approved",
+            round_num=2,
+            created_at="2026-01-01T12:00:00Z",
+        )
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        for edited_at, approved_at_merge in (
+            ("2026-01-01T12:30:00Z", False),
+            ("2026-01-03T00:00:00Z", True),
+        ):
+            with self.subTest(edited_at=edited_at):
+                edited = _custom_review_comment(
+                    5003,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T11:00:00Z",
+                )
+                edited["updated_at"] = edited_at
+                edited["last_edited_at"] = edited_at
+                edited["body"] = edited["body"].replace(
+                    '"verdict": "approved"',
+                    '"verdict": "needs-changes"',
+                    1,
+                )
+                _, reconstruction = db.collect_review_evidence_from_payloads(
+                    "mv2sa/example",
+                    42,
+                    pr,
+                    reviews=[],
+                    comments=[approval, edited],
+                    statuses=[],
+                    events=[],
+                    review_bot="spell-decomposer[bot]",
+                    merge_base_sha=BASE,
+                )
+                self.assertEqual(
+                    reconstruction["atMerge"]["approvedOnFinal"],
+                    approved_at_merge,
+                )
+                if edited_at > MERGED:
+                    self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+
+    def test_post_merge_invalid_review_is_not_rewritten_into_merge_time_state(self):
+        post_merge = {
+            "id": 5003,
+            "created_at": "2026-01-03T00:00:00Z",
+            "updated_at": "2026-01-03T00:00:00Z",
+            "user": {"login": "spell-decomposer[bot]", "type": "Bot"},
+            "body": (
+                "<h3>Code Review Summary</h3>\n"
+                "<!-- pr-review-meta {not-json} -->"
+            ),
+        }
+        pr = {
+            "head": {"sha": H2},
+            "base": {"sha": BASE, "ref": "main"},
+            "state": "closed",
+            "merged_at": MERGED,
+            "merge_commit_sha": MERGE_COMMIT,
+            "commits": 1,
+            "user": {"type": "User"},
+        }
+        evidence, reconstruction = db.collect_review_evidence_from_payloads(
+            "mv2sa/example",
+            42,
+            pr,
+            reviews=[],
+            comments=[
+                _custom_review_comment(
+                    5002,
+                    head=H2,
+                    verdict="approved",
+                    round_num=2,
+                    created_at="2026-01-01T12:00:00Z",
+                ),
+                post_merge,
+            ],
+            statuses=[],
+            events=[],
+            review_bot="spell-decomposer[bot]",
+            merge_base_sha=BASE,
+        )
+        self.assertEqual(evidence["invalid"][0]["actor"], "custom")
+        self.assertEqual(
+            evidence["invalid"][0]["submitted"],
+            "2026-01-03T00:00:00Z",
+        )
+        self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
 
     def test_joins_all_domains_by_reference_and_respects_privacy(self):
         # 1. Real inventory-rules.py shape (context names without app bindings) reports matched_unattested, never verified.

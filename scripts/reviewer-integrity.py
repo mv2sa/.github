@@ -626,6 +626,97 @@ def _verified_comment_report_ids(
             and str(row.get("state") or "").lower() in ("needs-changes", "changes_requested")
         )
 
+    raw_blocking_observations = []
+    raw_invalid_observations = []
+    trusted_login = REV["_trusted_review_bot"](review_bot)
+    parsed_report_ids = set(evidence_groups) | set(reparsed_groups)
+    for report_id, raw_comments in comment_groups.items():
+        if report_id in parsed_report_ids:
+            continue
+        for comment in raw_comments:
+            user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+            login = user.get("login")
+            if (
+                trusted_login is None
+                or not isinstance(login, str)
+                or login.lower() != trusted_login.lower()
+            ):
+                continue
+            body = comment.get("body")
+            if not isinstance(body, str):
+                body = ""
+            body = body.replace("\r\n", "\n")
+            parsed = _comment_meta(comment)
+            recognizable = (
+                body.startswith("<h3>Code Review Summary</h3>")
+                or META_RE.search(body) is not None
+            )
+            assignment_receipt = ASSIGNMENT_RE.match(body) is not None
+            dispatch_receipt = DISPATCH_RE.match(body) is not None
+            edit_time = (
+                comment.get("_commentLastEditedAt")
+                if comment.get("_commentEditStatusKnown") is True
+                else None
+            )
+            if not isinstance(edit_time, str) or not edit_time:
+                created = comment.get("created_at")
+                updated = comment.get("updated_at")
+                edit_time = (
+                    updated
+                    if isinstance(created, str)
+                    and isinstance(updated, str)
+                    and updated != created
+                    else None
+                )
+            edited = isinstance(edit_time, str) and bool(edit_time)
+            if not recognizable and (
+                not edited or assignment_receipt or dispatch_receipt
+            ):
+                continue
+            unverified.add(report_id)
+            observed_at = _timestamp(edit_time) or _timestamp(comment.get("created_at"))
+            if edited or parsed is None:
+                raw_invalid_observations.append((None, observed_at))
+                continue
+            marker, meta = parsed
+            provenance = _platform_comment_provenance(comment)
+            route = REV["route"](provenance, meta)
+            raw_row = dict(
+                source="comment",
+                actor="custom",
+                head=meta.get("head"),
+                baseSha=meta.get("baseSha"),
+                base=meta.get("base"),
+                state=meta.get("verdict"),
+                provenance=route["status"],
+                route=route,
+            )
+            metadata_valid = (
+                _valid_report_metadata(meta)
+                and REV["_valid_review_meta"](meta)
+            )
+            route_valid = (
+                route["status"] in ("absent", "present")
+                and REV["_positive_decision_route_valid"](raw_row)
+            )
+            if not metadata_valid or not route_valid:
+                raw_invalid_observations.append((None, observed_at))
+                continue
+            if meta.get("kind") == "trust-boundary":
+                trust_boundary.add(report_id)
+                continue
+            raw_row.update(
+                id=comment.get("id"),
+                submitted=comment.get("created_at"),
+                advisory=marker == "advisory",
+                benchmark=meta.get("benchmark") is True,
+                kind=meta.get("kind"),
+            )
+            if is_blocking_report(raw_row):
+                raw_blocking_observations.append(
+                    (report_revision(raw_row), observed_at)
+                )
+
     blocking_observations = []
     new_report_ids = set(reparsed_groups) - set(evidence_groups)
     for report_id in new_report_ids:
@@ -682,7 +773,10 @@ def _verified_comment_report_ids(
         if not associated_revisions:
             invalid_observations.append((None, observed_at))
 
-    for revision, observed_at in blocking_observations + invalid_observations:
+    for revision, observed_at in (
+        blocking_observations + invalid_observations + raw_blocking_observations
+        + raw_invalid_observations
+    ):
         for report_id, rows in evidence_groups.items():
             if report_id not in verified:
                 continue
@@ -1444,6 +1538,7 @@ def analyze(snapshot):
         if r.get("round") == 1
         and r.get("mode") != "trust-boundary"
         and not r.get("executionOnly")
+        and not REV["_is_incomplete_row"](r)
     ]
     if not first_head:
         anchored_rows = [
@@ -1613,6 +1708,7 @@ def analyze(snapshot):
         reviewer: [
             r for r in reviews
             if r["reviewer"] == reviewer and not r.get("executionOnly")
+            and not REV["_is_incomplete_row"](r)
             and matches_first_round(r)
         ]
         for reviewer in reviewer_names
@@ -1652,15 +1748,42 @@ def analyze(snapshot):
         final_reports = [
             r for r in own
             if not r.get("executionOnly") and r.get("current") is True
+            and not REV["_is_incomplete_row"](r)
             and matches_final_revision(r)
         ]
         final_execution_only_reports = [
             r for r in own
             if r.get("executionOnly") and r.get("current") is True
+            and not REV["_is_incomplete_row"](r)
             and matches_final_revision(r)
         ]
         first_execution_only_reports = [
-            r for r in own if r.get("executionOnly") and matches_first_round(r)
+            r for r in own
+            if r.get("executionOnly") and not REV["_is_incomplete_row"](r)
+            and matches_first_round(r)
+        ]
+        first_incomplete_reports = [
+            r for r in own if REV["_is_incomplete_row"](r)
+            and (
+                matches_first_round(r)
+                or not first_revision_known and r.get("round") == 1
+            )
+        ]
+        final_incomplete_reports = [
+            r for r in own
+            if r.get("current") is True
+            and REV["_is_incomplete_row"](r)
+            and matches_final_revision(r)
+        ]
+        first_incomplete_blockers = [
+            r for r in first_incomplete_reports
+            if not r.get("executionOnly")
+            and str(r.get("state") or "").lower() in ("needs-changes", "changes_requested")
+        ]
+        final_incomplete_blockers = [
+            r for r in final_incomplete_reports
+            if not r.get("executionOnly")
+            and str(r.get("state") or "").lower() in ("needs-changes", "changes_requested")
         ]
         final_advisory_reports = [
             r for r in final_execution_only_reports if r.get("advisory")
@@ -1837,6 +1960,8 @@ def analyze(snapshot):
                 final_status = "benchmark_completed"
             else:
                 final_status = "advisory_completed"
+        elif final_incomplete_reports:
+            final_status = "incomplete"
         elif running_is_latest:
             final_status = "started"
         elif confirmed_final_failures:
@@ -1865,7 +1990,10 @@ def analyze(snapshot):
             finalStartCount=final_start_count,
             unboundStartCount=unbound_start_count,
             completionCount=len(own),
-            eligibleCompletionCount=sum(not r.get("executionOnly") for r in own),
+            eligibleCompletionCount=sum(
+                not r.get("executionOnly") and not REV["_is_incomplete_row"](r)
+                for r in own
+            ),
             advisoryCompletionCount=sum(bool(r.get("advisory")) for r in own),
             benchmarkCompletionCount=sum(bool(r.get("benchmark")) for r in own),
             firstRound=dict(
@@ -1887,7 +2015,15 @@ def analyze(snapshot):
                 reviewIds=[r.get("id") for r in first_reports],
                 decisions=[
                     dict(id=r.get("id"), state=r.get("state"), mode=r.get("mode"))
-                    for r in first_reports + first_execution_only_reports
+                    for r in (
+                        first_reports
+                        + first_execution_only_reports
+                        + first_incomplete_reports
+                    )
+                ],
+                incompleteReviewIds=[r.get("id") for r in first_incomplete_reports],
+                incompleteBlockerReviewIds=[
+                    r.get("id") for r in first_incomplete_blockers
                 ],
                 advisoryReviewIds=[r.get("id") for r in first_advisory_reports],
                 benchmarkReviewIds=[r.get("id") for r in first_benchmark_reports],
@@ -1905,7 +2041,15 @@ def analyze(snapshot):
                 reviewIds=[r.get("id") for r in final_reports],
                 decisions=[
                     dict(id=r.get("id"), state=r.get("state"), mode=r.get("mode"))
-                    for r in final_reports + final_execution_only_reports
+                    for r in (
+                        final_reports
+                        + final_execution_only_reports
+                        + final_incomplete_reports
+                    )
+                ],
+                incompleteReviewIds=[r.get("id") for r in final_incomplete_reports],
+                incompleteBlockerReviewIds=[
+                    r.get("id") for r in final_incomplete_blockers
                 ],
                 advisoryReviewIds=[r.get("id") for r in final_advisory_reports],
                 benchmarkReviewIds=[r.get("id") for r in final_benchmark_reports],
@@ -2064,6 +2208,14 @@ def analyze(snapshot):
     if any(
         (row["final"]["completed"] and row["final"]["scope"]["status"] != "complete")
         or (row["firstRound"]["completed"] and row["firstRound"]["scope"]["status"] != "complete")
+        or (
+            row["final"]["incompleteReviewIds"]
+            and row["final"]["scope"]["status"] != "complete"
+        )
+        or (
+            row["firstRound"]["incompleteReviewIds"]
+            and row["firstRound"]["scope"]["status"] != "complete"
+        )
         for row in reviewer_rows
     ):
         unknowns.append("exact_scope")
@@ -2609,6 +2761,40 @@ def collect(repo, number, review_bot=None):
     if unverified_comment_ids:
         collection_unknowns.append("comment_report_reconciliation_incomplete")
     if any(
+        isinstance(comment, dict)
+        and comment.get("id") is not None
+        and str(comment.get("id")) in unverified_comment_ids
+        and isinstance(comment.get("user"), dict)
+        and isinstance(comment["user"].get("login"), str)
+        and verified_bot is not None
+        and comment["user"]["login"].lower() == verified_bot.lower()
+        and not (
+            isinstance(comment.get("body"), str)
+            and (
+                comment["body"].replace("\r\n", "\n").startswith(
+                    "<h3>Code Review Summary</h3>"
+                )
+                or META_RE.search(comment["body"]) is not None
+            )
+        )
+        and not (
+            isinstance(comment.get("body"), str)
+            and (
+                ASSIGNMENT_RE.match(comment["body"]) is not None
+                or DISPATCH_RE.match(comment["body"]) is not None
+            )
+        )
+        and (
+            isinstance(comment.get("_commentLastEditedAt"), str)
+            and bool(comment["_commentLastEditedAt"])
+            or isinstance(comment.get("created_at"), str)
+            and isinstance(comment.get("updated_at"), str)
+            and comment["created_at"] != comment["updated_at"]
+        )
+        for comment in comments
+    ):
+        collection_unknowns.append("invalid_publisher_comment_evidence")
+    if any(
         isinstance(item, dict)
         for source_evidence in (evidence, reparsed_evidence)
         if isinstance(source_evidence, dict)
@@ -2634,19 +2820,47 @@ def collect(repo, number, review_bot=None):
         )
         for review_id, rows in raw_review_groups.items()
     }
-    retained_evidence = []
+    retained_evidence = [
+        row for row in evidence.get("evidence") or []
+        if row.get("source") != "review"
+    ]
     native_review_gap = False
-    first_native_ids = {
-        str(row.get("id"))
-        for row in evidence.get("evidence") or []
-        if row.get("source") == "review" and row.get("id") is not None
-    }
-    for row in evidence.get("evidence") or []:
-        if row.get("source") != "review":
-            retained_evidence.append(row)
-            continue
+    native_observation_groups = {}
+    first_native_rows = [
+        row for row in evidence.get("evidence") or []
+        if isinstance(row, dict) and row.get("source") == "review"
+    ]
+    reparsed_native_rows = [
+        row for row in reparsed_rows
+        if isinstance(row, dict) and row.get("source") == "review"
+    ] if comment_recheck_complete else []
+    for is_first, rows in ((True, first_native_rows), (False, reparsed_native_rows)):
+        for row in rows:
+            review_id = row.get("id")
+            if review_id is None:
+                native_review_gap = True
+                continue
+            entry = native_observation_groups.setdefault(
+                str(review_id), dict(rows=[], first=False)
+            )
+            entry["rows"].append(row)
+            entry["first"] = entry["first"] or is_first
+
+    def native_observation_signature(row):
+        return (
+            row.get("actor"),
+            row.get("head"),
+            str(row.get("state") or "").upper(),
+            row.get("submitted"),
+        )
+
+    def matching_final_native_review(row):
         raw = raw_reviews_by_id.get(str(row.get("id")))
-        user = raw.get("user") if isinstance(raw, dict) and isinstance(raw.get("user"), dict) else {}
+        user = (
+            raw.get("user")
+            if isinstance(raw, dict) and isinstance(raw.get("user"), dict)
+            else {}
+        )
         raw_state = str(raw.get("state") or "").upper() if isinstance(raw, dict) else ""
         matches = (
             native_recheck_complete
@@ -2660,19 +2874,52 @@ def collect(repo, number, review_bot=None):
         )
         if matches and row.get("actor") == "copilot-pull-request-reviewer[bot]":
             matches = not REV["UNABLE"].match(str(raw.get("body") or "").strip())
-        if matches:
+        return matches
+
+    for review_id, observation in native_observation_groups.items():
+        rows = observation["rows"]
+        if len({native_observation_signature(row) for row in rows}) != 1:
+            native_review_gap = True
+            continue
+        row = rows[0]
+        if not matching_final_native_review(row):
+            native_review_gap = True
+            continue
+        if observation["first"]:
             retained_evidence.append(row)
         else:
-            native_review_gap = True
-    if comment_recheck_complete:
-        for row in reparsed_rows:
-            if (
-                not isinstance(row, dict)
-                or row.get("source") != "review"
-                or row.get("id") is not None and str(row.get("id")) in first_native_ids
-            ):
-                continue
             retained_evidence.append(dict(row, current=None))
+            native_review_gap = True
+
+    def final_raw_native_row(review_id, raw):
+        user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+        state = str(raw.get("state") or "").upper()
+        login = user.get("login")
+        if (
+            user.get("type") != "Bot"
+            or not isinstance(login, str)
+            or state in ("PENDING", "DISMISSED")
+            or REV["_matches_inline_wrapper"](raw)
+            or login == "copilot-pull-request-reviewer[bot]"
+            and REV["UNABLE"].match(str(raw.get("body") or "").strip())
+        ):
+            return None
+        return dict(
+            source="review",
+            actor=login,
+            head=raw.get("commit_id"),
+            id=raw.get("id", review_id),
+            submitted=raw.get("submitted_at"),
+            state=state,
+            current=None,
+        )
+
+    for review_id, raw in raw_reviews_by_id.items():
+        if review_id in native_observation_groups or not isinstance(raw, dict):
+            continue
+        row = final_raw_native_row(review_id, raw)
+        if row is not None:
+            retained_evidence.append(row)
             native_review_gap = True
     evidence["evidence"] = retained_evidence
     if native_review_gap:
