@@ -193,7 +193,8 @@ jobs:
           repositories: ${{ inputs.target-repo }}
           permission-contents: read
           permission-issues: write
-          permission-pull-requests: ${{ inputs.central-trigger == 'rotation' && 'write' || 'read' }}
+          # Legacy ownership claims and rotation receipts both write PR comments.
+          permission-pull-requests: write
       - name: Fail closed if cross-repo target token was not minted
         if: inputs.target-repo != '' && steps.app_token.outputs.token == ''
         run: |
@@ -1058,7 +1059,7 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ inputs.target-repo }}
           permission-issues: write
-          permission-pull-requests: read
+          permission-pull-requests: write
       - name: Post central gate failure attempt marker
         if: failure() && steps.gate_fail_token.outputs.token != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
