@@ -55,7 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
-POLICY_COVERAGE_VERSION = 5
+POLICY_COVERAGE_VERSION = 6
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -275,8 +275,9 @@ def _contains_unknown(value: Any, path: tuple[str, ...]) -> bool:
                      and value.get("uses") == f"./.github/workflows/{value['target_workflow']}")
             if value.get("ref") is None and not local:
                 return True
-            interface = value.get("caller_interface", {})
-            if not isinstance(interface, dict) or _contains_unknown(interface.get("with", {}), ("reviewer_inputs",)):
+            interface = value.get("caller_interface")
+            inputs = interface.get("with") if isinstance(interface, dict) else None
+            if not isinstance(inputs, dict) or _contains_unknown(inputs, ("reviewer_inputs",)):
                 return True
         return any(_contains_unknown(item, (*path, key)) for key, item in value.items())
     return False

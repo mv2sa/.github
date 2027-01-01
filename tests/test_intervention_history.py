@@ -426,6 +426,16 @@ class InterventionHistoryTests(unittest.TestCase):
 
         full_coverage = {repo: [{"start_utc": start, "end_utc": end}]}
         after_change = {repo: [{"start_utc": changed, "end_utc": end}]}
+        for observed, expected in (
+            (caller, {}),
+            (dict(caller, caller_interface={}), {}),
+            (dict(caller, caller_interface={"with": []}), {}),
+            (dict(caller, caller_interface={"with": None}), {}),
+            (dict(caller, caller_interface={"with": {}}), full_coverage),
+        ):
+            with self.subTest(observed=observed):
+                pins = {"workflows": {"reusable_callers": [observed]}}
+                self.assertEqual(coverage(pins, pins), expected)
         for before, after, expected in (
             (workflows("model-a"), workflows("model-a"), full_coverage),
             (workflows("model-a"), workflows("model-b"), after_change),
@@ -445,7 +455,8 @@ class InterventionHistoryTests(unittest.TestCase):
                     for when, sha in ((start, "a" * 40), (changed, "b" * 40)):
                         pins = {workflow: sha} if form == "workflow_pins" else {"reusable_callers": [
                             {"caller_file": ".github/workflows/ci.yml", "job": "review", "target_workflow": workflow,
-                             "uses": f"mv2sa/.github/.github/workflows/{workflow}@{sha}", "ref": sha},
+                             "uses": f"mv2sa/.github/.github/workflows/{workflow}@{sha}", "ref": sha,
+                             "caller_interface": {"with": {}}},
                         ]}
                         snapshots.append({"timestamp_utc": when, "repositories": {repo: {"copilot": False, form: pins}}})
                     result = IH.build_intervention_history(policy_snapshots=snapshots, window_start_utc=start, window_end_utc=end)
