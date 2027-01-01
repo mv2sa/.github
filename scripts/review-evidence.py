@@ -255,7 +255,43 @@ def _finding_digest(item):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _mask_fenced_code(body):
+def _mask_inline_code(text):
+    runs, cursor = [], 0
+    while cursor < len(text):
+        if text[cursor] != "`":
+            cursor += 1
+            continue
+        run_end = cursor + 1
+        while run_end < len(text) and text[run_end] == "`":
+            run_end += 1
+        runs.append((cursor, run_end, run_end - cursor))
+        cursor = run_end
+    run_by_start = {start: (end, length) for start, end, length in runs}
+    next_run, last_by_length = {}, {}
+    for start, _end, length in reversed(runs):
+        next_run[start] = last_by_length.get(length)
+        last_by_length[length] = start
+
+    masked = list(text)
+    cursor = 0
+    while cursor < len(text):
+        if text[cursor] != "`":
+            cursor += 1
+            continue
+        run_end, _run_length = run_by_start[cursor]
+        closing = next_run[cursor]
+        if closing is None:
+            cursor = run_end
+            continue
+        close_end = run_by_start[closing][0]
+        for index in range(cursor, close_end):
+            if masked[index] not in "\r\n":
+                masked[index] = " "
+        cursor = close_end
+    return "".join(masked)
+
+
+def _mask_markdown_code(body):
     masked, fence_char, fence_length = [], None, 0
     for line in body.splitlines(keepends=True):
         if line.endswith("\r\n"):
@@ -270,13 +306,16 @@ def _mask_fenced_code(body):
                 fence_char, fence_length = None, 0
             masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
             continue
+        if re.match(r"^ {0,3}>", content) or re.match(r"^ {0,3}(?: {4}|\t)", content):
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
         opening = FENCED_CODE_OPEN.fullmatch(content)
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
             fence_char, fence_length = opening[1][0], len(opening[1])
             masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
             continue
         masked.append(line)
-    return "".join(masked)
+    return _mask_inline_code("".join(masked))
 
 
 def _finding_marker_payloads(body):
@@ -284,26 +323,31 @@ def _finding_marker_payloads(body):
         return []
     if not isinstance(body, str):
         return [None]
-    source = _mask_fenced_code(body)
+    visible = _mask_markdown_code(body)
     payloads, cursor = [], 0
     while True:
-        start = source.find("<!--", cursor)
+        start = visible.find("<!--", cursor)
         if start < 0:
             break
-        end = source.find("-->", start + 4)
-        content = source[start + 4:] if end < 0 else source[start + 4:end]
+        end = visible.find("-->", start + 4)
+        content_end = len(visible) if end < 0 else end
+        content = visible[start + 4:content_end]
         declaration = content.lstrip()
         if declaration.startswith(FINDINGS_MARKER_PREFIX):
-            suffix = declaration[len(FINDINGS_MARKER_PREFIX):]
-            payloads.append(suffix.strip() if end >= 0 else None)
+            payload_start = start + 4 + len(content) - len(declaration) + len(FINDINGS_MARKER_PREFIX)
+            payloads.append(body[payload_start:content_end].strip() if end >= 0 else None)
         if end < 0:
             break
         cursor = end + 3
     return payloads
 
 
+def _unicode_scalar_text(value):
+    return isinstance(value, str) and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
 def _finding_path(value):
-    if not isinstance(value, str) or not value or len(value) > 512 or any(ord(ch) < 32 for ch in value):
+    if not _unicode_scalar_text(value) or not value or len(value) > 512 or any(ord(ch) < 32 for ch in value):
         return False
     normalized = value.replace("\\", "/")
     return not normalized.startswith("/") and not re.match(r"^[A-Za-z]:", normalized) and ".." not in normalized.split("/")
@@ -320,9 +364,11 @@ def _finding_marker(body, comment_id, meta):
         return dict(status="missing", findings=[], invalid_count=0)
     if len(matches) != 1:
         return dict(status="invalid", findings=[], invalid_count=len(matches))
+    if not isinstance(matches[0], str):
+        return dict(status="invalid", findings=[], invalid_count=1)
     try:
         payload = json.loads(matches[0])
-    except (json.JSONDecodeError, RecursionError):
+    except (json.JSONDecodeError, TypeError, RecursionError):
         return dict(status="invalid", findings=[], invalid_count=1)
     if (
         not isinstance(payload, dict)
@@ -359,9 +405,9 @@ def _finding_marker(body, comment_id, meta):
             and (start_line is None or (_finding_integer(start_line) and start_line <= line))
             and isinstance(severity, str) and severity in ("P0", "P1", "P2")
             and isinstance(category, str) and category in FINDING_CATEGORIES
-            and isinstance(title, str) and bool(title.strip()) and len(title) <= 240
-            and isinstance(evidence, str) and bool(evidence.strip()) and len(evidence) <= 2000
-            and (suggestion is None or (isinstance(suggestion, str) and len(suggestion) <= 1000))
+            and _unicode_scalar_text(title) and bool(title.strip()) and len(title) <= 240
+            and _unicode_scalar_text(evidence) and bool(evidence.strip()) and len(evidence) <= 2000
+            and (suggestion is None or (_unicode_scalar_text(suggestion) and len(suggestion) <= 1000))
             and (
                 relationship is None
                 or (isinstance(relationship, str) and relationship in FINDING_RELATIONSHIPS)
@@ -441,7 +487,7 @@ def _native_inline_finding(comment, review_rows):
     if not isinstance(login, str) or not login:
         return None
     body = comment.get("body")
-    if not isinstance(body, str) or not body.strip():
+    if not _unicode_scalar_text(body) or not body.strip():
         return None
     comment_id = comment.get("id")
     if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id < 1:

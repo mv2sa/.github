@@ -12,6 +12,7 @@ MOD = runpy.run_path(str(ROOT / "scripts" / "review-findings.py"))
 analyze, load_records = MOD["analyze"], MOD["_load_records"]
 safe_timestamp, earlier = MOD["_safe_timestamp"], MOD["_earlier"]
 safe_ref = MOD["_safe_ref"]
+finding_digest = runpy.run_path(str(ROOT / "scripts" / "review-evidence.py"))["_finding_digest"]
 
 FIXTURE = ROOT / "tests" / "fixtures" / "review-findings" / "multi-round.json"
 EXPECTED = ROOT / "tests" / "fixtures" / "review-findings" / "multi-round.expected.json"
@@ -320,6 +321,34 @@ class ReviewFindings(unittest.TestCase):
         self.assertEqual(
             [member["finding_id"] for member in cluster["members"]],
             ["comment:101:0", "comment:101:2", "comment:101:3"],
+        )
+
+    def test_distinct_backtick_evidence_digests_do_not_cluster(self):
+        left = dict(
+            title="Check `subjectA`.",
+            evidence="The failing call is `verifyA()`.",
+            suggestion=None,
+            category="correctness",
+            severity="P1",
+        )
+        right = {**left, "title": "Check `subjectB`.", "evidence": "The failing call is `verifyB()`."}
+        left_digest = finding_digest(left)
+        right_digest = finding_digest(right)
+        self.assertNotEqual(left_digest, right_digest)
+
+        fixture = load_records(FIXTURE)[0]
+        first = next(row for row in fixture["findings"] if row["finding_id"] == "comment:101:0")
+        second = next(row for row in fixture["findings"] if row["finding_id"] == "comment:101:2")
+        first["evidence_digest"] = left_digest
+        second["evidence_digest"] = right_digest
+        report = analyze([fixture])
+        self.assertFalse(
+            any(
+                {"comment:101:0", "comment:101:2"}.issubset(
+                    {member["finding_id"] for member in cluster["members"]}
+                )
+                for cluster in report["duplicate_clusters"]
+            )
         )
 
     def test_duplicate_representative_uses_timestamps_across_base_refs(self):

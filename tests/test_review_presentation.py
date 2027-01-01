@@ -193,8 +193,8 @@ class ReviewPresentationTests(unittest.TestCase):
             "line": 42,
             "severity": "P2",
             "category": "correctness",
-            "title": "Literal <!-- pr-review-findings:v1 text",
-            "evidence": "A non-blocking observation.",
+            "title": "Literal <!-- pr-review-findings:v1 text and `subjectId`.",
+            "evidence": "A non-blocking observation involving `verifyA()`.",
         }
         marker = {"schema_version": 1, "status": "present", "findings": [finding]}
         body = "<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
@@ -205,7 +205,22 @@ class ReviewPresentationTests(unittest.TestCase):
         self.assertEqual(out["findingStatus"], "present")
         self.assertEqual(out["reviewFindings"], [finding])
 
-    def test_findings_marker_inside_fenced_code_is_ignored_and_preserved(self):
+    def test_unpaired_surrogate_in_finding_text_is_invalid(self):
+        finding = {
+            "path": "src/app.ts",
+            "line": 42,
+            "severity": "P2",
+            "category": "correctness",
+            "title": "A valid title",
+            "evidence": "Lone surrogate: \ud800",
+        }
+        out = run_js(
+            "normalizeReviewFindings(payload.marker, 'approved')",
+            {"marker": {"schema_version": 1, "status": "present", "findings": [finding]}},
+        )
+        self.assertEqual(out, {"status": "invalid", "findings": []})
+
+    def test_findings_markers_inside_markdown_code_are_ignored_and_preserved(self):
         marker = {
             "schema_version": 1,
             "status": "present",
@@ -219,14 +234,31 @@ class ReviewPresentationTests(unittest.TestCase):
             }],
         }
         example = "<!-- pr-review-findings:v1 " + json.dumps(marker) + " -->"
-        body = f"<h3>Code Review Summary</h3>\n```html\n{example}\n```\n"
+        examples = (
+            f"`{example}`",
+            f"    {example}",
+            f"```html\n{example}\n```",
+            f"> ```html\n> {example}\n> ```",
+        )
+        for index, code_example in enumerate(examples):
+            with self.subTest(example=index):
+                body = f"<h3>Code Review Summary</h3>\n{code_example}\n"
+                out = run_js(
+                    "extractInlineAnnotations(payload.body, 'approved')",
+                    {"body": body},
+                )
+                self.assertEqual(out["findingStatus"], "missing")
+                self.assertEqual(out["reviewFindings"], [])
+                self.assertIn(example, out["body"])
+
+    def test_unterminated_findings_marker_is_invalid(self):
+        body = '<h3>Code Review Summary</h3>\n<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]}'
         out = run_js(
             "extractInlineAnnotations(payload.body, 'approved')",
             {"body": body},
         )
-        self.assertEqual(out["findingStatus"], "missing")
+        self.assertEqual(out["findingStatus"], "invalid")
         self.assertEqual(out["reviewFindings"], [])
-        self.assertIn(example, out["body"])
 
     def test_structured_finding_presence_must_match_review_verdict(self):
         blocker = {

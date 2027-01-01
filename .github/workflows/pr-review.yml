@@ -1905,6 +1905,7 @@ jobs:
           def review_finding_marker_payloads(body):
               if not isinstance(body, str):
                   return []
+              original_body = body
               masked_lines = []
               fence_char = None
               fence_length = 0
@@ -1922,6 +1923,9 @@ jobs:
                           fence_length = 0
                       masked_lines.append("".join(ch if ch in "\r\n" else " " for ch in line))
                       continue
+                  if re.match(r"^ {0,3}>", content) or re.match(r"^ {0,3}(?: {4}|\t)", content):
+                      masked_lines.append("".join(ch if ch in "\r\n" else " " for ch in line))
+                      continue
                   opening = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", content)
                   if opening and not (opening[1][0] == "`" and "`" in opening[2]):
                       fence_char = opening[1][0]
@@ -1930,23 +1934,61 @@ jobs:
                       continue
                   masked_lines.append(line)
               body = "".join(masked_lines)
+              runs = []
+              cursor = 0
+              while cursor < len(body):
+                  if body[cursor] != "`":
+                      cursor += 1
+                      continue
+                  run_end = cursor + 1
+                  while run_end < len(body) and body[run_end] == "`":
+                      run_end += 1
+                  runs.append([cursor, run_end, run_end - cursor])
+                  cursor = run_end
+              run_by_start = {start: (end, length) for start, end, length in runs}
+              next_run = {}
+              last_by_length = {}
+              for start, _end, length in reversed(runs):
+                  next_run[start] = last_by_length.get(length)
+                  last_by_length[length] = start
+              masked = list(body)
+              cursor = 0
+              while cursor < len(body):
+                  if body[cursor] != "`":
+                      cursor += 1
+                      continue
+                  run_end, _run_length = run_by_start[cursor]
+                  closing = next_run[cursor]
+                  if closing is None:
+                      cursor = run_end
+                      continue
+                  close_end = run_by_start[closing][0]
+                  for index in range(cursor, close_end):
+                      if masked[index] not in "\r\n":
+                          masked[index] = " "
+                  cursor = close_end
+              visible = "".join(masked)
               payloads = []
               cursor = 0
               while True:
-                  start = body.find("<!--", cursor)
+                  start = visible.find("<!--", cursor)
                   if start < 0:
                       break
-                  end = body.find("-->", start + 4)
-                  content = body[start + 4:] if end < 0 else body[start + 4:end]
+                  end = visible.find("-->", start + 4)
+                  content_end = len(visible) if end < 0 else end
+                  content = visible[start + 4:content_end]
                   declaration = content.lstrip()
                   prefix = "pr-review-findings:v1"
                   if declaration.startswith(prefix):
-                      suffix = declaration[len(prefix):]
-                      payloads.append(suffix.strip() if end >= 0 else None)
+                      payload_start = start + 4 + len(content) - len(declaration) + len(prefix)
+                      payloads.append(original_body[payload_start:content_end].strip() if end >= 0 else None)
                   if end < 0:
                       break
                   cursor = end + 3
               return payloads
+
+          def review_finding_text_is_unicode(value):
+              return isinstance(value, str) and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
           def prior_findings(item):
               matches = review_finding_marker_payloads(item.get("body") or "")
@@ -1972,7 +2014,7 @@ jobs:
               for index, finding in enumerate(raw):
                   if not isinstance(finding, dict):
                       continue
-                  if not all(isinstance(finding.get(key), str) for key in ("path", "severity", "category", "title", "evidence")):
+                  if not all(review_finding_text_is_unicode(finding.get(key)) for key in ("path", "severity", "category", "title", "evidence")):
                       continue
                   safe_path = finding["path"].replace("\\", "/")
                   line = finding.get("line")
@@ -2007,7 +2049,7 @@ jobs:
                       or len(finding["evidence"]) > 2000
                       or (
                           suggestion is not None
-                          and (not isinstance(suggestion, str) or len(suggestion) > 1000)
+                          and (not review_finding_text_is_unicode(suggestion) or len(suggestion) > 1000)
                       )
                   ):
                       continue
@@ -2718,11 +2760,24 @@ jobs:
               "incomplete_fix", "missed_original", "sibling_instance",
               "regression", "contradictory_advice", "scope_change", "unknown",
             ]);
-            const maskFencedReviewCode = (source) => {
+            const hasInvalidUnicodeScalar = (value) => {
+              for (let index = 0; index < value.length; index += 1) {
+                const code = value.charCodeAt(index);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                  const next = value.charCodeAt(index + 1);
+                  if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+                  index += 1;
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const maskReviewCode = (source) => {
               let fenceChar = null;
               let fenceLength = 0;
               const lines = source.match(/[^\n]*\n|[^\n]+$/g) || [];
-              return lines.map((line) => {
+              const fenced = lines.map((line) => {
                 const content = line.replace(/\r?\n$/, "");
                 if (fenceChar !== null) {
                   const closing = content.match(/^ {0,3}(`+|~+)[ \t]*$/);
@@ -2732,31 +2787,75 @@ jobs:
                   }
                   return line.replace(/[^\r\n]/g, " ");
                 }
+                if (/^ {0,3}>/.test(content) || /^ {0,3}(?: {4}|\t)/.test(content)) {
+                  return line.replace(/[^\r\n]/g, " ");
+                }
                 const opening = content.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
                 if (opening && !(opening[1][0] === "`" && opening[2].includes("`"))) {
                   fenceChar = opening[1][0];
                   fenceLength = opening[1].length;
                   return line.replace(/[^\r\n]/g, " ");
                 }
-                return line;
-              }).join("");
+                  return line;
+                }).join("");
+              const runs = [];
+              let cursor = 0;
+              while (cursor < fenced.length) {
+                if (fenced[cursor] !== "`") {
+                  cursor += 1;
+                  continue;
+                }
+                let runEnd = cursor + 1;
+                while (runEnd < fenced.length && fenced[runEnd] === "`") runEnd += 1;
+                runs.push([cursor, runEnd, runEnd - cursor]);
+                cursor = runEnd;
+              }
+              const runByStart = new Map(runs.map(([start, end, length]) => [start, [end, length]]));
+              const nextRun = new Map();
+              const lastByLength = new Map();
+              for (const [start, _end, length] of [...runs].reverse()) {
+                nextRun.set(start, lastByLength.get(length) ?? null);
+                lastByLength.set(length, start);
+              }
+              const masked = fenced.split("");
+              cursor = 0;
+              while (cursor < fenced.length) {
+                if (fenced[cursor] !== "`") {
+                  cursor += 1;
+                  continue;
+                }
+                const [runEnd] = runByStart.get(cursor);
+                const closing = nextRun.get(cursor);
+                if (closing === null) {
+                  cursor = runEnd;
+                  continue;
+                }
+                const [closeEnd] = runByStart.get(closing);
+                for (let index = cursor; index < closeEnd; index += 1) {
+                  if (masked[index] !== "\r" && masked[index] !== "\n") masked[index] = " ";
+                }
+                cursor = closeEnd;
+              }
+              return masked.join("");
             };
             const findReviewFindingMarkers = (source) => {
-              const visible = maskFencedReviewCode(source);
+              const visible = maskReviewCode(source);
               const markers = [];
               let cursor = 0;
               while (cursor < visible.length) {
                 const start = visible.indexOf("<!--", cursor);
                 if (start < 0) break;
                 const end = visible.indexOf("-->", start + 4);
-                const content = (end < 0 ? visible.slice(start + 4) : visible.slice(start + 4, end)).trimStart();
+                const contentEnd = end < 0 ? visible.length : end;
+                const content = visible.slice(start + 4, contentEnd);
+                const declaration = content.trimStart();
                 const prefix = "pr-review-findings:v1";
-                if (content.startsWith(prefix)) {
-                  const suffix = content.slice(prefix.length);
+                if (declaration.startsWith(prefix)) {
+                  const payloadStart = start + 4 + content.length - declaration.length + prefix.length;
                   markers.push({
                     start,
                     end: end < 0 ? source.length : end + 3,
-                    payload: end < 0 ? null : suffix.trim(),
+                    payload: end < 0 ? null : source.slice(payloadStart, contentEnd).trim(),
                   });
                 }
                 if (end < 0) break;
@@ -2792,14 +2891,15 @@ jobs:
                 const related = item.related_finding;
                 if (
                   !filePath || filePath.length > 512 || /[\u0000-\u001f]/.test(filePath) ||
+                  hasInvalidUnicodeScalar(filePath) ||
                   safePath.startsWith("/") || /^[A-Za-z]:/.test(safePath) || safePath.split("/").includes("..") ||
                   !Number.isSafeInteger(line) || line < 1 || line > 2_147_483_647 ||
                   (startLine !== undefined && (!Number.isSafeInteger(startLine) || startLine < 1 || startLine > line)) ||
                   !["P0", "P1", "P2"].includes(item.severity) ||
                   !FINDING_CATEGORIES.has(item.category) ||
-                  typeof item.title !== "string" || !item.title.trim() || item.title.length > 240 ||
-                  typeof item.evidence !== "string" || !item.evidence.trim() || item.evidence.length > 2000 ||
-                  (item.suggestion !== undefined && (typeof item.suggestion !== "string" || item.suggestion.length > 1000)) ||
+                  typeof item.title !== "string" || hasInvalidUnicodeScalar(item.title) || !item.title.trim() || item.title.length > 240 ||
+                  typeof item.evidence !== "string" || hasInvalidUnicodeScalar(item.evidence) || !item.evidence.trim() || item.evidence.length > 2000 ||
+                  (item.suggestion !== undefined && (typeof item.suggestion !== "string" || hasInvalidUnicodeScalar(item.suggestion) || item.suggestion.length > 1000)) ||
                   (relationship !== undefined && !FINDING_RELATIONSHIPS.has(relationship)) ||
                   (related !== undefined && (
                     typeof related !== "string" ||

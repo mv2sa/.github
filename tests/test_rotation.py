@@ -260,9 +260,19 @@ class Rotation(unittest.TestCase):
         self.assertNotIn("evidence", findings[0])
         embedded_payload = dict(payload)
         embedded_payload["findings"] = [dict(payload["findings"][0])]
-        embedded_payload["findings"][0]["title"] = "Literal <!-- pr-review-findings:v1 text"
+        embedded_payload["findings"][0]["title"] = "Literal <!-- pr-review-findings:v1 text with `subjectId`"
+        embedded_payload["findings"][0]["evidence"] = "The `verifyA()` guard is skipped."
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(embedded_payload) + " -->"
-        self.assertEqual(len(scope["prior_findings"](item)), 1)
+        extracted = scope["prior_findings"](item)
+        self.assertEqual(len(extracted), 1)
+        digest_payload = {
+            key: embedded_payload["findings"][0].get(key)
+            for key in ("title", "evidence", "suggestion", "category", "severity")
+        }
+        expected_digest = hashlib.sha256(
+            json.dumps(digest_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(extracted[0]["evidence_digest"], expected_digest)
 
         item["body"] += "\n<!-- pr-review-findings:v1 [] -->"
         self.assertEqual(scope["prior_findings"](item), [])
@@ -270,7 +280,21 @@ class Rotation(unittest.TestCase):
         item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->\n<!-- pr-review-findings:v1"
         self.assertEqual(scope["prior_findings"](item), [])
 
-        item["body"] = "```json\n<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->\n```\n"
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
+        for example in (
+            f"`{marker}`",
+            f"    {marker}",
+            f"```json\n{marker}\n```",
+            f"> ```json\n> {marker}\n> ```",
+        ):
+            item["body"] = example
+            self.assertEqual(scope["prior_findings"](item), [])
+
+        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload)
+        self.assertEqual(scope["prior_findings"](item), [])
+
+        payload["findings"][0]["evidence"] = "Lone surrogate: \ud800"
+        item["body"] = "<!-- pr-review-findings:v1 " + json.dumps(payload) + " -->"
         self.assertEqual(scope["prior_findings"](item), [])
 
         payload["findings"][0]["path"] = "../outside"

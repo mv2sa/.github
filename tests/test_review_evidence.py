@@ -241,8 +241,7 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual(embedded["findingCoverage"][0]["status"], "present")
         self.assertEqual(len(embedded["findings"]), 1)
 
-    def test_findings_marker_inside_fenced_code_does_not_establish_coverage(self):
-        row = comment(83, meta(verdict="needs-changes"), None)
+    def test_findings_markers_inside_markdown_code_do_not_establish_coverage(self):
         finding = dict(
             path="src/auth.ts",
             line=42,
@@ -254,13 +253,70 @@ class RouteEvidence(unittest.TestCase):
         marker = "<!-- pr-review-findings:v1 " + json.dumps(
             dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
         ) + " -->"
+        examples = (
+            f"`{marker}`",
+            f"    {marker}",
+            f"```html\n{marker}\n```",
+            f"> ```html\n> {marker}\n> ```",
+        )
+        for index, example in enumerate(examples):
+            with self.subTest(example=index):
+                row = comment(83 + index, meta(verdict="needs-changes"), None)
+                row["body"] = row["body"].replace(
+                    "<!-- pr-review-meta ",
+                    example + "\n<!-- pr-review-meta ",
+                )
+                result = run_collect([row])
+                self.assertEqual(result["findingCoverage"][0]["status"], "missing")
+                self.assertEqual(result["findings"], [])
+
+    def test_unterminated_findings_marker_is_invalid_not_fatal(self):
+        row = comment(87, meta(verdict="needs-changes"), None)
         row["body"] = row["body"].replace(
             "<!-- pr-review-meta ",
-            "```html\n" + marker + "\n```\n<!-- pr-review-meta ",
+            '<!-- pr-review-findings:v1 {"schema_version":1,"status":"present","findings":[]}\n'
+            "```html\n<!-- pr-review-meta ",
         )
         result = run_collect([row])
-        self.assertEqual(result["findingCoverage"][0]["status"], "missing")
-        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["findingCoverage"][0]["status"], "invalid")
+        self.assertEqual(result["findingCoverage"][0]["invalid_count"], 1)
+
+    def test_backticks_in_finding_text_survive_marker_extraction(self):
+        row = comment(88, meta(verdict="approved"), None)
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P2",
+            category="security",
+            title="Validate `subjectId` before use.",
+            evidence="The `verifyA()` call accepts an untrusted value.",
+            suggestion="Call `verifyA()` after checking the subject.",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        row["body"] = row["body"].replace("<!-- pr-review-meta ", marker + "\n<!-- pr-review-meta ")
+        result = run_collect([row])
+        self.assertEqual(result["findingCoverage"][0]["status"], "present")
+        self.assertEqual(result["findings"][0]["evidence_digest"], MOD["_finding_digest"](finding))
+
+    def test_unpaired_surrogate_in_finding_text_is_invalid_not_fatal(self):
+        row = comment(89, meta(verdict="needs-changes"), None)
+        finding = dict(
+            path="src/auth.ts",
+            line=42,
+            severity="P1",
+            category="security",
+            title="Invalid Unicode",
+            evidence="Lone surrogate: \ud800",
+        )
+        marker = "<!-- pr-review-findings:v1 " + json.dumps(
+            dict(schema_version=1, status="present", findings=[finding]), separators=(",", ":")
+        ) + " -->"
+        row["body"] = row["body"].replace("<!-- pr-review-meta ", marker + "\n<!-- pr-review-meta ")
+        result = run_collect([row])
+        self.assertEqual(result["findingCoverage"][0]["status"], "invalid")
+        self.assertEqual(result["findingCoverage"][0]["invalid_count"], 1)
 
     def test_invalid_finding_path_is_diagnostic_not_emitted(self):
         row = comment(9, meta(), prov())
@@ -336,6 +392,26 @@ class RouteEvidence(unittest.TestCase):
         self.assertEqual((finding["severity"], finding["category"]), ("P1", "unknown"))
         self.assertEqual(result["findingCoverage"][0]["status"], "inline_only")
         self.assertNotIn("Parser accepts invalid data", json.dumps(result))
+
+    def test_native_bot_inline_unpaired_surrogate_is_ignored_without_crashing(self):
+        review = native(21, H2, "CHANGES_REQUESTED", login="coderabbitai[bot]")
+        inline = dict(
+            id=32,
+            pull_request_review_id=21,
+            user=dict(login="coderabbitai[bot]", type="Bot"),
+            commit_id=H2,
+            original_commit_id=H2,
+            created_at=BEFORE,
+            path="src/parser.py",
+            side="RIGHT",
+            start_side="RIGHT",
+            start_line=None,
+            line=9,
+            body="**BLOCKER · P1 High** — Lone surrogate: \ud800",
+        )
+        result = run_collect([], reviews=[review], inline_comments=[inline])
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["findingCoverage"][0]["status"], "inline_only")
 
     def test_native_inline_original_coordinates_use_original_revision(self):
         review = native(21, H1, "CHANGES_REQUESTED", login="coderabbitai[bot]")
