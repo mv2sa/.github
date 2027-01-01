@@ -121,6 +121,18 @@ commit to restore the inline decisions. Central discovery is a standalone
 workflow, so this dependency does not affect any reusable caller pin or the
 [caller compatibility catalog](policy/workflow-compatibility.json).
 
+The reusable worker loads `scripts/review-context-decisions.py` from the
+public `mv2sa/.github` repository at the platform's called-workflow SHA
+(`job.workflow_sha`), before it checks out the target repository. The HTTPS
+request sends no token, follows no redirects and saves the helper under
+runner temp. A missing SHA or failed download stops the worker before
+inference. The dependency is tracked in the caller compatibility catalog.
+Existing pinned callers continue using their immutable workflow revision;
+older revisions embed these decisions. Roll back central use by reverting
+the extraction and its dependency entry together. A downstream caller using
+a later reviewed pin can return to its previous reviewed pin under its own
+migration procedure.
+
 ### Protect central credentials before enrollment
 
 Create `central-review` in `mv2sa/.github` with a selected deployment **branch**

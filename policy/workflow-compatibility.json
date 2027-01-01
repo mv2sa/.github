@@ -155,7 +155,7 @@
     },
     "pr-review.yml": {
       "path": ".github/workflows/pr-review.yml",
-      "dependencies": [],
+      "dependencies": ["scripts/review-context-decisions.py"],
       "assessed_through": "9909dd57310b8c6123c20494ee6e1244824e7ae1",
       "supported_revisions": [],
       "changes": [

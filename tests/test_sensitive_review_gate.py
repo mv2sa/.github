@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,8 @@ INTAKE_WF = yaml.safe_load((ROOT / ".github/workflows/pr-intake.yml").read_text(
 REVIEW_STEPS = REVIEW_WF["jobs"]["review"]["steps"]
 TRUST_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "trust")
 STATE_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "state")
+CONTEXT_SOURCE_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "context-source")
+CONTEXT_HELPER = ROOT / "scripts/review-context-decisions.py"
 POST_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "post")
 FAIL_STEP = next(
     s for s in REVIEW_STEPS if s.get("name", "").startswith("Record failed central review attempt")
@@ -1246,6 +1249,74 @@ class SensitiveReviewGateTests(unittest.TestCase):
         self.assertNotIn("human:tradeoff-review", normal.labels)
         self.assertEqual(normal.latest_gate_status()["state"], "success")
 
+    def test_context_helper_loads_from_called_revision_or_stops_before_checkout(self):
+        self.assertEqual(CONTEXT_SOURCE_STEP["env"], {"REVIEW_WORKFLOW_SHA": "${{ job.workflow_sha }}"})
+        self.assertEqual(CONTEXT_SOURCE_STEP["if"], STATE_STEP["if"])
+        self.assertEqual(STATE_STEP["env"]["REVIEW_CONTEXT_CODE"], "${{ steps.context-source.outputs.path }}")
+        checkout = next(step for step in REVIEW_STEPS if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertLess(REVIEW_STEPS.index(CONTEXT_SOURCE_STEP), REVIEW_STEPS.index(checkout))
+        catalog = json.loads((ROOT / "policy/workflow-compatibility.json").read_text())
+        self.assertIn("scripts/review-context-decisions.py", catalog["workflows"]["pr-review.yml"]["dependencies"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            curl = root / "curl"
+            curl.write_text(
+                '#!/bin/bash\n'
+                'printf "%s\\n" "$@" > "$RUNNER_TEMP/curl-args"\n'
+                'if [[ "$FAKE_CURL_STATUS" == 404 ]]; then exit 22; fi\n'
+                'cp "$CONTEXT_HELPER" "${@: -4:1}"\n'
+                'printf "%s" "$FAKE_CURL_STATUS"\n'
+            )
+            curl.chmod(0o755)
+            output = root / "output"
+            args_log = root / "curl-args"
+            for sha, http_status, expected_status in [("", "200", 1), ("refs/heads/main", "200", 1),
+                                                        (HEAD_1, "404", 22), (HEAD_1, "302", 1), (HEAD_1, "200", 0)]:
+                with self.subTest(sha=sha, http_status=http_status):
+                    args_log.unlink(missing_ok=True)
+                    output.write_text("")
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", CONTEXT_SOURCE_STEP["run"]],
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
+                             "RUNNER_TEMP": tmp, "REVIEW_WORKFLOW_SHA": sha, "CONTEXT_HELPER": str(CONTEXT_HELPER),
+                             "FAKE_CURL_STATUS": http_status},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    if sha == HEAD_1:
+                        self.assertTrue(args_log.read_text().endswith(
+                            f"https://raw.githubusercontent.com/mv2sa/.github/{HEAD_1}/scripts/review-context-decisions.py\n"
+                        ))
+                    else:
+                        self.assertFalse(args_log.exists())
+                    if expected_status:
+                        self.assertEqual(output.read_text(), "")
+                    else:
+                        helper = Path(output.read_text().strip().removeprefix("path="))
+                        self.assertEqual(helper.read_bytes(), CONTEXT_HELPER.read_bytes())
+
+    def test_context_decisions_keep_only_matching_prior_review_metadata(self):
+        decisions = runpy.run_path(str(CONTEXT_HELPER))
+        self.assertEqual(decisions["parse_review_focus"](" /review full\tπ $HOME\r\n/ignored"), (True, "π $HOME"))
+        self.assertEqual(decisions["parse_review_focus"]("/review fullish\nignored"), (False, "fullish"))
+        self.assertEqual([decisions["parse_convergence_cap"](value) for value in ["", "bad", "3.5", "NaN"]],
+                         [4, 4, 3, 0])
+
+        def comment(number, meta, login="github-actions[bot]", tail=""):
+            return {"id": number, "user": {"login": login},
+                    "body": f"<h3>Code Review Summary</h3>\r\n<!-- pr-review-meta {meta} -->{tail}"}
+
+        approve = json.dumps({"head": HEAD_1, "base": "main", "coverage": "complete"})
+        incomplete = json.dumps({"head": HEAD_2, "base": "main", "coverage": False})
+        comments = [
+            comment(8, incomplete, login="reviewer[bot]"), comment(5, "{broken}"),
+            comment(4, approve, tail="\r\nTrailing text"), comment(3, approve, login="untrusted[bot]"),
+            comment(2, approve.replace("main", "stable")), comment(1, approve),
+        ]
+        selected = decisions["select_prior_reviews"](comments, {"github-actions[bot]", "reviewer[bot]"}, "main")
+        self.assertEqual([item["id"] for item in selected], [1, 8])
+        self.assertEqual([decisions["is_incomplete_review"](item) for item in selected], [False, True])
+
     def test_state_step_preserves_partial_findings_and_forces_full_after_incomplete_review(self):
         def run_state(issue_comments):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1271,6 +1342,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
                     "REVIEW_REPOSITORY": "mv2sa/agent-toolkit",
                     "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]",
                     "BLIND_CONTEXT": "false",
+                    "REVIEW_CONTEXT_CODE": str(CONTEXT_HELPER),
                     "BASE_SHA": BASE_SHA,
                     "BASE_REF": "main",
                     "REVIEW_HEAD_SHA": HEAD_2,
@@ -1419,6 +1491,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 "REVIEW_REPOSITORY": "mv2sa/agent-toolkit",
                 "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]",
                 "BLIND_CONTEXT": "false",
+                "REVIEW_CONTEXT_CODE": str(CONTEXT_HELPER),
                 "BASE_SHA": BASE_SHA,
                 "BASE_REF": "main",
                 "REVIEW_HEAD_SHA": HEAD_2,
