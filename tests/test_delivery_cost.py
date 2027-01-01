@@ -1313,6 +1313,151 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertEqual(rec_cl["categories"]["retries"]["counts"]["ci_rerun_attempts"], 0)
         self.assertEqual(rec_cl["categories"]["ci"]["actual_incremental_spend"]["usd"], 0.12)
 
+    def test_copilot_round1_all_eight_findings(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {
+                "openai": {"billing_mode": "api_payg"},
+                "github-copilot": {"billing_mode": "subscription", "subscription_included_zero_marginal": True},
+            },
+        })
+
+        # 1. Unconfigured provider with positive charge + known subscription call -> subscription status "partial" & explicit gap!
+        base_sub = _baseline_fixture(
+            dev_entries=[
+                {"role": "primary_author", "actor_type": "ai", "succeeded_models": ["github-copilot/gpt-6.2-sol", "anthropic/claude-opus-5.5"], "attempts_count": 2, "failed_attempts": 0}
+            ]
+        )
+        ledger_sub = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {
+                "role_metrics": [
+                    {"role": "primary_author", "provider": "github-copilot", "model": "gpt-6.2-sol", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.0},
+                    {"role": "primary_author", "provider": "anthropic", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.5},
+                ]
+            },
+        }]
+        rec_sub = dc.build_cost_record(base_sub, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_sub)
+        self.assertEqual(rec_sub["categories"]["author"]["subscription_usage"]["status"], "partial")
+        self.assertEqual(rec_sub["totals"]["subscription_usage"]["status"], "partial")
+        self.assertFalse(rec_sub["totals"]["scope_a_categories_complete"])
+        self.assertTrue(any(u["reason"] == "provider_subscription_usage_unknown" for u in rec_sub["categories"]["author"]["unknown_components"]))
+
+        # 2. Local-ledger 0.0 on api_payg stays unknown (Toolkit COALESCE(..., 0.0) trap) unless authoritative_zero=True!
+        base_z = _baseline_fixture()
+        ledger_z = [{"pr_ref": "mv2sa/example#42", "head_sha": H2, "local_metrics": {"exact_tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "exact_cost_usd": 0.0}}]
+        rec_z = dc.build_cost_record(base_z, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_z)
+        self.assertIsNone(rec_z["categories"]["author"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(any(u["reason"] == "local_ledger_zero_unverified" for u in rec_z["categories"]["author"]["unknown_components"]))
+        ledger_z[0]["local_metrics"]["authoritative_zero"] = True
+        rec_z_ok = dc.build_cost_record(base_z, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_z)
+        self.assertEqual(rec_z_ok["categories"]["author"]["actual_incremental_spend"]["usd"], 0.0)
+        self.assertTrue(rec_z_ok["categories"]["author"]["actual_incremental_spend"]["verified_zero"])
+
+        # 3 & 8. Per-head coverage + immutable current-head baseline sets:
+        # (a) Missing specialist/retry on H1 MUST stay unknown even when H2 has granular specialist/retry rows!
+        base_h12 = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.3-astra"], "attempts_count": 1, "failed_attempts": 0}],
+        )
+        base_h12["revisions"] = [{"head_sha": H1}, {"head_sha": H2}]
+        ledger_h12 = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H1,
+                "payload": {
+                    "current": {
+                        "head_sha": H1,
+                        "development": [
+                            {"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}], "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed"}]},
+                            {"role": "architect_escalation", "succeeded": [{"provider": "openai", "model": "gpt-6.2-sol"}], "attempts": [{"provider": "openai", "model": "gpt-6.2-sol", "outcome": "succeeded"}]},
+                        ],
+                    }
+                },
+                "local_metrics": {"exact_tokens": None, "exact_cost_usd": None},
+            },
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {
+                    "role_metrics": [
+                        {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                         "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                        {"role": "code_reviewer", "provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded",
+                         "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.001},
+                        {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed",
+                         "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 0, "reasoning": 0}, "actual_cost_usd": 0.008},
+                    ]
+                },
+            },
+        ]
+        rec_h12 = dc.build_cost_record(base_h12, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_h12)
+        self.assertEqual(rec_h12["categories"]["specialist"]["actual_incremental_spend"]["status"], "partial")
+        self.assertEqual(rec_h12["categories"]["retries"]["actual_incremental_spend"]["status"], "partial")
+        # Immutable current-head check (#8): H1's architect_escalation must NOT be required on H2!
+        self.assertFalse(any("architect_escalation" in u["component"] and H2[:7] in u["component"] for u in rec_h12["categories"]["specialist"]["unknown_components"]))
+
+        # 4. Granular coverage validates author models, specialist models, AND specialist review pass count!
+        base_mod = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.3-astra", "openai/gpt-6.2-sol"], "attempts_count": 2, "failed_attempts": 0}],
+            internal_review={"mode": "independent_subagent", "strategy": "dual_code_and_security", "pass_count": 2, "succeeded_models": ["openai/gpt-6-luna"]},
+        )
+        ledger_mod = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {
+                "role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                    {"role": "code_reviewer", "provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.001},
+                ]
+            },
+        }]
+        rec_mod = dc.build_cost_record(base_mod, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_mod)
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_author_model" for u in rec_mod["categories"]["author"]["unknown_components"]))
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_review_pass" for u in rec_mod["categories"]["specialist"]["unknown_components"]))
+        self.assertFalse(rec_mod["totals"]["scope_a_categories_complete"])
+
+        # 5. Unmatched private hosted_usage rows (within cutoff vs post-cutoff) are reconciled, never dropped!
+        base_uh = _baseline_fixture(authorship_mode="manual_only", dev_entries=[])
+        billing_uh = dc.normalize_billing_config({
+            "hosted_usage": {
+                "mv2sa/example#42": [
+                    {"source": "comment", "id": 9991, "outcome": "succeeded", "submitted": "2026-01-01T10:30:00Z", "actual_cost_usd": 0.11},
+                    {"source": "comment", "id": 9992, "outcome": "failed", "attempt_index": 0, "submitted": "2026-01-01T10:31:00Z", "actual_cost_usd": 0.04},
+                    {"source": "comment", "id": 9993, "outcome": "succeeded", "submitted": "2026-01-01T12:30:00Z", "actual_cost_usd": 9.99},  # post-merge -> excluded
+                ]
+            }
+        })
+        rec_uh = dc.build_cost_record(base_uh, billing_config=billing_uh)
+        self.assertEqual(rec_uh["categories"]["hosted_review"]["actual_incremental_spend"]["usd"], 0.11)
+        self.assertEqual(rec_uh["categories"]["retries"]["actual_incremental_spend"]["usd"], 0.04)
+        self.assertTrue(any(u["reason"] == "unmatched_hosted_usage_row" for u in rec_uh["categories"]["hosted_review"]["unknown_components"]))
+
+        # 6. Status-only CI references (`source: commit_status`, `category: ci`) stay unknown rather than $0/not_applicable!
+        base_st = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            check_refs=[
+                {"source": "commit_status", "id": 501, "head_sha": H2, "context": "ci/circleci: test", "category": "ci", "state": "success", "at_merge": True}
+            ],
+        )
+        rec_st = dc.build_cost_record(base_st)
+        self.assertEqual(rec_st["categories"]["ci"]["counts"]["status_only_ci_refs"], 1)
+        self.assertEqual(rec_st["categories"]["ci"]["status"], "unknown")
+        self.assertIsNone(rec_st["categories"]["ci"]["actual_incremental_spend"]["usd"])
+
+        # 7. Authorship missing_data (e.g., malformed current.development[].attempts) propagates to retries/author!
+        base_ag = _baseline_fixture(
+            missing_data=[{"section": "authorship", "field": "current.development[].attempts", "reason": "malformed_provenance_field"}]
+        )
+        rec_ag = dc.build_cost_record(base_ag)
+        self.assertEqual(rec_ag["categories"]["retries"]["status"], "unknown")
+        self.assertTrue(any("attempts" in u["component"] for u in rec_ag["categories"]["retries"]["unknown_components"]))
+
 
 if __name__ == "__main__":
     unittest.main()
