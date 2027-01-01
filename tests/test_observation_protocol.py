@@ -1554,11 +1554,12 @@ class ObservationReportTests(unittest.TestCase):
             "pr": {"number": 1, "merged": True, "merged_at": "2027-01-05T10:00:00Z"},
             "links": {"confirmed": [{"id": 1}], "probable": [{"id": 2}], "uncertain": []},
             "windows": {
-                "d7": {"status": "mature_complete"},
-                "d30": {"status": "immature_open"},
-                "d90": {"status": "immature_open"},
+                "d7": {"status": "mature_complete", "confirmed_count": 1},
+                "d30": {"status": "immature_open", "confirmed_count": 1},
+                "d90": {"status": "immature_open", "confirmed_count": 1},
             },
             "incomplete_windows": [],
+            "immature_windows": ["d30", "d90"],
             "follow_up_escapes": {"7d": 1, "30d": None, "90d": None},
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -1622,6 +1623,21 @@ class ObservationReportTests(unittest.TestCase):
                 records=[pr3],
                 regression_records=bad_unmerged,
             )
+
+        # 4. Raw v1 record rejects missing window metadata, confirmed_count mismatch, and explicit incomplete_windows!
+        for bad_raw in (
+            {**raw_reg, "windows": {"d30": {"status": "immature_open", "confirmed_count": 0}, "d90": {"status": "immature_open", "confirmed_count": 0}}},
+            {**raw_reg, "windows": {**raw_reg["windows"], "d7": {"status": "mature_complete", "confirmed_count": 0}}},
+            {**raw_reg, "incomplete_windows": ["d7"]},
+        ):
+            with self.assertRaises(OP.ProtocolError):
+                OP.build_report(
+                    self.protocol,
+                    day_zero_utc="2027-01-01T00:00:00Z",
+                    evaluated_at_utc="2027-01-31T00:00:00Z",
+                    records=[pr1],
+                    regression_records=[bad_raw],
+                )
 
 
 if __name__ == "__main__":

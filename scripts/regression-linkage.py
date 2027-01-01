@@ -1928,11 +1928,15 @@ def collect_repo_followup_live(
     target_pr_nums = {int(b["pr"]["number"]) for b in merged_targets}
     target_pr_files: dict[str, list[str]] = {}
     for pnum in sorted(target_pr_nums):
-        f_rows, f_ok, _f_tr = _paginate_list(
+        f_rows, f_ok, f_tr = _paginate_list(
             f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
             max_pages=min(max_pages, 5),
             api_get=fetcher,
         )
+        if not f_ok:
+            prs_avail = False
+        if f_tr:
+            prs_trunc = True
         if f_ok:
             target_pr_files[str(pnum)] = [
                 str(f["filename"]) for f in f_rows if isinstance(f.get("filename"), str)
@@ -1979,11 +1983,15 @@ def collect_repo_followup_live(
                 or any(f"#{tn}" in combined_hint for tn in target_pr_nums)
                 or any(pref in combined_lower for pref in target_sha_prefixes)
             ):
-                pf_rows, pf_ok, _pf_tr = _paginate_list(
+                pf_rows, pf_ok, pf_tr = _paginate_list(
                     f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
                     max_pages=min(max_pages, 3),
                     api_get=fetcher,
                 )
+                if not pf_ok:
+                    prs_avail = False
+                if pf_tr:
+                    prs_trunc = True
                 if pf_ok:
                     pr_entry["files"] = [
                         str(f["filename"]) for f in pf_rows if isinstance(f.get("filename"), str)
@@ -2079,7 +2087,7 @@ def collect_repo_followup_live(
         fetched = 0
         total_reported: int | None = None
         for page in range(1, max_pages + 1):
-            data, err = fetcher(f"repos/{repo}/commits/{msha}/check-runs?per_page=100&page={page}")
+            data, err = fetcher(f"repos/{repo}/commits/{msha}/check-runs?filter=all&per_page=100&page={page}")
             if err is not None or not isinstance(data, dict) or not isinstance(data.get("check_runs"), list):
                 dcr_avail = False
                 break
@@ -2230,6 +2238,9 @@ def _load_baseline_records(path: Path) -> list[dict[str, Any]]:
 
 def _load_incidents_by_repo(path: Path) -> dict[str, list[dict[str, Any]]]:
     raw = read_json_or_jsonl(path)
+    # A 1-line JSONL incident file parses as a single JSON object with a string `repo` field; normalize it to a list!
+    if isinstance(raw, dict) and isinstance(raw.get("repo"), str):
+        raw = [raw]
     if isinstance(raw, dict):
         out: dict[str, list[dict[str, Any]]] = {}
         for k, v in raw.items():

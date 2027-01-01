@@ -1045,6 +1045,7 @@ class RegressionLinkageTests(unittest.TestCase):
                     {"id": 9001, "state": "failure", "environment": "production", "created_at": "2026-01-01T12:20:00Z"},
                 ], None)
             if path.startswith(f"repos/mv2sa/example/commits/{MERGE_SHA}/check-runs?"):
+                self.assertIn("filter=all", path)
                 return ({"total_count": 1, "check_runs": [
                     {"id": 7701, "name": "Deploy to Production", "conclusion": "failure",
                      "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
@@ -1178,8 +1179,50 @@ class RegressionLinkageTests(unittest.TestCase):
                     ])
                 self.assertEqual(rc_s, 2)
                 self.assertIn("incidents_requires_live", err_s.getvalue())
+
+                # Single-record JSONL incident file (parses as a single JSON object) normalizes cleanly!
+                one_jsonl = Path(tmp) / "one-incident.jsonl"
+                one_jsonl.write_text(
+                    json.dumps({
+                        "repo": "mv2sa/example",
+                        "id": "INC-901",
+                        "occurred_at": "2026-01-02T08:00:00Z",
+                        "status": "confirmed",
+                        "causal_pr": 42,
+                        "environment": "staging",
+                    }) + "\n",
+                    encoding="utf-8",
+                )
+                inc_map = rl._load_incidents_by_repo(one_jsonl)
+                self.assertEqual(len(inc_map["mv2sa/example"]), 1)
+                self.assertEqual(inc_map["mv2sa/example"][0]["id"], "INC-901")
             finally:
                 rl._gh_api_get = orig_get  # type: ignore[assignment]
+
+        # 7. Failed or truncated PR file reads (target OR candidate PR) MUST mark pull_requests incomplete!
+        def fail_target_files_api(path: str):
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return (None, "api_error")
+            return fake_api_get(path)
+
+        snap_ftf = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=fail_target_files_api
+        )
+        rec_ftf = rl.evaluate_pr_regressions(base, snap_ftf, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("pull_requests:unavailable", rec_ftf["missing_sources"])
+        self.assertEqual(rec_ftf["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
+
+        def trunc_cand_files_api(path: str):
+            if path.startswith("repos/mv2sa/example/pulls/105/files?"):
+                return ([{"filename": f"src/f{i}.py"} for i in range(100)], None)
+            return fake_api_get(path)
+
+        snap_tcf = rl.collect_repo_followup_live(
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=trunc_cand_files_api
+        )
+        rec_tcf = rl.evaluate_pr_regressions(base, snap_tcf, evaluated_at="2026-04-15T00:00:00Z")
+        self.assertIn("pull_requests:truncated", rec_tcf["missing_sources"])
+        self.assertEqual(rec_tcf["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
 
 if __name__ == "__main__":

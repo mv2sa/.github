@@ -1426,15 +1426,37 @@ def _normalize_regression_linkage_inputs(
             pr_num = _require_int((entry.get("pr") or {}).get("number"), f"regression_records[{idx}].pr.number", min_val=1)
             rec_eval = _parse_utc_ts(entry.get("evaluated_at"), f"regression_records[{idx}].evaluated_at")
             escapes = _normalize_follow_up_escapes(entry.get("follow_up_escapes"))
-            wins = entry.get("windows") if isinstance(entry.get("windows"), dict) else {}
+            wins = entry.get("windows")
+            if not isinstance(wins, dict):
+                raise ProtocolError(f"regression_records[{idx}].windows must be a JSON object")
             probable_total = len((entry.get("links") or {}).get("probable") or [])
             uncertain_total = len((entry.get("links") or {}).get("uncertain") or [])
-            incomplete_wins = list(entry.get("incomplete_windows") or [])
-            # Verify mature_complete windows only carry confirmed counts; immature/incomplete stay None.
+            raw_inc = entry.get("incomplete_windows")
+            if raw_inc is not None and not isinstance(raw_inc, list):
+                raise ProtocolError(f"regression_records[{idx}].incomplete_windows must be a list")
+            raw_imm = entry.get("immature_windows")
+            if raw_imm is not None and not isinstance(raw_imm, list):
+                raise ProtocolError(f"regression_records[{idx}].immature_windows must be a list")
+            incomplete_wins = list(raw_inc or [])
+            immature_wins = list(raw_imm or [])
+            # Require a matching mature_complete window agreeing with confirmed_count and zero incomplete/immature markers!
             for d in REQUIRED_FOLLOW_UP_WINDOWS:
-                w = wins.get(f"d{d}")
-                if isinstance(w, dict) and w.get("status") != "mature_complete" and escapes.get(f"{d}d") is not None:
-                    raise ProtocolError(f"regression_records[{idx}] cannot supply non-null escape count for {w.get('status')} window d{d}")
+                wkey = f"d{d}"
+                hkey = f"{d}d"
+                w = wins.get(wkey)
+                if isinstance(w, dict) and w.get("status") == "incomplete" and wkey not in incomplete_wins:
+                    incomplete_wins.append(wkey)
+                esc_val = escapes.get(hkey)
+                if esc_val is not None:
+                    if not isinstance(w, dict):
+                        raise ProtocolError(f"regression_records[{idx}] missing window metadata for non-null escape count {hkey}")
+                    if w.get("status") != "mature_complete":
+                        raise ProtocolError(f"regression_records[{idx}] cannot supply non-null escape count for {w.get('status')} window {wkey}")
+                    if wkey in incomplete_wins or wkey in immature_wins:
+                        raise ProtocolError(f"regression_records[{idx}] cannot supply non-null escape count for incomplete/immature window {wkey}")
+                    conf_cnt = w.get("confirmed_count")
+                    if not _is_int(conf_cnt) or conf_cnt != esc_val:
+                        raise ProtocolError(f"regression_records[{idx}] follow_up_escapes.{hkey} disagrees with windows.{wkey}.confirmed_count")
         else:
             repo = _require_repo_slug(entry.get("repo"), f"regression_records[{idx}].repo")
             pr_num = _require_int(entry.get("pr_number"), f"regression_records[{idx}].pr_number", min_val=1)
