@@ -632,36 +632,49 @@ def at_merge(repo, number, review_bot=None):
     return dict(evidence, reconstruction=reconstruct(evidence, statuses, events))
 
 
+def _review_config_output(args):
+    return subprocess.check_output(["gh", *args], text=True, timeout=30, stderr=subprocess.PIPE)
+
+
+def _review_config_failure(error, source):
+    detail = getattr(error, "stderr", None) or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
+    detail = detail.lower()
+    permission_gap = re.search(r"\bhttp (401|403)\b", detail) and any(
+        phrase in detail for phrase in ("resource not accessible", "requires admin", "insufficient permission")
+    )
+    reason = "central_config_permission_unavailable" if permission_gap else "central_config_unavailable"
+    return dict(status="unverified", login=None, source=source, reason=reason)
+
+
 def _resolve_central_bot_from_runs(client_id):
     """Read REVIEW_BOT_LOGIN from a successful main-branch central-pr-review run bound to `client_id`."""
     try:
-        runs = json.loads(subprocess.check_output([
-            "gh", "api",
+        runs = json.loads(_review_config_output([
+            "api",
             "repos/mv2sa/.github/actions/workflows/central-pr-review.yml/runs?branch=main&status=completed&per_page=5",
         ]))
         for run in runs.get("workflow_runs") or []:
             if run.get("conclusion") != "success":
                 continue
-            jobs = json.loads(subprocess.check_output([
-                "gh", "api", f"repos/mv2sa/.github/actions/runs/{run['id']}/jobs",
+            jobs = json.loads(_review_config_output([
+                "api", f"repos/mv2sa/.github/actions/runs/{run['id']}/jobs",
             ]))
             discover = next((j for j in jobs.get("jobs") or []
                              if j.get("name") == "Discover PRs needing custom review"), None)
             if not discover:
                 continue
-            log = subprocess.check_output(
-                ["gh", "run", "view", str(run["id"]), "--repo", "mv2sa/.github",
-                 "--job", str(discover["id"]), "--log"],
-                text=True,
-            )
+            log = _review_config_output(["run", "view", str(run["id"]), "--repo", "mv2sa/.github",
+                                         "--job", str(discover["id"]), "--log"])
             cid = re.search(r"Mint read-only GitHub App token[^\n]*?\bclient-id:\s*(\S+)", log)
             if not cid or cid[1] != client_id:
                 continue
             m = re.search(r"Scan installed repositories[^\n]*?\bREVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
             if m:
                 return dict(status="configured", login=m[1], source=f"central_workflow_run:{run['id']}")
-    except (subprocess.CalledProcessError, ValueError, KeyError):
-        pass
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return _review_config_failure(error, "central_workflow_run")
     return None
 
 
@@ -671,27 +684,27 @@ def resolve_review_bot(repo, review_bot=None):
         return dict(status="configured", login=review_bot, source="cli")
     # 1. Check trusted default-branch workflows in the target repo for a literal review-bot-login.
     try:
-        wf_list = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/contents/.github/workflows"]))
+        wf_list = json.loads(_review_config_output(["api", f"repos/{repo}/contents/.github/workflows"]))
         if isinstance(wf_list, list):
             for entry in wf_list:
                 name = entry.get("name") or ""
                 if not name.endswith((".yml", ".yaml")):
                     continue
-                blob = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/contents/.github/workflows/{name}"]))
+                blob = json.loads(_review_config_output(["api", f"repos/{repo}/contents/.github/workflows/{name}"]))
                 raw = base64.b64decode(blob.get("content") or "").decode("utf-8", errors="replace")
                 if "pr-intake.yml" not in raw:
                     continue
                 m = re.search(r"^\s*review-bot-login:\s*['\"]?([a-zA-Z0-9_.-]+\[bot\])['\"]?\s*$", raw, re.M)
                 if m:
                     return dict(status="configured", login=m[1], source=f"repo_workflow:{name}")
-    except (subprocess.CalledProcessError, ValueError, KeyError):
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     # 2. Check trusted account-level variables in mv2sa/.github.
     try:
-        data = json.loads(subprocess.check_output(["gh", "api", "repos/mv2sa/.github/actions/variables"]))
+        data = json.loads(_review_config_output(["api", "repos/mv2sa/.github/actions/variables"]))
         vars_map = {v["name"]: (v.get("value") or "").strip() for v in data.get("variables") or [] if "name" in v}
-    except (subprocess.CalledProcessError, ValueError, KeyError):
-        return dict(status="unverified", login=None, source="central_variable", reason="central_config_unavailable")
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return _review_config_failure(error, "central_variable")
     if vars_map.get("CENTRAL_REVIEW_BOT_LOGIN"):
         return dict(status="configured", login=vars_map["CENTRAL_REVIEW_BOT_LOGIN"], source="central_variable")
     if vars_map.get("CENTRAL_REVIEW_APP_CLIENT_ID"):

@@ -3708,6 +3708,7 @@ def build_delivery_record(
     check_runs_available: bool = True,
     statuses_available: bool = True,
     checked_revisions: set[str] | None = None,
+    include_collection_evidence: bool = False,
 ) -> dict[str, Any]:
     repo = validate_repo_slug(repo)
     if not _is_int(number) or number < 1:
@@ -4091,9 +4092,57 @@ def build_delivery_record(
         "missing_data": uniq_missing,
         "incomplete": bool(uniq_missing or timing_section["window"]["censored"]),
     }
+    if include_collection_evidence:
+        record["collection_evidence"] = collection_evidence(
+            pr, d_events, d_comments, bot_login, timeline_available, comments_available
+        )
     record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
     return record
+
+
+def collection_evidence(pr, events, comments, bot_login, timeline_available, comments_available):
+    """Project source events to lifecycle facts and references, without retaining text or actors."""
+    lifecycle = []
+    supported = {"ready_for_review", "convert_to_draft", "converted_to_draft",
+                 "closed", "reopened", "merged", "base_ref_changed", "head_ref_force_pushed"}
+    for event in events:
+        kind = event.get("event")
+        if kind not in supported:
+            continue
+        head = event.get("commit_id")
+        lifecycle.append({
+            "kind": "convert_to_draft" if kind == "converted_to_draft" else kind,
+            "id": event.get("id") if _is_int(event.get("id")) else None,
+            "at": fmt_ts(parse_ts(_event_timestamp(event))),
+            "head": head if kind == "head_ref_force_pushed" and isinstance(head, str) and SHA_RE.fullmatch(head) else None,
+            "abandoned": kind == "closed" and event.get("state_reason") == "not_planned",
+        })
+
+    checkpoints = []
+    trusted = {"github-actions[bot]"} | ({bot_login} if bot_login else set())
+    for comment in comments:
+        status, marker, meta, body = _parse_trusted_review_comment_meta(comment, trusted)
+        if status == "ok" and marker == "meta" and meta["verdict"] == "needs-changes" and meta.get("tradeoff") is True:
+            # Only the trusted hosted marker and its matching checkpoint heading count.
+            match = re.search(r"^#### Convergence checkpoint \(round ([0-9]{1,5}) of ([0-9]{1,5})\)\s*$", body, re.M)
+            head = meta["head"]
+            base, base_sha = meta.get("base"), meta.get("baseSha")
+            if (match and int(match[1]) == meta.get("round") and 0 < int(match[2]) <= int(match[1])
+                    and SHA_RE.fullmatch(head) and _is_int(comment.get("id"))):
+                checkpoints.append({
+                    "id": comment["id"], "head": head, "round": int(match[1]), "cap": int(match[2]),
+                    "at": fmt_ts(parse_ts(comment.get("created_at"))),
+                    "base_ref": base if isinstance(base, str) else None,
+                    "base_sha": base_sha if isinstance(base_sha, str) and SHA_RE.fullmatch(base_sha) else None,
+                })
+    return {
+        "timeline_available": timeline_available,
+        "comments_available": comments_available,
+        "lifecycle": lifecycle,
+        "checkpoints": checkpoints,
+        "abandoned": pr.get("state_reason") == "not_planned",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4401,9 +4450,14 @@ def collect_pr_live(
     owner_logins: set[str] | None = None,
     agent_spans: list[dict[str, Any]] | None = None,
     include_prior_checks: bool = True,
+    include_collection_evidence: bool = False,
+    observed_at: datetime | None = None,
 ) -> dict[str, Any]:
     repo = validate_repo_slug(repo)
     endpoint_errors: list[dict[str, Any]] = []
+    if include_collection_evidence and observed_at is None:
+        # Evidence fetched on this pass cannot certify a cutoff after the read began.
+        observed_at = datetime.now(timezone.utc)
 
     pr, err = _gh_api_json(f"repos/{repo}/pulls/{number}")
     if err is not None or not isinstance(pr, dict):
@@ -4521,6 +4575,11 @@ def collect_pr_live(
         mc_data, mc_err = _gh_api_json(f"repos/{repo}/commits/{msha}")
         if mc_err is None and isinstance(mc_data, dict):
             merge_commit_obj = mc_data
+        else:
+            endpoint_errors.append({
+                "section": "merge", "field": "merge_commit",
+                **(mc_err or {"reason": "invalid_json"}),
+            })
 
     return build_delivery_record(
         repo,
@@ -4549,6 +4608,8 @@ def collect_pr_live(
         check_runs_available=check_runs_available,
         statuses_available=statuses_available,
         checked_revisions=checked_revisions,
+        include_collection_evidence=include_collection_evidence,
+        observed_at=observed_at,
     )
 
 
