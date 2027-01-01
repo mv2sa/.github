@@ -227,7 +227,7 @@ jobs:
 
 See [account review rotation](REVIEW.md) for the optional Copilot plus one pilot,
 its admission checks and rollback. Existing pinned callers keep their current behavior.
-The [qualification evidence](REVIEW.md#qualification-evidence) distinguishes what was verified for each repository and dispatch actor.
+The [qualification evidence](REVIEW.md#qualification-evidence) records which repositories and dispatch actors were tested.
 
 Owner-triggered, read-only AI pull request review with bounded convergence. Only commenters with `admin`, `maintain`, or `write` permission can trigger it by commenting `/review` (or `/review <focus>`, or `/review full [focus]` to force a fresh full-PR pass) on a pull request. Pins immutable `base.sha` and `head.sha` (deriving sensitive paths, diff, and changed files from passive git objects), always runs the full sandboxed read-only OpenCode review including sensitive/trust-boundary paths with fail-closed secret checking, reports exact head/base coverage (reserving `needs-changes` for actual blockers and reporting failed or incomplete runs as `INCOMPLETE`), adds a separate human approval requirement (`human:tradeoff-review`) for sensitive paths without suppressing clean technical verdicts, applies orthogonal `human:tradeoff-review` (with plain-English owner summary) and `needs:evidence`, and dispatches `pr-intake.yml` so all **`mv2sa/review-gate`** writes serialize through a single writer.
 
