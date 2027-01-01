@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -24,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -1189,6 +1191,8 @@ def collect_review_evidence_from_payloads(
             round=meta.get("round"),
             mode=meta.get("mode"),
             kind=meta.get("kind"),
+            reviewedPaths=meta.get("reviewedPaths"),
+            reviewedPathsSource=meta.get("reviewedPathsSource"),
             benchmark=(
                 True
                 if meta.get("benchmark") or trigger == "benchmark"
@@ -3864,6 +3868,7 @@ def build_delivery_record(
     statuses_available: bool = True,
     checked_revisions: set[str] | None = None,
     include_collection_evidence: bool = False,
+    compare_review_scope=None,
 ) -> dict[str, Any]:
     repo = validate_repo_slug(repo)
     if not _is_int(number) or number < 1:
@@ -4265,9 +4270,66 @@ def build_delivery_record(
         record["collection_evidence"] = collection_evidence(
             pr, d_events, review_comments, bot_login, timeline_available, comments_available
         )
+        # Reparse duplicate identities as well so the counter sees identical replays and
+        # contradictory rows before the baseline's ordinary reference deduplication.
+        exchange_evidence, exchange_comments = evidence, review_comments
+        if dup_reviews or dup_comments:
+            exchange_comments = [
+                _comment_with_edit_status(comment, comment_edit_statuses, comment_edit_statuses_available)
+                for comment in comments if isinstance(comment, dict)
+            ]
+            exchange_evidence, _ = collect_review_evidence_from_payloads(
+                repo, number, pr, reviews, exchange_comments, [], [], review_bot=bot_login,
+            )
+        record["collection_evidence"]["review_exchange"] = collect_exchange_inputs(
+            exchange_evidence, exchange_comments, bot_login, compare_review_scope,
+            reviews_available and comments_available and timeline_available and issue_events_available,
+        )
+        record["collection_evidence"]["review_exchange"]["revision_observed_at"] = collected_iso
     record["source_watermark"] = list(_raw_source_watermark(record))
     record["record_digest"] = record_digest(record)
     return record
+
+
+def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
+    exchange = _measurement_module("observation-exchange")
+    integrity = _measurement_module("reviewer-integrity")
+    comparisons = {}
+
+    def verify_scope(row):
+        if (compare is None or row.get("advisory") or row.get("benchmark") is not False
+                or row.get("provenance") != "present" or not REV._positive_decision_route_valid(row)
+                or row.get("mode") != "full" or row.get("kind") == "trust-boundary"
+                or REV._is_incomplete_row(row) or not integrity["has_attested_scope"](row, ())):
+            return False
+        revision = row.get("baseSha"), row.get("head")
+        if revision not in comparisons:
+            try:
+                comparisons[revision] = compare(evidence["repo"], *revision)
+            except (subprocess.SubprocessError, OSError, ValueError):
+                comparisons[revision] = None
+        result = comparisons[revision]
+        return bool(result and result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
+
+    _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
+    failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
+                 "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"]}
+                for row in attempts if row["trigger"] != "benchmark"]
+    return exchange["project"](
+        evidence, failures, verify_scope, available and not evidence["unresolvedWrappers"], has_privacy_leak,
+    )
+
+
+@lru_cache(maxsize=2)
+def _measurement_module(name):
+    return runpy.run_path(str(Path(__file__).with_name(name + ".py")))
+
+
+def _compare_review_scope(repo, base_sha, head_sha):
+    integrity = _measurement_module("reviewer-integrity")
+    return integrity["_compare_scope_paths"](
+        repo, base_sha, head_sha, get_json=lambda path: _gh_api_json(path)[0],
+    )
 
 
 def collection_evidence(pr, events, comments, bot_login, timeline_available, comments_available):
@@ -4882,6 +4944,7 @@ def collect_pr_live(
         statuses_available=statuses_available,
         checked_revisions=checked_revisions,
         include_collection_evidence=include_collection_evidence,
+        compare_review_scope=_compare_review_scope if include_collection_evidence else None,
         observed_at=observed_at,
     )
 

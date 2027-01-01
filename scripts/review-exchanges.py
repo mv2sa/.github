@@ -64,7 +64,9 @@ def _decision(state: Any) -> str:
     return "unknown"
 
 
-def _scope_status(row: dict[str, Any], record: dict[str, Any], actor: str) -> str:
+def _scope_status(row: dict[str, Any], record: dict[str, Any], actor: str, *, require_scope=False) -> str:
+    if require_scope:
+        return "verified" if row.get("scope_verified") is True else "unknown"
     if actor != "custom":
         return "verified"
     base_ref = record.get("baseRef")
@@ -139,6 +141,7 @@ def _event(
     source: str,
     record: dict[str, Any],
     kind: str = "review",
+    require_scope: bool = False,
 ) -> dict[str, Any] | None:
     actor = row.get("actor")
     if not isinstance(actor, str) or not actor:
@@ -151,7 +154,7 @@ def _event(
         scope_status = "verified"
     elif kind == "dismissed":
         decision = "dismissed"
-        scope_status = _scope_status(row, record, actor)
+        scope_status = _scope_status(row, record, actor, require_scope=require_scope)
         scope_conflict = scope_status == "conflict"
         unknown_reason = "dismissed_review_state_unknown"
     else:
@@ -160,7 +163,7 @@ def _event(
         if row.get("benchmark") is True:
             return None
         decision = _decision(row.get("state"))
-        scope_status = _scope_status(row, record, actor)
+        scope_status = _scope_status(row, record, actor, require_scope=require_scope)
         scope_conflict = scope_status == "conflict"
         unknown_reason = None
         if actor == "custom" and row.get("benchmark") is None and scope_status != "out_of_scope":
@@ -195,12 +198,13 @@ def _event(
         "unknown_reason": unknown_reason,
         "route": row.get("route"),
         "failed_attempts": row.get("failed_attempts"),
+        "failure_category": row.get("failure_category") if require_scope and kind == "failure" else None,
         "declared_round": row.get("round"),
-        "_scope_conflict": scope_conflict,
+        "_scope_conflict": scope_conflict or (require_scope and row.get("retained_conflict") is True),
     }
 
 
-def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def _record_events(record: dict[str, Any], *, require_scope=False) -> tuple[list[dict[str, Any]], dict[str, int]]:
     counts = {
         "advisory_excluded": 0,
         "benchmark_excluded": 0,
@@ -231,10 +235,10 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
             excluded = (
                 row.get("advisory") is True
                 or row.get("benchmark") is True
-                or _scope_status(row, record, actor) == "out_of_scope"
+                or _scope_status(row, record, actor, require_scope=require_scope) == "out_of_scope"
             )
         elif kind == "dismissed":
-            excluded = _scope_status(row, record, actor) == "out_of_scope"
+            excluded = _scope_status(row, record, actor, require_scope=require_scope) == "out_of_scope"
         eligibility_by_id.setdefault(identity, []).append((actor, excluded))
 
     disputed_eligible_ids: set[tuple[str, str, str, str]] = set()
@@ -263,7 +267,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if row.get("benchmark") is True:
             counts["benchmark_excluded"] += 1
             continue
-        ev = _event(row, source=str(row.get("source") or "review"), record=record)
+        ev = _event(row, source=str(row.get("source") or "review"), record=record, require_scope=require_scope)
         if ev is None:
             counts["unattributed"] += 1
             continue
@@ -276,7 +280,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if not isinstance(row, dict):
             counts["unattributed"] += 1
             continue
-        ev = _event(row, source="failure", record=record, kind="failure")
+        ev = _event(row, source="failure", record=record, kind="failure", require_scope=require_scope)
         if ev is None:
             counts["unattributed"] += 1
             continue
@@ -286,7 +290,7 @@ def _record_events(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
         if not isinstance(row, dict):
             counts["unattributed"] += 1
             continue
-        ev = _event(row, source="review", record=record, kind="dismissed")
+        ev = _event(row, source="review", record=record, kind="dismissed", require_scope=require_scope)
         if ev is None:
             counts["unattributed"] += 1
             continue
@@ -507,8 +511,10 @@ def _analyze_pair(
     duplicate_count: int,
     has_conflict: bool,
     record_counts: dict[str, int],
+    require_scope: bool = False,
 ) -> dict[str, Any]:
-    _restore_merge_time_dismissals(record, events)
+    if not require_scope:
+        _restore_merge_time_dismissals(record, events)
     ordered, _ = _sort_events(events)
     terminal_state, terminal_at = _terminal(record)
     terminal_time_unknown = terminal_state == "unknown" or (
@@ -532,6 +538,12 @@ def _analyze_pair(
 
     review_rounds = sum(1 for event in ordered if event["source"] != "failure")
     failed_review_attempts = sum(1 for event in ordered if event["decision"] == "failure")
+    failure_categories = {}
+    if require_scope:
+        for event in ordered:
+            if event["decision"] == "failure":
+                category = event["failure_category"] or "unknown"
+                failure_categories[category] = failure_categories.get(category, 0) + 1
     failed_provider_attempts = 0
     provider_retries = 0
     route_counts_unknown = not any(event["decision"] != "dismissed" for event in ordered)
@@ -769,6 +781,8 @@ def _analyze_pair(
     final_head = record.get("head")
     if isinstance(reconstruction, dict) and reconstruction.get("merged") is True:
         final_head = reconstruction.get("finalHead") or final_head
+    if require_scope:
+        final_head = record.get("observation_final_head")
     if not isinstance(final_head, str) or not final_head:
         final_head = None
 
@@ -908,6 +922,7 @@ def _analyze_pair(
         "review_rounds_observed": review_rounds,
         "declared_rounds": sorted(declared_rounds) if all(isinstance(x, int) for x in declared_rounds) else [],
         "failed_review_attempts": failed_review_attempts,
+        **({"failure_categories": failure_categories} if require_scope else {}),
         "failed_provider_attempts": failed_provider_attempts,
         "provider_retry_attempts": provider_retries,
         "provider_retry_status": "unknown" if route_counts_unknown else "observed",
@@ -995,7 +1010,7 @@ def _load_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
+def analyze(records: list[dict[str, Any]], *, require_scope=False) -> dict[str, Any]:
     unique_records: dict[tuple[str, int], dict[str, Any]] = {}
     record_fingerprints: dict[tuple[str, int], str] = {}
     duplicate_record_snapshots = 0
@@ -1036,7 +1051,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
         record = _validate_record(raw_record)
         repo, number = record["repo"], record["number"]
         pr_index[(repo, number)] = record
-        events, counts = _record_events(record)
+        events, counts = _record_events(record, require_scope=require_scope)
         for key, value in counts.items():
             record_counts_total[key] += value
         record_counts_by_pr[(repo, number)] = counts
@@ -1082,6 +1097,7 @@ def analyze(records: list[dict[str, Any]]) -> dict[str, Any]:
                 duplicate_count=per_pair_duplicates.get(key, 0),
                 has_conflict=key in conflict_pairs,
                 record_counts=record_counts_by_pr[(repo, number)],
+                require_scope=require_scope,
             )
         )
 

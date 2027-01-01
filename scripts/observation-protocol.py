@@ -47,6 +47,7 @@ def _load_sibling(module_name: str, filename: str):
 RP = _load_sibling("_mv2sa_resolve_policy_for_observation", "resolve-policy.py")
 DR = RP.DR
 INV = DR.INV
+EXCHANGE = _load_sibling("_mv2sa_observation_exchange", "observation-exchange.py")
 
 SCHEMA_VERSION = 1
 BASELINE_KIND = "observation_baseline"
@@ -981,6 +982,7 @@ def _normalize_reviewer_observations(raw: Any, path: str) -> list[dict[str, Any]
             "head_sha",
             "scope_verified",
             "substantive_exchanges",
+            "first_pass_clean",
             "first_clean_achieved",
             "first_clean_at",
             "final_coverage_invalidated",
@@ -1016,6 +1018,7 @@ def _normalize_reviewer_observations(raw: Any, path: str) -> list[dict[str, Any]
                 "head_sha": head_sha,
                 "scope_verified": scope_verified,
                 "substantive_exchanges": exchanges,
+                "first_pass_clean": _first_pass_clean(item, exchanges, first_clean, ep),
                 "first_clean_achieved": first_clean,
                 "first_clean_at": first_clean_at,
                 "final_coverage_invalidated": final_inv,
@@ -1040,6 +1043,63 @@ def _derive_same_revision_pair(
         if obs["scope_verified"] is True and obs["head_sha"] == head_sha
     }
     return len(matched_reviewers) >= 2
+
+
+def _first_pass_clean(raw, exchanges, eventual_clean, path):
+    # Older explicit report inputs predate this field; preserve their contract.
+    value = raw.get("first_pass_clean", eventual_clean is True and exchanges == 0)
+    if value is not None and type(value) is not bool:
+        raise ProtocolError(f"{path}.first_pass_clean must be a boolean or null")
+    if value is True and (eventual_clean is not True or exchanges != 0):
+        raise ProtocolError(f"{path}.first_pass_clean contradicts the exchange outcome")
+    return value
+
+
+def _keep_exchange_projection(raw, pr, merge, path):
+    facts = raw.get("collection_evidence")
+    if not isinstance(facts, dict) or "review_exchange" not in facts:
+        return {}
+    identity = f"delivery:v1:{raw['repository']['repo'].lower()}#{pr['number']}"
+    if raw.get("record_id") != identity or not EXCHANGE.ledger_digest_matches(raw):
+        raise ProtocolError(f"{path} has an invalid delivery record identity or digest")
+    return {"exchange_record": {
+        "pr": {key: pr.get(key) for key in ("base_ref", "base_sha")},
+        "collected_at": raw.get("collected_at"),
+        "merge": {key: merge.get(key) for key in ("merge_base_sha", "merge_base_verified")},
+        "collection_evidence": {
+            "review_exchange": facts["review_exchange"],
+        },
+        "expectation_key": EXCHANGE.expectation_key(raw),
+    }}
+
+
+def _normalize_reviewer_expectations(raw):
+    """The operator may join already verified, private exact-start policy evidence."""
+    if raw is None:
+        return {}
+    result = {}
+    for value in _require_list(raw, "reviewer_expectations"):
+        candidate = _require_dict(value, "reviewer_expectation")
+        _reject_unknown_keys(candidate, frozenset({"record_id", "window_start", "protocol_digest", "at",
+                                                     "reviewers", "evidence_ref"}), "reviewer_expectation")
+        identity = _require_str(candidate.get("record_id"), "reviewer_expectation.record_id", max_len=130)
+        if not re.fullmatch(r"delivery:v1:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+#[1-9][0-9]*", identity):
+            raise ProtocolError("reviewer_expectation.record_id has invalid delivery identity")
+        protocol_digest = _require_str(candidate.get("protocol_digest"), "reviewer_expectation.protocol_digest")
+        if not re.fullmatch(r"[0-9a-f]{12}", protocol_digest):
+            raise ProtocolError("reviewer_expectation.protocol_digest must be a canonical digest")
+        start = _fmt_utc_ts(_parse_utc_ts(candidate.get("window_start"), "reviewer_expectation.window_start"))
+        at = _fmt_utc_ts(_parse_utc_ts(candidate.get("at"), "reviewer_expectation.at"))
+        key = (identity.lower(), start, protocol_digest, at)
+        if key in result:
+            raise ProtocolError("reviewer_expectations contains duplicate start evidence")
+        _require_str(candidate.get("evidence_ref"), "reviewer_expectation.evidence_ref", max_len=160)
+        reviewers = [_require_reviewer_token(name, "reviewer_expectation.reviewers").lower()
+                     for name in _require_list(candidate.get("reviewers"), "reviewer_expectation.reviewers", min_len=1)]
+        if len(reviewers) != len(set(reviewers)) or UNKNOWN in reviewers:
+            raise ProtocolError("reviewer_expectation.reviewers contains unknown or duplicate reviewers")
+        result[key] = reviewers
+    return result
 
 
 def _validate_scope_and_risk(
@@ -1084,7 +1144,7 @@ def _attributed_review_times(entries):
     return times
 
 
-def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -> dict[str, Any]:
+def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int, *, include_exchange=False) -> dict[str, Any]:
     """Normalize either a delivery_baseline v1 record or a lightweight observation record."""
     enrolled_by_lower = {
         slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()
@@ -1204,12 +1264,11 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
 
         # PR-level primary exchange evidence is required for completed records (enrichment cannot override missing coverage)
         has_primary_evidence = substantive_exchanges is not None and first_clean is not None
-        base_complete = (
+        source_complete = (
             (not incomplete_flag or open_only_incomplete)
             and not base_branch_unknown
             and not draft_unknown
             and not start_ambiguous
-            and (state == "open" or has_primary_evidence)
         )
         obs_complete = _optional_bool(obs.get("complete"), f"records[{idx}].observation.complete", default=True)
         obs_attributed = _optional_bool(obs.get("reviewer_attributed"), f"records[{idx}].observation.reviewer_attributed", default=True)
@@ -1245,10 +1304,12 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "paired_eligible": _optional_bool(obs.get("paired_eligible"), f"records[{idx}].observation.paired_eligible", default=len(reviewer_observations) >= 2),
             "same_revision_pair": same_rev_pair,
             "compromised_pair": compromised_pair,
-            "complete": base_complete and obs_complete,
+            "complete": source_complete and obs_complete and (state == "open" or has_primary_evidence),
+            "source_record_complete": source_complete and obs_complete,
             "reviewer_attributed": reviewer_attributed and obs_attributed,
             "attributed_review_times": _attributed_review_times(entries) if obs_attributed and raw.get("collection_evidence") is not None else [],
             "substantive_exchanges": substantive_exchanges,
+            "first_pass_clean": _first_pass_clean(obs, substantive_exchanges, first_clean, f"records[{idx}].observation"),
             "first_clean_achieved": first_clean,
             "first_clean_at": first_clean_at,
             "final_coverage_invalidated": _optional_bool(obs.get("final_coverage_invalidated"), f"records[{idx}].observation.final_coverage_invalidated", default=False),
@@ -1257,6 +1318,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "reviewer_observations": reviewer_observations,
             "non_substantive_events": _normalize_non_substantive(obs.get("non_substantive_events")),
             "follow_up_escapes": _normalize_follow_up_escapes(obs.get("follow_up_escapes")),
+            **(_keep_exchange_projection(raw, pr_sec, merge_sec, f"records[{idx}]") if include_exchange else {}),
         }
 
     # Lightweight sanitized observation record
@@ -1363,6 +1425,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         "complete": effective_complete,
         "reviewer_attributed": _optional_bool(raw.get("reviewer_attributed"), f"records[{idx}].reviewer_attributed", default=False),
         "substantive_exchanges": exchanges,
+        "first_pass_clean": _first_pass_clean(raw, exchanges, first_clean, f"records[{idx}]"),
         "first_clean_achieved": first_clean,
         "first_clean_at": first_clean_at,
         "final_coverage_invalidated": _optional_bool(raw.get("final_coverage_invalidated"), f"records[{idx}].final_coverage_invalidated", default=False),
@@ -1795,6 +1858,7 @@ def build_report(
     records: list[dict[str, Any]],
     historical_records: list[dict[str, Any]] | None = None,
     regression_records: list[dict[str, Any]] | dict[str, Any] | None = None,
+    reviewer_expectations: list[dict[str, Any]] | None = None,
     prerequisites_verified: bool = False,
     unexplained_mode_discrepancies: int = 0,
     coverage_declined: bool = False,
@@ -1807,6 +1871,7 @@ def build_report(
     duration_days = protocol["window"]["duration_days"]
     end_dt = start_dt + timedelta(days=duration_days)
     protocol_digest = _canonical_digest(protocol)
+    expected_reviewers = _normalize_reviewer_expectations(reviewer_expectations)
 
     if not _is_int(unexplained_mode_discrepancies) or unexplained_mode_discrepancies < 0:
         raise ProtocolError("unexplained_mode_discrepancies must be >= 0")
@@ -1816,7 +1881,7 @@ def build_report(
     window_complete = eval_dt >= end_dt
 
     # Normalize & dedupe prospective input records
-    norm_input = [_normalize_record(raw, protocol, idx) for idx, raw in enumerate(records)]
+    norm_input = [_normalize_record(raw, protocol, idx, include_exchange=True) for idx, raw in enumerate(records)]
     norm_input, input_dupes = _dedupe_records(norm_input)
 
     # Optionally join verified 4.4 regression-linkage follow_up_escapes (keeping immature/incomplete windows None).
@@ -1943,6 +2008,9 @@ def build_report(
     cap_reached_count = 0
     clean_by_key: dict[tuple[str, int], bool] = {}
     unknown_outcomes = 0
+    exchange_diagnostics: Counter[str] = Counter()
+    exchange_failures: Counter[str] = Counter()
+    observed_reviewer_buckets: dict[str, Counter[str]] = {}
 
     for r in eligible:
         key = (r["repo"].lower(), r["pr_number"])
@@ -1983,6 +2051,54 @@ def build_report(
             capped = any(in_interval(_parse_utc_ts(item["at"], "checkpoint timestamp"))
                          for item in facts["checkpoints"] if item["at"])
             r["reviewer_attributed"] = any(in_interval(at) for at in r["attributed_review_times"])
+            if "exchange_record" in r:
+                exchange_diagnostics["records_with_evidence"] += 1
+                source = r["exchange_record"]
+                frozen = facts.get("start") or {}
+                frozen_eligible = (frozen.get("eligibility") == "eligible"
+                                   and frozen.get("protocol_digest") == protocol_digest
+                                   and frozen.get("window_start") == _fmt_utc_ts(start_dt))
+                expected = expected_reviewers.get(source["expectation_key"]) if frozen_eligible else None
+                exchange = EXCHANGE.evaluate(source, r, outcome,
+                                             max(start_dt, earliest) if earliest else None, cutoff,
+                                             inclusive=not window_complete, expected=expected)
+                if exchange is not None:
+                    primary, observed_reviewers, diagnostics, failures = exchange
+                    exchange_diagnostics.update(diagnostics)
+                    exchange_failures.update(failures)
+                    for reviewer in observed_reviewers:
+                        bucket = observed_reviewer_buckets.setdefault(reviewer["reviewer"], Counter())
+                        bucket["observed_starts"] += 1
+                        bucket["first_pass_clean"] += reviewer["first_pass_clean"] is True
+                        bucket["eventual_clean"] += reviewer["first_clean_achieved"] is True
+                        bucket["unknown_outcomes"] += reviewer["first_clean_achieved"] is None
+                    if expected is not None:
+                        observed_by_name = {row["reviewer"]: row for row in observed_reviewers}
+                        if not r["reviewer_observations"]:
+                            r["reviewer_observations"] = [observed_by_name.get(name, {
+                                "reviewer": name, "model_cohort": UNKNOWN, "head_sha": None,
+                                "scope_verified": False, "first_pass_clean": None,
+                                "first_clean_achieved": None, "first_clean_at": None,
+                                "substantive_exchanges": None, "final_coverage_invalidated": False,
+                            }) for name in expected]
+                        if len(expected) == 2:
+                            r["paired_eligible"] = True
+                            expected_observed = [observed_by_name[name] for name in expected if name in observed_by_name]
+                            r["same_revision_pair"] = _derive_same_revision_pair(
+                                r["head_sha"], r["compromised_pair"], expected_observed,
+                            )
+                    if primary and state != UNKNOWN and frozen_eligible:
+                        exchange_diagnostics["verified_sole_reviewer_records"] += 1
+                        if r["first_clean_achieved"] is None and r["substantive_exchanges"] is None:
+                            for field in ("first_pass_clean", "first_clean_achieved", "first_clean_at",
+                                          "substantive_exchanges", "final_coverage_invalidated", "model_cohort"):
+                                r[field] = primary[field]
+                            # A scoped first clean and final-revision coverage are independent.
+                            r["complete"] = (r["source_record_complete"]
+                                             and (not primary["first_clean_achieved"] or primary["scope_verified"]
+                                                  or primary["final_coverage_invalidated"]))
+                else:
+                    exchange_diagnostics["unusable_projection_records"] += 1
         else:
             capped = r["convergence_cap_reached"]
         is_censored = state == "open" or (not merged_in_cutoff and not closed_in_cutoff)
@@ -2035,7 +2151,7 @@ def build_report(
     first_pass_clean_count = sum(
         1
         for r in eligible
-        if clean_by_key[(r["repo"].lower(), r["pr_number"])] and r["substantive_exchanges"] == 0
+        if clean_by_key[(r["repo"].lower(), r["pr_number"])] and r["first_pass_clean"] is True
     )
     eventual_clean_count = sum(
         1 for r in eligible if clean_by_key[(r["repo"].lower(), r["pr_number"])]
@@ -2098,7 +2214,7 @@ def build_report(
             )
             if ro_clean:
                 bucket["eventual_clean"] += 1
-                if ro["substantive_exchanges"] == 0:
+                if ro["first_pass_clean"] is True:
                     bucket["first_pass_clean"] += 1
                 if ro["substantive_exchanges"] is not None:
                     bucket["clean_exchanges"].append(ro["substantive_exchanges"])
@@ -2330,6 +2446,9 @@ def build_report(
             "final_coverage_invalidated_count": final_coverage_invalidated_count,
             "separated_non_substantive_events": non_substantive_totals,
             "by_reviewer": by_reviewer_summary,
+            **({"observed_reviewer_diagnostics": {**exchange_diagnostics, "by_reviewer": observed_reviewer_buckets,
+                                                  "failure_categories": exchange_failures}}
+               if exchange_diagnostics else {}),
         },
         "matching_strata": {
             "by_repository": dict(sorted(by_repo.items())),
@@ -2475,6 +2594,15 @@ def _render_report_markdown(report: dict[str, Any]) -> str:
                 f"incomplete_window_prs={rls['incomplete_window_prs']})",
             ]
         )
+    if "observed_reviewer_diagnostics" in pm:
+        diagnostics = pm["observed_reviewer_diagnostics"]
+        lines.extend([
+            "", "## Observed reviewer evidence", "",
+            f"- Observed reviewer starts: {diagnostics.get('observed_starts', 0)} "
+            f"({diagnostics.get('unknown_outcomes', 0)} unknown outcomes).",
+            f"- PRs missing verified reviewer expectations: {diagnostics.get('unknown_expected_reviewer_records', 0)}.",
+            f"- Verified expected starts without a result: {diagnostics.get('expected_starts_without_result', 0)}.",
+        ])
     lines.extend(
         [
             "",
@@ -2520,6 +2648,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--evaluated-at", required=True, help="Exact evaluation UTC timestamp (ISO-8601 UTC).")
     p_rep.add_argument("--records", required=True, help="Path to prospective PR records (JSON, combined fixture envelope, or JSONL).")
     p_rep.add_argument("--regressions", help="Optional regression-linkage.py v1 JSON/JSONL or observation-escapes envelope to populate follow_up_escapes.")
+    p_rep.add_argument("--reviewer-expectations", help="Optional private, independently verified reviewer expectations bound to exact delivery starts.")
     p_rep.add_argument("--historical", help="Optional separate historical feasibility records (JSON or JSONL).")
     p_rep.add_argument("--prerequisites", help="Optional JSON file mapping prerequisite IDs (1.7, 2.7, 2.8) to verification status.")
     p_rep.add_argument("--unexplained-mode-discrepancies", type=int, default=0, help="Count of unexplained review-mode discrepancies in window.")
@@ -2627,6 +2756,8 @@ def main(argv: list[str] | None = None) -> int:
                 records=records,
                 historical_records=combined_hist or None,
                 regression_records=reg_input,
+                reviewer_expectations=(_read_json(args.reviewer_expectations, "reviewer_expectations")
+                                       if args.reviewer_expectations else None),
                 prerequisites_verified=prerequisites_verified,
                 unexplained_mode_discrepancies=args.unexplained_mode_discrepancies,
                 coverage_declined=args.coverage_declined,

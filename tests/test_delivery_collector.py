@@ -52,7 +52,7 @@ def graph_pull(number, *, created=START, ready=None, closed=None, draft=False, m
 
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
            created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None,
-           review_bot=None, **fields):
+           review_bot=None, merge_base_sha=None, compare_review_scope=None, **fields):
     pr = {
         "created_at": created, "updated_at": C.fmt_ts(at), "draft": draft,
         "state": state, "closed_at": C.fmt_ts(at) if state == "closed" else None,
@@ -66,7 +66,28 @@ def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=Tru
         observed_at=at, timeline_available=timeline, include_collection_evidence=True,
         central_reviewer=central_reviewer,
         review_bot=review_bot,
+        merge_base_sha=merge_base_sha,
+        compare_review_scope=compare_review_scope,
     )
+
+
+def hosted_review(identifier, head, submitted, verdict, *, base=BASE, ref="main", benchmark=False):
+    metadata = {"schemaVersion": 2, "head": head, "base": ref, "baseSha": base, "verdict": verdict,
+                "round": 1 if verdict == "needs-changes" else 2, "mode": "full", "coverage": "COMPLETE",
+                "benchmark": benchmark, "reviewedPaths": ["private-fixture-name.py"],
+                "reviewedPathsSource": "reviewer_inspection_attestation_v1"}
+    model = {"provider": "azure", "model": "model-fixture", "effort": "medium"}
+    provenance = {"schema_version": 1, "trust": "platform_verified", "head_sha": head,
+                  "base_ref": ref, "base_sha": base, "round": metadata["round"], "mode": "full",
+                  "verdict": verdict, "coverage": "COMPLETE", "configured": [model],
+                  "attempts": [dict(model, outcome="succeeded", failure_category=None,
+                                    http_status=None, exit_code=0)], "succeeded": model}
+    return {"id": identifier, "node_id": f"IC_{identifier}", "user": {"login": "spell-decomposer[bot]"},
+            "created_at": submitted, "updated_at": submitted,
+            "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
+            "body": "<h3>Code Review Summary</h3>\nSource review prose\n"
+                    f"<!-- pr-review-provenance:v1 {json.dumps(provenance)} -->\n"
+                    f"<!-- pr-review-meta {json.dumps(metadata)} -->"}
 
 
 class CollectorTests(unittest.TestCase):
@@ -90,6 +111,133 @@ class CollectorTests(unittest.TestCase):
     def inspect_bucket(self, bucket):
         return C.LEDGER.repository_integrity(REPO, bucket, self.window, C.BASE.record_digest,
                                              C.valid_capture, C.parse_ts)
+
+    def report_exchanges(self, sample, evaluated_at, expected=None):
+        return C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(evaluated_at),
+                                  records=[sample], reviewer_expectations=expected)["primary_exchange_metric"]
+
+    def expected_reviewers(self, sample, *reviewers):
+        frozen = sample["collection_evidence"]["start"]
+        return [{"record_id": sample["record_id"], "window_start": frozen["window_start"],
+                 "protocol_digest": frozen["protocol_digest"], "at": frozen["at"],
+                 "reviewers": list(reviewers), "evidence_ref": "synthetic exact-start policy receipt"}]
+
+    def test_verified_sole_reviewer_joins_existing_counter_using_exact_scope_and_start(self):
+        compared = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        sample = record(state="closed", merged_at=C.fmt_ts(NOW), head=H2, merge_base_sha=BASE,
+                        comments=[hosted_review(31, H1, "2027-01-02T00:30:00Z", "needs-changes"),
+                                  hosted_review(32, H2, READY, "approved")],
+                        review_bot="spell-decomposer[bot]", compare_review_scope=compared)
+        observed = self.observe(sample)["record"]
+        projection = observed["collection_evidence"]["review_exchange"]
+        self.assertEqual(compared.call_count, 2)
+        self.assertTrue(all(row["scope_verified"] is True for row in projection["rows"]))
+        serialized = json.dumps(projection)
+        self.assertNotIn("Source review prose", serialized)
+        self.assertNotIn("private-fixture-name.py", serialized)
+        evidence = self.expected_reviewers(observed, "custom")
+        without_expectation = self.report_exchanges(observed, NOW)
+        self.assertEqual(without_expectation["eventual_clean_count"], 0)
+        self.assertEqual(without_expectation["observed_reviewer_diagnostics"]["by_reviewer"]["custom"]["eventual_clean"], 1)
+
+        # Source-record verification is independent of the bridge's review outcome.
+        observed["missing_data"], observed["incomplete"] = [], False
+        observed["record_digest"] = C.BASE.record_digest(observed)
+        result = self.report_exchanges(observed, NOW, evidence)
+        self.assertEqual(result["eligible_denominator"], 1)
+        self.assertEqual(result["eventual_clean_count"], 1)
+        self.assertEqual(result["evaluated_clean_denominator"], 1)
+        self.assertEqual(result["median_exchanges"], 1)
+        self.assertEqual(result["first_pass_clean_count"], 0)
+
+        stale = [dict(evidence[0], record_id="delivery:v1:mv2sa/another-repo#1")]
+        self.assertEqual(self.report_exchanges(observed, NOW, stale)["eventual_clean_count"], 0)
+        expected = self.expected_reviewers(observed, "custom", "copilot-pull-request-reviewer[bot]")
+        multi = self.report_exchanges(observed, NOW, expected)
+        self.assertEqual(multi["eventual_clean_count"], 0)
+        self.assertEqual(multi["observed_reviewer_diagnostics"]["expected_starts_without_result"], 1)
+        self.assertEqual(multi["by_reviewer"]["copilot-pull-request-reviewer[bot]"]["eligible_observations"], 1)
+
+        uncovered = self.observe(record(
+            state="closed", merged_at=C.fmt_ts(NOW), head="3" * 40, merge_base_sha=BASE,
+            comments=[hosted_review(31, H1, "2027-01-02T00:30:00Z", "needs-changes"),
+                      hosted_review(32, H2, READY, "approved")],
+            review_bot="spell-decomposer[bot]", compare_review_scope=compared,
+        ))["record"]
+        old_clean = self.report_exchanges(uncovered, NOW, evidence)
+        self.assertEqual(old_clean["eventual_clean_count"], 1)
+        self.assertEqual(old_clean["final_coverage_invalidated_count"], 1)
+
+        observed["pr"]["number"] = 25
+        with self.assertRaisesRegex(C.OBS.ProtocolError, "identity or digest"):
+            self.report_exchanges(observed, NOW, evidence)
+
+    def test_exchange_replay_retains_failure_deduplicates_and_freezes_closed_cutoff(self):
+        compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        review_bot = "spell-decomposer[bot]"
+        blocker = hosted_review(31, H1, "2027-01-02T00:30:00Z", "needs-changes")
+        approval = hosted_review(32, H1, READY, "approved")
+        failure = {"id": 50, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                   "state": "COMMENTED", "commit_id": H1, "submitted_at": READY,
+                   "body": "Copilot was unable to review this pull request"}
+        closed = self.observe(record(state="closed", reviews=[failure], comments=[blocker, approval, approval],
+                                     review_bot=review_bot, compare_review_scope=compare))
+        original = self.report_exchanges(closed["record"], NOW)["observed_reviewer_diagnostics"]
+        self.assertEqual(original["observed_starts"], 2)
+        self.assertEqual(original["failed_attempts"], 1)
+        self.assertEqual(original["failure_categories"], {"unable_to_review": 1})
+        self.assertEqual(original["duplicate_events"], 1)
+        self.assertEqual(original["by_reviewer"]["custom"]["eventual_clean"], 1)
+        self.assertEqual(original["by_reviewer"]["custom"]["first_pass_clean"], 0)
+
+        conflict = hosted_review(32, H1, READY, "needs-changes", benchmark=True)
+        disputed = self.observe(record(state="closed", reviews=[failure], comments=[blocker, approval, conflict],
+                                       review_bot=review_bot, compare_review_scope=compare), previous=closed)
+        end = C.parse_ts(self.window["end"])
+        later = end + timedelta(days=1)
+        post_window = hosted_review(33, H2, C.fmt_ts(later), "approved", base=H2, ref="maintenance")
+        reopened = self.observe(record(at=later, head=H2, reviews=[failure],
+                                       events=[event("closed", C.fmt_ts(NOW)),
+                                               event("reopened", C.fmt_ts(later), number=6)],
+                                       base={"ref": "maintenance", "sha": H2},
+                                       comments=[blocker, approval, post_window], review_bot=review_bot,
+                                       compare_review_scope=compare), previous=disputed, now=later)
+        expected = self.expected_reviewers(reopened["record"], "custom", "copilot-pull-request-reviewer[bot]")
+        report = self.report_exchanges(reopened["record"], later, expected)
+        self.assertEqual(report["eligible_denominator"], 1)
+        self.assertEqual(report["eventual_clean_count"], 0)
+        self.assertEqual(report["evaluated_clean_denominator"], 0)
+        details = report["observed_reviewer_diagnostics"]
+        self.assertEqual(details["observed_starts"], 2)
+        self.assertEqual(details["conflicting_pairs"], 1)
+        self.assertEqual(details["verified_expected_starts"], 2)
+
+    def test_immutable_scope_lookup_does_not_promote_later_or_head_only_results(self):
+        compare = Mock(return_value={"paths": ["private-fixture-name.py", "omitted-file.py"]})
+        expected_bot = "spell-decomposer[bot]"
+        cap = self.observe(record(
+            state="closed", merged_at=C.fmt_ts(NOW), merge_base_sha=BASE,
+            comments=[hosted_review(31, H1, READY, "approved")],
+            reviews=[{"id": 62, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                      "state": "APPROVED", "commit_id": H1, "submitted_at": READY}],
+            review_bot=expected_bot, compare_review_scope=compare,
+        ))["record"]
+        result = self.report_exchanges(cap, NOW, self.expected_reviewers(cap, "custom"))
+        self.assertEqual(result["eligible_denominator"], 1)
+        self.assertEqual(result["eventual_clean_count"], 0)
+        self.assertEqual(result["observed_reviewer_diagnostics"]["unknown_outcomes"], 2)
+
+        just_after_cutoff = C.parse_ts(self.window["end"]) + timedelta(seconds=1)
+        close = C.fmt_ts(C.parse_ts(self.window["end"]) - timedelta(seconds=1))
+        compare.return_value = {"paths": ["private-fixture-name.py"]}
+        reopened = self.observe(record(
+            at=just_after_cutoff, head=H2, comments=[hosted_review(33, H2, C.fmt_ts(just_after_cutoff), "approved")],
+            events=[event("closed", close), event("reopened", C.fmt_ts(just_after_cutoff), number=6)],
+            review_bot=expected_bot, compare_review_scope=compare,
+        ), now=just_after_cutoff)["record"]
+        after = self.report_exchanges(reopened, just_after_cutoff, self.expected_reviewers(reopened, "custom"))
+        self.assertEqual(after["eventual_clean_count"], 0)
+        self.assertEqual(after["observed_reviewer_diagnostics"]["expected_starts_without_result"], 1)
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
@@ -440,6 +588,7 @@ class CollectorTests(unittest.TestCase):
         older = json.loads(json.dumps(never_ready))
         older["eligibility"] = "eligible"
         older["record"]["collection_evidence"]["start"]["eligibility"] = "eligible"
+        older["record"]["record_digest"] = C.BASE.record_digest(older["record"])
         self.assertEqual(self.observe(record(draft=True), previous=older)["eligibility"], "draft_never_ready")
         report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(NOW),
                                     records=[older["record"], opened_ready["record"], lightweight])
