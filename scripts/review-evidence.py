@@ -20,17 +20,60 @@ UNABLE = re.compile(r"^Copilot was unable to review this pull request\b", re.I)
 INLINE_WRAPPER = re.compile(
     r"^Spell Decomposer attached \d+ inline blocker annotation\(s\) for HEAD `[0-9a-f]{7,40}`\.?$"
 )
+FINDINGS_MARKER_PREFIX = "pr-review-findings:v1"
+FINDING_CATEGORIES = {
+    "correctness",
+    "security",
+    "reliability",
+    "data_integrity",
+    "compatibility",
+    "performance",
+    "test_coverage",
+    "other",
+    "unknown",
+}
+FINDING_RELATIONSHIPS = {
+    "incomplete_fix",
+    "missed_original",
+    "sibling_instance",
+    "regression",
+    "contradictory_advice",
+    "scope_change",
+    "unknown",
+}
 DECISION_STATES = {"approved", "changes_requested", "needs-changes"}
 BLOCKING_STATES = {"changes_requested", "needs-changes"}
+FINDING_MARKER_VERDICTS = {"approved", "needs-changes"}
+FENCED_CODE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCED_CODE_CLOSE = re.compile(r"^ {0,3}(`+|~+)[ \t]*$")
+
+
+def _normalized_coverage(meta, bound=None):
+    raw = meta.get("coverage")
+    if raw is None and isinstance(bound, dict):
+        raw = bound.get("coverage")
+    if raw is None:
+        return "INCOMPLETE" if str(meta.get("verdict") or "").lower() == "incomplete" else None
+    if isinstance(raw, str) and raw.upper() in ("COMPLETE", "INCOMPLETE"):
+        return raw.upper()
+    return "INCOMPLETE"
+
+
+def _is_incomplete_row(row):
+    if str(row.get("state") or "").lower() == "incomplete":
+        return True
+    cov = row.get("coverage")
+    return cov is not None and str(cov).upper() != "COMPLETE"
 
 
 def approved(row):
-    return str(row["state"]).lower() == "approved"
+    return str(row["state"]).lower() == "approved" and not _is_incomplete_row(row)
 
 
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
-    and no unresolved final-head dismissal could have been a blocker."""
+    and no unresolved final-head dismissal could have been a blocker.
+    Blocking decisions (needs-changes / changes_requested) always count even with INCOMPLETE coverage."""
     if unresolved_dismissals:
         return False
     latest = {}
@@ -40,6 +83,7 @@ def approved_on(final, unresolved_dismissals=False):
             if not r.get("advisory")
             and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
+            and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
         ),
         key=lambda r: (r["submitted"], r["id"]),
     ):
@@ -225,6 +269,339 @@ def body_provenance(body):
         return dict(status="invalid", digest=None)
 
 
+def _finding_digest(item):
+    payload = {key: item.get(key) for key in ("title", "evidence", "suggestion", "category", "severity")}
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _backtick_is_escaped(text, index):
+    backslashes = 0
+    index -= 1
+    while index >= 0 and text[index] == "\\":
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
+def _mask_inline_code(text):
+    runs, cursor = [], 0
+    while cursor < len(text):
+        if text[cursor] != "`":
+            cursor += 1
+            continue
+        run_end = cursor + 1
+        while run_end < len(text) and text[run_end] == "`":
+            run_end += 1
+        runs.append((cursor, run_end, run_end - cursor))
+        cursor = run_end
+    run_by_start = {start: (end, length) for start, end, length in runs}
+    next_run, last_by_length = {}, {}
+    for start, _end, length in reversed(runs):
+        if _backtick_is_escaped(text, start):
+            if length > 1:
+                next_run[start + 1] = last_by_length.get(length - 1)
+        else:
+            next_run[start] = last_by_length.get(length)
+        last_by_length[length] = start
+
+    masked = list(text)
+    cursor = 0
+    while cursor < len(text):
+        if text.startswith("<!--", cursor):
+            comment_end = text.find("-->", cursor + 4)
+            if comment_end < 0:
+                break
+            cursor = comment_end + 3
+            continue
+        if text[cursor] != "`":
+            cursor += 1
+            continue
+        run_end, _run_length = run_by_start[cursor]
+        if _backtick_is_escaped(text, cursor):
+            if _run_length > 1:
+                cursor += 1
+                _run_length -= 1
+            else:
+                cursor = run_end
+                continue
+        closing = next_run.get(cursor)
+        if closing is None:
+            cursor = run_end
+            continue
+        close_end = run_by_start[closing][0]
+        for index in range(cursor, close_end):
+            if masked[index] not in "\r\n":
+                masked[index] = " "
+        cursor = close_end
+    return "".join(masked)
+
+
+def _mask_markdown_code(body):
+    masked, fence_char, fence_length = [], None, 0
+    for line in body.splitlines(keepends=True):
+        if line.endswith("\r\n"):
+            content = line[:-2]
+        elif line.endswith(("\r", "\n")):
+            content = line[:-1]
+        else:
+            content = line
+        if fence_char is not None:
+            closing = FENCED_CODE_CLOSE.fullmatch(content)
+            if closing and closing[1][0] == fence_char and len(closing[1]) >= fence_length:
+                fence_char, fence_length = None, 0
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
+        if re.match(r"^ {0,3}>", content) or re.match(r"^ {0,3}(?: {4}|\t)", content):
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
+        opening = FENCED_CODE_OPEN.fullmatch(content)
+        if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+            fence_char, fence_length = opening[1][0], len(opening[1])
+            masked.append("".join(ch if ch in "\r\n" else " " for ch in line))
+            continue
+        masked.append(line)
+    return _mask_inline_code("".join(masked))
+
+
+def _finding_marker_payloads(body):
+    if body is None:
+        return []
+    if not isinstance(body, str):
+        return [None]
+    visible = _mask_markdown_code(body)
+    payloads, cursor = [], 0
+    while True:
+        start = visible.find("<!--", cursor)
+        if start < 0:
+            break
+        end = visible.find("-->", start + 4)
+        content_end = len(visible) if end < 0 else end
+        content = visible[start + 4:content_end]
+        declaration = content.lstrip()
+        if declaration.startswith(FINDINGS_MARKER_PREFIX):
+            payload_start = start + 4 + len(content) - len(declaration) + len(FINDINGS_MARKER_PREFIX)
+            payloads.append(body[payload_start:content_end].strip() if end >= 0 else None)
+        if end < 0:
+            break
+        cursor = end + 3
+    return payloads
+
+
+def _unicode_scalar_text(value):
+    return isinstance(value, str) and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _finding_path(value):
+    if not _unicode_scalar_text(value) or not value or len(value) > 512 or any(ord(ch) < 32 for ch in value):
+        return False
+    normalized = value.replace("\\", "/")
+    return not normalized.startswith("/") and not re.match(r"^[A-Za-z]:", normalized) and ".." not in normalized.split("/")
+
+
+def _finding_integer(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 2_147_483_647
+
+
+def _finding_marker(body, comment_id, meta):
+    """Extract structured finding fields without retaining review text."""
+    matches = _finding_marker_payloads(body)
+    if not matches:
+        return dict(status="missing", findings=[], invalid_count=0)
+    if len(matches) != 1:
+        return dict(status="invalid", findings=[], invalid_count=len(matches))
+    if not isinstance(matches[0], str):
+        return dict(status="invalid", findings=[], invalid_count=1)
+    try:
+        payload = json.loads(matches[0])
+    except (json.JSONDecodeError, TypeError, RecursionError):
+        return dict(status="invalid", findings=[], invalid_count=1)
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("schema_version"), int)
+        or isinstance(payload.get("schema_version"), bool)
+        or payload.get("schema_version") != 1
+    ):
+        return dict(status="invalid", findings=[], invalid_count=1)
+    marker_status = payload.get("status")
+    if marker_status in ("missing", "invalid"):
+        return dict(status=marker_status, findings=[], invalid_count=1 if marker_status == "invalid" else 0)
+    items = payload.get("findings")
+    if marker_status != "present" or not isinstance(items, list) or len(items) > 200:
+        return dict(status="invalid", findings=[], invalid_count=1)
+
+    findings, invalid_count = [], 0
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            invalid_count += 1
+            continue
+        path = item.get("path")
+        line = item.get("line")
+        start_line = item.get("start_line")
+        severity = item.get("severity")
+        category = item.get("category")
+        title = item.get("title")
+        evidence = item.get("evidence")
+        suggestion = item.get("suggestion")
+        relationship = item.get("relationship")
+        related_finding = item.get("related_finding")
+        valid = (
+            _finding_path(path)
+            and _finding_integer(line)
+            and (start_line is None or (_finding_integer(start_line) and start_line <= line))
+            and isinstance(severity, str) and severity in ("P0", "P1", "P2")
+            and isinstance(category, str) and category in FINDING_CATEGORIES
+            and _unicode_scalar_text(title) and bool(title.strip()) and len(title) <= 240
+            and _unicode_scalar_text(evidence) and bool(evidence.strip()) and len(evidence) <= 2000
+            and (suggestion is None or (_unicode_scalar_text(suggestion) and len(suggestion) <= 1000))
+            and (
+                relationship is None
+                or (isinstance(relationship, str) and relationship in FINDING_RELATIONSHIPS)
+            )
+            and (
+                related_finding is None
+                or (
+                    isinstance(related_finding, str)
+                    and re.fullmatch(
+                        r"(?:comment:[1-9][0-9]*:[0-9]{1,3}|review-comment:[1-9][0-9]*)",
+                        related_finding,
+                    ) is not None
+                )
+            )
+        )
+        if not valid:
+            invalid_count += 1
+            continue
+        if relationship not in (None, "missed_original", "unknown") and related_finding is None:
+            invalid_count += 1
+            continue
+        if relationship == "missed_original" and (
+            related_finding is not None
+            or severity not in ("P0", "P1")
+            or not title.startswith("[Missed in earlier round — High/Critical]")
+        ):
+            invalid_count += 1
+            continue
+        if related_finding is not None and relationship is None:
+            invalid_count += 1
+            continue
+        raw_head = meta.get("head")
+        findings.append(
+            dict(
+                finding_id=f"comment:{comment_id}:{index}",
+                source="comment",
+                source_id=comment_id,
+                index=index,
+                reviewer="custom",
+                head=raw_head.lower() if isinstance(raw_head, str) and raw_head else None,
+                submitted=meta.get("submitted"),
+                round=meta.get("round"),
+                mode=meta.get("mode"),
+                base_ref=meta.get("base"),
+                base_sha=meta.get("baseSha"),
+                path=path,
+                start_line=start_line,
+                line=line,
+                severity=severity,
+                category=category,
+                evidence_digest=_finding_digest(item),
+                related_finding=related_finding,
+                relationship=relationship,
+            )
+        )
+    if invalid_count == 0:
+        verdict = meta.get("verdict") if isinstance(meta, dict) else None
+        has_blocking_finding = any(row["severity"] in ("P0", "P1") for row in findings)
+        if (
+            verdict not in FINDING_MARKER_VERDICTS
+            or (verdict == "approved" and has_blocking_finding)
+            or (verdict == "needs-changes" and not has_blocking_finding)
+        ):
+            invalid_count = 1
+    return dict(status="invalid" if invalid_count else "present", findings=findings, invalid_count=invalid_count)
+
+
+def _native_inline_finding(comment, review_rows):
+    if not isinstance(comment, dict):
+        return None
+    user = comment.get("user")
+    if not isinstance(user, dict):
+        return None
+    if user.get("type") != "Bot":
+        return None
+    login = user.get("login")
+    if not isinstance(login, str) or not login:
+        return None
+    body = comment.get("body")
+    if not _unicode_scalar_text(body) or not body.strip():
+        return None
+    comment_id = comment.get("id")
+    if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id < 1:
+        return None
+    review_id = comment.get("pull_request_review_id")
+    if not isinstance(review_id, int) or isinstance(review_id, bool) or review_id < 1:
+        return None
+    parent = next((row for row in review_rows if isinstance(row, dict)
+                   and row.get("id") == review_id and row.get("actor") == login), None)
+    if parent is None:
+        return None
+    parent_head = parent.get("head")
+    if not isinstance(parent_head, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", parent_head):
+        return None
+    parent_head = parent_head.lower()
+    path = comment.get("path")
+    if not _finding_path(path):
+        return None
+
+    coordinates = []
+    for prefix in ("", "original_"):
+        line = comment.get(f"{prefix}line")
+        head = comment.get(f"{prefix}commit_id")
+        start_line = comment.get(f"{prefix}start_line")
+        side = comment.get("side")
+        start_side = comment.get("start_side")
+        if (
+            not _finding_integer(line)
+            or side != "RIGHT"
+            or not isinstance(head, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", head)
+            or head.lower() != parent_head
+            or (start_line is not None and (not _finding_integer(start_line) or start_line > line))
+            or (start_line is not None and start_side != "RIGHT")
+        ):
+            continue
+        coordinates.append((start_line, line))
+    if not coordinates or len(set(coordinates)) != 1:
+        return None
+    start_line, line = coordinates[0]
+    match = re.search(r"\bBLOCKER\s*[·|]\s*(P[012])\b", body, re.IGNORECASE)
+    severity = match[1].upper() if match else "unknown"
+    evidence = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    return dict(
+        finding_id=f"review-comment:{comment_id}",
+        source="review_comment",
+        source_id=comment_id,
+        index=0,
+        parent_review_id=review_id,
+        reviewer=login,
+        head=parent_head,
+        submitted=comment.get("created_at"),
+        round=parent.get("round") if parent else None,
+        mode=parent.get("mode") if parent else None,
+        base_ref=parent.get("base") if parent else None,
+        base_sha=parent.get("baseSha") if parent else None,
+        verdict=parent.get("state") if parent else None,
+        path=path,
+        start_line=start_line,
+        line=line,
+        severity=severity,
+        category="unknown",
+        evidence_digest=evidence,
+        related_finding=None,
+        relationship=None,
+    )
+
+
 def _ref(row):
     return dict(source=row["source"], id=row["id"])
 
@@ -248,7 +625,10 @@ def collect(repo, number, review_bot=None):
     pr = json.loads(subprocess.check_output(["gh", "api", f"{url}/pulls/{number}"]))
     trusted_bots = {"github-actions[bot]"} | ({review_bot} if review_bot else set())
     rows, dismissed, failures, invalid, wrappers, unresolved_wrappers = [], [], [], [], [], []
-    for review in pages(f"{url}/pulls/{number}/reviews?per_page=100"):
+    native_reviews = pages(f"{url}/pulls/{number}/reviews?per_page=100")
+    inline_comments = pages(f"{url}/pulls/{number}/comments?per_page=100")
+    issue_comments = pages(f"{url}/issues/{number}/comments?per_page=100")
+    for review in native_reviews:
         user = review.get("user") or {}
         if user.get("type") != "Bot" or review["state"] == "PENDING":
             continue
@@ -271,7 +651,8 @@ def collect(repo, number, review_bot=None):
             continue
         rows.append(dict(source="review", actor=login, head=review["commit_id"], id=review["id"],
                          submitted=review["submitted_at"], state=review["state"]))
-    for comment in pages(f"{url}/issues/{number}/comments?per_page=100"):
+    findings, finding_coverage = [], []
+    for comment in issue_comments:
         if (comment.get("user") or {}).get("login") not in trusted_bots:
             continue
         body = (comment.get("body") or "").replace("\r\n", "\n")
@@ -298,6 +679,7 @@ def collect(repo, number, review_bot=None):
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
+        cov = _normalized_coverage(meta, bound)
         row = dict(source="comment", actor="custom", head=head, id=comment["id"],
                    advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
                    submitted=comment["created_at"], model=meta.get("succeededModel"),
@@ -305,11 +687,79 @@ def collect(repo, number, review_bot=None):
                    benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,
                    provenance=path["status"], route=path)
+        if cov is not None:
+            row["coverage"] = cov
         if bound.get("handled_comment_id"):
             row["handledCommentId"] = bound["handled_comment_id"]
         if trigger:
             row["trigger"] = trigger
         rows.append(row)
+        marker = _finding_marker(body, comment["id"], dict(meta, submitted=comment.get("created_at")))
+        excluded = row["advisory"] or row["benchmark"] is True
+        scope_unknown = not excluded and row["benchmark"] is None
+        finding_coverage.append(
+            dict(
+                finding_id=f"comment:{comment['id']}",
+                reviewer="custom",
+                head=head,
+                submitted=comment.get("created_at"),
+                round=meta.get("round"),
+                mode=meta.get("mode"),
+                status="excluded" if excluded else "unknown" if scope_unknown else marker["status"],
+                exclusion="advisory" if row["advisory"] else "benchmark" if row["benchmark"] is True else None,
+                finding_count=0 if excluded or scope_unknown else len(marker["findings"]),
+                invalid_count=marker["invalid_count"],
+                verdict=verdict,
+            )
+        )
+        if not excluded and not scope_unknown:
+            findings.extend(marker["findings"])
+
+    native_inline_counts = {}
+    for comment in inline_comments:
+        login = (comment.get("user") or {}).get("login")
+        # These inline comments mirror the structured central-review marker above.
+        if login in trusted_bots:
+            continue
+        finding = _native_inline_finding(comment, rows)
+        if finding is None:
+            continue
+        findings.append(finding)
+        review_id = comment.get("pull_request_review_id")
+        native_inline_counts[review_id] = native_inline_counts.get(review_id, 0) + 1
+        finding_coverage.append(
+            dict(
+                finding_id=f"review-comment:{comment.get('id')}",
+                reviewer=finding["reviewer"],
+                head=finding["head"],
+                submitted=finding["submitted"],
+                round=finding["round"],
+                mode=finding["mode"],
+                status="inline_only",
+                exclusion=None,
+                finding_count=1,
+                invalid_count=0,
+                verdict=finding["verdict"],
+            )
+        )
+    for review in rows:
+        if review.get("source") != "review" or review.get("actor") == "custom":
+            continue
+        finding_coverage.append(
+            dict(
+                finding_id=f"review:{review.get('id')}",
+                reviewer=review.get("actor"),
+                head=review.get("head"),
+                submitted=review.get("submitted"),
+                round=review.get("round"),
+                mode=review.get("mode"),
+                status="inline_only",
+                exclusion=None,
+                finding_count=native_inline_counts.get(review.get("id"), 0),
+                invalid_count=0,
+                verdict=review.get("state"),
+            )
+        )
     base_ref = (pr.get("base") or {}).get("ref")
     base_sha = (pr.get("base") or {}).get("sha")
     for row in rows:
@@ -324,17 +774,36 @@ def collect(repo, number, review_bot=None):
                 mergeCommit=pr.get("merge_commit_sha"), authorType=(pr.get("user") or {}).get("type"),
                 body=body_provenance(pr.get("body")), revisions=revisions(rows, pr["head"]["sha"]),
                 dismissedReviews=dismissed, hostedWrappers=wrappers, unresolvedWrappers=unresolved_wrappers,
-                failures=failures, invalid=invalid, evidence=rows)
+                failures=failures, invalid=invalid, evidence=rows, findings=findings,
+                findingCoverage=finding_coverage)
 
 
 def _is_trusted_status(status):
     return (status.get("creator") or {}).get("login") == STATUS_PUBLISHER
 
 
+def _strip_gate_prefix(description, number, base_ref):
+    if not base_ref or not isinstance(description, str):
+        return None
+    full_prefix = f"#{number}@{base_ref} | "
+    if description.startswith(full_prefix):
+        return description[len(full_prefix):]
+    base_hash = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:12]
+    head = f"#{number}@"
+    tail = f"…~{base_hash} | "
+    if not description.startswith(head):
+        return None
+    tail_idx = description.find(tail, len(head))
+    if tail_idx < 0:
+        return None
+    prefix_base = description[len(head):tail_idx]
+    if not base_ref.startswith(prefix_base):
+        return None
+    return description[tail_idx + len(tail):]
+
+
 def _gate_prefix_ok(description, number, base_ref):
-    if not base_ref:
-        return False
-    return (description or "").startswith(f"#{number}@{base_ref} | ")
+    return _strip_gate_prefix(description, number, base_ref) is not None
 
 
 def _prov_prefix_ok(description, number, base_ref):
@@ -518,8 +987,17 @@ def reconstruct(evidence, statuses, label_events):
         final = [r for r in scoped if r["head"] == head]
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
-            finalRevision=[dict(_ref(r), actor=r["actor"], state=r["state"], current=r["current"],
-                                advisory=bool(r.get("advisory"))) for r in final],
+            finalRevision=[
+                dict(
+                    _ref(r),
+                    actor=r["actor"],
+                    state=r["state"],
+                    current=r["current"],
+                    advisory=bool(r.get("advisory")),
+                    **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
+                )
+                for r in final
+            ],
             approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
                                                   for r in scoped if r["head"] == h])
@@ -565,7 +1043,7 @@ def reconstruct(evidence, statuses, label_events):
         (missing if any_trusted_prov else absent_gates).append("provenance_status_at_merge")
     elif not merge_view["provenance"].get("witnessFinalized"):
         missing.append("provenance_witness_unfinalized")
-    if not merge_view["finalRevision"]:
+    if not [r for r in merge_view["finalRevision"] if not _is_incomplete_row(r)]:
         missing.append("no_review_on_final_revision")
     if post_merge_base_changed or (
         not merge_base_sha and any(r["actor"] == "custom" for r in merge_view["finalRevision"])
@@ -785,8 +1263,14 @@ def report(entries, central_reviewer=None):
             r for r in final
             if r["actor"] != "custom" and r.get("current") is True and str(r.get("state") or "").upper() != "UNKNOWN"
         ]
-        verified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is True]
-        unverified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is None]
+        verified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is True and not _is_incomplete_row(r)
+        ]
+        unverified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+        ]
 
         if verified_native and verified_custom:
             pairs["matched"].append(key)
