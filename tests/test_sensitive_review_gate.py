@@ -274,6 +274,7 @@ class IntakeHarness:
         perms=None,
         review_bot_login="mv2sa-pr-reviewer[bot]",
         sensitive_path_regex=DEFAULT_SENSITIVE_REGEX,
+        enable_review_gate=True,
     ):
         self.pr_number = pr_number
         self.head = head
@@ -287,6 +288,7 @@ class IntakeHarness:
         self.perms = dict(perms or {"mv2sa": "admin", "collab": "write", "external": "none"})
         self.review_bot_login = review_bot_login
         self.sensitive_path_regex = sensitive_path_regex
+        self.enable_review_gate = enable_review_gate
         self.labels = []
         self.comments = []
         self.timeline = []
@@ -518,7 +520,7 @@ class IntakeHarness:
             "PR_NUMBER": str(self.pr_number),
             "REQUIRE_ISSUE": "true",
             "BLOCK_ON_MISSING_ISSUE": "true",
-            "ENABLE_REVIEW_GATE": "true",
+            "ENABLE_REVIEW_GATE": "true" if self.enable_review_gate else "false",
             "INVALIDATE_APPROVAL": "true" if invalidate_approval else "false",
             "ALLOWED_MEDIA_PREFIXES": "docs/demos/",
             "EXTRA_SIZE_EXCLUDES": "",
@@ -1048,6 +1050,184 @@ class SensitiveReviewGateTests(unittest.TestCase):
         self.assertEqual(prior2["priorReviews"][1]["verdict"], "needs-changes")
         self.assertEqual(prior2["priorReviews"][1]["coverage"], "INCOMPLETE")
         self.assertIn("Workflow token escalation", prior2["priorReviews"][1]["body"])
+
+    def test_rotation_first_round_retry_after_incomplete_strips_peer_bots_and_keeps_own_findings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = root / ".review-context"
+            (ctx / "linked").mkdir(parents=True)
+            (ctx / "pr.json").write_text(
+                json.dumps({
+                    "title": "PR",
+                    "body": "Fixes #56",
+                    "author": {"login": "mv2sa"},
+                    "reviews": [{"author": {"login": "copilot-pull-request-reviewer"}, "body": "Peer review"}],
+                    "comments": [{"author": {"login": "coderabbitai"}, "body": "Peer summary"}],
+                }),
+                encoding="utf-8",
+            )
+            (ctx / "sensitive-paths.json").write_text(json.dumps([".github/workflows/ci.yml"]), encoding="utf-8")
+            (ctx / "review-comments.json").write_text(
+                json.dumps([
+                    {"id": 1, "user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}, "body": "Copilot inline"},
+                    {"id": 2, "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"}, "body": "Own prior inline"},
+                    {"id": 3, "user": {"login": "mv2sa", "type": "User"}, "body": "Maintainer note"},
+                ]),
+                encoding="utf-8",
+            )
+            (ctx / "linked/56.json").write_text(
+                json.dumps({
+                    "number": 56,
+                    "comments": [
+                        {"author": {"login": "mv2sa", "__typename": "User"}, "authorAssociation": "OWNER", "body": "Owner spec"},
+                        {"author": {"login": "coderabbitai[bot]", "__typename": "Bot"}, "authorAssociation": "NONE", "body": "Bot noise"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (ctx / "issue-comments.json").write_text(
+                json.dumps([
+                    {
+                        "id": 10,
+                        "created_at": "2026-12-31T00:01:00Z",
+                        "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                        "body": (
+                            "<h3>Code Review Summary</h3>\n1. BLOCKER P0: Own partial finding\n"
+                            f'<!-- pr-review-meta {{"head":"{HEAD_1}","base":"main","baseSha":"{BASE_SHA}","verdict":"needs-changes","coverage":"INCOMPLETE","mode":"full"}} -->'
+                        ),
+                    },
+                    {
+                        "id": 11,
+                        "created_at": "2026-12-31T00:02:00Z",
+                        "user": {"login": "coderabbitai[bot]", "type": "Bot"},
+                        "body": "CodeRabbit peer assessment",
+                    },
+                    {
+                        "id": 12,
+                        "created_at": "2026-12-31T00:03:00Z",
+                        "user": {"login": "mv2sa", "type": "User"},
+                        "author_association": "OWNER",
+                        "body": "Clarification from owner",
+                    },
+                ]),
+                encoding="utf-8",
+            )
+            gh_output = root / "gh_output"
+            gh_output.write_text("", encoding="utf-8")
+            env = {
+                **os.environ,
+                "ROTATE": "true",
+                "GH_TOKEN": "dummy",
+                "REVIEW_REPOSITORY": "mv2sa/agent-toolkit",
+                "REVIEW_BOT_LOGIN": "mv2sa-pr-reviewer[bot]",
+                "BLIND_CONTEXT": "false",
+                "BASE_SHA": BASE_SHA,
+                "BASE_REF": "main",
+                "REVIEW_HEAD_SHA": HEAD_2,
+                "COMMENT_BODY": "/review retry",
+                "CONVERGENCE_CAP": "4",
+                "CONFIGURED_MODELS": "openai/gpt-6.3-astra#medium",
+                "CONFIGURED_DELTA_MODELS": "openai/gpt-6.3-astra#medium",
+                "RESOLVED_MODELS": "openai/gpt-6.3-astra#medium",
+                "RESOLVED_DELTA_MODELS": "openai/gpt-6.3-astra#medium",
+                "GITHUB_OUTPUT": str(gh_output),
+            }
+            subprocess.run(
+                ["bash", "-e", "-c", STATE_STEP["run"]],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            state = json.loads((ctx / "review-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["round"], 1)
+            self.assertEqual(state["mode"], "full")
+            self.assertEqual(state["deltaBasis"], "prior-review-incomplete-full-fallback")
+
+            pr_json = json.loads((ctx / "pr.json").read_text(encoding="utf-8"))
+            self.assertEqual(pr_json["reviews"], [])
+            self.assertEqual(pr_json["comments"], [])
+
+            filtered_issue = json.loads((ctx / "issue-comments.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["user"]["login"] for c in filtered_issue], ["mv2sa-pr-reviewer[bot]", "mv2sa"])
+
+            filtered_inline = json.loads((ctx / "review-comments.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["user"]["login"] for c in filtered_inline], ["mv2sa-pr-reviewer[bot]", "mv2sa"])
+
+            pr_md = (ctx / "pr.md").read_text(encoding="utf-8")
+            self.assertNotIn("CodeRabbit peer assessment", pr_md)
+            self.assertIn("Own partial finding", pr_md)
+
+            linked = json.loads((ctx / "linked/56.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["author"]["login"] for c in linked["comments"]], ["mv2sa"])
+
+            prior = json.loads((ctx / "prior-reviews.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(prior["priorReviews"]), 1)
+            self.assertIn("Own partial finding", prior["priorReviews"][0]["body"])
+
+    def test_label_only_mode_preserves_same_head_owner_signoff_and_invalidates_on_head_change(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        intake = IntakeHarness(files=files, enable_review_gate=False)
+        intake.run(event_name="pull_request_target", action="opened")
+        self.assertEqual(intake.statuses, [])
+        self.assertIn("review:needed", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+        # Routine unapproved open does not create a witness comment unnecessarily.
+        self.assertEqual(intake.comments, [])
+
+        # Untrusted user cannot forge a witness comment.
+        intake.add_comment(
+            "external",
+            f'<!-- pr-intake:approval-witness -->\n<!-- pr-intake-witness {{"pr":74,"base":"main","head":"{HEAD_1}","state":"success","description":"#74@main | Approved (trade-off approved)"}} -->',
+            user_type="User",
+        )
+        intake.run(event_name="pull_request_target", action="edited")
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertNotIn("human:tradeoff-approved", intake.labels)
+
+        # Owner applies human:tradeoff-approved on H1 in label-only mode -> persists trusted bot witness.
+        intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+        self.assertEqual(intake.statuses, [])
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        self.assertNotIn("human:tradeoff-review", intake.labels)
+        bot_witnesses = [
+            c for c in intake.comments
+            if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+        ]
+        self.assertEqual(len(bot_witnesses), 1)
+
+        # Subsequent refresh on unchanged H1 (e.g., edited PR body) preserves valid owner approval!
+        intake.run(event_name="pull_request_target", action="edited")
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        self.assertNotIn("human:tradeoff-review", intake.labels)
+        self.assertIn("review:needed", intake.labels)
+
+        # Manual review:approved on unchanged H1 also persists across subsequent refreshes on H1.
+        intake.apply_label_event("mv2sa", "review:approved")
+        self.assertIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        intake.run(event_name="pull_request_target", action="edited")
+        self.assertIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-approved", intake.labels)
+        self.assertNotIn("human:tradeoff-review", intake.labels)
+
+        # Pushing H2 invalidates BOTH stale review:approved AND stale human:tradeoff-approved in label-only mode!
+        intake.push_head(HEAD_2, files=files)
+        self.assertEqual(intake.statuses, [])
+        self.assertIn("review:needed", intake.labels)
+        self.assertNotIn("review:approved", intake.labels)
+        self.assertIn("human:tradeoff-review", intake.labels)
+        self.assertNotIn("human:tradeoff-approved", intake.labels)
+
+        # Witness comment updated in place (still 1 comment, now bound to H2 with no approval tags).
+        bot_witnesses_after = [
+            c for c in intake.comments
+            if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+        ]
+        self.assertEqual(len(bot_witnesses_after), 1)
+        self.assertIn(HEAD_2, bot_witnesses_after[0]["body"])
+        self.assertNotIn("(trade-off approved)", bot_witnesses_after[0]["body"])
 
 
 if __name__ == "__main__":

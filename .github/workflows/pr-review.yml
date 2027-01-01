@@ -1601,7 +1601,10 @@ jobs:
                   obj = json.loads(linked.read_text())
                   obj["comments"] = discussion(obj.get("comments", []))
                   linked.write_text(json.dumps(obj))
-          elif (review_round > 1 or bool(locals().get("prior_reviews"))) and os.environ.get("BLIND_CONTEXT") == "true":
+          elif (review_round > 1 or bool(locals().get("prior_reviews"))) and (
+              os.environ.get("BLIND_CONTEXT") == "true"
+              or (review_round == 1 and os.environ.get("ROTATE") == "true")
+          ):
               # Strip GraphQL reviews/comments from pr.json (which omit [bot] suffixes on bot logins);
               # prior-reviews.json, issue-comments.json, and review-comments.json provide REST user.type-verified records.
               initial = json.loads((ctx / "pr.json").read_text())

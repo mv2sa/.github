@@ -292,6 +292,7 @@ jobs:
             const MEDIA_MARKERS = ["<!-- pr-intake:needs-remove-media -->", "<!-- pr-intake:evidence-in-branch -->"];
             const SPLIT_MARKERS = ["<!-- pr-intake:needs-split -->"];
             const WORKFLOW_MARKER = "<!-- pr-intake:workflow-change -->";
+            const WITNESS_MARKER = "<!-- pr-intake:approval-witness -->";
 
             const roleCache = new Map();
             const getUserRole = async (username, authorAssociation = "", userType = "") => {
@@ -454,9 +455,123 @@ jobs:
               return latest;
             };
 
+            // Read/write a trusted github-actions[bot] SHA-bound approval witness comment when
+            // enable-review-gate=false (label-only mode) so valid owner/maintainer approvals survive
+            // same-HEAD refreshes while still invalidating stale approvals on HEAD/base changes.
+            const parseLabelWitnessComment = (comment) => {
+              if (!comment || typeof comment.body !== "string") return null;
+              const finalLine = comment.body.replace(/\r\n/g, "\n").trim().split("\n").at(-1) || "";
+              const m = /^\s*<!-- pr-intake-witness (\{[^\n]*\}) -->\s*$/.exec(finalLine);
+              if (!m) return null;
+              try {
+                const parsed = JSON.parse(m[1]);
+                return parsed && typeof parsed === "object" ? parsed : null;
+              } catch (_) {
+                return null;
+              }
+            };
+
+            const readLabelWitness = async (headSha, num, baseRef) => {
+              const prefix = `#${num}@${baseRef} | `;
+              const comments = num === prNumber
+                ? await listComments()
+                : await github.paginate(github.rest.issues.listComments, {
+                    owner,
+                    repo,
+                    issue_number: num,
+                    per_page: 100,
+                  });
+              const existing = comments.find((c) => {
+                if (c.user?.login !== "github-actions[bot]" || typeof c.body !== "string") return false;
+                const firstLine = (c.body.replace(/\r\n/g, "\n").split("\n")[0] || "").trim();
+                return firstLine === WITNESS_MARKER;
+              });
+              const parsed = parseLabelWitnessComment(existing);
+              if (
+                !parsed ||
+                parsed.pr !== num ||
+                parsed.base !== baseRef ||
+                parsed.head !== headSha ||
+                typeof parsed.description !== "string" ||
+                !parsed.description.startsWith(prefix) ||
+                !["success", "failure"].includes(parsed.state)
+              ) {
+                return { latest: null, latestInvalidatedAt: null };
+              }
+              return {
+                latest: {
+                  id: existing.id,
+                  state: parsed.state,
+                  description: parsed.description,
+                  created_at: typeof parsed.updatedAt === "string" ? parsed.updatedAt : existing.created_at,
+                },
+                latestInvalidatedAt:
+                  typeof parsed.invalidatedAt === "string" ? parsed.invalidatedAt : null,
+              };
+            };
+
+            const writeLabelWitness = async (sha, state, baseRef, description) => {
+              const prefix = `#${prNumber}@${baseRef} | `;
+              const bodyPart = description.startsWith(prefix) ? description.slice(prefix.length) : description;
+              const existing = await findBotMarkerComment([WITNESS_MARKER]);
+              const worthWitnessing =
+                state === "success" ||
+                /^(Approved\b|Code approved\b)/.test(bodyPart) ||
+                bodyPart.includes(TRADEOFF_TAG) ||
+                bodyPart.startsWith("Re-review in progress") ||
+                bodyPart.includes("review:needs-changes");
+              if (!worthWitnessing && !existing) return;
+
+              const prior = parseLabelWitnessComment(existing);
+              const nowIso = new Date().toISOString();
+              const invalidatedAt = bodyPart.startsWith("Re-review in progress")
+                ? nowIso
+                : prior &&
+                    prior.pr === prNumber &&
+                    prior.base === baseRef &&
+                    prior.head === sha &&
+                    typeof prior.invalidatedAt === "string"
+                  ? prior.invalidatedAt
+                  : null;
+              const payload = {
+                pr: prNumber,
+                base: baseRef,
+                head: sha,
+                state,
+                description,
+                updatedAt: nowIso,
+                ...(invalidatedAt ? { invalidatedAt } : {}),
+              };
+              const safeJson = JSON.stringify(payload).replace(/-->/g, "--\\u003e");
+              const commentBody = [
+                WITNESS_MARKER,
+                `SHA-bound label approval witness for \`${sha.slice(0, 7)}\` (\`${baseRef}\`): ${description}`,
+                `<!-- pr-intake-witness ${safeJson} -->`,
+              ].join("\n");
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body: commentBody,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNumber,
+                  body: commentBody,
+                });
+              }
+              cachedComments = null;
+            };
+
             // Read latest non-pending github-actions[bot] status and latest re-review invalidation
             // timestamp for exact (prNumber, baseRef, headSha).
             const readGateStatuses = async (headSha, num, baseRef) => {
+              if (!enableReviewGate) {
+                return readLabelWitness(headSha, num, baseRef);
+              }
               const prefix = `#${num}@${baseRef} | `;
               const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
                 owner,
@@ -568,11 +683,16 @@ jobs:
             };
 
             const publishStatus = async (sha, state, baseRef, body, { includeTradeoffTag = false } = {}) => {
-              if (!enableReviewGate) return;
               const prefix = `#${prNumber}@${baseRef} | `;
               const suffix = includeTradeoffTag ? TRADEOFF_TAG : "";
               const maxBody = Math.max(0, 140 - prefix.length - suffix.length);
               const description = `${prefix}${body.slice(0, maxBody)}${suffix}`;
+              if (!enableReviewGate) {
+                if (state !== "pending") {
+                  await writeLabelWitness(sha, state, baseRef, description);
+                }
+                return;
+              }
               await github.rest.repos.createCommitStatus({
                 owner,
                 repo,
