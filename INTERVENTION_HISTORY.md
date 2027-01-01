@@ -44,6 +44,9 @@ paths, tokens, or session IDs.
   provenance, unknown policy snapshot fields, missing evidence sources, and
   snapshot gaps exceeding `--max-gap-hours` (default `168` hours / 7 days) are
   explicitly flagged under `uncertain_intervals` and on overlapping segments.
+  `in_window_policy_repositories` lists concrete repositories with observed
+  policy during the window. Older manifests remain valid; without this field
+  they do not establish repository-level coverage for prospective comparisons.
 
 ## Usage
 

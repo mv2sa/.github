@@ -98,13 +98,17 @@ status alone establishes neither quota vs. throttling nor whether work started.
 Costs stay in the four accounting planes from [COST.md](COST.md).
 
 Treatment keys include the implementation revision, mode, known successful and
-resolved identities, efforts and billing coverage. Routing-policy keys use the
-configured and requested routes. A resolved alias change makes new strata; the
+resolved identities, vendor, efforts and billing coverage. Routing-policy keys
+use the configured and requested routes and split on observed resolution of the
+requested route. A fallback remains an outcome and supplies no evidence of that
+requested route's resolution. A resolved alias change makes new strata; the
 last and next observations bound an uncertain change interval without backfilling
 any intervening observations. An optional `intervention_history` manifest from
 [3.8](INTERVENTION_HISTORY.md) contributes dated, applicable policy, prompt,
-routing and effort changes. Prospective pairs need that manifest. Pairs spanning a material change or telemetry gap
-stay uncertain. Unrelated revisions do not split the treatment.
+routing and effort changes. Prospective pairs need that manifest for the same
+window and repository. Pairs spanning a material change or applicable telemetry
+gap stay uncertain. Unrelated revisions, PRs and reviewers do not split the
+treatment.
 
 Finding counts use 3.2's coverage and event IDs; excluded or missing markers
 remain unknown. Product-level convergence can link 3.1 PR/reviewer histories

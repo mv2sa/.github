@@ -439,10 +439,10 @@ def _derive_policy_snapshot_interventions(
     max_gap_hours: int,
     window_start_dt: datetime | None = None,
     window_end_dt: datetime | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[str]]:
     """Diff chronological policy snapshots while retaining last-known per-repo state.
 
-    Returns (interventions, uncertain_intervals, in_window_snapshot_count).
+    Also returns the in-window snapshot count and repositories with observed policy.
     """
     parsed = [_extract_policy_snapshot_repos(s, i) for i, s in enumerate(snapshots)]
     parsed.sort(key=lambda item: item[0])
@@ -450,6 +450,7 @@ def _derive_policy_snapshot_interventions(
     interventions: list[dict[str, Any]] = []
     uncertain: list[dict[str, Any]] = []
     in_window_count = 0
+    observed_repos: set[str] = set()
 
     prev_ts: datetime | None = None
     last_known_repos: dict[str, dict[str, Any]] = {}
@@ -462,6 +463,12 @@ def _derive_policy_snapshot_interventions(
     for ts, repo_states, missing_fields in parsed:
         if window_start_dt is not None and window_end_dt is not None and window_start_dt <= ts < window_end_dt:
             in_window_count += 1
+            observed_repos.update(
+                slug for slug, state in repo_states.items() if slug != "*" and any(
+                    value and not _contains_unknown(value)
+                    for key, value in state["review_policy"].items() if key != "category"
+                )
+            )
 
         if missing_fields:
             uncertain.append(
@@ -596,7 +603,7 @@ def _derive_policy_snapshot_interventions(
                 if (window_end_dt - last_pre).total_seconds() / 3600.0 > max_gap_hours:
                     _emit_gap(window_start_dt, window_end_dt, slug, "Full-window")
 
-    return interventions, uncertain, in_window_count
+    return interventions, uncertain, in_window_count, sorted(observed_repos)
 
 
 def _diff_scoped_revisions(
@@ -1386,7 +1393,7 @@ def build_intervention_history(
         if end_dt <= start_dt:
             raise HistoryError("window_end_utc must be strictly after window_start_utc")
 
-    pol_interventions, pol_uncertain, in_window_snap_count = _derive_policy_snapshot_interventions(
+    pol_interventions, pol_uncertain, in_window_snap_count, policy_repositories = _derive_policy_snapshot_interventions(
         policy_snapshots or [],
         max_gap_hours=max_gap_hours,
         window_start_dt=start_dt,
@@ -1534,6 +1541,7 @@ def build_intervention_history(
             "toolkit_versions": len(toolkit_versions or []),
             "platform_evidence_records": len(platform_evidence or []),
         },
+        "in_window_policy_repositories": policy_repositories,
         "summary": {
             "total_interventions": len(interventions),
             "interventions_by_category": dict(sorted(cat_counts.items())),
@@ -1588,6 +1596,14 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
 
     summary = _require_dict(mapping.get("summary"), "history.summary")
     window = _require_dict(mapping.get("window"), "history.window")
+    repos = []
+    if "in_window_policy_repositories" in mapping:
+        path = "history.in_window_policy_repositories"
+        repos = _normalize_repo_list(mapping["in_window_policy_repositories"], path, allow_empty=True)
+        if repos != mapping["in_window_policy_repositories"] or "*" in repos:
+            raise HistoryError(f"{path} must list distinct concrete repositories in sorted order")
+    if repos and (window.get("start_utc") is None or window.get("end_utc") is None):
+        raise HistoryError("In-window policy observations require a bounded window")
     for list_key in ("interventions", "operational_incidents", "uncertain_intervals", "segments"):
         if not isinstance(mapping.get(list_key), list):
             raise HistoryError(f"history.{list_key} must be a JSON array")

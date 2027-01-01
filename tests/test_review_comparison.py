@@ -323,6 +323,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(intervals), 1)
         self.assertEqual((intervals[0]["last_observed"]["observed_at"], intervals[0]["next_observed"]["observed_at"],
                           intervals[0]["change_time"]), (utc(1, 2), utc(3, 2), None))
+        sample["cohorts"]["baseline"]["level"] = "routing_policy"
+        routing = analyze(sample, registry, adapters)["cohorts"]["baseline"]
+        self.assertEqual(len(routing["matched_by_treatment"]), 3)
+        vendor = copy.deepcopy(cases[0])
+        vendor["arms"][1]["response"]["body"]["vendor"] = "another-vendor"
+        vendor_pair = analyze(bundle(vendor, level="model", reviewers=("custom", "custom")), registry, adapters)
+        self.assertNotEqual(vendor_pair["cohorts"]["baseline"]["pairs"][0]["treatment_key"],
+                            report["cohorts"]["model-review"]["pairs"][0]["treatment_key"])
         cases[0]["arms"][1]["response"]["body"]["request_echo"] = AZURE
         arm = analyze(sample, registry, adapters)["cohorts"]["baseline"]["pairs"][0]["arms"][1]
         self.assertEqual((arm["status"], arm["attribution"]), ("disputed_route", {"product": "custom"}))
@@ -400,6 +408,20 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([p["status"] for p in result["pairs"]], ["matched", "uncertain_intervention", "matched"])
         self.assertEqual(len(result["matched_by_treatment"]), 2)
 
+    def test_platform_uncertainty_uses_pr_and_reviewer_scopes(self):
+        history = COMPARE["evidence_module"]("intervention-history.py")["build_intervention_history"]
+        sample = bundle(case())
+        base = dict(repo="mv2sa/example", timestamp_utc=utc(1, 2), outcome="failed")
+        for number, reviewer, expected in (
+            (99, "copilot-pull-request-reviewer[bot]", "matched"),
+            (1, "heydeer[bot]", "matched"),
+            (1, "copilot-pull-request-reviewer[bot]", "uncertain_intervention"),
+            (None, "unknown", "uncertain_intervention"),
+        ):
+            sample["intervention_history"] = history(platform_evidence=[dict(base, reviewer=reviewer, pr_number=number)])
+            with self.subTest(number=number, reviewer=reviewer):
+                self.assertEqual(analyze(sample)["cohorts"]["baseline"]["pairs"][0]["status"], expected)
+
     def test_synthetic_and_retired_reviewer_cannot_enter_prospective_cohort(self):
         sample = bundle(case())
         sample["cohorts"]["baseline"]["population"] = "prospective"
@@ -439,12 +461,15 @@ class ComparisonTests(unittest.TestCase):
         record_digest = COMPARE["evidence_module"]("delivery-baseline.py")["record_digest"]
         record["record_digest"] = record_digest(record)
         c["observation"] = record
-        sample["intervention_history"] = COMPARE["evidence_module"]("intervention-history.py")["build_intervention_history"](
-            window_start_utc=baseline["window"]["start_utc"], window_end_utc=baseline["window"]["end_utc"],
-            policy_snapshots=[dict(timestamp_utc=utc(day), repositories={"mv2sa/.github": dict(
-                review_policy="frozen", workflow_pins={"pr-review.yml": "a" * 40})}) for day in (1, 8, 15, 22, 29)],
-            platform_evidence=[dict(repo="mv2sa/.github", reviewer="copilot", timestamp_utc=utc(2, 3))],
-        )
+        history_module = COMPARE["evidence_module"]("intervention-history.py")
+
+        def history(repo):
+            return history_module["build_intervention_history"](
+                window_start_utc=baseline["window"]["start_utc"], window_end_utc=baseline["window"]["end_utc"],
+                policy_snapshots=[dict(timestamp_utc=utc(day), repositories={repo: dict(
+                    review_policy="frozen", workflow_pins={"pr-review.yml": "a" * 40})}) for day in (1, 8, 15, 22, 29)],
+                platform_evidence=[dict(repo=repo, reviewer="copilot", timestamp_utc=utc(2, 3))],
+            )
 
         def outcome():
             return analyze(sample)["cohorts"]["baseline"]["pairs"][0]
@@ -452,6 +477,14 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", "incomplete_pair"))
         for arm in c["arms"]:
             arm["witness"].update(repo=evidence["repo"], source="review_context_attestation")
+        sample["intervention_history"] = history("mv2sa/unrelated")
+        self.assertEqual(outcome()["status"], "uncertain_intervention")
+        legacy = history(evidence["repo"])
+        legacy.pop("in_window_policy_repositories")
+        legacy["history_digest"] = history_module["_canonical_digest"]({k: v for k, v in legacy.items() if k != "history_digest"})
+        sample["intervention_history"] = legacy
+        self.assertEqual(outcome()["status"], "uncertain_intervention")
+        sample["intervention_history"] = history(evidence["repo"])
         self.assertEqual(outcome()["status"], "matched")
         report = c["integrity"]
         for section, key, value, expected in (

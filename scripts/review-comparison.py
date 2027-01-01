@@ -45,6 +45,10 @@ def expected_product(name):
             and name != "bot:github-actions[bot]")
 
 
+def reviewer_product(value):
+    return value if expected_product(value) else INTEGRITY["_reviewer"](value)
+
+
 def validate_cohorts(value):
     if not isinstance(value, dict) or not value:
         raise ValueError("At least one predeclared cohort is required")
@@ -340,22 +344,34 @@ def review_arm(arm, product, case, subject, spec, registry, adapters):
 def intervention_regime(history, subject, spec, arms):
     if history is None:
         return None, False
-    start = min(timestamp(arm["started_at"]) for arm in arms)
-    end = max(timestamp(arm["submitted_at"]) for arm in arms)
+    spans = [(timestamp(arm["started_at"]), timestamp(arm["submitted_at"])) for arm in arms]
+    start, end = min(low for low, _ in spans), max(high for _, high in spans)
     repo = subject["repo"].lower()
     def affected(repos):
         return any(item.lower() in (repo, "*") for item in repos)
 
-    reviewers = {f"reviewer:{arm['reviewer']}" for arm in arms}
+    reviewers = set(spec["reviewers"])
     relevant = []
     for change in history["interventions"]:
-        scoped = {name for name in change["affected_cohorts"] if name.startswith("reviewer:")}
+        scoped = {reviewer_product(name.removeprefix("reviewer:")) for name in change["affected_cohorts"]
+                  if name.startswith("reviewer:")}
         if (change["splits_window"] and affected(change["affected_repositories"])
                 and (not scoped or scoped & reviewers)
                 and MATERIAL_CHANGES.intersection(change["change_categories"])):
             relevant.append(change)
-    uncertain = any(affected(gap["affected_repositories"]) and timestamp(gap["start_utc"]) <= end
-                    and timestamp(gap["end_utc"]) >= start for gap in history["uncertain_intervals"])
+    def applies(gap):
+        if not affected(gap["affected_repositories"]) or gap.get("pr_number") not in (None, subject["number"]):
+            return False
+        low, high = timestamp(gap["start_utc"]), timestamp(gap["end_utc"])
+        def overlaps(s, e):
+            return s <= low <= e if low == high else low <= e and high > s
+
+        if gap.get("reviewer") in (None, "unknown"):
+            return overlaps(start, end)
+        product = reviewer_product(gap["reviewer"])
+        return any(product == arm["reviewer"] and overlaps(*span) for arm, span in zip(arms, spans))
+
+    uncertain = any(applies(gap) for gap in history["uncertain_intervals"])
     intervened = any(start < timestamp(change["timestamp_utc"]) <= end for change in relevant)
     prior = sorted(change["intervention_id"] for change in relevant if timestamp(change["timestamp_utc"]) <= start)
     return digest(prior), uncertain or intervened
@@ -368,9 +384,11 @@ def treatment_key(arm, level):
     identity = {"protocol": arm["protocol"], "product": arm["reviewer"],
                 "revision": arm["implementation_revision"], "mode": arm["mode"],
                 "billing": (arm["billing"] or {}).get("coverage"), "level": arm["attribution"][level]}
-    if level != "routing_policy":
-        identity.update(route=execution.get("successful"), fallback=execution.get("fallback"),
-                        model=resolved.get("model"), version=resolved.get("version"), effort=resolved.get("effort"))
+    served = {key: resolved.get(key) for key in ("model", "version", "effort", "vendor")}
+    if level == "routing_policy":
+        identity["requested_resolution"] = served if resolved and execution["successful"] == execution["requested"] else None
+    else:
+        identity.update(route=execution.get("successful"), fallback=execution.get("fallback"), served=served)
     return identity
 
 
@@ -457,7 +475,8 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
         return {**result, "status": "insufficient_attribution"}
     if spec["population"] == "prospective" and (history is None
             or history["window"]["start_utc"] != baseline["window"]["start_utc"]
-            or history["window"]["end_utc"] != baseline["window"]["end_utc"]):
+            or history["window"]["end_utc"] != baseline["window"]["end_utc"]
+            or subject["repo"].lower() not in {repo.lower() for repo in history.get("in_window_policy_repositories", [])}):
         return {**result, "status": "uncertain_intervention"}
     regime, uncertain = intervention_regime(history, subject, spec, arms)
     if uncertain:
