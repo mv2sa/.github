@@ -18,6 +18,65 @@ FALLBACK_STEP = next(s for s in PR_REVIEW_WF["jobs"]["gate"]["steps"] if s.get("
 
 
 class CentralReviewTests(unittest.TestCase):
+    def test_scan_uses_only_the_running_workflow_revision_for_routing_code(self):
+        discover = CENTRAL_WF["jobs"]["discover"]
+        steps = discover["steps"]
+        source = next(step for step in steps if step.get("id") == "routing-source")
+        self.assertEqual(discover["if"],
+                         "github.repository == 'mv2sa/.github' && github.ref == 'refs/heads/main'")
+        self.assertEqual(CENTRAL_WF["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", discover)
+        self.assertEqual(source["if"], "steps.config.outputs.ready == 'true'")
+        self.assertRegex(source["uses"], r"^actions/checkout@[0-9a-f]{40}$")
+        self.assertEqual(source["with"], {
+            "repository": "mv2sa/.github",
+            "ref": "${{ github.workflow_sha || '0000000000000000000000000000000000000000' }}",
+            "persist-credentials": False,
+            "sparse-checkout": "/scripts/central-review-routing.cjs",
+            "sparse-checkout-cone-mode": False,
+        })
+        self.assertLess(steps.index(source), next(i for i, step in enumerate(steps)
+                                                if step.get("id") == "app_token"))
+        self.assertNotIn("always()", SCAN_STEP["if"])
+        self.assertIn("require('./scripts/central-review-routing.cjs')", SCAN_STEP["with"]["script"])
+
+    def test_routing_decisions_can_run_without_github_or_environment(self):
+        script = r"""
+        const assert = require('node:assert/strict');
+        const routing = require('./scripts/central-review-routing.cjs');
+        assert.deepEqual(routing.parseReviewCommand(' /review full ASTRA π $HOME\r\n/ignored'), {
+          commentBody: '/review full π $HOME', tierOverride: 'high',
+        });
+        assert.deepEqual(routing.tierFromRequest('routine', [{name: 'Security'}]),
+          {tier: 'routine', reason: 'command:sol'});
+        assert.equal(routing.tierFromRequest('', null), null);
+        assert.deepEqual(routing.tierFromFiles([
+          {filename: 'docs/old.md', previous_filename: 'src/auth.js'},
+        ], 800, 10), {tier: 'high', reason: 'strict_risk_path'});
+        assert.deepEqual(routing.tierFromFiles([{filename: 'src/main.js', additions: 800}], 800, 10),
+          {tier: 'high', reason: 'prod_lines=800>=800'});
+        const testPaths = ['src/tests/main.js', 'src/__tests__/main.js', 'src/TEST_main.PY',
+          'src/main_test.go', 'src/main.spec.ts'];
+        assert.deepEqual(routing.tierFromFiles(testPaths.map(filename => ({filename, additions: 800})), 800, 10),
+          {tier: 'routine', reason: 'prod_lines=0,prod_files=0'});
+        const productionPaths = ['src/contests/main.js', 'src/test_main.py.bak', 'src/main_test.go/data.js'];
+        assert.deepEqual(routing.tierFromFiles(productionPaths.map(filename => ({filename, additions: 800})), 800, 10),
+          {tier: 'high', reason: 'prod_lines=2400>=800'});
+        assert.deepEqual(routing.orderModels('mv2sa/repo', 1, ['a#high'], ['a#high', 'b']), {
+          models: 'a#high,b', delta_models: 'a#high,b',
+        });
+        assert.equal(routing.isBenchmarkPr('mv2sa/repo', 1, routing.parseBenchmarkPercent('')), false);
+        assert.equal(routing.isBenchmarkPr('mv2sa/repo', 1, routing.parseBenchmarkPercent('101.5')), true);
+        const repo = {name: 'repo', owner: {login: 'MV2SA'}, full_name: 'MV2SA/Repo', private: true};
+        const filters = {ownerLower: 'mv2sa', allowPrivate: false, requestedRepo: 'REPO',
+          allowSet: routing.parseRepoList('repo', 'mv2sa'), excludeSet: new Set()};
+        assert.equal(routing.isEligibleRepo(repo, filters), false);
+        assert.equal(routing.isEligibleRepo(repo, {...filters, allowPrivate: true}), true);
+        assert.equal(routing.isEligibleRepo(repo, {...filters, allowPrivate: true,
+          excludeSet: routing.parseRepoList('MV2SA/Repo', 'mv2sa')}), false);
+        """
+        subprocess.run(["node", "-e", script], check=True)
+
     def run_scan(self, **case):
         harness = r"""
         const data = JSON.parse(process.env.CASE);
