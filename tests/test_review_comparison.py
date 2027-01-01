@@ -551,7 +551,24 @@ class ComparisonTests(unittest.TestCase):
         record["pr"].pop("ready_for_review_at")
         record["collection_evidence"]["start"]["at"] = utc(2)
         record["record_digest"] = record_digest(record)
+        missing_integrity = copy.deepcopy(c)
+        missing_integrity.pop("integrity")
+        missing_integrity["evidence"]["number"] = missing_integrity["observation"]["pr"]["number"] = 2
+        missing_integrity["observation"]["record_digest"] = record_digest(missing_integrity["observation"])
+        for arm in missing_integrity["arms"]:
+            arm["witness"]["number"] = 2
+        cohort = analyze({**sample, "cases": [c, missing_integrity]})["cohorts"]["baseline"]
+        self.assertEqual((cohort["eligible_starts"], cohort["valid_matched_pairs"], cohort["pair_rate"]), (2, 1, 0.5))
+        self.assertEqual(cohort["pairs"][1]["status"], "unverified_assignment")
         report = c["integrity"]
+        eligibility = report["eligibility"]
+        known = copy.deepcopy(eligibility)
+        eligibility.update(expectedReviewers=[], eligiblePairDenominator=0)
+        self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", "unverified_assignment"))
+        eligibility.update(known)
+        eligibility["reviewerStates"]["custom"] = "ineligible"
+        self.assertEqual((outcome()["eligibility"], outcome()["status"]), ("eligible", "ineligible_pair"))
+        eligibility["reviewerStates"]["custom"] = "eligible"
         for section, key, value, expected in (
             (report["routes"], "unexplained", ["heydeer"], "unreconciled_pair"),
             (report["routes"], "assignmentMismatch", ["custom"], "unreconciled_pair"),

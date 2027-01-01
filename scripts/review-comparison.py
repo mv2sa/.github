@@ -134,8 +134,7 @@ def prospective_start(case, subject, protocol, baseline):
     } else "unknown"
 
 
-def reconcile_start(case, subject, spec, protocol, baseline):
-    """Reuse #63 eligibility; scope/independence still need per-result evidence."""
+def start_eligibility(case, subject, spec, protocol, baseline, pair_state):
     synthetic = spec["population"] == "synthetic"
     pilot = spec["trigger"] == "qualification" or case.get("pilot_or_synthetic", False) is not False
     if synthetic:
@@ -143,22 +142,24 @@ def reconcile_start(case, subject, spec, protocol, baseline):
     if case.get("synthetic", False) is not False or spec["population"] == "prospective" and pilot:
         return "excluded"
     if spec["population"] == "prospective":
-        prospective = prospective_start(case, subject, protocol, baseline)
-        if prospective != "eligible":
-            return prospective
-    report = integrity_for(case, subject)
+        return prospective_start(case, subject, protocol, baseline)
+    return pair_state
+
+
+def pair_eligibility(report, reviewers):
+    """Use #63 to gate the pair without changing the frozen start population."""
     eligibility = report.get("eligibility")
     if (not isinstance(eligibility, dict) or eligibility.get("state") != "known"
             or not isinstance(eligibility.get("expectedReviewers"), list)
-            or sorted(eligibility["expectedReviewers"], key=str) != sorted(spec["reviewers"])
+            or sorted(eligibility["expectedReviewers"], key=str) != sorted(reviewers)
             or not isinstance(eligibility.get("reviewerStates"), dict)):
         return "unknown"
-    if any(eligibility["reviewerStates"].get(product) == "ineligible" for product in spec["reviewers"]):
+    if any(eligibility["reviewerStates"].get(product) == "ineligible" for product in reviewers):
         return "excluded"
     routes = report.get("routes")
     if (not isinstance(routes, dict) or routes.get("expectationStatus") not in ("policy", "assignment_evidence")
             or type(eligibility.get("eligiblePairDenominator")) is not int or eligibility["eligiblePairDenominator"] != 1
-            or any(eligibility["reviewerStates"].get(product) != "eligible" for product in spec["reviewers"])):
+            or any(eligibility["reviewerStates"].get(product) != "eligible" for product in reviewers)):
         return "unknown"
     return "eligible"
 
@@ -446,7 +447,9 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
             or not token(subject["head"], SHA) or not token(subject["baseSha"], SHA)
             or not token(subject["baseRef"]) or not token(subject["scope_digest"], DIGEST)):
         raise ValueError("Invalid comparison subject")
-    eligibility = reconcile_start(case, subject, spec, protocol, baseline)
+    report = integrity_for(case, subject)
+    pair_state = pair_eligibility(report, spec["reviewers"])
+    eligibility = start_eligibility(case, subject, spec, protocol, baseline, pair_state)
     arms = [review_arm(arm, product, case, subject, spec, registry, adapters)
             for arm, product in zip(case["arms"], spec["reviewers"])]
     result = {"subject": subject, "eligibility": eligibility, "arms": arms,
@@ -460,10 +463,11 @@ def evaluate_case(case, spec, registry, adapters, history, protocol, baseline):
     if (case.get("compromised_pair", False) is not False or observation_flags.get("compromised_pair", False) is not False
             or any(arm["status"] == "compromised_pair" for arm in arms)):
         return {**result, "status": "compromised_pair"}
+    if spec["population"] == "prospective" and pair_state != "eligible":
+        return {**result, "status": "ineligible_pair" if pair_state == "excluded" else "unverified_assignment"}
     if any(arm["status"] != "completed" for arm in arms):
         return {**result, "status": "incomplete_pair"}
     if spec["population"] != "synthetic":
-        report = integrity_for(case, subject)
         if report["routes"].get("unexplained") != [] or report["routes"].get("assignmentMismatch") != []:
             return {**result, "status": "unreconciled_pair"}
         coverage = report.get("coverage")

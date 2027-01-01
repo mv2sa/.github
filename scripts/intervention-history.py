@@ -55,7 +55,7 @@ INV = OP.INV
 
 SCHEMA_VERSION = 1
 HISTORY_KIND = "intervention_history"
-POLICY_COVERAGE_VERSION = 2
+POLICY_COVERAGE_VERSION = 3
 UNKNOWN = "unknown"
 DEFAULT_MAX_GAP_HOURS = 168  # 7 days
 
@@ -485,8 +485,8 @@ def _derive_policy_snapshot_interventions(
             del repo_states[slug]
             missing_fields.add(f"{slug}:duplicate_policy_observation")
 
-        if window_start_dt is not None and window_end_dt is not None and ts < window_end_dt:
-            in_window_count += int(ts >= window_start_dt)
+        if window_start_dt is not None and window_end_dt is not None:
+            in_window_count += int(window_start_dt <= ts < window_end_dt)
             missing_repos = {field.split(":", 1)[0].lower() for field in missing_fields}
             disappeared = last_known_repos.keys() - repo_states.keys()
             affected = repo_states.keys() | disappeared
@@ -641,7 +641,9 @@ def _derive_policy_snapshot_interventions(
             spans: list[dict[str, str]] = []
             for ts, next_ts in zip(points, points[1:] + [window_end_dt]):
                 low = max(ts, window_start_dt)
-                high = min(next_ts, ts + timedelta(hours=max_gap_hours))
+                # Closing or later observations can bound earlier uncertainty,
+                # but cannot extend coverage or enter the observation window.
+                high = min(next_ts, ts + timedelta(hours=max_gap_hours), window_end_dt)
                 if samples[ts] is None or ts in uncertain_starts or high <= low:
                     continue
                 if spans and spans[-1]["end_utc"] == _fmt_utc(low):
@@ -1646,7 +1648,7 @@ def verify_history_manifest(doc: Any) -> dict[str, Any]:
     window = _require_dict(mapping.get("window"), "history.window")
     if "policy_coverage_version" in mapping and (
             not _is_int(mapping["policy_coverage_version"])
-            or mapping["policy_coverage_version"] != POLICY_COVERAGE_VERSION
+            or mapping["policy_coverage_version"] not in (2, POLICY_COVERAGE_VERSION)
             or "policy_coverage" not in mapping):
         raise HistoryError("Unsupported policy coverage version")
     coverage = _require_dict(mapping.get("policy_coverage", {}), "history.policy_coverage")

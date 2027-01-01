@@ -371,6 +371,26 @@ class InterventionHistoryTests(unittest.TestCase):
             runs.append(doc["history_digest"])
         self.assertEqual(runs[0], runs[1])
 
+    def test_closing_policy_observations_can_only_remove_coverage(self) -> None:
+        repo = "mv2sa/example"
+        start, last_seen, end, after_end = (f"2027-01-{day:02d}T00:00:00Z" for day in (1, 4, 7, 8))
+
+        def snapshot(when, model):
+            return {"timestamp_utc": when, "repositories": {repo: {"copilot": False, "model": model}}}
+
+        for observed_at, model, expected_end in ((end, "a", end), (end, "b", last_seen), (after_end, "b", last_seen)):
+            with self.subTest(observed_at=observed_at, model=model):
+                result = IH.build_intervention_history(
+                    policy_snapshots=[snapshot(start, "a"), snapshot(last_seen, "a"), snapshot(observed_at, model)],
+                    window_start_utc=start, window_end_utc=end,
+                )
+                self.assertEqual(result["policy_coverage"], {repo: [{"start_utc": start, "end_utc": expected_end}]})
+        after_window_only = IH.build_intervention_history(
+            policy_snapshots=[snapshot(end, "b"), snapshot(after_end, "b")], window_start_utc=start, window_end_utc=end,
+        )
+        self.assertEqual(after_window_only["policy_coverage"], {})
+        self.assertIn("missing_policy_snapshots", {gap["reason"] for gap in after_window_only["uncertain_intervals"]})
+
     def test_validate_rejects_semantically_inconsistent_digested_manifests(self) -> None:
         fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
         base_hist = IH.build_intervention_history(
