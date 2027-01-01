@@ -1458,6 +1458,139 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         self.assertEqual(rec_ag["categories"]["retries"]["status"], "unknown")
         self.assertTrue(any("attempts" in u["component"] for u in rec_ag["categories"]["retries"]["unknown_components"]))
 
+    def test_copilot_round2_all_nine_findings(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "ci": {"default_runner_os": "linux", "default_runner_tier": "standard", "public_standard_runners_free": True, "rates_per_minute": {"linux": 0.008}},
+        })
+
+        # 1. Compact v1 prior revision omits failed-attempt history -> must NOT certify verified $0 or 0 retries!
+        base_cp = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openrouter/z-ai-free"], "attempts_count": 1, "failed_attempts": 0}]
+        )
+        prov_cp = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openrouter", "model": "z-ai-free"}],
+                                 "attempts": [{"provider": "openrouter", "model": "z-ai-free", "outcome": "succeeded"}]}],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": {"granularity": "1k", "input": 1000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+            },
+            "revisions": [
+                {
+                    "head_sha": H1,
+                    "dev_succeeded": [{"role": "primary_author", "provider": "openrouter", "model": "z-ai-free"}],
+                    "internal_review_mode": "none",
+                    "internal_review_succeeded": [],
+                    "coarse_tokens": {"granularity": "1k", "input": 2000, "cache_read": 0, "cache_write": 0, "output": 1000, "reasoning": 0},
+                }
+            ],
+        }
+        rec_cp = dc.build_cost_record(base_cp, public_pricing=pricing, billing_config=billing, provenance_payload=prov_cp)
+        self.assertEqual(rec_cp["categories"]["author"]["actual_incremental_spend"]["status"], "partial")  # H1 not verified $0!
+        self.assertTrue(any(u["reason"] == "prior_revision_attempt_history_unavailable" for u in rec_cp["categories"]["retries"]["unknown_components"]))
+
+        # 2. Baseline head_matches_pr == False excludes stale current-head baseline summary!
+        base_hm = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openrouter/z-ai-free"], "attempts_count": 1, "failed_attempts": 0}]
+        )
+        base_hm["authorship"]["head_matches_pr"] = False
+        ledger_hm = [{"pr_ref": "mv2sa/example#42", "head_sha": H2, "local_metrics": {"exact_tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "exact_cost_usd": 0.0}}]
+        rec_hm = dc.build_cost_record(base_hm, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_hm)
+        self.assertIsNone(rec_hm["categories"]["author"]["actual_incremental_spend"]["usd"])
+        self.assertTrue(any(u["reason"] == "baseline_provenance_head_mismatch" for u in rec_hm["categories"]["author"]["unknown_components"]))
+
+        # 3. Mixed internal_review (1 self-review + 1 independent AI pass): filtered passes expect 1 specialist pass, NOT 2!
+        base_mix = _baseline_fixture(
+            dev_entries=[{"role": "primary_author", "actor_type": "ai", "succeeded_models": ["openai/gpt-6.3-astra"], "attempts_count": 1, "failed_attempts": 0}],
+            internal_review={"mode": "mixed", "strategy": "custom", "pass_count": 2, "succeeded_models": ["openai/gpt-6-luna"]},
+        )
+        ledger_mix = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "payload": {
+                "current": {
+                    "head_sha": H2,
+                    "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}], "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                    "internal_review": {
+                        "mode": "mixed",
+                        "passes": [
+                            {"independence": "self_same_session", "succeeded": None, "attempts": []},
+                            {"independence": "independent_subagent", "succeeded": {"provider": "openai", "model": "gpt-6-luna"}, "attempts": [{"provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded"}]},
+                        ],
+                    },
+                }
+            },
+            "local_metrics": {
+                "role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                    {"role": "code_reviewer", "provider": "openai", "model": "gpt-6-luna", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.001},
+                ]
+            },
+        }]
+        rec_mix = dc.build_cost_record(base_mix, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_mix)
+        self.assertFalse(any(u["reason"] == "granular_ledger_omits_review_pass" for u in rec_mix["categories"]["specialist"]["unknown_components"]))
+        self.assertTrue(rec_mix["totals"]["scope_a_categories_complete"])
+
+        # 4 & 5. Supplemental review route with mismatched head is rejected; failed billing row with pre-merge timestamp
+        #        on a post-merge review is still reconciled into retries!
+        base_hr = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            review_entries=[
+                {"source": "comment", "id": 7701, "actor": "custom", "head": H1, "submitted": "2026-01-01T10:30:00Z",
+                 "state": "approved", "provenance_status": "present", "succeeded_model": "openai/gpt-6.3-astra", "failed_attempts": 1},
+                {"source": "comment", "id": 7702, "actor": "custom", "head": H2, "submitted": "2026-01-01T12:00:00Z",  # post-merge!
+                 "state": "approved", "provenance_status": "present", "succeeded_model": "openai/gpt-6.3-astra", "failed_attempts": 1},
+            ],
+        )
+        rev_ev_mis = {"repo": "mv2sa/example", "number": 42, "evidence": [
+            {"source": "comment", "id": 7701, "head": H2, "route": {"status": "present", "attempts": [{"provider": "openrouter", "model": "z-ai-free", "outcome": "failed"}]}}
+        ]}
+        billing_hr = dc.normalize_billing_config({
+            "models": {"openrouter/z-ai-free": {"billing_mode": "zero_cost"}},
+            "hosted_usage": {
+                "mv2sa/example#42": [
+                    {"source": "comment", "id": 7702, "outcome": "failed", "attempt_index": 0, "occurred_at": "2026-01-01T10:55:00Z", "actual_cost_usd": 0.09}
+                ]
+            },
+        })
+        rec_hr = dc.build_cost_record(base_hr, billing_config=billing_hr, review_evidence=rev_ev_mis)
+        self.assertTrue(any(u["reason"] == "hosted_route_revision_mismatch" for u in rec_hr["categories"]["retries"]["unknown_components"]))
+        # Pre-merge retry ($0.09) for post-merge review #7702 is preserved!
+        self.assertEqual(rec_hr["categories"]["retries"]["actual_incremental_spend"]["usd"], 0.09)
+
+        # 6, 7 & 8. Skipped check run excluded from ci_rerun_attempts; check_run_id 501 NOT applied to commit_status 501;
+        #           unmatched ci_billing_map entry ($5.00) reconciled into ci instead of dropped!
+        base_ci2 = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            check_refs=[
+                {"source": "check_run", "id": 601, "head_sha": H2, "name": "Validate", "app": "github-actions", "category": "ci",
+                 "conclusion": "skipped", "started_at": "2026-01-01T10:00:00Z", "completed_at": "2026-01-01T10:00:00Z", "at_merge": True},
+                {"source": "check_run", "id": 602, "head_sha": H2, "name": "Validate", "app": "github-actions", "category": "ci",
+                 "conclusion": "success", "started_at": "2026-01-01T10:01:00Z", "completed_at": "2026-01-01T10:02:00Z", "at_merge": True},
+                {"source": "commit_status", "id": 501, "head_sha": H2, "context": "ci/external", "category": "ci", "state": "success", "at_merge": True},
+            ],
+        )
+        rec_ci2 = dc.build_cost_record(
+            base_ci2,
+            billing_config=billing,
+            ci_billing_map={
+                501: {"check_run_id": 501, "started_at": "2026-01-01T10:03:00Z", "actual_usd": 5.0},
+            },
+        )
+        self.assertEqual(rec_ci2["categories"]["retries"]["counts"]["ci_rerun_attempts"], 0)
+        self.assertEqual(rec_ci2["categories"]["ci"]["counts"]["unmatched_ci_billing_rows"], 1)
+        # Unmatched check_run 501 ($5.00) is preserved once (not falsely matched to commit_status 501 AND not dropped!)
+        self.assertEqual(rec_ci2["categories"]["ci"]["actual_incremental_spend"]["usd"], 5.0)
+        self.assertTrue(any(u["reason"] == "status_only_ci_billing_unknown" for u in rec_ci2["categories"]["ci"]["unknown_components"]))
+
 
 if __name__ == "__main__":
     unittest.main()

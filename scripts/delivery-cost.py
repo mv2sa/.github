@@ -285,27 +285,35 @@ def _resolve_contained_path(path: Path, *, allow_private_dirs: bool) -> tuple[st
 
 
 def _read_regular_text(path: Path, *, require_private: bool, max_bytes: int = MAX_INPUT_BYTES) -> str:
-    _resolved_parent, resolved_file = _resolve_contained_path(path, allow_private_dirs=require_private)
+    resolved_parent, resolved_file = _resolve_contained_path(path, allow_private_dirs=require_private)
+    safe_name = os.path.basename(resolved_file)
     try:
-        fd = os.open(resolved_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        dir_fd = os.open(resolved_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        raise CostError("input_file_unavailable", "Input file missing, unreadable, or symlinked") from exc
-    with os.fdopen(fd, "rb") as fh:
-        info = os.fstat(fh.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise CostError("input_not_regular_file", "Input must be a regular file")
-        if require_private:
-            if info.st_uid != os.getuid() or (info.st_mode & 0o077):
-                raise CostError("private_file_permissions_unsafe", "Private input file must be owned by user with mode 0600")
-        if info.st_size > max_bytes:
-            raise CostError("input_file_too_large", "Input file exceeds size limit")
-        raw = fh.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise CostError("input_file_too_large", "Input file exceeds byte limit")
+        raise CostError("directory_open_failed", "Parent directory unavailable or symlinked") from exc
+    try:
         try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise CostError("invalid_utf8", "Input file is not valid UTF-8") from exc
+            fd = os.open(safe_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError as exc:
+            raise CostError("input_file_unavailable", "Input file missing, unreadable, or symlinked") from exc
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise CostError("input_not_regular_file", "Input must be a regular file")
+            if require_private:
+                if info.st_uid != os.getuid() or (info.st_mode & 0o077):
+                    raise CostError("private_file_permissions_unsafe", "Private input file must be owned by user with mode 0600")
+            if info.st_size > max_bytes:
+                raise CostError("input_file_too_large", "Input file exceeds size limit")
+            raw = fh.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise CostError("input_file_too_large", "Input file exceeds byte limit")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise CostError("invalid_utf8", "Input file is not valid UTF-8") from exc
+    finally:
+        os.close(dir_fd)
 
 
 def read_json_or_jsonl(path: Path, *, require_private: bool = False) -> Any:
@@ -345,14 +353,14 @@ def write_private_json(path: Path, payload: Any) -> None:
         dir_fd = os.open(resolved_parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise CostError("directory_open_failed", "Parent directory unavailable or symlinked") from exc
+    safe_dest_name = os.path.basename(resolved_dest)
     tmp_name = f".delivery-cost-{os.getpid()}-{hashlib.sha256(os.urandom(16)).hexdigest()[:12]}.tmp"
-    tmp_full = os.path.join(resolved_parent, tmp_name)
     try:
         dinfo = os.fstat(dir_fd)
         if dinfo.st_uid != os.getuid() or (dinfo.st_mode & 0o077):
             raise CostError("directory_not_private", "Private directory must be owned by user with mode 0700")
         try:
-            existing = os.lstat(resolved_dest)
+            existing = os.stat(safe_dest_name, dir_fd=dir_fd, follow_symlinks=False)
             if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
                 raise CostError("unsafe_output_target", "Refusing to overwrite symlink or non-regular file")
         except FileNotFoundError:
@@ -360,7 +368,7 @@ def write_private_json(path: Path, payload: Any) -> None:
 
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         try:
-            fd = os.open(tmp_full, flags, 0o600)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
         except OSError as exc:
             raise CostError("private_output_write_failed", "Unable to create private output file") from exc
         try:
@@ -370,17 +378,17 @@ def write_private_json(path: Path, payload: Any) -> None:
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_full, resolved_dest)
+            os.replace(tmp_name, safe_dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             os.fsync(dir_fd)
         except OSError as exc:
             try:
-                os.unlink(tmp_full)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
             raise CostError("private_output_write_failed", "Failed writing private output file") from exc
         except Exception:
             try:
-                os.unlink(tmp_full)
+                os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
             raise
@@ -1294,14 +1302,20 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
         "author_roles": author_roles,
         "spec_roles": spec_roles,
         "spec_passes": spec_passes,
+        "has_detailed_passes": isinstance(ir.get("passes"), list),
         "failed": failed,
         "skipped": skipped,
         "has_unknown_model": has_unknown_model,
+        "attempt_history_unavailable": False,
     }
 
 
 def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
-    """Extract all contributing models, roles, specialist review passes, and unknown flag from a prior revision."""
+    """Extract all contributing models, roles, specialist review passes, and unknown flag from a prior revision.
+
+    Compact v1 revisions omit failed-attempt history, so attempt_history_unavailable is always True
+    unless same-head full attempt telemetry supplements it.
+    """
     all_models: set[tuple[str, str]] = set()
     author_models: set[tuple[str, str]] = set()
     spec_models: set[tuple[str, str]] = set()
@@ -1354,9 +1368,11 @@ def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
         "author_roles": author_roles,
         "spec_roles": spec_roles,
         "spec_passes": spec_passes,
+        "has_detailed_passes": False,
         "failed": 0,
         "skipped": 0,
         "has_unknown_model": has_unknown_model,
+        "attempt_history_unavailable": True,
     }
 
 
@@ -1556,6 +1572,11 @@ def _account_author_specialist_and_local_retries(
     ):
         baseline_has_unknown_model = True
 
+    baseline_head_mismatched = (auth.get("head_matches_pr") is False)
+    if baseline_head_mismatched:
+        author_acc.add_actual_unknown("authorship_provenance", "baseline_provenance_head_mismatch")
+        author_acc.add_estimate_unknown("authorship_provenance", "baseline_provenance_head_mismatch")
+
     def _merge_head_contributors(
         lrow: dict[str, Any] | None,
         p_entry: tuple[str, dict[str, Any]] | None,
@@ -1571,9 +1592,12 @@ def _account_author_specialist_and_local_retries(
         failed_c = 0
         skipped_c = 0
         unk_model = False
+        has_full_attempt_source = False
+        has_compact_prior_only = False
+        has_detailed_passes = False
 
         def _absorb(info: dict[str, Any]) -> None:
-            nonlocal s_passes, failed_c, skipped_c, unk_model
+            nonlocal s_passes, failed_c, skipped_c, unk_model, has_full_attempt_source, has_compact_prior_only, has_detailed_passes
             all_m.update(info["all_models"])
             auth_m.update(info["author_models"])
             spec_m.update(info["spec_models"])
@@ -1583,6 +1607,12 @@ def _account_author_specialist_and_local_retries(
             failed_c = max(failed_c, info["failed"])
             skipped_c = max(skipped_c, info["skipped"])
             unk_model = unk_model or info["has_unknown_model"]
+            if info.get("has_detailed_passes"):
+                has_detailed_passes = True
+            if info.get("attempt_history_unavailable"):
+                has_compact_prior_only = True
+            else:
+                has_full_attempt_source = True
 
         if lrow is not None:
             payload = lrow.get("payload") if isinstance(lrow.get("payload"), dict) else {}
@@ -1597,17 +1627,25 @@ def _account_author_specialist_and_local_retries(
             else:
                 _absorb(_extract_prior_revision_contributors(p_obj))
 
-        if is_current:
+        if is_current and not baseline_head_mismatched:
             if baseline_current_failed > failed_c:
                 unk_model = True
             all_m.update(baseline_current_model_keys)
             auth_m.update(immutable_cur_author_models)
-            spec_m.update(immutable_cur_spec_models)
             a_roles.update(immutable_cur_author_roles)
             s_roles.update(immutable_cur_spec_roles)
-            s_passes = max(s_passes, baseline_spec_passes)
+            # Prefer filtered same-head pass metadata over unfiltered baseline summary (which counts self/human passes).
+            if not has_detailed_passes:
+                spec_m.update(immutable_cur_spec_models)
+                s_passes = max(s_passes, baseline_spec_passes)
             failed_c = max(failed_c, baseline_current_failed)
             unk_model = unk_model or baseline_has_unknown_model
+            has_full_attempt_source = True
+
+        attempt_history_unavailable = has_compact_prior_only and not has_full_attempt_source
+        if attempt_history_unavailable:
+            # Compact v1 prior revisions omit failed-attempt history: model/billing completeness stays unknown!
+            unk_model = True
 
         return {
             "all_models": all_m,
@@ -1619,6 +1657,7 @@ def _account_author_specialist_and_local_retries(
             "failed": failed_c,
             "skipped": skipped_c,
             "has_unknown_model": unk_model,
+            "attempt_history_unavailable": attempt_history_unavailable,
         }
 
     def _process_granular(
@@ -1830,6 +1869,9 @@ def _account_author_specialist_and_local_retries(
                 note = "PR-level aggregate totals include unseparated specialist or local retry usage; not double-counted in specialist/retries."
                 if note not in author_acc.notes:
                     author_acc.notes.append(note)
+            if expected.get("attempt_history_unavailable"):
+                retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
+                retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
         else:
             # Missing metrics on this head: record gaps for author AND this head's specialist/retry activity!
             miss_rsn = tok_miss or "revision_telemetry_missing"
@@ -1838,9 +1880,15 @@ def _account_author_specialist_and_local_retries(
             if spec_roles:
                 specialist_acc.add_actual_unknown(f"specialist:{head_tag}", miss_rsn)
                 specialist_acc.add_estimate_unknown(f"specialist:{head_tag}", miss_rsn)
-            if rev_failed > 0:
-                retries_acc.add_actual_unknown(f"local_retry:{head_tag}", miss_rsn)
-                retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", miss_rsn)
+            if rev_failed > 0 or expected.get("attempt_history_unavailable"):
+                retries_acc.add_actual_unknown(
+                    f"local_retry:{head_tag}",
+                    "prior_revision_attempt_history_unavailable" if expected.get("attempt_history_unavailable") else miss_rsn,
+                )
+                retries_acc.add_estimate_unknown(
+                    f"local_retry:{head_tag}",
+                    "prior_revision_attempt_history_unavailable" if expected.get("attempt_history_unavailable") else miss_rsn,
+                )
 
     # Reconcile every known revision head independently (granular > aggregate > public > uncovered).
     if ordered_heads:
@@ -2043,7 +2091,10 @@ def _account_hosted_reviews_and_retries(
     if isinstance(review_ev, dict):
         for r in (review_ev.get("evidence") or []):
             if isinstance(r, dict):
-                route_by_ref[(r.get("source"), r.get("id"))] = r.get("route") or {}
+                route_by_ref[(r.get("source"), r.get("id"))] = {
+                    "head": r.get("head"),
+                    "route": r.get("route") or {},
+                }
 
     # Separate hosted_usage strictly by validated outcome (skipped ignored, failed never overwrites succeeded).
     usage_succeeded: dict[tuple[str, Any], dict[str, Any]] = {}
@@ -2073,7 +2124,7 @@ def _account_hosted_reviews_and_retries(
     seen_review_ids: set[tuple[str, Any]] = set()
     consumed_succeeded: set[tuple[str, Any]] = set()
     consumed_failed_indexed: set[tuple[str, Any, int]] = set()
-    cutoff_excluded_refs: set[tuple[str, Any]] = set()
+    cutoff_excluded_succeeded_refs: set[tuple[str, Any]] = set()
 
     for entry in entries:
         if not isinstance(entry, dict):
@@ -2083,7 +2134,7 @@ def _account_hosted_reviews_and_retries(
         sub_dt = _parse_ts(entry.get("submitted"))
         if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
             post_cutoff_excluded += 1
-            cutoff_excluded_refs.add((src, rid))
+            cutoff_excluded_succeeded_refs.add((src, rid))
             continue
 
         seen_review_ids.add((src, rid))
@@ -2108,9 +2159,24 @@ def _account_hosted_reviews_and_retries(
         )
 
         if actor == "custom":
-            route = route_by_ref.get((src, rid))
+            supp = route_by_ref.get((src, rid))
+            route = supp["route"] if supp is not None else None
             prov_status = str(entry.get("provenance_status") or UNKNOWN)
-            route_ok = (prov_status == "present") and (route is None or route.get("status") == "present")
+            # Require matching review head and consistent succeeded model before trusting supplemental route!
+            supp_mismatch = False
+            if supp is not None:
+                entry_head = str(entry.get("head") or "").lower()
+                supp_head = str(supp.get("head") or "").lower()
+                if entry_head and supp_head and entry_head != supp_head:
+                    supp_mismatch = True
+                elif entry.get("succeeded_model") and isinstance(route, dict) and route.get("succeeded"):
+                    if _model_identity_key(entry["succeeded_model"]) != _model_identity_key(route["succeeded"]):
+                        supp_mismatch = True
+            if supp_mismatch:
+                route = None
+                hosted_acc.add_unknown(f"hosted_review:{src}:{rid}", "hosted_route_revision_mismatch")
+                retries_acc.add_unknown(f"hosted_retry:{src}:{rid}", "hosted_route_revision_mismatch")
+            route_ok = (prov_status == "present") and (not supp_mismatch) and (route is None or route.get("status") == "present")
             if route_ok and entry.get("succeeded_model"):
                 prov, model, _eff = _parse_model_token(entry["succeeded_model"])
             else:
@@ -2285,7 +2351,7 @@ def _account_hosted_reviews_and_retries(
         sub_dt = _parse_ts(dref.get("submitted"))
         if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
             post_cutoff_excluded += 1
-            cutoff_excluded_refs.add(("review", did))
+            cutoff_excluded_succeeded_refs.add(("review", did))
             continue
         if ("review", did) in seen_review_ids:
             continue
@@ -2323,8 +2389,6 @@ def _account_hosted_reviews_and_retries(
         sub_dt = _parse_ts(fail.get("submitted"))
         if cutoff_dt is not None and sub_dt is not None and sub_dt > cutoff_dt:
             post_cutoff_excluded += 1
-            cutoff_excluded_refs.add(("review", fid))
-            cutoff_excluded_refs.add((actor, fid))
             continue
         hosted_failed_attempts += 1
         fhu: dict[str, Any] | None = None
@@ -2397,20 +2461,19 @@ def _account_hosted_reviews_and_retries(
 
     unmatched_hosted_rows = 0
     for (usrc, urid), hu_row in sorted(usage_succeeded.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
-        if (usrc, urid) in consumed_succeeded or (usrc, urid) in cutoff_excluded_refs:
+        if (usrc, urid) in consumed_succeeded or (usrc, urid) in cutoff_excluded_succeeded_refs:
             continue
         unmatched_hosted_rows += 1
         _reconcile_unmatched_row(hosted_acc, f"hosted_unmatched:{_safe_token(usrc)}:{urid}", hu_row, is_retry=False)
 
+    # Reconcile failed billing rows by their own timestamps (a failed fallback before merge may belong to a review submitted after merge).
     for (usrc, urid, uai), hu_row in sorted(usage_failed_indexed.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]), kv[0][2])):
-        if (usrc, urid, uai) in consumed_failed_indexed or (usrc, urid) in cutoff_excluded_refs:
+        if (usrc, urid, uai) in consumed_failed_indexed:
             continue
         unmatched_hosted_rows += 1
         _reconcile_unmatched_row(retries_acc, f"hosted_retry_unmatched:{_safe_token(usrc)}:{urid}:{uai}", hu_row, is_retry=True)
 
     for (usrc, urid), u_list in sorted(usage_failed_unindexed.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
-        if (usrc, urid) in cutoff_excluded_refs:
-            continue
         for u_i, hu_row in enumerate(u_list):
             unmatched_hosted_rows += 1
             _reconcile_unmatched_row(retries_acc, f"hosted_retry_unmatched:{_safe_token(usrc)}:{urid}:{u_i}", hu_row, is_retry=True)
@@ -2453,6 +2516,8 @@ def _account_ci_and_ci_retries(
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     status_ci_refs: list[dict[str, Any]] = []
     check_run_name_keys: set[tuple[str, str]] = set()
+    consumed_ci_ids: set[int] = set()
+    cutoff_excluded_ci_ids: set[int] = set()
     post_merge_excluded = 0
     for ref in refs:
         if not isinstance(ref, dict) or ref.get("category") != "ci":
@@ -2464,6 +2529,8 @@ def _account_ci_and_ci_retries(
                 cutoff_dt is not None and s_check is not None and s_check > cutoff_dt
             ):
                 post_merge_excluded += 1
+                if _is_int(ref.get("id")):
+                    cutoff_excluded_ci_ids.add(int(ref["id"]))
                 continue
             sha_k = str(ref.get("head_sha") or "")
             name_k = str(ref.get("name") or "")
@@ -2626,13 +2693,19 @@ def _account_ci_and_ci_retries(
     for (_sha, _name, _app), runs in sorted(groups.items()):
         ordered = sorted(runs, key=_run_sort_key)
         for earlier in ordered[:-1]:
-            rerun_attempts += 1
+            if _is_int(earlier.get("id")):
+                consumed_ci_ids.add(int(earlier["id"]))
+            # Skipped check runs performed no work and must not inflate retry-event counts.
+            if str(earlier.get("conclusion") or "").lower() != "skipped":
+                rerun_attempts += 1
             _charge_run(earlier, retries_acc, f"ci_rerun:{earlier.get('id')}")
         final_run = ordered[-1]
+        if _is_int(final_run.get("id")):
+            consumed_ci_ids.add(int(final_run["id"]))
         effective_runs += 1
         _charge_run(final_run, ci_acc, f"ci_run:{final_run.get('id')}")
 
-    # Reconcile status-only CI references (without double-counting matching check runs).
+    # Reconcile status-only CI references without consulting check_run_id-keyed ci_billing_map (distinct ID spaces!).
     status_only_ci_count = 0
     seen_status_keys: set[tuple[str, str]] = set()
     for sref in status_ci_refs:
@@ -2643,24 +2716,47 @@ def _account_ci_and_ci_retries(
             continue
         seen_status_keys.add(sk)
         status_only_ci_count += 1
-        sid = sref.get("id")
-        meta = ci_billing_map.get(int(sid)) if _is_int(sid) else None
+        label = f"ci_status:{_safe_token(ctx)}"
+        ci_acc.add_actual_unknown(label, "status_only_ci_billing_unknown")
+        ci_acc.add_estimate_unknown(label, "status_only_ci_duration_unknown")
+
+    # Reconcile unmatched private ci_billing_map rows instead of silently dropping known spend!
+    unmatched_ci_billing_rows = 0
+    for cid, meta in sorted(ci_billing_map.items()):
+        if cid in consumed_ci_ids or cid in cutoff_excluded_ci_ids:
+            continue
+        row_dt = _parse_ts(meta.get("started_at") or meta.get("occurred_at"))
+        if cutoff_dt is not None and row_dt is not None and row_dt > cutoff_dt:
+            post_merge_excluded += 1
+            continue
+        unmatched_ci_billing_rows += 1
+        label = f"ci_unmatched:{cid}"
         explicit_usd = (
-            _to_nonneg_decimal(meta["actual_usd"], f"ci_billing[{sid}].actual_usd")
-            if (meta and meta.get("actual_usd") is not None)
+            _to_nonneg_decimal(meta["actual_usd"], f"ci_billing[{cid}].actual_usd")
+            if meta.get("actual_usd") is not None
             else None
         )
-        label = f"ci_status:{_safe_token(ctx)}"
+        bmin = (
+            _to_nonneg_int(meta["billable_minutes"], f"ci_billing[{cid}].billable_minutes")
+            if meta.get("billable_minutes") is not None
+            else None
+        )
+        if bmin is not None:
+            total_billable_minutes += bmin
+            used_private_ci_minutes = True
         if explicit_usd is not None and explicit_usd > 0:
             ci_acc.add_actual(explicit_usd, "private_ci_billing")
         else:
-            ci_acc.add_actual_unknown(label, "status_only_ci_billing_unknown")
-        ci_acc.add_estimate_unknown(label, "status_only_ci_duration_unknown")
+            ci_acc.add_actual_unknown(label, "unmatched_ci_billing_row")
+        gap_rsn = "unmatched_ci_billing_cutoff_unverified" if (cutoff_dt is not None and row_dt is None) else "unmatched_ci_billing_row"
+        ci_acc.add_estimate_unknown(label, gap_rsn)
+        ci_acc.add_unknown(label, gap_rsn)
 
     ci_acc.counts = {
         "effective_ci_runs": effective_runs,
         "external_ci_runs": external_ci_runs,
         "status_only_ci_refs": status_only_ci_count,
+        "unmatched_ci_billing_rows": unmatched_ci_billing_rows,
         "post_merge_excluded_runs": post_merge_excluded,
         "clock_skew_runs": clock_skew_runs,
         "total_wall_seconds": float(total_wall_seconds.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
