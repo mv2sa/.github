@@ -73,6 +73,24 @@ python3 scripts/reconcile-review-gates.py --catalog policy/catalog.json --invent
 
 It replays the sanitized `mv2sa/agent-toolkit` `#43`, `#45`, and `#47` discrepancies, declares the observation window, and requires zero unexplained discrepancies in that window before stricter enforcement is eligible for consideration. See [`RECONCILE.md`](RECONCILE.md) for the rules, replay accounting, and tests.
 
+## Reviewer integrity reconciliation
+
+Reconcile reviewer assignment, request/start evidence, per-revision results, routing anomalies,
+scope coverage and eligibility without triggering reviews or changing policy:
+
+```sh
+python3 scripts/reviewer-integrity.py mv2sa/agent-toolkit 45 47 71 74
+```
+
+Unknown historical policy and scope remain explicit and do not count toward eligible-pair
+coverage. Full-scope credit requires revision-bound reviewer-path evidence for the complete
+inventory; files omitted from the review context do not count. `base-sync` verdicts remain visible
+without receiving full-scope credit. Shared Actions comments and edited App comments cannot
+establish trusted review evidence; authoritative GraphQL edit timestamps are checked, and
+unverifiable comments create an evidence gap. See
+[`REVIEWER-INTEGRITY.md`](REVIEWER-INTEGRITY.md) for the evidence rules, output denominators and
+sanitized regressions.
+
 ## Delivery baseline records and timing
 
 Collect versioned PR delivery baseline records (`schema_version: 1`) joining repository, PR, revisions, inventory policy, authorship provenance, hosted review evidence, verification checks, merge state, follow-up references, and timer-free timing/overhead breakdowns without emitting raw PR or comment text:
