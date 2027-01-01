@@ -558,7 +558,10 @@ class ReviewReplayTests(unittest.TestCase):
         dispatched = replay.route(policy, target=resumed, run=20)
         self.assertEqual(self.effects(dispatched).count(["label+", "sourcery-review"]), 1)
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
-        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
+        receipts = review_records(replay, "<!-- mv2sa-dispatch:")
+        self.assertEqual(len(receipts), 2)
+        self.assertIn("Dispatch pending", receipts[0]["body"])
+        self.assertIn("Dispatch recorded.", receipts[1]["body"])
         self.assertEqual(replay.scan(policy), [])
 
     def test_head_changes_during_selection_forbid_stale_dispatch(self):
