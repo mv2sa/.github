@@ -1064,17 +1064,25 @@ jobs:
 
                 // Blocker FIRST:
                 // - A new substantive design trade-off or convergence checkpoint requires owner sign-off AFTER the bot comment.
-                // - A sensitive-path-only hold is satisfied if an authorized owner already signed off on this exact (PR, base, head)
-                //   (either after the bot comment or via an exact-HEAD witness / explicit label event on this HEAD).
+                // - A sensitive-path-only hold is satisfied if an authorized owner already signed off on this exact (PR, base, head).
+                // - On a workflow_dispatch refresh for a sensitive-only review, if an authorized owner already applied
+                //   human:tradeoff-approved whose exact-HEAD labeled webhook has not yet run (whether clicked before or after
+                //   the bot comment), preserve the label for Step 4's fail-closed unverified hold instead of deleting it.
                 const botIsSensitive = latestBotReview.meta.sensitive === true;
                 const botHasDesignTradeoff = botIsSensitive
                   ? latestBotReview.meta.designTradeoff === true
                   : latestBotReview.meta.tradeoff === true;
                 const headTradeoffAlreadyCleared =
                   ownerApprovedAfterBot || statusWitnessTradeoffApproved || explicitTradeoffStillValid;
+                const preservePendingOwnerSignoff = Boolean(
+                  isDispatch &&
+                    !botHasDesignTradeoff &&
+                    liveLabels.has(TRADEOFF_APPROVED_NAME) &&
+                    tradeoffApprovedByOwner,
+                );
                 if (
                   (botHasDesignTradeoff && !ownerApprovedAfterBot) ||
-                  (botIsSensitive && !headTradeoffAlreadyCleared)
+                  (botIsSensitive && !headTradeoffAlreadyCleared && !preservePendingOwnerSignoff)
                 ) {
                   await removeLabel(liveLabels, TRADEOFF_APPROVED_NAME);
                   await addLabel(liveLabels, TRADEOFF_REVIEW_NAME);
@@ -1226,11 +1234,10 @@ jobs:
                 if (
                   liveLabels.has(TRADEOFF_APPROVED_NAME) &&
                   tradeoffApprovedByOwner &&
-                  ((action === "labeled" && changedLabel === "review:approved") ||
-                    (isDispatch && ownerApprovedAfterBot))
+                  ((action === "labeled" && changedLabel === "review:approved") || isDispatch)
                 ) {
-                  // Co-applied or queued human:tradeoff-approved event may still be pending:
-                  // stay fail-closed without deleting the authorized label yet.
+                  // Co-applied or queued human:tradeoff-approved webhook may still be pending:
+                  // stay fail-closed without deleting the authorized label or minting a witness yet.
                   sensitiveSignoffUnverified = true;
                 } else {
                   if (liveLabels.has(TRADEOFF_APPROVED_NAME)) {
@@ -1314,10 +1321,14 @@ jobs:
                 activeReviewStates.length === 1 &&
                 liveLabels.has("review:approved") &&
                 !reviewApprovalUnverified;
+              // Require exact-HEAD owner authorization (explicit label event or existing exact-HEAD witness)
+              // before publishing TRADEOFF_TAG, independently of current intake sensitive-path matching,
+              // so a carried-over label from an earlier HEAD can never mint a witness for a new HEAD.
               const includeTradeoffTag =
                 liveLabels.has(TRADEOFF_APPROVED_NAME) &&
                 tradeoffApprovedByOwner &&
-                !sensitiveSignoffUnverified;
+                !sensitiveSignoffUnverified &&
+                (explicitTradeoffStillValid || statusWitnessTradeoffApproved);
 
               if (blockers.length === 0) {
                 await publishStatus(headSha, "success", baseRef, "Approved — Review gate passed", {
@@ -1788,10 +1799,7 @@ jobs:
               if (!status.includes("review:needs-changes") && verdict !== "needs-changes")
                 await removeLabel(currentLabels, "review:needs-changes");
               if (currentLabels.has("human:tradeoff-approved") && !status.includes(" (trade-off approved)")) {
-                const { touchedSensitive, touchedWorkflows, truncated } = await checkSensitivePaths(pr, pr, files);
-                if (touchedSensitive.length > 0 || truncated || (!isMaintainer && touchedWorkflows.length > 0)) {
-                  await removeLabel(currentLabels, "human:tradeoff-approved");
-                }
+                await removeLabel(currentLabels, "human:tradeoff-approved");
               }
             } else if (!pr.draft) {
               const hasAnyReviewState = REVIEW_STATE_NAMES.some((name) => currentLabels.has(name));

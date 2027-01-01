@@ -24,8 +24,26 @@ DECISION_STATES = {"approved", "changes_requested", "needs-changes"}
 BLOCKING_STATES = {"changes_requested", "needs-changes"}
 
 
+def _normalized_coverage(meta, bound=None):
+    raw = meta.get("coverage")
+    if raw is None and isinstance(bound, dict):
+        raw = bound.get("coverage")
+    if raw is None:
+        return "INCOMPLETE" if str(meta.get("verdict") or "").lower() == "incomplete" else None
+    if isinstance(raw, str) and raw.upper() in ("COMPLETE", "INCOMPLETE"):
+        return raw.upper()
+    return "INCOMPLETE"
+
+
+def _is_incomplete_row(row):
+    if str(row.get("state") or "").lower() == "incomplete":
+        return True
+    cov = row.get("coverage")
+    return cov is not None and str(cov).upper() != "COMPLETE"
+
+
 def approved(row):
-    return str(row["state"]).lower() == "approved"
+    return str(row["state"]).lower() == "approved" and not _is_incomplete_row(row)
 
 
 def approved_on(final, unresolved_dismissals=False):
@@ -39,6 +57,7 @@ def approved_on(final, unresolved_dismissals=False):
             r for r in final
             if not r.get("advisory")
             and r.get("current") is True
+            and not _is_incomplete_row(r)
             and str(r["state"]).lower() in DECISION_STATES
         ),
         key=lambda r: (r["submitted"], r["id"]),
@@ -298,6 +317,7 @@ def collect(repo, number, review_bot=None):
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
+        cov = _normalized_coverage(meta, bound)
         row = dict(source="comment", actor="custom", head=head, id=comment["id"],
                    advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
                    submitted=comment["created_at"], model=meta.get("succeededModel"),
@@ -305,6 +325,8 @@ def collect(repo, number, review_bot=None):
                    benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,
                    provenance=path["status"], route=path)
+        if cov is not None:
+            row["coverage"] = cov
         if bound.get("handled_comment_id"):
             row["handledCommentId"] = bound["handled_comment_id"]
         if trigger:
@@ -331,10 +353,28 @@ def _is_trusted_status(status):
     return (status.get("creator") or {}).get("login") == STATUS_PUBLISHER
 
 
+def _strip_gate_prefix(description, number, base_ref):
+    if not base_ref or not isinstance(description, str):
+        return None
+    full_prefix = f"#{number}@{base_ref} | "
+    if description.startswith(full_prefix):
+        return description[len(full_prefix):]
+    base_hash = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:12]
+    head = f"#{number}@"
+    tail = f"…~{base_hash} | "
+    if not description.startswith(head):
+        return None
+    tail_idx = description.find(tail, len(head))
+    if tail_idx < 0:
+        return None
+    prefix_base = description[len(head):tail_idx]
+    if not base_ref.startswith(prefix_base):
+        return None
+    return description[tail_idx + len(tail):]
+
+
 def _gate_prefix_ok(description, number, base_ref):
-    if not base_ref:
-        return False
-    return (description or "").startswith(f"#{number}@{base_ref} | ")
+    return _strip_gate_prefix(description, number, base_ref) is not None
 
 
 def _prov_prefix_ok(description, number, base_ref):
@@ -518,8 +558,17 @@ def reconstruct(evidence, statuses, label_events):
         final = [r for r in scoped if r["head"] == head]
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
-            finalRevision=[dict(_ref(r), actor=r["actor"], state=r["state"], current=r["current"],
-                                advisory=bool(r.get("advisory"))) for r in final],
+            finalRevision=[
+                dict(
+                    _ref(r),
+                    actor=r["actor"],
+                    state=r["state"],
+                    current=r["current"],
+                    advisory=bool(r.get("advisory")),
+                    **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
+                )
+                for r in final
+            ],
             approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
                                                   for r in scoped if r["head"] == h])
@@ -565,7 +614,7 @@ def reconstruct(evidence, statuses, label_events):
         (missing if any_trusted_prov else absent_gates).append("provenance_status_at_merge")
     elif not merge_view["provenance"].get("witnessFinalized"):
         missing.append("provenance_witness_unfinalized")
-    if not merge_view["finalRevision"]:
+    if not [r for r in merge_view["finalRevision"] if not _is_incomplete_row(r)]:
         missing.append("no_review_on_final_revision")
     if post_merge_base_changed or (
         not merge_base_sha and any(r["actor"] == "custom" for r in merge_view["finalRevision"])
@@ -785,8 +834,14 @@ def report(entries, central_reviewer=None):
             r for r in final
             if r["actor"] != "custom" and r.get("current") is True and str(r.get("state") or "").upper() != "UNKNOWN"
         ]
-        verified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is True]
-        unverified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is None]
+        verified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is True and not _is_incomplete_row(r)
+        ]
+        unverified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+        ]
 
         if verified_native and verified_custom:
             pairs["matched"].append(key)

@@ -1076,6 +1076,7 @@ def collect_review_evidence_from_payloads(
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
+        cov = REV._normalized_coverage(meta, bound)
         row: dict[str, Any] = dict(
             source="comment",
             actor="custom",
@@ -1099,6 +1100,8 @@ def collect_review_evidence_from_payloads(
             provenance=path["status"],
             route=path,
         )
+        if cov is not None:
+            row["coverage"] = cov
         if bound.get("handled_comment_id"):
             row["handledCommentId"] = bound["handled_comment_id"]
         if trigger:
@@ -3112,7 +3115,7 @@ def _extract_merge_wait_with_reviews(
     latest_by_actor: dict[str, tuple[datetime, str]] = {}
     candidates: list[datetime] = []
     for row in view.get("finalRevision") or []:
-        if row.get("advisory") or row.get("current") is not True:
+        if row.get("advisory") or row.get("current") is not True or REV._is_incomplete_row(row):
             continue
         state = str(row.get("state") or "").lower()
         if state not in REV.DECISION_STATES:

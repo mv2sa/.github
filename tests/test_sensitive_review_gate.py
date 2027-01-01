@@ -1465,6 +1465,224 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 self.assertIn("review:approved", intake.labels)
                 self.assertIn("human:tradeoff-approved", intake.labels)
 
+    def test_carried_over_approval_cannot_authorize_new_head_when_only_reviewer_matches_sensitive_path(self):
+        # scripts/check-local-ci-parity.js is in central-pr-review.yml's regex but NOT pr-intake.yml's default regex.
+        files = [{"filename": "scripts/check-local-ci-parity.js"}]
+        clean_h1 = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=["scripts/check-local-ci-parity.js"],
+            sensitive_paths=["scripts/check-local-ci-parity.js"],
+            head=HEAD_1,
+        )
+        clean_h2 = run_post_step(
+            make_review_body(head=HEAD_2, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=["scripts/check-local-ci-parity.js"],
+            sensitive_paths=["scripts/check-local-ci-parity.js"],
+            head=HEAD_2,
+        )
+        self.assertIsNone(clean_h1["error"])
+        self.assertIsNone(clean_h2["error"])
+
+        for enable_gate in (True, False):
+            with self.subTest(enable_review_gate=enable_gate):
+                intake = IntakeHarness(files=files, enable_review_gate=enable_gate)
+                intake.run(event_name="pull_request_target", action="opened")
+                intake.add_comment("mv2sa-pr-reviewer[bot]", clean_h1["comments"][0]["body"])
+                intake.run(event_name="workflow_dispatch")
+                self.assertIn("human:tradeoff-review", intake.labels)
+                intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+                if enable_gate:
+                    self.assertEqual(intake.latest_gate_status(HEAD_1)["state"], "success")
+
+                # Push H2: intake's default regex does not match this file, so intake MUST NOT
+                # stamp "(trade-off approved)" onto H2 without exact-HEAD authorization!
+                intake.push_head(HEAD_2, files=files)
+                if enable_gate:
+                    gate_sync = intake.latest_gate_status(HEAD_2)
+                    self.assertEqual(gate_sync["state"], "failure")
+                    self.assertNotIn("(trade-off approved)", gate_sync["description"])
+                else:
+                    witness_sync = [
+                        c for c in intake.comments
+                        if c["user"]["login"] == "github-actions[bot]"
+                        and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+                    ][-1]["body"]
+                    self.assertNotIn("(trade-off approved)", witness_sync)
+
+                # Central review runs on H2 with sensitive=true: carried-over H1 approval MUST NOT pass H2!
+                intake.add_comment("mv2sa-pr-reviewer[bot]", clean_h2["comments"][0]["body"])
+                intake.run(event_name="workflow_dispatch")
+                if enable_gate:
+                    gate_h2 = intake.latest_gate_status(HEAD_2)
+                    self.assertEqual(gate_h2["state"], "failure")
+                    self.assertNotIn("(trade-off approved)", gate_h2["description"])
+                else:
+                    witness_h2 = [
+                        c for c in intake.comments
+                        if c["user"]["login"] == "github-actions[bot]"
+                        and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+                    ][-1]["body"]
+                    self.assertNotIn("(trade-off approved)", witness_h2)
+
+                # Draft push on the same file also strips carried-over human:tradeoff-approved.
+                draft = IntakeHarness(files=files, draft=True, enable_review_gate=enable_gate)
+                draft.labels = ["human:tradeoff-approved"]
+                draft.push_head(HEAD_2, files=files)
+                self.assertNotIn("human:tradeoff-approved", draft.labels)
+
+    def test_pending_owner_approval_applied_before_bot_comment_survives_delayed_webhook(self):
+        files = [{"filename": ".github/workflows/ci.yml"}]
+        clean_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        design_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=True),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(clean_post["error"])
+        self.assertIsNone(design_post["error"])
+
+        for enable_gate in (True, False):
+            with self.subTest(enable_review_gate=enable_gate):
+                intake = IntakeHarness(files=files, enable_review_gate=enable_gate)
+                intake.run(event_name="pull_request_target", action="opened")
+
+                # Owner clicks human:tradeoff-approved BEFORE bot comment, but its webhook is delayed.
+                intake.labels = [l for l in intake.labels if l != "human:tradeoff-review"]
+                intake.labels.append("human:tradeoff-approved")
+                eid = intake._tick_id()
+                intake.timeline.append({
+                    "event": "labeled",
+                    "id": eid,
+                    "created_at": intake._ts(eid),
+                    "label": {"name": "human:tradeoff-approved"},
+                    "actor": {"login": "mv2sa", "type": "User"},
+                })
+
+                # Bot posts clean sensitive-only review comment AFTER the owner click and dispatches intake.
+                intake.add_comment("mv2sa-pr-reviewer[bot]", clean_post["comments"][0]["body"])
+                intake.run(event_name="workflow_dispatch")
+
+                # Preserves label, stays fail-closed (no witness minted yet).
+                self.assertIn("human:tradeoff-approved", intake.labels)
+                self.assertIn("review:approved", intake.labels)
+                if enable_gate:
+                    gate_mid = intake.latest_gate_status()
+                    self.assertEqual(gate_mid["state"], "failure")
+                    self.assertIn("unverified human:tradeoff-approved", gate_mid["description"])
+                    self.assertNotIn("(trade-off approved)", gate_mid["description"])
+                else:
+                    witness_mid = [
+                        c for c in intake.comments
+                        if c["user"]["login"] == "github-actions[bot]"
+                        and c["body"].startswith("<!-- pr-intake:approval-witness -->")
+                    ][-1]["body"]
+                    self.assertIn("unverified human:tradeoff-approved", witness_mid)
+                    self.assertNotIn("(trade-off approved)", witness_mid)
+
+                # Delayed labeled webhook now arrives for H1 -> clears the gate!
+                intake.run(
+                    event_name="pull_request_target",
+                    action="labeled",
+                    changed_label="human:tradeoff-approved",
+                    event_head=HEAD_1,
+                )
+                self.assertIn("human:tradeoff-approved", intake.labels)
+                self.assertNotIn("human:tradeoff-review", intake.labels)
+                if enable_gate:
+                    self.assertEqual(intake.latest_gate_status()["state"], "success")
+
+                # Contrast: if bot flags a NEW designTradeoff=true AFTER owner click, label IS stripped.
+                design_intake = IntakeHarness(files=files, enable_review_gate=enable_gate)
+                design_intake.run(event_name="pull_request_target", action="opened")
+                design_intake.labels = [l for l in design_intake.labels if l != "human:tradeoff-review"]
+                design_intake.labels.append("human:tradeoff-approved")
+                eid2 = design_intake._tick_id()
+                design_intake.timeline.append({
+                    "event": "labeled",
+                    "id": eid2,
+                    "created_at": design_intake._ts(eid2),
+                    "label": {"name": "human:tradeoff-approved"},
+                    "actor": {"login": "mv2sa", "type": "User"},
+                })
+                design_intake.add_comment("mv2sa-pr-reviewer[bot]", design_post["comments"][0]["body"])
+                design_intake.run(event_name="workflow_dispatch")
+                self.assertNotIn("human:tradeoff-approved", design_intake.labels)
+                self.assertIn("human:tradeoff-review", design_intake.labels)
+
+    def test_review_evidence_supports_shortened_gate_prefix_and_excludes_incomplete_coverage(self):
+        import runpy
+        from unittest.mock import patch
+
+        rev = runpy.run_path(str(ROOT / "scripts/review-evidence.py"))
+        long_base = (
+            "release/2026-q4-platform-hardening-and-sensitive-review-gate-"
+            "rollout-validation-branch-with-long-name-0001"
+        )
+        sibling_long_base = long_base[:-4] + "0002"
+
+        # Produce an actual shortened gate status description via pr-intake.yml.
+        intake = IntakeHarness(files=[{"filename": ".github/workflows/ci.yml"}], base_ref=long_base)
+        intake.run(event_name="pull_request_target", action="opened")
+        intake.apply_label_event("mv2sa", "human:tradeoff-approved")
+        intake.run(event_name="workflow_dispatch", invalidate_approval=True)
+        shortened_status = intake.latest_gate_status()
+        self.assertIn("…~", shortened_status["description"])
+        self.assertLessEqual(len(shortened_status["description"]), 140)
+
+        self.assertTrue(rev["_gate_prefix_ok"](shortened_status["description"], 74, long_base))
+        self.assertFalse(rev["_gate_prefix_ok"](shortened_status["description"], 74, sibling_long_base))
+        self.assertEqual(
+            rev["_strip_gate_prefix"](shortened_status["description"], 74, long_base),
+            "Re-review in progress; review:needed (trade-off approved)",
+        )
+
+        # Collect + reconstruct + summarize with an INCOMPLETE custom review:
+        # coverage must be preserved and incomplete rows must NOT count as completed coverage.
+        inc_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="incomplete", coverage="INCOMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(inc_post["error"])
+        pr_payload = {
+            "head": {"sha": HEAD_1},
+            "base": {"sha": BASE_SHA, "ref": "main"},
+            "labels": [],
+            "state": "closed",
+            "merged_at": "2026-12-31T01:00:00Z",
+            "merge_commit_sha": "c" * 40,
+            "user": {"type": "User"},
+            "body": "",
+        }
+        inc_comment = {
+            "id": 500,
+            "created_at": "2026-12-31T00:30:00Z",
+            "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+            "body": inc_post["comments"][0]["body"],
+        }
+        with patch("subprocess.check_output", side_effect=[json.dumps(pr_payload), "[]", json.dumps([[inc_comment]])]):
+            ev = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
+        self.assertEqual(len(ev["evidence"]), 1)
+        self.assertEqual(ev["evidence"][0]["state"], "incomplete")
+        self.assertEqual(ev["evidence"][0]["coverage"], "INCOMPLETE")
+
+        ev["mergeBaseSha"] = BASE_SHA
+        rec = rev["reconstruct"](ev, [], [])
+        self.assertFalse(rec["atMerge"]["approvedOnFinal"])
+        self.assertIn("no_review_on_final_revision", rec["missing"])
+        self.assertEqual(rec["atMerge"]["finalRevision"][0]["coverage"], "INCOMPLETE")
+
+        summary = rev["report"]([(ev, rec)])
+        self.assertEqual(summary["finalCoverage"]["covered"], 0)
+        self.assertEqual(summary["finalCoverage"]["uncovered"], [f"mv2sa/agent-toolkit#74@{HEAD_1[:7]}"])
+        self.assertEqual(summary["pairs"]["customOnly"], [])
+        self.assertEqual(summary["pairs"]["matched"], [])
+        self.assertTrue(summary["incomplete"])
+
 
 if __name__ == "__main__":
     unittest.main()
