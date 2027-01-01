@@ -6,10 +6,12 @@ PRs. Unknown metadata stays `"unknown"`; nothing is inferred from defaults or wa
 """
 import argparse
 import base64
+from datetime import datetime
 import hashlib
 import json
 import re
 import subprocess
+from urllib.parse import parse_qs, urlsplit
 
 UNKNOWN = "unknown"
 GATE_CONTEXT = "mv2sa/review-gate"
@@ -407,8 +409,8 @@ def _strip_fences(text):
     return "\n".join(kept)
 
 
-def _blocks(text):
-    """Port of provExtractBlocksAndVisible: skips inline code spans; returns (blocks, unterminated)."""
+def _blocks(text, marker="pr-provenance:v1"):
+    """Port of provExtractBlocksAndVisible for one marker; skips inline code spans."""
     blocks, idx, unterminated = [], 0, False
     while idx < len(text):
         opened, tick = text.find("<!--", idx), text.find("`", idx)
@@ -423,13 +425,530 @@ def _blocks(text):
             break
         close = text.find("-->", opened + 4)
         if close < 0:
-            unterminated = bool(re.match(r"^\s*pr-provenance:v1(?:\s|$)", text[opened + 4:]))
+            unterminated = bool(
+                re.match(rf"^\s*{re.escape(marker)}(?:\s|$)", text[opened + 4:])
+            )
             break
-        found = re.match(r"^\s*pr-provenance:v1\s+([\s\S]*)$", text[opened + 4:close])
+        found = re.match(rf"^\s*{re.escape(marker)}\s+([\s\S]*)$", text[opened + 4:close])
         if found:
             blocks.append(found[1])
         idx = close + 3
     return blocks, unterminated
+
+
+PROVENANCE_CONTEXT_MARKER = "pr-provenance-context:v1"
+PROVENANCE_WORKFLOW_NAME = "mv2sa/.github/.github/workflows/pr-intake.yml"
+PROVENANCE_WORKFLOW_SHA_FRAGMENT = "mv2sa-workflow-sha"
+PROVENANCE_WORKFLOW_HOST = "github.com"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+CONTEXT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,79}$")
+CONTEXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+CONTEXT_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+CONTEXT_SECRET_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)"
+)
+CONTEXT_PATH_RE = re.compile(r"(?:/home/|/Users/|[A-Za-z]:[/\\])")
+CONTEXT_SESSION_RE = re.compile(r"\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b")
+
+
+def _context_exact_keys(value, expected, label, errors):
+    if not isinstance(value, dict):
+        errors.append(f"{label} must be an object")
+        return False
+    missing = sorted(set(expected) - set(value))
+    extra = sorted(set(value) - set(expected))
+    if missing:
+        errors.append(f"{label} missing keys: {', '.join(missing)}")
+    if extra:
+        errors.append(f"{label} has unknown keys")
+    return not missing and not extra
+
+
+def _context_version(value):
+    return value is None or (
+        isinstance(value, str) and CONTEXT_VERSION_RE.fullmatch(value) is not None
+    )
+
+
+def _context_timestamp(value):
+    if not isinstance(value, str) or not CONTEXT_TIMESTAMP_RE.fullmatch(value):
+        return False
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%dT%H:%M:%SZ") == value
+    except ValueError:
+        return False
+
+
+def _context_has_privacy_leak(value):
+    if isinstance(value, str):
+        return bool(
+            CONTEXT_SECRET_RE.search(value)
+            or CONTEXT_PATH_RE.search(value)
+            or CONTEXT_SESSION_RE.search(value)
+        )
+    if isinstance(value, list):
+        return any(_context_has_privacy_leak(item) for item in value)
+    if isinstance(value, dict):
+        return any(_context_has_privacy_leak(k) or _context_has_privacy_leak(v) for k, v in value.items())
+    return False
+
+
+def validate_provenance_context(
+    payload,
+    *,
+    expected_head_sha=None,
+    expected_recorded_at=None,
+    expected_revision_records=None,
+):
+    """Validate the optional context extension without changing the v1 core digest."""
+    errors = []
+    if _context_has_privacy_leak(payload):
+        return ["context contains secret-like data, a local path, or a raw session/message ID"]
+    if not _context_exact_keys(payload, ("schema_version", "trust", "current", "revisions"), "context", errors):
+        return errors
+    if isinstance(payload["schema_version"], bool) or payload["schema_version"] != 1:
+        errors.append("context.schema_version must be 1")
+    if payload["trust"] != "author_claimed":
+        errors.append('context.trust must be "author_claimed"')
+
+    def validate_snapshot(snapshot, label):
+        if not _context_exact_keys(
+            snapshot,
+            ("head_sha", "recorded_at", "toolkit", "runtimes", "specialists", "skills", "policies"),
+            label,
+            errors,
+        ):
+            return
+        head = snapshot["head_sha"]
+        if not isinstance(head, str) or not SHA_RE.fullmatch(head):
+            errors.append(f"{label}.head_sha must be a 40-character lowercase SHA")
+        if not _context_timestamp(snapshot["recorded_at"]):
+            errors.append(f"{label}.recorded_at must be an ISO-8601 UTC timestamp")
+
+        toolkit = snapshot["toolkit"]
+        if _context_exact_keys(toolkit, ("version", "commit_sha"), f"{label}.toolkit", errors):
+            if not isinstance(toolkit["version"], str) or not CONTEXT_VERSION_RE.fullmatch(toolkit["version"]):
+                errors.append(f"{label}.toolkit.version is invalid")
+            commit_sha = toolkit["commit_sha"]
+            if commit_sha is not None and (not isinstance(commit_sha, str) or not SHA_RE.fullmatch(commit_sha)):
+                errors.append(f"{label}.toolkit.commit_sha must be null or a 40-character lowercase SHA")
+
+        runtimes = snapshot["runtimes"]
+        if runtimes is not None:
+            if not isinstance(runtimes, list) or len(runtimes) > 16:
+                errors.append(f"{label}.runtimes must be null or an array of at most 16 entries")
+            else:
+                seen_runtime_names = set()
+                for idx, runtime in enumerate(runtimes):
+                    item_label = f"{label}.runtimes[{idx}]"
+                    if not _context_exact_keys(runtime, ("name", "version"), item_label, errors):
+                        continue
+                    runtime_name = runtime["name"]
+                    if not isinstance(runtime_name, str):
+                        errors.append(f"{item_label}.name is invalid")
+                    elif runtime_name not in ("opencode", "codex", "antigravity"):
+                        errors.append(f"{item_label}.name is unsupported")
+                    if not _context_version(runtime["version"]):
+                        errors.append(f"{item_label}.version is invalid")
+                    if isinstance(runtime_name, str) and runtime_name in seen_runtime_names:
+                        errors.append(f"{item_label}.name is duplicated")
+                    elif isinstance(runtime_name, str) and runtime_name in ("opencode", "codex", "antigravity"):
+                        seen_runtime_names.add(runtime_name)
+
+        for field, cap in (("specialists", 64), ("skills", 128), ("policies", 32)):
+            entries = snapshot[field]
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or len(entries) > cap:
+                errors.append(f"{label}.{field} must be null or an array of at most {cap} entries")
+                continue
+            seen_ids = set()
+            for idx, entry in enumerate(entries):
+                item_label = f"{label}.{field}[{idx}]"
+                if not _context_exact_keys(entry, ("id", "version"), item_label, errors):
+                    continue
+                item_id, version = entry["id"], entry["version"]
+                if not isinstance(item_id, str) or not CONTEXT_ID_RE.fullmatch(item_id):
+                    errors.append(f"{item_label}.id is invalid")
+                elif item_id in seen_ids:
+                    errors.append(f"{item_label}.id is duplicated")
+                elif isinstance(item_id, str) and CONTEXT_ID_RE.fullmatch(item_id):
+                    seen_ids.add(item_id)
+                if not isinstance(version, str) or not CONTEXT_VERSION_RE.fullmatch(version):
+                    errors.append(f"{item_label}.version is invalid")
+
+    current = payload["current"]
+    validate_snapshot(current, "context.current")
+    current_head = current.get("head_sha") if isinstance(current, dict) else None
+    if expected_head_sha and current_head != expected_head_sha:
+        errors.append("context.current.head_sha does not match the PR head")
+    if expected_recorded_at and isinstance(current, dict) and current.get("recorded_at") != expected_recorded_at:
+        errors.append("context.current.recorded_at does not match pr-provenance:v1")
+
+    revisions = payload["revisions"]
+    if not isinstance(revisions, list) or len(revisions) > 64:
+        errors.append("context.revisions must be an array of at most 64 entries")
+    else:
+        seen_revisions = set()
+        seen_heads = set()
+        for idx, revision in enumerate(revisions):
+            validate_snapshot(revision, f"context.revisions[{idx}]")
+            if isinstance(revision, dict):
+                revision_head = revision.get("head_sha")
+                revision_recorded_at = revision.get("recorded_at")
+                if isinstance(revision_head, str) and isinstance(revision_recorded_at, str):
+                    identity = (revision_head, revision_recorded_at)
+                    if identity in seen_revisions:
+                        errors.append(f"context.revisions[{idx}] duplicates an earlier snapshot")
+                    seen_revisions.add(identity)
+                if isinstance(revision_head, str):
+                    if revision_head in seen_heads:
+                        errors.append(f"context.revisions[{idx}].head_sha is duplicated")
+                    seen_heads.add(revision_head)
+                if revision_head == current_head and revision_recorded_at == (
+                    current.get("recorded_at") if isinstance(current, dict) else None
+                ):
+                    errors.append(f"context.revisions[{idx}] duplicates the current snapshot")
+                if expected_revision_records is not None and isinstance(revision_head, str):
+                    expected_at = expected_revision_records.get(revision_head)
+                    if expected_at is None:
+                        errors.append(f"context.revisions[{idx}] is not present in pr-provenance:v1 revisions")
+                    elif revision_recorded_at != expected_at:
+                        errors.append(f"context.revisions[{idx}].recorded_at does not match pr-provenance:v1")
+    return errors
+
+
+def body_provenance_context(
+    body,
+    *,
+    expected_head_sha=None,
+    expected_recorded_at=None,
+    expected_revision_records=None,
+):
+    """Return the optional context payload and its author-claimed canonical digest."""
+    blocks, unterminated = _blocks(_strip_fences(body or ""), PROVENANCE_CONTEXT_MARKER)
+    if unterminated:
+        return dict(status="invalid", digest=None, payload=None, errors=["unterminated context block"])
+    if not blocks:
+        return dict(status="absent", digest=None, payload=None, errors=[])
+    if len(blocks) > 1:
+        return dict(status="multiple", digest=None, payload=None, errors=["multiple context blocks"])
+    if len(blocks[0].encode("utf-8")) > 16384:
+        return dict(status="invalid", digest=None, payload=None, errors=["context block exceeds 16384 bytes"])
+    try:
+        payload = json.loads(blocks[0])
+    except (ValueError, TypeError, RecursionError):
+        return dict(status="invalid", digest=None, payload=None, errors=["invalid context JSON"])
+    try:
+        errors = validate_provenance_context(
+            payload,
+            expected_head_sha=expected_head_sha,
+            expected_recorded_at=expected_recorded_at,
+            expected_revision_records=expected_revision_records,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return dict(status="invalid", digest=None, payload=None, errors=["invalid context structure"])
+    if errors:
+        return dict(status="invalid", digest=None, payload=None, errors=errors)
+    return dict(status="present", digest=digest12(payload), payload=payload, errors=[])
+
+
+def _workflow_status_target(status, head_sha, repo):
+    if (
+        not isinstance(status, dict)
+        or status.get("context") != PROVENANCE_CONTEXT
+        or not _is_trusted_status(status)
+        or not isinstance(head_sha, str)
+        or not SHA_RE.fullmatch(head_sha)
+        or not isinstance(repo, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+", repo) is None
+    ):
+        return None
+    status_sha = status.get("sha")
+    if not isinstance(status_sha, str) or status_sha.lower() != head_sha.lower():
+        return None
+    target_url = status.get("target_url")
+    if not isinstance(target_url, str):
+        return None
+    try:
+        parsed = urlsplit(target_url)
+        fragment = parse_qs(parsed.fragment, keep_blank_values=True, strict_parsing=True)
+        port = parsed.port
+    except ValueError:
+        return None
+    parts = parsed.path.strip("/").split("/")
+    expected_repo = repo.split("/")
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != PROVENANCE_WORKFLOW_HOST
+        or port not in (None, 443)
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or len(parts) != 5
+        or [part.lower() for part in parts[:2]] != [part.lower() for part in expected_repo]
+        or parts[2:4] != ["actions", "runs"]
+        or re.fullmatch(r"[1-9][0-9]*", parts[4]) is None
+    ):
+        return None
+    shas = fragment.get(PROVENANCE_WORKFLOW_SHA_FRAGMENT) or []
+    if (
+        set(fragment) != {PROVENANCE_WORKFLOW_SHA_FRAGMENT}
+        or len(shas) != 1
+        or not SHA_RE.fullmatch(shas[0])
+    ):
+        return None
+    return int(parts[4]), shas[0]
+
+
+def bind_statuses_to_head(statuses, endpoint_sha, expected_head_sha=None):
+    """Bind status rows to their endpoint and expected PR head before joining them."""
+    endpoint_valid = isinstance(endpoint_sha, str) and SHA_RE.fullmatch(endpoint_sha) is not None
+    expected_valid = isinstance(expected_head_sha, str) and SHA_RE.fullmatch(expected_head_sha) is not None
+    if endpoint_sha is not None and (
+        not endpoint_valid
+        or not expected_valid
+        or endpoint_sha.lower() != expected_head_sha.lower()
+    ):
+        return []
+    out = []
+    for status in statuses if isinstance(statuses, list) else []:
+        if not isinstance(status, dict):
+            continue
+        bound = dict(status)
+        row_sha = bound.get("sha")
+        if "sha" in bound and (
+            not isinstance(row_sha, str)
+            or (expected_valid and row_sha.lower() != expected_head_sha.lower())
+        ):
+            continue
+        if "sha" not in bound and endpoint_valid:
+            bound["sha"] = endpoint_sha
+        elif (
+            endpoint_valid
+            and (
+                not isinstance(bound.get("sha"), str)
+                or bound["sha"].lower() != endpoint_sha.lower()
+            )
+        ):
+            # A contradictory row is not evidence from the endpoint named by the snapshot.
+            continue
+        out.append(bound)
+    return out
+
+
+def hosted_workflow_run_ids(
+    statuses,
+    head_sha,
+    repo,
+    *,
+    number=None,
+    base_ref=None,
+    pr_created_at=None,
+    cutoff=None,
+):
+    """Return distinct PR/cutoff-bound run IDs referenced by trusted statuses."""
+    if not isinstance(statuses, list):
+        return []
+    if (
+        isinstance(number, bool)
+        or (number is not None and (not isinstance(number, int) or number < 1))
+        or (base_ref is not None and (not isinstance(base_ref, str) or not base_ref))
+        or (pr_created_at is not None and not _context_timestamp(pr_created_at))
+        or (cutoff is not None and not _context_timestamp(cutoff))
+    ):
+        return []
+    run_ids = {
+        candidate[0]
+        for status in statuses
+        if isinstance(status, dict)
+        and status.get("state") in ("pending", "success", "failure", "error")
+        and (
+            pr_created_at is None
+            or (
+                _context_timestamp(status.get("created_at"))
+                and status["created_at"] >= pr_created_at
+                and (cutoff is None or status["created_at"] <= cutoff)
+            )
+        )
+        and (
+            number is None
+            or _strip_gate_prefix(status.get("description"), number, base_ref) is not None
+        )
+        and (candidate := _workflow_status_target(status, head_sha, repo)) is not None
+    }
+    return sorted(run_ids, reverse=True)
+
+
+def _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, base_ref, status_at):
+    if (
+        not isinstance(run, dict)
+        or isinstance(run.get("id"), bool)
+        or run.get("id") != run_id
+        or isinstance(run.get("run_attempt"), bool)
+        or not isinstance(run.get("run_attempt"), int)
+        or run["run_attempt"] != 1
+    ):
+        return False
+    run_repo = ((run.get("repository") or {}).get("full_name")
+                if isinstance(run.get("repository"), dict) else None)
+    if not isinstance(run_repo, str) or run_repo.lower() != repo.lower():
+        return False
+    created_at, updated_at = run.get("created_at"), run.get("updated_at")
+    if not _context_timestamp(created_at) or not _context_timestamp(updated_at):
+        return False
+    if not (created_at <= status_at <= updated_at):
+        return False
+
+    referenced = run.get("referenced_workflows")
+    if not isinstance(referenced, list):
+        return False
+    matching = []
+    for item in referenced:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        if isinstance(path, str) and path.startswith(PROVENANCE_WORKFLOW_NAME + "@"):
+            matching.append(item)
+    if len(matching) != 1:
+        return False
+    workflow = matching[0]
+    path_ref = workflow.get("path", "")[len(PROVENANCE_WORKFLOW_NAME) + 1:]
+    path_is_sha_pinned = re.fullmatch(r"[0-9a-fA-F]{40}", path_ref) is not None
+    workflow_ref = workflow.get("ref")
+    workflow_ref_valid = (
+        path_is_sha_pinned
+        if "ref" not in workflow
+        else isinstance(workflow_ref, str) and bool(workflow_ref)
+    )
+    resolved_sha = workflow.get("sha")
+    if (
+        not path_ref
+        or any(ch in path_ref for ch in "\r\n")
+        or not workflow_ref_valid
+        or not isinstance(resolved_sha, str)
+        or not SHA_RE.fullmatch(resolved_sha)
+        or resolved_sha.lower() != workflow_sha.lower()
+        or (path_is_sha_pinned and path_ref.lower() != resolved_sha.lower())
+    ):
+        return False
+
+    # pull_requests is present for many PR-triggered runs. If GitHub supplies it,
+    # contradictory association data is a hard failure; workflow_dispatch may omit it.
+    pull_requests = run.get("pull_requests")
+    if "pull_requests" in run and not isinstance(pull_requests, list):
+        return False
+    if isinstance(pull_requests, list) and pull_requests:
+        matching_pr = []
+        for pr in pull_requests:
+            if not isinstance(pr, dict) or pr.get("number") != number:
+                continue
+            pr_head = ((pr.get("head") or {}).get("sha")
+                       if isinstance(pr.get("head"), dict) else None)
+            pr_base = ((pr.get("base") or {}).get("ref")
+                       if isinstance(pr.get("base"), dict) else None)
+            if (isinstance(pr_head, str) and pr_head.lower() == head_sha.lower()
+                    and pr_base == base_ref):
+                matching_pr.append(pr)
+        if len(matching_pr) != 1:
+            return False
+    return True
+
+
+def hosted_workflow_revisions(
+    statuses,
+    head_sha,
+    repo=None,
+    *,
+    run_metadata=None,
+    number=None,
+    base_ref=None,
+    pr_created_at=None,
+    cutoff=None,
+    endpoint_sha=None,
+):
+    """Extract reusable-workflow revisions only when status and Actions run evidence agree."""
+    if (
+        not isinstance(statuses, list)
+        or not isinstance(run_metadata, (dict, list))
+        or isinstance(number, bool)
+        or not isinstance(number, int)
+        or number < 1
+        or not isinstance(base_ref, str)
+        or not base_ref
+        or not _context_timestamp(pr_created_at)
+        or (
+            endpoint_sha is not None
+            and (
+                not isinstance(endpoint_sha, str)
+                or not SHA_RE.fullmatch(endpoint_sha)
+                or not isinstance(head_sha, str)
+                or endpoint_sha.lower() != head_sha.lower()
+            )
+        )
+        or (cutoff is not None and not _context_timestamp(cutoff))
+    ):
+        return []
+    metadata_by_id = {}
+    duplicate_run_ids = set()
+    if isinstance(run_metadata, dict):
+        run_rows = [
+            (int(key), value)
+            for key, value in run_metadata.items()
+            if isinstance(key, str) and key.isdecimal() and int(key) > 0
+        ]
+    else:
+        run_rows = [
+            (value["id"], value)
+            for value in run_metadata
+            if isinstance(value, dict)
+            and isinstance(value.get("id"), int)
+            and not isinstance(value.get("id"), bool)
+            and value["id"] > 0
+        ]
+    for run_id, run in run_rows:
+        if run_id in metadata_by_id:
+            duplicate_run_ids.add(run_id)
+        else:
+            metadata_by_id[run_id] = run
+    for run_id in duplicate_run_ids:
+        metadata_by_id.pop(run_id, None)
+
+    out, seen = [], set()
+    for status in statuses:
+        if not isinstance(status, dict) or status.get("state") not in ("pending", "success", "failure", "error"):
+            continue
+        timestamp = status.get("created_at")
+        if (
+            not _context_timestamp(timestamp)
+            or timestamp < pr_created_at
+            or (cutoff is not None and timestamp > cutoff)
+            or _strip_gate_prefix(status.get("description"), number, base_ref) is None
+        ):
+            continue
+        candidate = _workflow_status_target(status, head_sha, repo)
+        if candidate is None:
+            continue
+        run_id, workflow_sha = candidate
+        run = metadata_by_id.get(run_id)
+        if not _workflow_run_confirms(run, run_id, workflow_sha, repo, number, head_sha, base_ref, timestamp):
+            continue
+        item = {
+            "workflow": PROVENANCE_WORKFLOW_NAME,
+            "commit_sha": workflow_sha,
+            "timestamp_utc": timestamp,
+            "status": status["state"],
+            "source": "github_actions_job_context",
+            "run_id": run_id,
+            "run_attempt": run["run_attempt"],
+        }
+        key = (item["commit_sha"].lower(), item["timestamp_utc"], item["status"], run_id)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return sorted(out, key=lambda item: (item["timestamp_utc"], item["commit_sha"], item["status"], item["run_id"]))
 
 
 def body_provenance(body):
@@ -1250,6 +1769,7 @@ def collect(repo, number, review_bot=None):
             row["current"] = (row["base"] == base_ref and row["baseSha"] == base_sha
                               if row["base"] and row["baseSha"] and base_ref and base_sha else None)
     return dict(repo=repo, number=number, head=pr["head"]["sha"], baseRef=base_ref, baseSha=base_sha,
+                createdAt=pr.get("created_at"),
                 commits=pr.get("commits"),
                 labels=[l["name"] for l in pr["labels"] if l["name"].startswith("reviewer:")],
                 state=pr.get("state"), merged=bool(pr.get("merged_at")), mergedAt=pr.get("merged_at"),
@@ -1294,28 +1814,72 @@ def _gate_prefix_ok(description, number, base_ref):
 
 
 def _prov_prefix_ok(description, number, base_ref):
-    text = description or ""
-    if text.startswith(f"#{number} | "):
-        return True
-    if not base_ref:
-        return False
-    if text.startswith(f"#{number}@{base_ref} | "):
-        return True
-    # formatProvenanceStatusDescription truncates long base names with an ellipsis
-    m = re.match(rf"^#{number}@([^|]+) \| ", text)
-    return bool(m and m[1].endswith("…") and base_ref.startswith(m[1][:-1]))
+    return (
+        _strip_gate_prefix(description, number, base_ref) is not None
+        or _plain_ellipsis_prov_tail(description, number, base_ref) is not None
+    )
+
+
+def _plain_ellipsis_prov_tail(description, number, base_ref):
+    """Accept the historical long-base provenance prefix until migration is ready."""
+    if not isinstance(description, str) or not isinstance(base_ref, str) or not base_ref:
+        return None
+    prefix = re.match(rf"^#{number}@([^|\r\n]+) \| ", description)
+    if prefix is None:
+        return None
+    displayed_base = prefix[1]
+    if not displayed_base.endswith("…") or not base_ref.startswith(displayed_base[:-1]):
+        return None
+    return description[prefix.end():]
+
+
+def _prov_status_digest(status, number, base_ref):
+    if not isinstance(status, dict) or status.get("state") not in ("pending", "success"):
+        return None
+    tail = _strip_gate_prefix(status.get("description"), number, base_ref)
+    if tail is None:
+        tail = _plain_ellipsis_prov_tail(status.get("description"), number, base_ref)
+    if tail is None:
+        return None
+    found = re.fullmatch(r"OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?", tail)
+    return found[1] if found else None
+
+
+def _prov_any_status_digest(status):
+    """Validate a peer's canonical pending witness without assuming our PR/base."""
+    if not isinstance(status, dict) or status.get("state") != "pending":
+        return None
+    description = status.get("description")
+    found = re.fullmatch(
+        r"#([1-9][0-9]*)@([^|\r\n]+) \| OK v1 sha256:([0-9a-f]{12})(?: \| [^\r\n]*)?",
+        description or "",
+    )
+    if not found:
+        return None
+    number, base_display, digest = int(found[1]), found[2], found[3]
+    if (
+        len(base_display) > 40
+        or any(char.isspace() for char in base_display)
+        or (
+            "…~" in base_display
+            and re.fullmatch(r".{1,26}…~[0-9a-f]{12}", base_display) is None
+        )
+    ):
+        return None
+    if "…~" not in base_display:
+        return _prov_status_digest(status, number, base_display)
+    return digest
 
 
 def _latest(items, key):
     return max(items, key=key) if items else None
 
 
-def _status_view(status):
+def _status_view(status, digest=None):
     if not status:
         return None
-    found = re.search(r"sha256:([0-9a-f]{12})", status.get("description") or "")
     return dict(state=status["state"], description=status.get("description"), at=status["created_at"],
-                digest=found[1] if found else None)
+                digest=digest)
 
 
 def _gate_status_at(statuses, number, base_ref, until=None):
@@ -1329,14 +1893,28 @@ def _gate_status_at(statuses, number, base_ref, until=None):
     return _status_view(_latest(items, lambda s: (s["created_at"], s.get("id") or 0)))
 
 
-def _prov_status_at(statuses, number, base_ref, until=None):
+def _prov_status_at(statuses, number, base_ref, until=None, pr_created_at=None):
     """Distinguish effective SHA-wide provenance status from this PR's bound witness."""
+    if not isinstance(base_ref, str) or not base_ref or not _context_timestamp(pr_created_at):
+        return None
+    trusted_source = [
+        s for s in statuses
+        if isinstance(s, dict)
+        and s.get("context") == PROVENANCE_CONTEXT
+        and _is_trusted_status(s)
+    ]
+    # An unorderable trusted status could supersede a witness on the shared SHA.
+    if any(not _context_timestamp(s.get("created_at")) for s in trusted_source):
+        return None
+    lower_bound = pr_created_at
+    upper_bound = until
+    if upper_bound is not None and not _context_timestamp(upper_bound):
+        return None
     trusted = sorted(
         (
-            s for s in statuses
-            if s.get("context") == PROVENANCE_CONTEXT
-            and _is_trusted_status(s)
-            and (until is None or s["created_at"] <= until)
+            s for s in trusted_source
+            if s["created_at"] >= lower_bound
+            and (upper_bound is None or s["created_at"] <= upper_bound)
         ),
         key=lambda s: (s["created_at"], s.get("id") or 0),
     )
@@ -1348,20 +1926,24 @@ def _prov_status_at(statuses, number, base_ref, until=None):
         if _prov_prefix_ok(s.get("description"), number, base_ref):
             witness_idx = idx
     witness = trusted[witness_idx] if witness_idx is not None else None
-    eff_view = _status_view(effective)
-    wit_view = _status_view(witness)
+    eff_view = _status_view(effective, _prov_status_digest(effective, number, base_ref))
+    wit_view = _status_view(witness, _prov_status_digest(witness, number, base_ref))
     digest, finalized = None, False
     if witness is not None and eff_view["state"] == "success":
         if witness_idx == len(trusted) - 1:
             digest, finalized = wit_view["digest"], True
         elif witness["state"] == "pending" and wit_view["digest"]:
-            # Bind a pending peer witness strictly to the evaluation that finalized `effective`:
-            # matching target_url when present, and no intervening invalidation/failure/error/success.
+            # Bind the pending witness to the evaluation that finalized `effective`.
             eff_url, wit_url = effective.get("target_url"), witness.get("target_url")
-            same_run = (eff_url == wit_url) if (eff_url or wit_url) else True
             between = trusted[witness_idx + 1:-1]
+            same_run = bool(
+                eff_url
+                and wit_url
+                and eff_url == wit_url
+                and all(s.get("target_url") == eff_url for s in between)
+            )
             clean_chain = all(
-                s["state"] == "pending" and "OK v1 sha256:" in (s.get("description") or "")
+                _prov_any_status_digest(s) is not None
                 for s in between
             )
             if same_run and clean_chain:
@@ -1500,7 +2082,7 @@ def reconstruct(evidence, statuses, label_events):
 
     def view(until, effective_base_ref):
         gate = _gate_status_at(statuses, number, effective_base_ref, until)
-        prov = _prov_status_at(statuses, number, effective_base_ref, until)
+        prov = _prov_status_at(statuses, number, effective_base_ref, until, evidence.get("createdAt"))
         scoped, unresolved_final = active_rows(until)
         final = [r for r in scoped if r["head"] == head]
         visible_invalid = [

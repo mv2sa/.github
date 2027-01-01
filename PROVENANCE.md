@@ -98,6 +98,83 @@ A Profile A pull request description contains:
 
 Recursively sort all JSON object keys in ascending ASCII/UTF-16 code-point order, serialize compactly with no insignificant whitespace, hash the UTF-8 bytes with SHA-256, and take the first 12 lowercase hex characters (`sha256:<12-hex>`).
 
+## Optional Version Context (`pr-provenance-context:v1`)
+
+Profile A producers may append one optional, unfenced context block beside the
+existing v1 record. Its absence is valid for older producers. The strict
+`pr-provenance:v1` allowlist, canonical digest, commit-status witness, and
+revision history remain unchanged.
+
+```json
+{
+  "schema_version": 1,
+  "trust": "author_claimed",
+  "current": {
+    "head_sha": "<same 40-hex SHA as pr-provenance:v1 current.head_sha>",
+    "recorded_at": "<ISO-8601 UTC>",
+    "toolkit": { "version": "1.3.0", "commit_sha": null },
+    "runtimes": [{ "name": "opencode", "version": null }],
+    "specialists": null,
+    "skills": null,
+    "policies": null
+  },
+  "revisions": []
+}
+```
+
+`current` and each item in `revisions` have exactly the same snapshot fields.
+Context revisions must join to a matching prior v1 revision by `head_sha` and
+`recorded_at`; known context may be omitted for earlier v1 revisions.
+`toolkit` has a compact release `version` and a nullable 40-hex `commit_sha`.
+`runtimes` is `null` when unavailable, otherwise a list of known runtime names
+(`opencode`, `codex`, or `antigravity`) and nullable versions. `specialists`,
+`skills`, and `policies` are `null` when usage/version evidence is unavailable;
+an empty list means the producer observed none. List entries are `{ id,
+version }` with safe identifiers and known versions only. A Toolkit specialist
+is listed only when its observed agent ID matches a file in the verified
+installed release manifest. Skills and effective local policies are not
+inferred from installed configuration. A prior context snapshot is archived
+only when present and valid; pre-context versions remain unknown.
+
+This extension is author-claimed and is **not covered by** the v1 status
+witness. Consumers validate its shape, privacy, and current-head binding, but
+must retain its separate `author_claimed_unwitnessed` trust label. It does not
+change `pr-provenance:v1` digest semantics or upstream `--format upstream`
+output. Consumers may compute the same canonical 12-hex digest for parity
+checks, but that digest is not a platform witness.
+
+The extension is independently optional: a malformed, stale, or privacy-invalid
+context block is rejected as context and reported as `invalid`, but does not
+invalidate an otherwise valid v1 core record or its commit-status witness.
+Consumers must not use rejected context data.
+
+The reusable `pr-intake.yml` workflow records its called-workflow SHA from
+GitHub's platform `job.workflow_sha` context in the fragment of the existing
+`mv2sa/pr-provenance` status target URL. Consumers accept it only from the
+trusted GitHub Actions status on the exact PR head, and then corroborate the
+linked Actions run through GitHub's run metadata. The run ID and repository
+must match the status URL; the run must reference this exact reusable workflow
+with a resolved SHA equal to the fragment. If the referenced-workflow path pins
+a full commit SHA, that pin must also equal the resolved SHA. PR number, base
+ref, PR creation time, and terminal cutoff must also match. Missing,
+contradictory, ambiguous, or out-of-window evidence remains unknown. A status
+SHA supplied by an offline snapshot must agree with its row;
+`statuses_head_sha` may bind API-shaped rows that omit SHA. The endpoint must be the PR head for any rows from that
+collection to be used. Rows whose explicit SHA contradicts the endpoint are
+excluded; the endpoint binding never overwrites an explicit row value.
+
+Run metadata corroborates which reusable-workflow revision the linked run
+referenced. It is not a cryptographic proof that the run itself authored the
+status; consumers still require the trusted publisher identity. Re-run
+attempts are left unknown because the status target URL does not bind an
+attempt. This revision evidence is separate from author-provided context.
+Never infer the called workflow revision from the PR body or from the caller's
+workflow SHA.
+
+Unknown JSON keys in either provenance block are rejected with fixed
+diagnostics; supplied key names are not copied into status descriptions or
+workflow logs.
+
 ## `pr-review-provenance:v1` Hosted `/review` Marker
 
 For `model`, `models` and `delta-models`, append a supported variant such as

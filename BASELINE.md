@@ -28,6 +28,19 @@ python3 scripts/delivery-baseline.py --dedupe existing.jsonl --incoming incoming
 
 Each `delivery_baseline` record has a canonical `record_id` (`delivery:v1:<owner>/<repo>#<number>`) and a deterministic `record_digest` (12-hex canonical SHA-256 over normalized record content excluding ephemeral `collected_at` / observation timestamps).
 
+For offline snapshots, `statuses_head_sha` identifies the commit-status API
+endpoint when API-shaped rows omit their `sha` field. Explicit row SHAs are
+preserved and must match that endpoint to receive hosted-workflow credit.
+The endpoint SHA must also match the PR head; a mismatched endpoint invalidates
+the entire status collection for governance and CI joins.
+`workflow_run_metadata` is a list of sanitized GitHub Actions workflow-run
+objects keyed by the run IDs in trusted provenance status URLs. A workflow
+revision is recorded only when the run, repository, reusable-workflow path,
+resolved workflow SHA, PR/base binding, and timestamp window agree. Missing
+run metadata leaves the evidence `unknown`. The new absent-context and empty
+hosted-evidence defaults are omitted from the v1 digest projection so replaying
+an older v1 record remains idempotent; actual context or verified revision
+evidence remains digest-significant.
 | Section | Trust Layer | Contents (by reference) |
 | --- | --- | --- |
 | `repository` | `platform_verified` | Repo slug, default branch, visibility, private/archived flags (`unknown` if unavailable). |

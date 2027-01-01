@@ -1,0 +1,96 @@
+{
+  "case": "legacy-v1-with-optional-version-context",
+  "payload": {
+    "schema_version": 1,
+    "trust": "author_claimed",
+    "authorship_mode": "manual_only",
+    "telemetry_status": "manual_declared",
+    "missing_reason": null,
+    "current": {
+      "head_sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "base_ref": "main",
+      "merge_base_sha": "9e8d7c6b5a4f9e8d7c6b5a4f9e8d7c6b5a4f9e8d",
+      "observed_base_sha": "1122334455661122334455661122334455661122",
+      "change_kind": "fix_round",
+      "recorded_at": "2026-12-21T20:00:00Z",
+      "development": [
+        {
+          "role": "human_manual",
+          "actor_type": "human",
+          "configured": null,
+          "attempts": [],
+          "succeeded": []
+        }
+      ],
+      "internal_review": {
+        "mode": "none",
+        "strategy": "none",
+        "passes": []
+      },
+      "coarse_tokens": null
+    },
+    "revisions": [
+      {
+        "head_sha": "7766554433227766554433227766554433227766",
+        "merge_base_sha": "9e8d7c6b5a4f9e8d7c6b5a4f9e8d7c6b5a4f9e8d",
+        "change_kind": "initial",
+        "recorded_at": "2026-12-21T18:30:00Z",
+        "dev_succeeded": [
+          {
+            "role": "human_manual",
+            "provider": "unknown",
+            "model": "unknown",
+            "effort": "unknown"
+          }
+        ],
+        "internal_review_mode": "none",
+        "internal_review_succeeded": [],
+        "coarse_tokens": null
+      }
+    ]
+  },
+  "context": {
+    "schema_version": 1,
+    "trust": "author_claimed",
+    "current": {
+      "head_sha": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+      "recorded_at": "2026-12-21T20:00:00Z",
+      "toolkit": {
+        "version": "1.3.0",
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "runtimes": [
+        {
+          "name": "opencode",
+          "version": null
+        }
+      ],
+      "specialists": [
+        {
+          "id": "build",
+          "version": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "skills": null,
+      "policies": null
+    },
+    "revisions": [
+      {
+        "head_sha": "7766554433227766554433227766554433227766",
+        "recorded_at": "2026-12-21T18:30:00Z",
+        "toolkit": {
+          "version": "1.2.1",
+          "commit_sha": "cccccccccccccccccccccccccccccccccccccccc"
+        },
+        "runtimes": null,
+        "specialists": null,
+        "skills": null,
+        "policies": null
+      }
+    ]
+  },
+  "expected": {
+    "core_digest": "ca29b34e3e9b",
+    "context_digest": "333b592087d2"
+  }
+}
