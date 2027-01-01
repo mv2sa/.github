@@ -266,11 +266,11 @@ Custom rows also carry the normalized hosted route (`route`: configured models, 
 `attempts` with failure category, HTTP status and exit code, the succeeded route, `declaredModel`
 from meta, and `fallback` as `true`/`false`/`null` when unknown), plus `round`, `mode`, `trigger`,
 `benchmark` and the revision list. Requested effort, trigger and handled-comment id are copied
-  only from a structurally valid, non-conflicting `pr-review-provenance:v1` block bound to that
-  review's complete head/base SHA/base ref tuple (`provenance: present`); anything missing,
-  malformed, unbound, conflicting or mismatched stays `unknown`/unset and cannot establish or clear
-  positive approval. A genuinely absent legacy route remains distinct and is handled conservatively.
-  Native reviewers expose
+only from structurally valid provenance whose head matches the report; `revisionBinding` shows
+whether the complete head/base SHA/base ref tuple is present. An incomplete, malformed, conflicting
+or mismatched present route cannot establish or clear positive approval. A genuinely absent legacy
+route remains distinct and may still support a legacy approval; absence is not treated as a malformed
+or mismatched route. Native reviewers expose
 no model identity, so none is attributed. Spell Decomposer inline annotation wrappers from trusted
 hosted publishers are excluded from independent reviews (`hostedWrappers`). Copilot "unable to
 review" stubs are listed under `failures`, not as reviews. Unparseable markers go under `invalid`.

@@ -1134,6 +1134,13 @@ class CoverageAndCorrectionJoins(unittest.TestCase):
                 provenance=coverage_provenance,
             ),
             intermediate_comment(726, edited=True),
+            {
+                "id": 727,
+                "created_at": later,
+                "updated_at": later,
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": '<!-- pr-review-meta {"head":',
+            },
         )
         for intermediate in intermediate_rows:
             with self.subTest(comment_id=intermediate["id"]):

@@ -647,10 +647,7 @@ def _verified_comment_report_ids(
                 body = ""
             body = body.replace("\r\n", "\n")
             parsed = _comment_meta(comment)
-            recognizable = (
-                body.startswith("<h3>Code Review Summary</h3>")
-                or META_RE.search(body) is not None
-            )
+            recognizable = REV["_recognizable_review_report"](body)
             assignment_receipt = ASSIGNMENT_RE.match(body) is not None
             dispatch_receipt = DISPATCH_RE.match(body) is not None
             edit_time = (
