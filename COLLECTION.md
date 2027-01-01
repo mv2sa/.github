@@ -104,9 +104,13 @@ and prints aggregate counts; repository details stay in the private ledger.
 
 Current GitHub metadata cannot always confirm eligibility frozen before a
 retarget or label change. The report records those as unknowns, separate from actionable failures.
+The independent primary-start count is a lower bound when eligibility or enumeration is uncertain
+in a repository counted toward that total, including when a frozen start cannot be confirmed.
 
 `--export-health` emits checkpoint reports for private inspection. The report data shares the
 ledger's existing expiry. Every collector run checks retained digests, even after the final
 checkpoint. The export includes unresolved integrity failures found between checkpoints.
+A malformed checkpoint is retained privately and omitted from the export. The collector reports
+`checkpoint_history_not_verified` and continues ordinary repository scans and unaffected checkpoints.
 A recreated repository ledger or a later PR read cannot certify missing historical evidence.
 No additional scheduler, storage, or review dispatch is required.

@@ -602,9 +602,17 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
 
 def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist,
                         *, backfill=False, enumerate_repo=HEALTH.enumerate_repository):
-    checkpoint = HEALTH.due_checkpoint(state, now, parse_ts, fmt_ts)
+    history = state.get("health", {})
+    usable, verified = HEALTH.verified_history(history, parse_ts)
+    checkpoint = HEALTH.due_checkpoint(state["window"], usable, now, parse_ts, fmt_ts)
+    name = checkpoint["checkpoint"] if checkpoint else None
+    if not isinstance(history, dict) or (name in history and name not in usable):
+        # Never overwrite a damaged checkpoint with a later reading.
+        checkpoint = None
     pre_run_stale = HEALTH.heartbeat_gaps(state, now, parse_ts) if checkpoint else []
     counts = collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, backfill=backfill)
+    if not verified:
+        counts["checkpoint_history_not_verified"] = True
     if checkpoint is None:
         return counts, None
 
@@ -614,11 +622,10 @@ def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerat
         counts.update(collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, persist, repair=repairs))
         report, _ = HEALTH.reconcile(state, protocol, independent, now, OBS, BASE, LEDGER, valid_capture, parse_ts, fmt_ts)
 
-    history = state.setdefault("health", {})
-    preserved = history.get(checkpoint["checkpoint"], {})
+    preserved = usable.get(name, {})
     report.update(checkpoint)
     report["first_evaluated_at"] = preserved.get("first_evaluated_at", fmt_ts(now))
-    report["was_late"] = parse_ts(report["first_evaluated_at"]) > parse_ts(report["due_at"]) + HEALTH.HEARTBEAT_LIMIT
+    report["was_late"] = parse_ts(report["first_evaluated_at"]) - parse_ts(report["due_at"]) > HEALTH.HEARTBEAT_LIMIT
     report["stale_before_recovery"] = sorted(set(pre_run_stale) | set(preserved.get("stale_before_recovery", [])))
     report["missing_collectors_before_recovery"] = sorted(set(state.pop("missing_collectors", []))
                                                           | set(preserved.get("missing_collectors_before_recovery", [])))
@@ -626,7 +633,7 @@ def collect_with_health(state, protocol, inventory, labels, now, fetch, enumerat
     for repo, numbers in repairs.items():
         attempted.setdefault(repo, set()).update(numbers)
     report["repair_attempted"] = {repo: sorted(numbers, key=int) for repo, numbers in attempted.items()}
-    history[checkpoint["checkpoint"]] = report
+    state.setdefault("health", {})[name] = report
     persist(state)
     return counts, report
 
@@ -698,7 +705,9 @@ def main(argv=None):
                     print(json.dumps([item["record"] for repo in state["repositories"].values()
                                       for item in repo["pulls"].values()], sort_keys=True))
                     return 0
-                health = dict(state.get("health", {}))
+                health, verified = HEALTH.verified_history(state.get("health", {}), parse_ts)
+                if not verified:
+                    health["checkpoint_history_not_verified"] = True
                 if blockers:
                     health["current_integrity_blockers"] = blockers
                 if unverified_collectors or unreadable:
@@ -727,6 +736,7 @@ def main(argv=None):
                 counts["repositories_with_health_blockers"] = len(report["blockers"])
             print(json.dumps(dict(counts), sort_keys=True))
             blocked = (counts["repositories_with_unreadable_history"]
+                       or counts["checkpoint_history_not_verified"]
                        or any(bucket["failed"] for bucket in state["repositories"].values())
                        or bool(report and report["blockers"]))
             return 2 if blocked else 0
