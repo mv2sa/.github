@@ -75,6 +75,53 @@ class ReviewExchanges(unittest.TestCase):
         self.assertEqual(pair["final_coverage"], "unknown")
         self.assertIn("benchmark_status_unknown", pair["evidence_gaps"])
 
+    def test_incomplete_or_policy_only_approvals_are_not_clean(self):
+        for metadata, reason in (
+            ({"coverage": "INCOMPLETE"}, "incomplete_review_coverage"),
+            ({"kind": "trust-boundary"}, "policy_only_review"),
+        ):
+            with self.subTest(metadata=metadata):
+                record = {
+                    "repo": "mv2sa/example",
+                    "number": 90,
+                    "head": "a" * 40,
+                    "baseRef": "main",
+                    "baseSha": "b" * 40,
+                    "state": "open",
+                    "evidence": [{
+                        "source": "comment",
+                        "actor": "custom",
+                        "id": 1,
+                        "head": "a" * 40,
+                        "base": "main",
+                        "baseSha": "b" * 40,
+                        "submitted": "2026-03-10T10:00:00Z",
+                        "state": "approved",
+                        "benchmark": False,
+                        **metadata,
+                    }],
+                }
+                pair = analyze([record])["pairs"][0]
+                self.assertIsNone(pair["first_pass_clean"])
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertIsNone(pair["correction_exchange_count"])
+                self.assertEqual(pair["final_coverage"], "unknown")
+                self.assertIn(reason, pair["evidence_gaps"])
+
+                approval = record["evidence"][0]
+                blocker = dict(approval, id=2, submitted="2026-03-10T09:00:00Z", state="needs-changes")
+                record["evidence"] = [blocker]
+                self.assertEqual(analyze([record])["pairs"][0]["final_coverage"], "needs_changes")
+                record["evidence"] = [blocker, approval]
+                pair = analyze([record])["pairs"][0]
+                self.assertIsNone(pair["eventual_clean"])
+                self.assertEqual(pair["final_coverage"], "needs_changes")
+
+                qualifying = dict(blocker, id=3, submitted="2026-03-10T11:00:00Z", state="approved")
+                qualifying.pop(next(iter(metadata)))
+                record["evidence"].append(qualifying)
+                self.assertEqual(analyze([record])["pairs"][0]["final_coverage"], "covered")
+
     def test_denominators_censoring_cost_and_cap_stay_explicit(self):
         summary = self.report["summary"]
         self.assertEqual(summary["observed_pr_reviewer_starts"], 6)
