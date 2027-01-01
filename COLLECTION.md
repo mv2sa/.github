@@ -15,7 +15,12 @@ After rollout is authorized, use a trusted checkout of the approved revision and
 read access to the enrolled repositories. Install the templates under `~/.config/systemd/user/`
 and set `COLLECTOR_SCRIPT` (absolute path to `scripts/delivery-collector.py`) and `DAY_ZERO_UTC`
 (the approved UTC timestamp) in `~/.config/mv2sa/delivery-collector/<window-id>.env`, with no credentials
-in that file. Enable `delivery-collector@<window-id>.timer` in the user manager. A persistent timer
+in that file. Check that `/usr/bin/python3` can import PyYAML and the user manager's
+`gh api` supports `--paginate --slurp`. On hosts with an older system CLI, set
+`PATH` in the instance environment file with literal absolute directories and
+put the compatible `gh` first. Verify read access and preflight under the service
+environment because the interactive shell can use a different CLI.
+Enable `delivery-collector@<window-id>.timer` in the user manager. A persistent timer
 restarts collection on the next available host run. Use an always-on user manager for the six-hour
 cadence. Starting the collector before day zero only inventories policy; it does not certify any
 of the readiness prerequisites.
