@@ -1695,6 +1695,133 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         rec_mg = dc.build_cost_record(base_mg, billing_config=billing_mg)
         self.assertEqual(rec_mg["categories"]["hosted_review"]["subscription_usage"]["status"], "partial")
 
+    def test_copilot_round4_all_six_findings(self):
+        pricing = dc.normalize_pricing_table(PUBLIC_PRICING_RAW)
+        billing = dc.normalize_billing_config({
+            "providers": {"openai": {"billing_mode": "api_payg"}},
+            "ci": {"default_runner_os": "linux", "default_runner_tier": "standard", "public_standard_runners_free": True, "rates_per_minute": {"linux": 0.008}},
+        })
+
+        # 1 & 3. Local ledger payload with current={head_sha} lacking validated attempt lists MUST NOT clear
+        #        prior-revision attempt_history_unavailable, AND observing 1 failed row on a compact prior
+        #        revision MUST STILL preserve prior_revision_attempt_history_unavailable!
+        base_r4 = _baseline_fixture()
+        base_r4["revisions"] = [{"head_sha": H1}, {"head_sha": H2}]
+        prov_r4 = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [{"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                                 "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]}],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": None,
+            },
+            "revisions": [{
+                "head_sha": H1,
+                "dev_succeeded": [{"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra"}],
+                "internal_review_mode": "none",
+                "internal_review_succeeded": [],
+                "coarse_tokens": None,
+            }],
+        }
+        ledger_r4 = [
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H1,
+                "payload": {"current": {"head_sha": H1}},  # omits development/attempts lists!
+                "local_metrics": {"role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "failed",
+                     "tokens": {"input": 500, "cache_read": 0, "cache_write": 0, "output": 50, "reasoning": 0}, "actual_cost_usd": 0.006},
+                ]},
+            },
+            {
+                "pr_ref": "mv2sa/example#42",
+                "head_sha": H2,
+                "local_metrics": {"role_metrics": [
+                    {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded",
+                     "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012},
+                ]},
+            },
+        ]
+        rec_r4 = dc.build_cost_record(base_r4, public_pricing=pricing, billing_config=billing, ledger_rows=ledger_r4, provenance_payload=prov_r4)
+        self.assertTrue(any(u["reason"] == "prior_revision_attempt_history_unavailable" for u in rec_r4["categories"]["retries"]["unknown_components"]))
+        self.assertFalse(rec_r4["totals"]["scope_a_categories_complete"])
+
+        # 2. Two same-head author invocations sharing (primary_author, openai/gpt-6.3-astra) with only 1 granular row
+        #    MUST mark uncovered invocation unknown (NOT complete Scope A); explicit invocations_covered=2 clears it!
+        prov_dup_inv = {
+            "schema_version": 1,
+            "current": {
+                "head_sha": H2,
+                "development": [
+                    {"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                     "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]},
+                    {"role": "primary_author", "succeeded": [{"provider": "openai", "model": "gpt-6.3-astra"}],
+                     "attempts": [{"provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded"}]},
+                ],
+                "internal_review": {"mode": "none", "passes": []},
+                "coarse_tokens": None,
+            },
+            "revisions": [],
+        }
+        ledger_one_inv = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [
+                {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded", "requests": 5,
+                 "tokens": {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 100, "reasoning": 0}, "actual_cost_usd": 0.012}
+            ]},
+        }]
+        rec_one_inv = dc.build_cost_record(_baseline_fixture(), public_pricing=pricing, billing_config=billing, ledger_rows=ledger_one_inv, provenance_payload=prov_dup_inv)
+        self.assertTrue(any(u["reason"] == "granular_ledger_omits_author_invocation" for u in rec_one_inv["categories"]["author"]["unknown_components"]))
+        self.assertFalse(rec_one_inv["totals"]["scope_a_categories_complete"])
+
+        ledger_two_inv = [{
+            "pr_ref": "mv2sa/example#42",
+            "head_sha": H2,
+            "local_metrics": {"role_metrics": [
+                {"role": "primary_author", "provider": "openai", "model": "gpt-6.3-astra", "outcome": "succeeded", "invocations_covered": 2,
+                 "tokens": {"input": 2000, "cache_read": 0, "cache_write": 0, "output": 200, "reasoning": 0}, "actual_cost_usd": 0.024}
+            ]},
+        }]
+        rec_two_inv = dc.build_cost_record(_baseline_fixture(), public_pricing=pricing, billing_config=billing, ledger_rows=ledger_two_inv, provenance_payload=prov_dup_inv)
+        self.assertTrue(rec_two_inv["totals"]["scope_a_categories_complete"])
+
+        # 4, 5 & 6. External CI app does NOT receive GitHub Actions Linux rate without explicit rate_per_minute;
+        #           charged skipped/clock-skew checks reconcile subscription billing & minutes;
+        #           wall-clock seconds accumulate independently of supplied private billable_minutes!
+        base_ci4 = _baseline_fixture(
+            authorship_mode="manual_only",
+            dev_entries=[],
+            check_refs=[
+                {"source": "check_run", "id": 801, "head_sha": H2, "name": "ExtBuild", "app": "circleci", "category": "ci",
+                 "conclusion": "success", "started_at": "2026-01-01T10:00:00Z", "completed_at": "2026-01-01T10:02:00Z", "at_merge": True},
+                {"source": "check_run", "id": 802, "head_sha": H2, "name": "SkippedSub", "app": "github-actions", "category": "ci",
+                 "conclusion": "skipped", "started_at": "2026-01-01T10:03:00Z", "completed_at": "2026-01-01T10:03:00Z", "at_merge": True},
+                {"source": "check_run", "id": 803, "head_sha": H2, "name": "SkewSub", "app": "github-actions", "category": "ci",
+                 "conclusion": "success", "started_at": "2026-01-01T10:10:00Z", "completed_at": "2026-01-01T10:09:00Z", "at_merge": True},
+            ],
+        )
+        rec_ci4 = dc.build_cost_record(
+            base_ci4,
+            billing_config=billing,
+            ci_billing_map={
+                801: {"check_run_id": 801, "runner_os": "linux", "billable_minutes": 4, "billing_mode": "api_payg", "actual_usd": 0.10},
+                802: {"check_run_id": 802, "billing_mode": "subscription", "billable_minutes": 4, "actual_usd": 0.05},
+                803: {"check_run_id": 803, "billing_mode": "subscription", "actual_usd": 0.07},
+            },
+        )
+        # Finding 4: CircleCI 801 has NO explicit rate_per_minute -> Actions Linux rate NOT applied!
+        self.assertTrue(any(u["reason"] == "external_ci_app_rate_unknown" for u in rec_ci4["categories"]["ci"]["unknown_components"]))
+        # Finding 6: 801 ran 120s wall clock despite private billable_minutes=4 -> total_wall_seconds == 120!
+        self.assertEqual(rec_ci4["categories"]["ci"]["counts"]["total_wall_seconds"], 120.0)
+        # Finding 5: 802 contributes 4 subscription minutes & 802+801 total 8 billable minutes; 803 marks subscription partial!
+        self.assertEqual(rec_ci4["categories"]["ci"]["counts"]["total_billable_minutes"], 8)
+        self.assertEqual(rec_ci4["categories"]["ci"]["subscription_usage"]["runner_minutes"], 4.0)
+        self.assertEqual(rec_ci4["categories"]["ci"]["subscription_usage"]["status"], "partial")
+
 
 if __name__ == "__main__":
     unittest.main()

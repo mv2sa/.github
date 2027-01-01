@@ -1187,19 +1187,24 @@ def _validate_provenance_payload(prov: dict[str, Any]) -> tuple[dict[str, Any], 
 
 
 def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any]:
-    """Extract all contributing models, roles, specialist review passes, failures, and unknown flags."""
+    """Extract all contributing models, roles, invocation counts, specialist review passes, failures, and attempt-history validity."""
     all_models: set[tuple[str, str]] = set()
     author_models: set[tuple[str, str]] = set()
     spec_models: set[tuple[str, str]] = set()
     author_roles: set[str] = set()
     spec_roles: set[str] = set()
+    author_invocations: dict[tuple[str, str, str], int] = {}
+    spec_invocations: dict[tuple[str, str, str], int] = {}
     spec_passes = 0
     failed = 0
     skipped = 0
     has_unknown_model = False
 
-    for entry in (cur.get("development") or []):
+    raw_dev = cur.get("development")
+    has_valid_dev_attempts = isinstance(raw_dev, list)
+    for entry in (raw_dev if isinstance(raw_dev, list) else []):
         if not isinstance(entry, dict):
+            has_valid_dev_attempts = False
             continue
         role = _safe_token(entry.get("role"))
         actor_type = str(entry.get("actor_type") or UNKNOWN)
@@ -1210,9 +1215,15 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
         elif not is_human_only:
             author_roles.add(role)
 
+        raw_atts = entry.get("attempts")
+        if not is_human_only and not isinstance(raw_atts, list):
+            has_valid_dev_attempts = False
+
         entry_had_model = False
-        for att in (entry.get("attempts") or []):
+        att_succ_counts: dict[tuple[str, str], int] = {}
+        for att in (raw_atts if isinstance(raw_atts, list) else []):
             if not isinstance(att, dict):
+                has_valid_dev_attempts = False
                 continue
             outc = str(att.get("outcome") or "").lower()
             if outc == "skipped":
@@ -1224,8 +1235,11 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
             if mk is not None:
                 all_models.add(mk)
                 entry_had_model = True
+                if outc == "succeeded" and not is_human_only:
+                    att_succ_counts[mk] = att_succ_counts.get(mk, 0) + 1
             elif not is_human_only:
                 has_unknown_model = True
+        suc_list_counts: dict[tuple[str, str], int] = {}
         for s in (entry.get("succeeded") or []):
             mk = _model_identity_key(s)
             if mk is not None:
@@ -1234,16 +1248,32 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
                     spec_models.add(mk)
                 elif not is_human_only:
                     author_models.add(mk)
+                if not is_human_only:
+                    suc_list_counts[mk] = suc_list_counts.get(mk, 0) + 1
                 entry_had_model = True
             elif not is_human_only:
                 has_unknown_model = True
+        for mk in set(att_succ_counts) | set(suc_list_counts):
+            cnt = max(att_succ_counts.get(mk, 0), suc_list_counts.get(mk, 0))
+            inv_k = (role, mk[0], mk[1])
+            if is_spec:
+                spec_invocations[inv_k] = spec_invocations.get(inv_k, 0) + cnt
+            elif not is_human_only:
+                author_invocations[inv_k] = author_invocations.get(inv_k, 0) + cnt
         if not is_human_only and not entry_had_model:
             has_unknown_model = True
 
-    ir = cur.get("internal_review") if isinstance(cur.get("internal_review"), dict) else {}
+    raw_ir = cur.get("internal_review")
+    ir = raw_ir if isinstance(raw_ir, dict) else {}
     ir_mode = str(ir.get("mode") or UNKNOWN)
-    for p_entry in (ir.get("passes") or []):
+    raw_passes = ir.get("passes")
+    has_valid_ir_attempts = isinstance(raw_ir, dict) and (
+        (ir_mode == "none" and (raw_passes is None or raw_passes == []))
+        or isinstance(raw_passes, list)
+    )
+    for p_entry in (raw_passes if isinstance(raw_passes, list) else []):
         if not isinstance(p_entry, dict):
+            has_valid_ir_attempts = False
             continue
         indep = str(p_entry.get("independence") or "")
         is_human_pass = indep == "independent_human_local"
@@ -1251,9 +1281,14 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
         if is_spec_pass:
             spec_roles.add("internal_review")
             spec_passes += 1
+        p_atts = p_entry.get("attempts")
+        if not is_human_pass and not isinstance(p_atts, list):
+            has_valid_ir_attempts = False
         pass_had_model = False
-        for att in (p_entry.get("attempts") or []):
+        p_att_succ: dict[tuple[str, str], int] = {}
+        for att in (p_atts if isinstance(p_atts, list) else []):
             if not isinstance(att, dict):
+                has_valid_ir_attempts = False
                 continue
             outc = str(att.get("outcome") or "").lower()
             if outc == "skipped":
@@ -1265,8 +1300,11 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
             if mk is not None:
                 all_models.add(mk)
                 pass_had_model = True
+                if outc == "succeeded" and is_spec_pass:
+                    p_att_succ[mk] = p_att_succ.get(mk, 0) + 1
             elif not is_human_pass:
                 has_unknown_model = True
+        p_suc_counts: dict[tuple[str, str], int] = {}
         psuc = p_entry.get("succeeded")
         if isinstance(psuc, dict):
             mk = _model_identity_key(psuc)
@@ -1274,6 +1312,7 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
                 all_models.add(mk)
                 if is_spec_pass:
                     spec_models.add(mk)
+                    p_suc_counts[mk] = p_suc_counts.get(mk, 0) + 1
                 pass_had_model = True
             elif not is_human_pass:
                 has_unknown_model = True
@@ -1284,15 +1323,22 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
                     all_models.add(mk)
                     if is_spec_pass:
                         spec_models.add(mk)
+                        p_suc_counts[mk] = p_suc_counts.get(mk, 0) + 1
                     pass_had_model = True
                 elif not is_human_pass:
                     has_unknown_model = True
+        if is_spec_pass:
+            for mk in set(p_att_succ) | set(p_suc_counts):
+                cnt = max(p_att_succ.get(mk, 0), p_suc_counts.get(mk, 0))
+                inv_k = ("internal_review", mk[0], mk[1])
+                spec_invocations[inv_k] = spec_invocations.get(inv_k, 0) + cnt
         if is_spec_pass and not pass_had_model:
             has_unknown_model = True
     if ir_mode in ("independent_subagent", "independent_fresh_session", "mixed"):
         spec_roles.add("internal_review")
-        if not (ir.get("passes") or []):
+        if not (raw_passes if isinstance(raw_passes, list) else []):
             has_unknown_model = True
+            has_valid_ir_attempts = False
             spec_passes = max(spec_passes, 1)
 
     return {
@@ -1301,17 +1347,19 @@ def _extract_current_revision_contributors(cur: dict[str, Any]) -> dict[str, Any
         "spec_models": spec_models,
         "author_roles": author_roles,
         "spec_roles": spec_roles,
+        "author_invocations": author_invocations,
+        "spec_invocations": spec_invocations,
         "spec_passes": spec_passes,
-        "has_detailed_passes": isinstance(ir.get("passes"), list),
+        "has_detailed_passes": isinstance(raw_passes, list),
         "failed": failed,
         "skipped": skipped,
         "has_unknown_model": has_unknown_model,
-        "attempt_history_unavailable": False,
+        "attempt_history_unavailable": not (has_valid_dev_attempts and has_valid_ir_attempts),
     }
 
 
 def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
-    """Extract all contributing models, roles, specialist review passes, and unknown flag from a prior revision.
+    """Extract all contributing models, roles, invocation counts, specialist review passes, and unknown flag from a prior revision.
 
     Compact v1 revisions omit failed-attempt history, so attempt_history_unavailable is always True
     unless same-head full attempt telemetry supplements it.
@@ -1321,6 +1369,8 @@ def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
     spec_models: set[tuple[str, str]] = set()
     author_roles: set[str] = set()
     spec_roles: set[str] = set()
+    author_invocations: dict[tuple[str, str, str], int] = {}
+    spec_invocations: dict[tuple[str, str, str], int] = {}
     spec_passes = 0
     has_unknown_model = False
     for dm in (rev.get("dev_succeeded") or []):
@@ -1337,8 +1387,10 @@ def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
             all_models.add(mk)
             if is_spec:
                 spec_models.add(mk)
+                spec_invocations[(role, mk[0], mk[1])] = spec_invocations.get((role, mk[0], mk[1]), 0) + 1
             elif role != "human_manual":
                 author_models.add(mk)
+                author_invocations[(role, mk[0], mk[1])] = author_invocations.get((role, mk[0], mk[1]), 0) + 1
         elif role != "human_manual":
             has_unknown_model = True
     rmode = str(rev.get("internal_review_mode") or UNKNOWN)
@@ -1359,6 +1411,7 @@ def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
             all_models.add(mk)
             if is_spec_ir:
                 spec_models.add(mk)
+                spec_invocations[("internal_review", mk[0], mk[1])] = spec_invocations.get(("internal_review", mk[0], mk[1]), 0) + 1
         elif irm.get("independence") != "independent_human_local":
             has_unknown_model = True
     return {
@@ -1367,6 +1420,8 @@ def _extract_prior_revision_contributors(rev: dict[str, Any]) -> dict[str, Any]:
         "spec_models": spec_models,
         "author_roles": author_roles,
         "spec_roles": spec_roles,
+        "author_invocations": author_invocations,
+        "spec_invocations": spec_invocations,
         "spec_passes": spec_passes,
         "has_detailed_passes": False,
         "failed": 0,
@@ -1430,6 +1485,8 @@ def _account_author_specialist_and_local_retries(
     baseline_author_model_keys: set[tuple[str, str]] = set()
     baseline_spec_model_keys: set[tuple[str, str]] = set()
     baseline_current_model_keys: set[tuple[str, str]] = set()
+    baseline_author_invocations: dict[tuple[str, str, str], int] = {}
+    baseline_spec_invocations: dict[tuple[str, str, str], int] = {}
 
     for entry in dev_entries:
         if not isinstance(entry, dict):
@@ -1445,8 +1502,10 @@ def _account_author_specialist_and_local_retries(
                 baseline_current_model_keys.add(mk)
                 if role in SPECIALIST_ROLES:
                     baseline_spec_model_keys.add(mk)
+                    baseline_spec_invocations[(role, mk[0], mk[1])] = baseline_spec_invocations.get((role, mk[0], mk[1]), 0) + 1
                 elif actor_type != "human" or role != "human_manual":
                     baseline_author_model_keys.add(mk)
+                    baseline_author_invocations[(role, mk[0], mk[1])] = baseline_author_invocations.get((role, mk[0], mk[1]), 0) + 1
         if role in SPECIALIST_ROLES:
             baseline_spec_roles_init.add(role)
             specialist_models.update(models)
@@ -1469,6 +1528,7 @@ def _account_author_specialist_and_local_retries(
             if mk is not None:
                 baseline_current_model_keys.add(mk)
                 baseline_spec_model_keys.add(mk)
+                baseline_spec_invocations[("internal_review", mk[0], mk[1])] = baseline_spec_invocations.get(("internal_review", mk[0], mk[1]), 0) + 1
 
     # Immutable current-head sets (never mutated by prior heads); mutable sets hold cross-revision counts only.
     immutable_cur_author_roles = frozenset(baseline_author_roles_init)
@@ -1600,6 +1660,8 @@ def _account_author_specialist_and_local_retries(
         spec_m: set[tuple[str, str]] = set()
         a_roles: set[str] = set()
         s_roles: set[str] = set()
+        a_invs: dict[tuple[str, str, str], int] = {}
+        s_invs: dict[tuple[str, str, str], int] = {}
         s_passes = 0
         failed_c = 0
         skipped_c = 0
@@ -1615,6 +1677,10 @@ def _account_author_specialist_and_local_retries(
             spec_m.update(info["spec_models"])
             a_roles.update(info["author_roles"])
             s_roles.update(info["spec_roles"])
+            for k, cnt in (info.get("author_invocations") or {}).items():
+                a_invs[k] = max(a_invs.get(k, 0), cnt)
+            for k, cnt in (info.get("spec_invocations") or {}).items():
+                s_invs[k] = max(s_invs.get(k, 0), cnt)
             s_passes = max(s_passes, info["spec_passes"])
             failed_c = max(failed_c, info["failed"])
             skipped_c = max(skipped_c, info["skipped"])
@@ -1646,10 +1712,18 @@ def _account_author_specialist_and_local_retries(
             auth_m.update(immutable_cur_author_models)
             a_roles.update(immutable_cur_author_roles)
             s_roles.update(immutable_cur_spec_roles)
+            for k, cnt in baseline_author_invocations.items():
+                a_invs[k] = max(a_invs.get(k, 0), cnt)
             # Prefer filtered same-head pass metadata over unfiltered baseline summary (which counts self/human passes).
             if not has_detailed_passes:
                 spec_m.update(immutable_cur_spec_models)
                 s_passes = max(s_passes, baseline_spec_passes)
+                for k, cnt in baseline_spec_invocations.items():
+                    s_invs[k] = max(s_invs.get(k, 0), cnt)
+            else:
+                for k, cnt in baseline_spec_invocations.items():
+                    if k[0] != "internal_review":
+                        s_invs[k] = max(s_invs.get(k, 0), cnt)
             failed_c = max(failed_c, baseline_current_failed)
             unk_model = unk_model or baseline_has_unknown_model
             has_full_attempt_source = True
@@ -1665,6 +1739,8 @@ def _account_author_specialist_and_local_retries(
             "spec_models": spec_m,
             "author_roles": a_roles,
             "spec_roles": s_roles,
+            "author_invocations": a_invs,
+            "spec_invocations": s_invs,
             "spec_passes": s_passes,
             "failed": failed_c,
             "skipped": skipped_c,
@@ -1684,6 +1760,8 @@ def _account_author_specialist_and_local_retries(
         head_spec_roles_covered: set[str] = set()
         head_author_models_covered: set[tuple[str, str]] = set()
         head_spec_models_covered: set[tuple[str, str]] = set()
+        head_author_invs_covered: dict[tuple[str, str, str], int] = {}
+        head_spec_invs_covered: dict[tuple[str, str, str], int] = {}
         head_spec_passes_covered = 0
         head_failed = 0
 
@@ -1709,34 +1787,47 @@ def _account_author_specialist_and_local_retries(
             )
             reqs = _to_nonneg_int(gr.get("requests", 1), f"role_metrics[{g_idx}].requests")
             auth_zero = bool(gr.get("authoritative_zero") is True)
+            explicit_invs = (
+                _to_nonneg_int(gr["invocations_covered"], f"role_metrics[{g_idx}].invocations_covered")
+                if gr.get("invocations_covered") is not None
+                else None
+            )
 
             extra_covered_models: set[tuple[str, str]] = set()
             for cm in (gr.get("covers_models") or []):
                 cmk = _model_identity_key(cm)
                 if cmk is not None:
                     extra_covered_models.add(cmk)
+            covered_mks = ({mk} if mk is not None else set()) | extra_covered_models
 
             if outcome == "failed":
                 head_failed += max(1, reqs)
                 target_acc, comp_prefix = retries_acc, "local_retry"
             elif role in SPECIALIST_ROLES or gr.get("category") == "specialist":
                 head_spec_roles_covered.add(role)
-                if role in ("code_reviewer", "security_reviewer", "code", "security", "reviewer", "internal_review"):
+                is_rev_role = role in ("code_reviewer", "security_reviewer", "code", "security", "reviewer", "internal_review")
+                if is_rev_role:
                     head_spec_roles_covered.add("internal_review")
                     passes_c = _to_nonneg_int(gr.get("passes_covered", 1), f"role_metrics[{g_idx}].passes_covered")
                     head_spec_passes_covered += max(1, passes_c)
-                if mk is not None:
-                    head_spec_models_covered.add(mk)
-                head_spec_models_covered.update(extra_covered_models)
+                    inv_inc = explicit_invs if explicit_invs is not None else max(1, passes_c)
+                else:
+                    inv_inc = explicit_invs if explicit_invs is not None else 1
+                head_spec_models_covered.update(covered_mks)
+                for cmk in covered_mks:
+                    head_spec_invs_covered[(role, cmk[0], cmk[1])] = head_spec_invs_covered.get((role, cmk[0], cmk[1]), 0) + inv_inc
+                    if is_rev_role and role != "internal_review":
+                        head_spec_invs_covered[("internal_review", cmk[0], cmk[1])] = head_spec_invs_covered.get(("internal_review", cmk[0], cmk[1]), 0) + inv_inc
                 specialist_roles_seen.add(role)
                 if prov != UNKNOWN and model != UNKNOWN:
                     specialist_models.add(f"{prov}/{model}")
                 target_acc, comp_prefix = specialist_acc, "specialist"
             else:
+                inv_inc = explicit_invs if explicit_invs is not None else 1
                 head_author_roles_covered.add(role)
-                if mk is not None:
-                    head_author_models_covered.add(mk)
-                head_author_models_covered.update(extra_covered_models)
+                head_author_models_covered.update(covered_mks)
+                for cmk in covered_mks:
+                    head_author_invs_covered[(role, cmk[0], cmk[1])] = head_author_invs_covered.get((role, cmk[0], cmk[1]), 0) + inv_inc
                 author_roles_seen.add(role)
                 if prov != UNKNOWN and model != UNKNOWN:
                     author_models.add(f"{prov}/{model}")
@@ -1765,7 +1856,7 @@ def _account_author_specialist_and_local_retries(
         if is_current:
             current_head_failed_recorded += head_failed
 
-        # Reconcile expected author/specialist roles, models, specialist review passes, and failures on THIS head!
+        # Reconcile expected author/specialist roles, models, per-invocation counts, specialist review passes, and failures on THIS head!
         missing_author_roles = expected["author_roles"] - head_author_roles_covered
         if missing_author_roles:
             author_acc.add_actual_unknown(f"author:{head_tag}", "granular_ledger_omits_author_role", ",".join(sorted(missing_author_roles)))
@@ -1775,6 +1866,12 @@ def _account_author_specialist_and_local_retries(
             mlist = ",".join(f"{p}/{m}" for p, m in sorted(missing_author_models))
             author_acc.add_actual_unknown(f"author_models:{head_tag}", "granular_ledger_omits_author_model", mlist)
             author_acc.add_estimate_unknown(f"author_models:{head_tag}", "granular_ledger_omits_author_model", mlist)
+        for inv_k, exp_cnt in sorted((expected.get("author_invocations") or {}).items()):
+            cov_cnt = head_author_invs_covered.get(inv_k, 0)
+            if cov_cnt < exp_cnt:
+                detail = f"{inv_k[0]}:{inv_k[1]}/{inv_k[2]}:{cov_cnt}/{exp_cnt}"
+                author_acc.add_actual_unknown(f"author_invocations:{head_tag}:{inv_k[0]}", "granular_ledger_omits_author_invocation", detail)
+                author_acc.add_estimate_unknown(f"author_invocations:{head_tag}:{inv_k[0]}", "granular_ledger_omits_author_invocation", detail)
 
         missing_spec_roles = expected["spec_roles"] - head_spec_roles_covered
         if missing_spec_roles:
@@ -1787,13 +1884,19 @@ def _account_author_specialist_and_local_retries(
             mlist = ",".join(f"{p}/{m}" for p, m in sorted(missing_spec_models))
             specialist_acc.add_actual_unknown(f"specialist_models:{head_tag}", "granular_ledger_omits_specialist_model", mlist)
             specialist_acc.add_estimate_unknown(f"specialist_models:{head_tag}", "granular_ledger_omits_specialist_model", mlist)
+        for inv_k, exp_cnt in sorted((expected.get("spec_invocations") or {}).items()):
+            cov_cnt = head_spec_invs_covered.get(inv_k, 0)
+            if cov_cnt < exp_cnt:
+                detail = f"{inv_k[0]}:{inv_k[1]}/{inv_k[2]}:{cov_cnt}/{exp_cnt}"
+                specialist_acc.add_actual_unknown(f"specialist_invocations:{head_tag}:{inv_k[0]}", "granular_ledger_omits_specialist_invocation", detail)
+                specialist_acc.add_estimate_unknown(f"specialist_invocations:{head_tag}:{inv_k[0]}", "granular_ledger_omits_specialist_invocation", detail)
         if expected["spec_passes"] > head_spec_passes_covered:
             specialist_acc.add_actual_unknown(f"specialist_passes:{head_tag}", "granular_ledger_omits_review_pass")
             specialist_acc.add_estimate_unknown(f"specialist_passes:{head_tag}", "granular_ledger_omits_review_pass")
         if expected["failed"] > head_failed:
             retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
             retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
-        elif expected.get("attempt_history_unavailable") and head_failed == 0:
+        if expected.get("attempt_history_unavailable"):
             retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
             retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
 
@@ -2616,47 +2719,12 @@ def _account_ci_and_ci_retries(
         e_dt = _parse_ts(run.get("completed_at"))
         conclusion = str(run.get("conclusion") or "").lower()
 
-        # Parse authoritative explicit billing charges BEFORE skipped or clock-skew checks.
+        # Parse authoritative explicit billing charges and resolve effective billing mode BEFORE early returns!
         explicit_usd = (
             _to_nonneg_decimal(meta["actual_usd"], f"ci_billing[{cid}].actual_usd")
             if (meta and meta.get("actual_usd") is not None)
             else None
         )
-
-        if conclusion == "skipped":
-            if explicit_usd is not None and explicit_usd > 0:
-                target_acc.add_actual(explicit_usd, "private_ci_billing")
-                target_acc.add_estimate_unknown(label, "skipped_check_run_with_explicit_charge")
-            else:
-                target_acc.add_actual(Decimal("0"), "skipped_check_run")
-                target_acc.add_estimate(Decimal("0"), Decimal("0"), Decimal("0"), basis="ci_runner_rate", source="skipped_check_run")
-            return
-
-        if not is_actions:
-            external_ci_runs += 1
-
-        billable_min: int | None = None
-        minutes_from_private = False
-        if meta and meta.get("billable_minutes") is not None:
-            billable_min = _to_nonneg_int(meta["billable_minutes"], f"ci_billing[{cid}].billable_minutes")
-            minutes_from_private = True
-            used_private_ci_minutes = True
-        elif s_dt is not None and e_dt is not None:
-            if e_dt < s_dt:
-                clock_skew_runs += 1
-                if explicit_usd is not None and explicit_usd > 0:
-                    target_acc.add_actual(explicit_usd, "private_ci_billing")
-                else:
-                    target_acc.add_actual_unknown(label, "ci_clock_skew_negative_duration")
-                target_acc.add_estimate_unknown(label, "ci_clock_skew_negative_duration")
-                return
-            delta_sec = Decimal(str((e_dt - s_dt).total_seconds()))
-            total_wall_seconds += delta_sec
-            billable_min = math.ceil(float(delta_sec) / 60.0) if delta_sec > 0 else 0
-
-        if billable_min is not None:
-            total_billable_minutes += billable_min
-
         # GitHub Actions defaults apply ONLY to verified GitHub Actions check runs!
         runner_os = str((meta or {}).get("runner_os") or (ci_cfg["default_runner_os"] if is_actions else UNKNOWN)).strip().lower()
         runner_tier = str((meta or {}).get("runner_tier") or (ci_cfg["default_runner_tier"] if is_actions else UNKNOWN)).strip().lower()
@@ -2669,22 +2737,74 @@ def _account_ci_and_ci_retries(
             elif repo_private is True and ci_cfg["private_repo_plan_mode"] != UNKNOWN:
                 eff_mode = ci_cfg["private_repo_plan_mode"]
 
-        # 1. Actual incremental spend & subscription usage (never fabricate actual USD from rate estimates!)
-        if explicit_usd is not None and explicit_usd > 0:
-            target_acc.add_actual(explicit_usd, "private_ci_billing")
+        def _reconcile_positive_invoice_sub(b_min: int | None, min_priv: bool) -> None:
             if eff_mode == "subscription":
-                if billable_min is not None:
+                if b_min is not None:
                     target_acc.add_subscription(
                         mode="subscription",
                         provider=app_slug or "github-actions",
                         requests=1,
-                        runner_minutes=Decimal(billable_min),
-                        minutes_private=minutes_from_private,
+                        runner_minutes=Decimal(b_min),
+                        minutes_private=min_priv,
                     )
                 else:
                     target_acc.mark_subscription_unknown(label, "ci_subscription_minutes_unavailable")
             elif eff_mode == UNKNOWN:
                 target_acc.mark_subscription_unknown(label, "ci_subscription_usage_unknown")
+
+        if conclusion == "skipped":
+            if explicit_usd is not None and explicit_usd > 0:
+                skip_min: int | None = None
+                skip_priv = False
+                if meta and meta.get("billable_minutes") is not None:
+                    skip_min = _to_nonneg_int(meta["billable_minutes"], f"ci_billing[{cid}].billable_minutes")
+                    skip_priv = True
+                    used_private_ci_minutes = True
+                    total_billable_minutes += skip_min
+                target_acc.add_actual(explicit_usd, "private_ci_billing")
+                _reconcile_positive_invoice_sub(skip_min, skip_priv)
+                target_acc.add_estimate_unknown(label, "skipped_check_run_with_explicit_charge")
+            else:
+                target_acc.add_actual(Decimal("0"), "skipped_check_run")
+                target_acc.add_estimate(Decimal("0"), Decimal("0"), Decimal("0"), basis="ci_runner_rate", source="skipped_check_run")
+            return
+
+        if not is_actions:
+            external_ci_runs += 1
+
+        # Accumulate valid wall-clock duration INDEPENDENTLY of whether private billable_minutes is supplied!
+        has_clock_skew = bool(s_dt is not None and e_dt is not None and e_dt < s_dt)
+        delta_sec: Decimal | None = None
+        if s_dt is not None and e_dt is not None and not has_clock_skew:
+            delta_sec = Decimal(str((e_dt - s_dt).total_seconds()))
+            total_wall_seconds += delta_sec
+
+        billable_min: int | None = None
+        minutes_from_private = False
+        if meta and meta.get("billable_minutes") is not None:
+            billable_min = _to_nonneg_int(meta["billable_minutes"], f"ci_billing[{cid}].billable_minutes")
+            minutes_from_private = True
+            used_private_ci_minutes = True
+        elif has_clock_skew:
+            clock_skew_runs += 1
+            if explicit_usd is not None and explicit_usd > 0:
+                target_acc.add_actual(explicit_usd, "private_ci_billing")
+                _reconcile_positive_invoice_sub(None, False)
+            else:
+                target_acc.add_actual_unknown(label, "ci_clock_skew_negative_duration")
+                target_acc.mark_subscription_unknown(label, "ci_clock_skew_negative_duration")
+            target_acc.add_estimate_unknown(label, "ci_clock_skew_negative_duration")
+            return
+        elif delta_sec is not None:
+            billable_min = math.ceil(float(delta_sec) / 60.0) if delta_sec > 0 else 0
+
+        if billable_min is not None:
+            total_billable_minutes += billable_min
+
+        # 1. Actual incremental spend & subscription usage (never fabricate actual USD from rate estimates!)
+        if explicit_usd is not None and explicit_usd > 0:
+            target_acc.add_actual(explicit_usd, "private_ci_billing")
+            _reconcile_positive_invoice_sub(billable_min, minutes_from_private)
         elif eff_mode == "public_free" and is_actions:
             target_acc.add_actual(Decimal("0"), "public_actions_runner")
         elif eff_mode == "subscription":
@@ -2724,14 +2844,26 @@ def _account_ci_and_ci_retries(
             target_acc.add_actual_unknown(label, reason)
             target_acc.mark_subscription_unknown(label, "ci_subscription_usage_unknown")
 
-        # 2. Equivalent API / runner rate estimate
-        rate = ci_cfg["rates_per_minute"].get(runner_os) if (is_actions or meta is not None) else None
+        # 2. Equivalent API / runner rate estimate (Actions default rates apply ONLY to GitHub Actions!)
+        explicit_rate = (
+            _to_nonneg_decimal(meta["rate_per_minute"], f"ci_billing[{cid}].rate_per_minute")
+            if (meta and meta.get("rate_per_minute") is not None)
+            else None
+        )
+        if explicit_rate is not None:
+            rate = explicit_rate
+            est_src = "private_ci_billing"
+        elif is_actions:
+            rate = ci_cfg["rates_per_minute"].get(runner_os)
+            est_src = "private_pricing_config"
+        else:
+            rate = None
+            est_src = "private_ci_billing"
         if billable_min is not None and rate is not None:
             est = Decimal(billable_min) * rate
-            est_src = "private_ci_billing" if meta is not None else "private_pricing_config"
             target_acc.add_estimate(est, est, est, basis="ci_runner_rate", source=est_src)
         else:
-            if not is_actions and meta is None:
+            if not is_actions and explicit_rate is None:
                 reason = "external_ci_app_rate_unknown"
             elif billable_min is None:
                 reason = "ci_duration_unavailable"
