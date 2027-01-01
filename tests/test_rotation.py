@@ -547,10 +547,22 @@ class Rotation(unittest.TestCase):
         self.assertTrue(calls[-1].startswith("<!-- mv2sa-rotation-blocked:"))
         self.assertNotIn("models", out)
 
-    def test_rotation_requires_verified_sender_capacity_and_scope(self):
+    def test_rotation_defers_missing_capacity_without_a_permanent_hold(self):
         for case in (
-            {"policy": {"qualified": {}}}, {"policy": {"coveredUntil": {"sourcery": "2020-01-01"}}},
+            {"policy": {"coveredUntil": {"sourcery": "2020-01-01"}}},
+            {"policy": {"qualified": {}}},
             {"targetRepo": "remote", "appSlug": "spell-decomposer"},
+        ):
+            with self.subTest(case=case):
+                calls, out = self.run_route("sourcery", central=True, **case)
+                self.assertEqual(calls, ["reviewer:copilot"])
+                self.assertIn("unavailable", out["error"])
+                self.assertNotIn("models", out)
+        calls, _ = self.run_route("sourcery", central=True)
+        self.assertEqual(calls.count("sourcery-review"), 1)
+
+    def test_rotation_requires_verified_scope(self):
+        for case in (
             {"path": ".github/workflows/ci.yml"}, {"path": "CONTRIBUTING.md"},
             {"path": "policy/catalog.json"},
         ):

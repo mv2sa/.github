@@ -552,7 +552,7 @@ jobs:
             if (central && policy.canaryPr && !['trivial','low'].includes(risk))
               return await block('The selected PR is outside the low-risk canary scope.');
             if (!selected || !Number.isFinite(pool[selected]) || pool[selected] <= 0)
-              return await block('Secondary coverage unavailable. Do not substitute another reviewer.');
+              throw Error('Secondary coverage unavailable. Do not substitute another reviewer.');
             const marker = `<!-- mv2sa-dispatch:${seed}:${selected}:${revision} -->`;
             const attempts = botComments.filter(c => c.body.startsWith(marker));
             if (central && records.length && previous.length && !notes.some(c => c.body.startsWith(dispatchPrefix)))
