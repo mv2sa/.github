@@ -113,7 +113,7 @@
       "follow_up_escapes": {"7d": 0, "30d": null, "90d": null}
     },
     {
-      "repo": "mv2sa/gaia-terrarium-tracker",
+      "repo": "mv2sa/openchamber-agent-task-timeline",
       "pr_number": 301,
       "created_at": "2027-01-28T16:00:00Z",
       "eligible_start_at": "2027-01-28T16:00:00Z",

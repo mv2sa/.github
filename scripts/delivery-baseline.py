@@ -35,6 +35,7 @@ RECORD_KIND = "delivery_baseline"
 COLLECTION_EVIDENCE_TRUST_VERSION = 2
 UNKNOWN = "unknown"
 PRIOR_CHECKS_CAP = 15
+PROVENANCE_RUN_LOOKUP_CAP = 100
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
 
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]+$")
@@ -662,6 +663,10 @@ def extract_authorship(
         },
         "coarse_tokens_present": False,
         "claimed_revisions_count": 0,
+        "context_status": "absent",
+        "context_digest": None,
+        "context_witness_status": "not_applicable",
+        "context": None,
     }
 
     if unterminated or body_meta["status"] != "present" or len(blocks) != 1:
@@ -696,6 +701,73 @@ def extract_authorship(
             "detail": None,
         })
         return base_out, []
+
+    core_current = payload.get("current") if isinstance(payload.get("current"), dict) else {}
+    raw_context_revisions = payload.get("revisions")
+    expected_context_revisions: dict[str, str] = {}
+    core_revisions_valid = isinstance(raw_context_revisions, list) and len(raw_context_revisions) <= 64
+    if core_revisions_valid:
+        for item in raw_context_revisions:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("head_sha"), str)
+                or not REV.SHA_RE.fullmatch(item["head_sha"])
+                or not REV._context_timestamp(item.get("recorded_at"))
+                or item["head_sha"] in expected_context_revisions
+            ):
+                core_revisions_valid = False
+                break
+            expected_context_revisions[item["head_sha"]] = item["recorded_at"]
+    context_meta = REV.body_provenance_context(pr_body)
+    if context_meta["status"] == "present":
+        core_head = core_current.get("head_sha")
+        core_recorded_at = core_current.get("recorded_at")
+        if not core_revisions_valid:
+            context_meta = {
+                "status": "invalid",
+                "digest": None,
+                "payload": None,
+                "errors": ["context cannot be joined to valid pr-provenance:v1 revision snapshots"],
+            }
+        elif (
+            not isinstance(core_head, str)
+            or not REV.SHA_RE.fullmatch(core_head)
+            or core_head != pr_head_sha
+            or not REV._context_timestamp(core_recorded_at)
+        ):
+            context_meta = {
+                "status": "invalid",
+                "digest": None,
+                "payload": None,
+                "errors": ["context cannot be joined to a valid pr-provenance:v1 current snapshot"],
+            }
+        else:
+            context_errors = REV.validate_provenance_context(
+                context_meta["payload"],
+                expected_head_sha=core_head,
+                expected_recorded_at=core_recorded_at,
+                expected_revision_records=expected_context_revisions,
+            )
+            if context_errors:
+                context_meta = {
+                    "status": "invalid",
+                    "digest": None,
+                    "payload": None,
+                    "errors": context_errors,
+                }
+    base_out["context_status"] = context_meta["status"]
+    base_out["context_digest"] = context_meta["digest"]
+    if context_meta["status"] == "present":
+        base_out["context_witness_status"] = "author_claimed_unwitnessed"
+        base_out["context"] = context_meta["payload"]
+    elif context_meta["status"] not in ("absent",):
+        base_out["context_witness_status"] = "invalid"
+        missing_data.append({
+            "section": "authorship",
+            "field": "pr_provenance_context_v1",
+            "reason": f"context_block_{context_meta['status']}",
+            "detail": None,
+        })
 
     if has_privacy_leak(payload):
         missing_data.append({
@@ -1251,6 +1323,7 @@ def collect_review_evidence_from_payloads(
         head=head_sha,
         baseRef=base_ref,
         baseSha=base_sha,
+        createdAt=pr.get("created_at"),
         commits=pr.get("commits"),
         labels=[
             lbl["name"]
@@ -3827,6 +3900,26 @@ def record_digest(record: dict[str, Any]) -> str:
         for k, v in record.items()
         if k not in ("record_digest", "collected_at", "first_observed_at", "last_observed_at", "source_watermark")
     }
+    authorship = stable.get("authorship")
+    if isinstance(authorship, dict) and (
+        authorship.get("context_status") == "absent"
+        and authorship.get("context_digest") is None
+        and authorship.get("context_witness_status") == "not_applicable"
+        and authorship.get("context") is None
+    ):
+        authorship = dict(authorship)
+        for key in ("context_status", "context_digest", "context_witness_status", "context"):
+            authorship.pop(key, None)
+        stable["authorship"] = authorship
+    verification = stable.get("verification")
+    hosted = verification.get("hosted_workflow_revision_evidence") if isinstance(verification, dict) else None
+    if (
+        isinstance(hosted, dict)
+        and hosted == {"trust": "platform_verified", "status": "unknown", "revisions": []}
+    ):
+        verification = dict(verification)
+        verification.pop("hosted_workflow_revision_evidence", None)
+        stable["verification"] = verification
     return REV.digest12(stable)
 
 
@@ -3838,6 +3931,8 @@ def build_delivery_record(
     reviews: list[dict[str, Any]],
     comments: list[dict[str, Any]],
     statuses: list[dict[str, Any]],
+    statuses_head_sha: str | None = None,
+    workflow_run_metadata: list[dict[str, Any]] | None = None,
     issue_events: list[dict[str, Any]] | None = None,
     timeline_events: list[dict[str, Any]] | None = None,
     check_runs: list[dict[str, Any]] | None = None,
@@ -3887,7 +3982,29 @@ def build_delivery_record(
     # 1. Deduplicate all incoming event/entity lists before joining.
     d_reviews, dup_reviews = dedupe_reviews(reviews or [])
     d_comments, dup_comments = dedupe_comments(comments or [])
-    d_statuses, dup_statuses = dedupe_statuses(statuses or [])
+    raw_head = pr.get("head")
+    status_expected_head = raw_head.get("sha") if isinstance(raw_head, dict) else None
+    endpoint_mismatch = statuses_head_sha is not None and (
+        not isinstance(statuses_head_sha, str)
+        or not REV.SHA_RE.fullmatch(statuses_head_sha)
+        or not isinstance(status_expected_head, str)
+        or not REV.SHA_RE.fullmatch(status_expected_head)
+        or statuses_head_sha.lower() != status_expected_head.lower()
+    )
+    if endpoint_mismatch:
+        statuses_available = False
+        missing_data.append({
+            "section": "verification",
+            "field": "commit_statuses",
+            "reason": "endpoint_head_mismatch",
+            "detail": None,
+        })
+    bound_statuses = (
+        []
+        if endpoint_mismatch
+        else REV.bind_statuses_to_head(statuses or [], statuses_head_sha, status_expected_head)
+    )
+    d_statuses, dup_statuses = dedupe_statuses(bound_statuses)
     d_checks, dup_checks = dedupe_check_runs(check_runs or [])
     d_commits, dup_commits = dedupe_commits(commits or [])
     d_events, dup_events = dedupe_events(issue_events or [], timeline_events or [])
@@ -4098,6 +4215,33 @@ def build_delivery_record(
         statuses_available=statuses_available,
         missing_data=missing_data,
     )
+    hosted_base_ref = pr_base_ref
+    if terminal_cutoff is not None and any(
+        event.get("event") == "base_ref_changed"
+        and (event_at := parse_ts(_event_timestamp(event))) is not None
+        and event_at > terminal_cutoff
+        for event in d_events
+    ):
+        hosted_base_ref = None
+    hosted_workflow_revisions = REV.hosted_workflow_revisions(
+        d_statuses,
+        pr_head_sha,
+        repo=repo,
+        run_metadata=workflow_run_metadata or [],
+        number=number,
+        base_ref=hosted_base_ref,
+        pr_created_at=pr.get("created_at"),
+        cutoff=fmt_ts(terminal_cutoff) if terminal_cutoff is not None else None,
+        endpoint_sha=statuses_head_sha,
+    )
+    verification_section["hosted_workflow_revision_evidence"] = {
+        "trust": "platform_verified",
+        "status": "present" if hosted_workflow_revisions else "unknown",
+        "revisions": [
+            {**revision, "repo": repo}
+            for revision in hosted_workflow_revisions
+        ],
+    }
 
     # Strip internal-only check specs from serialized policy section after verification consumes them.
     policy_section.pop("_required_check_specs", None)
@@ -4763,13 +4907,46 @@ def collect_pr_live(
     head_sha = (pr.get("head") or {}).get("sha")
     statuses: list[dict[str, Any]] = []
     statuses_available = False
+    statuses_head_sha: str | None = None
     if isinstance(head_sha, str) and SHA_RE.fullmatch(head_sha):
         st_data, st_err = _gh_api_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100", paginate=True)
         if st_err is not None:
             endpoint_errors.append({"section": "verification", "field": "commit_statuses", **st_err})
         else:
-            statuses = st_data or []
+            statuses = [dict(status) for status in (st_data or []) if isinstance(status, dict)]
+            statuses_head_sha = head_sha
             statuses_available = True
+
+    workflow_run_metadata: list[dict[str, Any]] = []
+    if statuses_available and statuses_head_sha:
+        candidate_statuses = REV.bind_statuses_to_head(statuses, statuses_head_sha, head_sha)
+        terminal_run_cutoff = parse_ts(pr.get("merged_at")) or parse_ts(pr.get("closed_at"))
+        workflow_run_ids = REV.hosted_workflow_run_ids(
+            candidate_statuses,
+            head_sha,
+            repo,
+            number=number,
+            base_ref=(pr.get("base") or {}).get("ref"),
+            pr_created_at=pr.get("created_at"),
+            cutoff=fmt_ts(terminal_run_cutoff) if terminal_run_cutoff is not None else None,
+        )
+        if len(workflow_run_ids) > PROVENANCE_RUN_LOOKUP_CAP:
+            endpoint_errors.append({
+                "section": "verification",
+                "field": "hosted_workflow_runs",
+                "reason": "run_metadata_truncated",
+                "detail": f"fetched={PROVENANCE_RUN_LOOKUP_CAP} total_candidates={len(workflow_run_ids)}",
+            })
+        for run_id in workflow_run_ids[:PROVENANCE_RUN_LOOKUP_CAP]:
+            run_data, run_err = _gh_api_json(f"repos/{repo}/actions/runs/{run_id}")
+            if run_err is not None or not isinstance(run_data, dict):
+                endpoint_errors.append({
+                    "section": "verification",
+                    "field": f"hosted_workflow_run:{run_id}",
+                    **(run_err or {"reason": "invalid_json"}),
+                })
+            else:
+                workflow_run_metadata.append(run_data)
 
     resolved_central = central_reviewer
     if resolved_central is None:
@@ -4859,6 +5036,8 @@ def collect_pr_live(
         reviews=reviews or [],
         comments=comments or [],
         statuses=statuses,
+        statuses_head_sha=statuses_head_sha,
+        workflow_run_metadata=workflow_run_metadata,
         issue_events=issue_events or [],
         timeline_events=timeline_events or [],
         check_runs=all_check_runs,
@@ -4934,6 +5113,9 @@ def build_from_snapshot(
         reviews=snapshot.get("reviews") if isinstance(snapshot.get("reviews"), list) else [],
         comments=snapshot.get("comments") if isinstance(snapshot.get("comments"), list) else [],
         statuses=snapshot.get("statuses") if isinstance(snapshot.get("statuses"), list) else [],
+        statuses_head_sha=snapshot.get("statuses_head_sha") if isinstance(snapshot.get("statuses_head_sha"), str) else None,
+        workflow_run_metadata=snapshot.get("workflow_run_metadata")
+        if isinstance(snapshot.get("workflow_run_metadata"), list) else [],
         issue_events=snapshot.get("issue_events") if isinstance(snapshot.get("issue_events"), list) else [],
         timeline_events=snapshot.get("timeline_events") if isinstance(snapshot.get("timeline_events"), list) else [],
         check_runs=snapshot.get("check_runs") if isinstance(snapshot.get("check_runs"), list) else [],

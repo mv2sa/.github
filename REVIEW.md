@@ -111,6 +111,16 @@ enrollment; remove incompatible callers from the audited tree and drain
 overlapping jobs before cutover. Audit vendor settings and external callers too;
 the workflow tree covers only the repository's tracked Actions callers.
 
+Central discovery loads [`scripts/central-review-routing.cjs`](scripts/central-review-routing.cjs)
+from `mv2sa/.github` at `github.workflow_sha`, the exact commit that supplied
+the central workflow. The pinned checkout uses the discovery job's existing
+read-only token, persists no credentials and runs before minting the App token.
+If the source cannot be loaded, discovery fails without dispatching reviews.
+The workflow and helper ship and roll back together; revert the extraction
+commit to restore the inline decisions. Central discovery is a standalone
+workflow, so this dependency does not affect any reusable caller pin or the
+[caller compatibility catalog](policy/workflow-compatibility.json).
+
 ### Protect central credentials before enrollment
 
 Create `central-review` in `mv2sa/.github` with a selected deployment **branch**

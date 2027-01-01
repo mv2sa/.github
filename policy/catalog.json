@@ -199,15 +199,6 @@
     "mv2sa/agent-toolkit-companion": {
       "category": "extensions"
     },
-    "mv2sa/gaia-terrarium-tracker": {
-      "category": "applications",
-      "exceptions": {
-        "checks": {
-          "required_contexts": ["Public PR feedback (advisory)", "mv2sa/review-gate"]
-        },
-        "reviewers": {"per_repo_review": {"mode": "manual_caller"}}
-      }
-    },
     "mv2sa/mv2sa": {
       "category": "profile"
     },
@@ -238,6 +229,10 @@
     "mv2sa/farmersMarketFinder": {
       "category": "retired",
       "reason": "archived"
+    },
+    "mv2sa/gaia-terrarium-tracker": {
+      "category": "retired",
+      "reason": "retired from prospective observation"
     },
     "mv2sa/iceSlider": {
       "category": "retired",

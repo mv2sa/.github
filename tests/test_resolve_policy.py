@@ -460,7 +460,6 @@ class ResolvePolicyTests(unittest.TestCase):
                 "mv2sa/.github",
                 "mv2sa/agent-toolkit",
                 "mv2sa/agent-toolkit-companion",
-                "mv2sa/gaia-terrarium-tracker",
                 "mv2sa/mv2sa",
                 "mv2sa/omos-queues",
                 "mv2sa/openchamber-agent-task-timeline",
@@ -482,7 +481,7 @@ class ResolvePolicyTests(unittest.TestCase):
 
         self.assertEqual(catalog["repositories"]["mv2sa/.github"]["category"], "infrastructure")
         self.assertEqual(
-            catalog["repositories"]["mv2sa/gaia-terrarium-tracker"]["category"], "applications"
+            catalog["retired_repositories"]["mv2sa/gaia-terrarium-tracker"]["category"], "retired"
         )
         self.assertEqual(catalog["repositories"]["mv2sa/mv2sa"]["category"], "profile")
         extensions = [
@@ -495,12 +494,6 @@ class ResolvePolicyTests(unittest.TestCase):
         self.assertTrue(github["pins"]["allow_local"])
         self.assertEqual(github["reviewers"]["review_gate"]["effective_mode"], "disabled")
         self.assertEqual(github["reviewers"]["per_repo_review"]["mode"], "rotation_caller")
-        gaia = policy["repositories"]["mv2sa/gaia-terrarium-tracker"]
-        self.assertEqual(
-            gaia["checks"]["required_contexts"],
-            ["Public PR feedback (advisory)", "mv2sa/review-gate"],
-        )
-        self.assertEqual(gaia["reviewers"]["per_repo_review"]["mode"], "manual_caller")
         profile = policy["repositories"]["mv2sa/mv2sa"]
         self.assertFalse(profile["protection"]["pull_request_required"])
         self.assertEqual(profile["reviewers"]["review_gate"]["effective_mode"], "disabled")
