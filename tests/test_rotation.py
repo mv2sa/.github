@@ -489,6 +489,20 @@ class Rotation(unittest.TestCase):
         self.assertEqual(low["models"], "openrouter/~z-ai/glm-latest:free,azure/gpt-6.2-sol#xhigh")
         self.assertEqual(self.run_route("azure","openai"),self.run_route("azure","openai"))
 
+    def test_credential_paths_exclude_hosted_and_free_routes(self):
+        for path in ("src/oauth.js", "src/RBAC.ts", "src/token.py", "src/secrets.yml"):
+            for paths in ({"path": path}, {"path": "docs/reference.md", "renamedFrom": path}):
+                with self.subTest(paths=paths):
+                    calls, out = self.run_route("azure", "openrouter", "sourcery", **paths)
+                    self.assertEqual(out.get("models"), "azure/gpt-6.2-sol#xhigh")
+                    self.assertNotIn("sourcery-review", calls)
+                    calls, out = self.run_route("azure", "sourcery", central=True,
+                                                policy={"canaryPr": 1}, **paths)
+                    self.assertNotIn("models", out)
+                    self.assertIn("outside the low-risk canary scope", calls[-1])
+        for path in ("src/tokenizer.py", "src/secretary.py"):
+            self.assertIn("sourcery-review", self.run_route("sourcery", path=path)[0])
+
     def test_central_resumes_only_before_a_dispatch_claim_on_initial_revision(self):
         calls, _ = self.run_route("sourcery", central=True)
         self.assertEqual(calls.count("sourcery-review"), 1)

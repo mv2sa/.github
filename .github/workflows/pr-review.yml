@@ -331,7 +331,8 @@ jobs:
               (sensitiveRe && sensitiveRe.test(p)) || /^(policy\/|REVIEW\.md$|OBSERVATION_PROTOCOL\.md$)/i.test(p));
             const hasHighRiskLabel = labels => labels.some(l => ['security','risk:high'].includes(l.name.toLowerCase()));
             const high = sensitive || hasHighRiskLabel(pr.labels) || paths.some(p =>
-              /(^|\/)(\.github|infra|auth|permissions|migration|schema|billing|security|deploy|concurrency|crypto|storage|api|database)/i.test(p));
+              /(^|\/)(\.github|infra|auth|permissions|migration|schema|billing|security|deploy|concurrency|crypto|storage|api|database)/i.test(p) ||
+              /(^|\/)(oauth|rbac|token(?!i[sz])|secret(?!ar))/i.test(p));
             const risk = high ? 'high' : paths.every(p => /^(docs\/|[^/]+\.md$)/i.test(p)) ? 'trivial'
               : files.length >= 5 || files.reduce((total, file) => total + file.additions + file.deletions, 0) >= 200
                 ? 'medium' : 'low';
