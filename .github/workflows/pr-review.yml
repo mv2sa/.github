@@ -1541,6 +1541,8 @@ jobs:
 
           all_paths = []
           head_paths = []
+          deleted_paths = []
+          rename_pairs = []
           i = 0
           while i < len(tokens):
               status = tokens[i]
@@ -1551,28 +1553,64 @@ jobs:
                   i += 2
                   all_paths.extend([old_p, new_p])
                   head_paths.append(new_p)
+                  if status.startswith("R"):
+                      rename_pairs.append((old_p, new_p))
               else:
                   p = tokens[i]
                   i += 1
                   all_paths.append(p)
-                  if not status.startswith("D"):
-                      head_paths.append(p)
+                   if not status.startswith("D"):
+                       head_paths.append(p)
+                   else:
+                      deleted_paths.append(p)
 
           unique_paths = sorted(set(all_paths))
           (ctx / "changed-paths.json").write_text(json.dumps(unique_paths, ensure_ascii=False, indent=2), encoding="utf-8")
           (ctx / "changed-paths.txt").write_text("\n".join(unique_paths) + "\n", encoding="utf-8")
 
+          def safe_relative_path(rel):
+              return bool(rel) and not rel.startswith("/") and ".." not in pathlib.PurePosixPath(rel).parts
+
+          def reviewable_blob(content):
+              if len(content) > 1_000_000 or b"\x00" in content:
+                  return False
+              try:
+                  content.decode("utf-8")
+              except UnicodeDecodeError:
+                  return False
+              return True
+
+          materialized_paths = set()
           for rel in sorted(set(head_paths)):
-              if not rel or rel.startswith("/") or ".." in pathlib.PurePosixPath(rel).parts:
+              if not safe_relative_path(rel):
                   continue
               target = (head_root / rel).resolve()
               if not str(target).startswith(str(head_root) + os.sep):
                   continue
               res = subprocess.run(["git", "show", f"{head_sha}:{rel}"], capture_output=True)
-              if res.returncode != 0 or len(res.stdout) > 1_000_000 or b"\x00" in res.stdout[:8192]:
+              if res.returncode != 0 or not reviewable_blob(res.stdout):
                   continue
               target.parent.mkdir(parents=True, exist_ok=True)
               target.write_bytes(res.stdout)
+              materialized_paths.add(rel)
+
+          # Deleted text files are represented completely in pr.patch, so admit them only
+          # when their pinned base content is readable, text, and within the context limit.
+          for rel in deleted_paths:
+              if not safe_relative_path(rel):
+                  continue
+              res = subprocess.run(["git", "show", f"{base_sha}:{rel}"], capture_output=True)
+              if res.returncode == 0 and reviewable_blob(res.stdout):
+                  materialized_paths.add(rel)
+
+          for old_path, new_path in rename_pairs:
+              if safe_relative_path(old_path) and new_path in materialized_paths:
+                  materialized_paths.add(old_path)
+
+          (ctx / "reviewable-paths.json").write_text(
+              json.dumps(sorted(materialized_paths), ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
           PY
 
       - name: Check immutable trust-boundary paths
@@ -2459,6 +2497,7 @@ jobs:
           - \`pr.md\` and \`pr.json\`: PR metadata, description, comments, and prior reviews
           - \`prior-reviews.json\` and \`commenter-permissions.json\`: structured JSON records of prior \`/review\` rounds, follow-up comments (each with workflow-verified \`verifiedMaintainer\` boolean and \`verifiedRole\`), and verified repository permission status per commenter login
           - \`pr.patch\` and \`changed-paths.txt\`: immutable cumulative diff and changed paths for HEAD \`${REVIEW_HEAD_SHA}\`
+          - \`reviewable-paths.json\`: changed paths whose pinned text content is available in the read-only review context
           - \`delta.patch\` and \`delta-paths.txt\`: author changes since prior reviewed HEAD \`${PRIOR_HEAD_SHA:-none}\` (excludes unrelated base-branch commits)
           - \`base-sync-base.patch\`: complete base-branch diff since the prior reviewed base whenever the base branch advanced (populated for both \`base-sync\` and \`delta\` passes when \`baseAdvanced\` is true)
           - \`review-comments.json\`: inline review comments (including automated reviewer comments)
@@ -2468,9 +2507,9 @@ jobs:
 
           Review workflow:
           1. Read \`AGENTS.md\`, \`CONTRIBUTING.md\`, \`.github/PULL_REQUEST_TEMPLATE.md\`, \`docs/agent/review-planning-guide.md\`, \`docs/agent/review-convergence.md\`, \`.github/skills/code-review/SKILL.md\`, and matching \`.github/instructions/*.instructions.md\` from the base checkout (whichever exist). Honor each instruction file's declared path and capability scope—never apply domain rules (such as live-device leak canaries) outside their declared trust boundary.
-          2. Read \`.review-context/review-state.json\`, \`sensitive-paths.json\`, \`pr.md\`, \`prior-reviews.json\`, \`commenter-permissions.json\`, \`review-comments.json\`, and the diff/files matching your active mode:
-             - **Sensitive/trust-boundary paths (\`sensitive_hit=${SENSITIVE_HIT}\`):** Always audit matching policy, workflow, and trust-boundary paths substantively alongside the rest of the diff. A sensitive-path match is **never** a technical finding or blocker by itself: the workflow separately enforces a mandatory human approval gate (\`human:tradeoff-review\`). Reserve \`verdict: "needs-changes"\` strictly for concrete P0/P1 technical defects.
-             - **If mode is \`full\`:** Systematically audit **every** changed file/module in \`changed-paths.txt\` (plus surrounding base files). **Do NOT stop at the first blocking defect.** Report **all** concrete blocking defects in this single pass, grouping repeated patterns by **defect class** and listing every affected sibling \`path:line\` so the author can resolve the entire class in one commit.
+           2. Read \`.review-context/review-state.json\`, \`sensitive-paths.json\`, \`pr.md\`, \`prior-reviews.json\`, \`commenter-permissions.json\`, \`review-comments.json\`, and the diff/files matching your active mode:
+              - **Sensitive/trust-boundary paths (\`sensitive_hit=${SENSITIVE_HIT}\`):** Always audit matching policy, workflow, and trust-boundary paths substantively alongside the rest of the diff. A sensitive-path match is **never** a technical finding or blocker by itself: the workflow separately enforces a mandatory human approval gate (\`human:tradeoff-review\`). Reserve \`verdict: "needs-changes"\` strictly for concrete P0/P1 technical defects.
+              - **If mode is \`full\`:** Systematically audit every path in \`reviewable-paths.json\` plus the complete \`pr.patch\` and every entry in \`changed-paths.txt\`; use the patch to inspect changes for paths omitted from the reviewable list, but do not claim full-file coverage for omitted or unreadable content. **Do NOT stop at the first blocking defect.** Report **all** concrete blocking defects in this single pass, grouping repeated patterns by **defect class** and listing every affected sibling \`path:line\` so the author can resolve the entire class in one commit.
              - **If mode is \`delta\`:** Focus strictly on (a) verifying every previously reported blocking finding in \`prior-reviews.json\` and \`review-comments.json\` is fixed with regression coverage, (b) auditing \`delta.patch\` (\`delta-paths.txt\`) plus its directly affected callers/callees for regressions or incomplete class fixes, and (c) if \`review-state.json\` shows \`baseAdvanced: true\` (\`base-sync-base.patch\` is non-empty), checking all PR changed files for compatibility regressions against those newly merged base commits (e.g., renamed/removed APIs or changed contracts), even on lines not edited in \`delta.patch\`. **Convergence gate:** do NOT raise new Medium or Low issues on lines unchanged since \`${PRIOR_HEAD_SHA:-none}\` (other than new base-compatibility breakages). Report or escalate any genuinely discovered **Critical or High** security, silent data-loss, safety/welfare, or corruption blocker on an untouched line—and prefix that finding with \`[Missed in earlier round — High/Critical]\`.
              - **If mode is \`base-sync\`:** Prior HEAD \`${PRIOR_HEAD_SHA:-none}\` was already approved and \`${REVIEW_HEAD_SHA}\` is a verified clean sync with \`${BASE_REF}\` with zero author edits outside base. Inspect the complete base diff in \`base-sync-base.patch\` (and affected dependencies in the base checkout) strictly for incompatibilities with the PR's changed files (renamed/removed symbols, changed contracts). Do not re-audit unchanged approved PR logic.
           3. **Strict NO-NITS policy & anti-hallucination verification:**
@@ -3643,6 +3682,7 @@ jobs:
               benchmarkMode = false,
               rotationMode = false,
               handledCommentId = 0,
+              reviewedPaths = null,
             }) => {
               const s = provenance?.succeeded;
               if (!s || typeof s.provider !== "string" || typeof s.model !== "string") {
@@ -3746,6 +3786,9 @@ jobs:
                 ...(benchmarkMode ? { benchmark: true } : {}),
                 round: reviewRound,
                 mode: reviewMode,
+                ...(reviewMode === "full" && Array.isArray(reviewedPaths)
+                  ? { reviewedPaths }
+                  : {}),
                 succeededModel: `${s.provider}/${s.model}`,
               })} -->`;
               const findingsMarkerFor = (status, findings) => `<!-- pr-review-findings:v1 ${safeJson({
@@ -3788,11 +3831,26 @@ jobs:
               reviewFindings,
               } = extractInlineAnnotations(bodyWithoutMarker, meta.verdict);
             let changedPathsSet = new Set();
+            let reviewedPaths = null;
             try {
               const rawPaths = JSON.parse(fs.readFileSync(".review-context/changed-paths.json", "utf8"));
               if (Array.isArray(rawPaths)) changedPathsSet = new Set(rawPaths);
             } catch {
               changedPathsSet = new Set();
+            }
+            if (reviewMode === "full") {
+              try {
+                const rawReviewedPaths = JSON.parse(
+                  fs.readFileSync(".review-context/reviewable-paths.json", "utf8"),
+                );
+                if (Array.isArray(rawReviewedPaths)) {
+                  reviewedPaths = [...new Set(rawReviewedPaths.filter(
+                    (filePath) => typeof filePath === "string" && changedPathsSet.has(filePath),
+                  ))].sort();
+                }
+              } catch {
+                reviewedPaths = [];
+              }
             }
             const linkedBody = linkifyFileLineCitations(bodyNoInline, {
               owner,
@@ -3823,6 +3881,7 @@ jobs:
                benchmarkMode: process.env.BENCHMARK_MODE === "true",
                rotationMode: process.env.ROTATE === "true",
               handledCommentId: Number(process.env.HANDLED_COMMENT_ID || 0),
+              reviewedPaths,
             });
 
             // Keep clean rotation and blind-benchmark results advisory so intake never infers owner approval

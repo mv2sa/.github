@@ -10,6 +10,7 @@ collect, reconstruct, report, route = MOD["collect"], MOD["reconstruct"], MOD["r
 body_provenance, digest12, resolve_review_bot = MOD["body_provenance"], MOD["digest12"], MOD["resolve_review_bot"]
 
 H1, H2, BASE = "1" * 40, "2" * 40, "b" * 40
+REVIEW_BOT = "reviewerbot[bot]"
 MERGED = "2026-01-02T00:00:00Z"
 BEFORE, AFTER = "2026-01-01T12:00:00Z", "2026-01-03T00:00:00Z"
 
@@ -28,12 +29,36 @@ def prov(**over):
     return base
 
 
-def comment(cid, meta, provenance, created=BEFORE, user="github-actions[bot]", marker="meta"):
+def comment(cid, meta, provenance, created=BEFORE, user=REVIEW_BOT, marker="meta"):
     lines = ["<h3>Code Review Summary</h3>", "body"]
     if provenance is not None:
         lines.append("<!-- pr-review-provenance:v1 " + (provenance if isinstance(provenance, str) else json.dumps(provenance)) + " -->")
     lines.append(f"<!-- pr-review-{marker} " + (meta if isinstance(meta, str) else json.dumps(meta)) + " -->")
-    return dict(id=cid, created_at=created, user=dict(login=user), body="\n".join(lines))
+    return dict(
+        id=cid, created_at=created, updated_at=created,
+        user=dict(login=user), body="\n".join(lines),
+    )
+
+
+def comment_edit_status_payload(comments):
+    nodes = []
+    for row in comments:
+        last_edited_at = row.get("_graphql_last_edited_at")
+        if last_edited_at is None and row.get("updated_at") != row.get("created_at"):
+            last_edited_at = row.get("updated_at")
+        nodes.append(dict(databaseId=row["id"], lastEditedAt=last_edited_at))
+    return json.dumps([{
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "comments": {
+                        "nodes": nodes,
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    },
+                },
+            },
+        },
+    }])
 
 
 def meta(head=H2, **over):
@@ -45,17 +70,27 @@ def native(rid, head, state="APPROVED", at=BEFORE, body="", login="copilot-pull-
     return dict(id=rid, commit_id=head, state=state, submitted_at=at, body=body, user=dict(login=login, type="Bot"))
 
 
-def run_collect(comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE, inline_comments=()):
+def run_collect(
+    comments, reviews=(), pr_extra=None, review_bot=None, merge_base_sha=BASE, inline_comments=(),
+):
     pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[], state="closed",
               merged_at=MERGED, merge_commit_sha="c" * 40, user=dict(type="User"), body="")
     pr.update(pr_extra or {})
-    with patch("subprocess.check_output", side_effect=[
-        json.dumps(pr),
-        json.dumps([list(reviews)]),
-        json.dumps([list(inline_comments)]),
-        json.dumps([comments]),
-    ]):
-        out = collect("mv2sa/example", 7, review_bot=review_bot)
+    with patch(
+        "subprocess.check_output",
+        side_effect=[
+            json.dumps(pr),
+            json.dumps([list(reviews)]),
+            json.dumps([list(inline_comments)]),
+            json.dumps([comments]),
+            comment_edit_status_payload(comments),
+        ],
+    ):
+        out = collect(
+            "mv2sa/example",
+            7,
+            review_bot=review_bot or REVIEW_BOT,
+        )
     if out.get("merged") and merge_base_sha is not None:
         out["mergeBaseSha"] = merge_base_sha
     return out
@@ -77,6 +112,42 @@ def label(event, name, at):
 
 
 class RouteEvidence(unittest.TestCase):
+    def test_graphql_edit_status_is_authoritative_for_same_second_edits(self):
+        edited = comment(900, meta(), prov())
+        edited["_graphql_last_edited_at"] = BEFORE
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["invalid"][0]["reason"], "edited_publisher_comment")
+
+    def test_base_sync_report_preserves_verdict_without_scope_credit(self):
+        base_sync = comment(
+            901,
+            meta(mode="base-sync", verdict="needs-changes"),
+            prov(mode="base-sync", verdict="needs-changes"),
+        )
+        row = run_collect([base_sync])["evidence"][0]
+        self.assertEqual(row["mode"], "base-sync")
+        self.assertEqual(row["state"], "needs-changes")
+
+    def test_malformed_reviewed_paths_are_rejected(self):
+        for reviewed_paths in (["src/a.py", "src/a.py"], [1], "src/a.py"):
+            with self.subTest(reviewed_paths=reviewed_paths):
+                result = run_collect([
+                    comment(902, meta(reviewedPaths=reviewed_paths), prov())
+                ])
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(result["invalid"][0]["reason"], "malformed_review_meta")
+
+    def test_route_exposes_revision_binding_for_integrity_revalidation(self):
+        result = route(prov(), meta())
+        self.assertEqual(result["revisionBinding"], {
+            "headSha": H2,
+            "baseSha": BASE,
+            "baseRef": "main",
+        })
+        changed = route(prov(base_sha="e" * 40), meta())
+        self.assertEqual(changed["revisionBinding"]["baseSha"], "e" * 40)
+
     def test_fallback_preserves_ordered_attempts_and_requested_effort(self):
         row = run_collect([comment(1, meta(), prov(trigger="copilot_fallback", handled_comment_id=9))])["evidence"][0]
         path = row["route"]
@@ -123,6 +194,63 @@ class RouteEvidence(unittest.TestCase):
         self.assertIsNone(row["route"]["succeeded"])
         self.assertIsNone(row["route"]["declaredModel"])
 
+    def test_malformed_provenance_footer_is_not_treated_as_absent(self):
+        malformed_payloads = (
+            "not-json",
+            '{"head_sha":\n"' + H2 + '"}',
+        )
+        for payload in malformed_payloads:
+            with self.subTest(payload=payload):
+                row = run_collect([comment(1, meta(), payload)])["evidence"][0]
+                self.assertEqual(row["provenance"], "malformed")
+                self.assertEqual(row["route"]["status"], "malformed")
+
+        body = (
+            "<h3>Code Review Summary</h3>\nbody\n"
+            "<!-- pr-review-provenance:v1 not-json -->\n"
+            "<!-- pr-review-meta " + json.dumps(meta()) + " -->"
+        )
+        duplicated = run_collect([{
+            "id": 2,
+            "created_at": BEFORE,
+            "updated_at": BEFORE,
+            "user": {"login": REVIEW_BOT},
+            "body": body,
+        }])["evidence"][0]
+        self.assertEqual(duplicated["provenance"], "malformed")
+
+    def test_shared_actions_comments_are_not_trusted_review_publisher_evidence(self):
+        row = comment(
+            53,
+            meta(),
+            prov(),
+            user="github-actions[bot]",
+        )
+        result = run_collect([row])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [])
+        self.assertEqual(
+            resolve_review_bot("mv2sa/example", "github-actions[bot]"),
+            dict(
+                status="unverified",
+                login=None,
+                source="cli",
+                reason="shared_or_invalid_publisher_identity",
+            ),
+        )
+
+    def test_edited_app_comment_cannot_supply_report_evidence(self):
+        edited = comment(
+            54,
+            meta(head=H1, baseSha="a" * 40),
+            prov(head_sha=H1, base_sha="a" * 40),
+        )
+        edited["updated_at"] = AFTER
+        result = run_collect([edited])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [])
+        self.assertEqual(result["invalid"][0]["reason"], "edited_publisher_comment")
+
     def test_identity_conflict_rejects_provenance_credit_and_retains_declared_model(self):
         row = run_collect([comment(1, meta(succeededModel="azure/sol"),
                                    prov(trigger="benchmark", handled_comment_id=5))])["evidence"][0]
@@ -146,7 +274,10 @@ class RouteEvidence(unittest.TestCase):
 
     def test_malformed_meta_is_recorded_not_fatal(self):
         result = run_collect([comment(5, "{bad}", None), comment(6, meta(), prov())])
-        self.assertEqual(result["invalid"], [dict(id=5, reason="malformed_review_meta")])
+        self.assertEqual(
+            result["invalid"],
+            [dict(id=5, submitted=BEFORE, reason="malformed_review_meta")],
+        )
         self.assertEqual(len(result["evidence"]), 1)
 
     def test_structured_findings_are_revision_bound_and_text_is_not_emitted(self):
@@ -555,6 +686,45 @@ class RouteEvidence(unittest.TestCase):
         rejected = run_collect([], reviews=[review], inline_comments=[inline])
         self.assertEqual(rejected["findings"], [])
 
+    def test_malformed_revision_metadata_is_rejected_before_row_indexing(self):
+        malformed = (
+            ("head", ["not-a-head"]),
+            ("verdict", None),
+            ("verdict", "unknown"),
+            ("verdict", ["approved"]),
+            ("base", {"ref": "main"}),
+            ("baseSha", ["not-a-sha"]),
+            ("mode", {"name": "full"}),
+            ("round", True),
+        )
+        for field, value in malformed:
+            with self.subTest(field=field, value=value):
+                metadata = dict(meta(), **{field: value})
+                result = run_collect([comment(50, metadata, prov())])
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(
+                    result["invalid"],
+                    [dict(
+                        id=50,
+                        submitted=BEFORE,
+                        reason="malformed_review_meta",
+                    )],
+                )
+
+    def test_invalid_report_still_exposes_valid_revision_observation(self):
+        metadata = meta(verdict="unsupported")
+        result = run_collect([comment(51, metadata, prov(verdict="unsupported"))])
+        self.assertEqual(result["evidence"], [])
+        self.assertEqual(result["reportRevisionTuples"], [{
+            "head": H2, "baseSha": BASE, "baseRef": "main",
+        }])
+
+    def test_report_kind_is_preserved_for_integrity_reconciliation(self):
+        result = run_collect([
+            comment(52, meta(kind="trust-boundary"), prov()),
+        ])
+        self.assertEqual(result["evidence"][0]["kind"], "trust-boundary")
+
     def test_revisions_and_native_failures(self):
         stub = native(3, H2, "COMMENTED", body="Copilot was unable to review this pull request because quota")
         result = run_collect([comment(1, meta(head=H1), prov(head_sha=H1), created=BEFORE)],
@@ -717,6 +887,42 @@ class BlockerRegressions(unittest.TestCase):
         self.assertEqual(rec["changedSinceMerge"], ["approvedOnFinal"])
         self.assertEqual(rec["postMerge"][0]["kind"], "review_dismissed")
 
+    def test_edited_later_blocker_withholds_current_and_merge_time_approval(self):
+        blocker_created = "2026-01-01T18:00:00Z"
+        blocker = comment(
+            2,
+            meta(verdict="needs-changes"),
+            prov(verdict="needs-changes"),
+            created=blocker_created,
+        )
+        blocker["_graphql_last_edited_at"] = blocker_created
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            blocker,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+        self.assertEqual(
+            reconstruction["atMerge"]["invalidPublisherComments"][0]["reason"],
+            "edited_publisher_comment",
+        )
+
+    def test_unparseable_later_publisher_report_withholds_older_approval(self):
+        malformed = comment(
+            3,
+            "{not-json}",
+            None,
+            created="2026-01-01T18:00:00Z",
+        )
+        evidence = run_collect([
+            comment(1, meta(), prov(), created=BEFORE),
+            malformed,
+        ])
+        reconstruction = reconstruct(evidence, [], [])
+        self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
+        self.assertFalse(reconstruction["atMerge"]["approvedOnFinal"])
+
     def test_blocker2_undated_dismissal_and_base_change_mark_unknown_and_incomplete(self):
         # Undated dismissal
         ev_d = run_collect([], reviews=[native(10, H2, state="DISMISSED", at=BEFORE)])
@@ -781,6 +987,8 @@ class BlockerRegressions(unittest.TestCase):
     def test_blocker5_central_reviewer_resolution_and_unverified_gap(self):
         self.assertEqual(resolve_review_bot("mv2sa/a", "spell-decomposer[bot]"),
                          dict(status="configured", login="spell-decomposer[bot]", source="cli"))
+        self.assertEqual(resolve_review_bot("mv2sa/a", "github-actions[bot]")["status"],
+                         "unverified")
         wf_yml = base64.b64encode(b"uses: mv2sa/.github/.github/workflows/pr-intake.yml@sha\nwith:\n  review-bot-login: spell-decomposer[bot]\n").decode()
         with patch("subprocess.check_output", side_effect=[
             json.dumps([dict(name="pr-intake.yml")]),
@@ -1010,9 +1218,10 @@ class Round2Regressions(unittest.TestCase):
         # 1. Multi-commit squash merge: 1 parent == pr.base.sha -> verified
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
         ]):
-            sq = at_merge_fn("mv2sa/example", 7)
+            sq = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(sq["mergeBaseSha"], BASE)
         self.assertIs(sq["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
         self.assertTrue(sq["reconstruction"]["atMerge"]["approvedOnFinal"])
@@ -1021,9 +1230,10 @@ class Round2Regressions(unittest.TestCase):
         rebased_parent = "e" * 40
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=rebased_parent)])), "[]", "[]",
         ]):
-            rb = at_merge_fn("mv2sa/example", 7)
+            rb = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertIsNone(rb["mergeBaseSha"])
         self.assertIsNone(rb["reconstruction"]["atMerge"]["finalRevision"][0]["current"])
         self.assertFalse(rb["reconstruction"]["atMerge"]["approvedOnFinal"])
@@ -1033,18 +1243,20 @@ class Round2Regressions(unittest.TestCase):
         pr_one = dict(pr_base, commits=1, base=dict(sha="d" * 40, ref="main"))
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_one), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE)])), "[]", "[]",
         ]):
-            one = at_merge_fn("mv2sa/example", 7)
+            one = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(one["mergeBaseSha"], BASE)
         self.assertIs(one["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
 
         # 4. Standard 2-parent merge commit [BASE, H2] -> verified
         with patch("subprocess.check_output", side_effect=[
             json.dumps(pr_base), "[]", "[]", json.dumps([[custom_c]]),
+            comment_edit_status_payload([custom_c]),
             json.dumps(dict(parents=[dict(sha=BASE), dict(sha=H2)])), "[]", "[]",
         ]):
-            mc = at_merge_fn("mv2sa/example", 7)
+            mc = at_merge_fn("mv2sa/example", 7, review_bot=REVIEW_BOT)
         self.assertEqual(mc["mergeBaseSha"], BASE)
         self.assertIs(mc["reconstruction"]["atMerge"]["finalRevision"][0]["current"], True)
 

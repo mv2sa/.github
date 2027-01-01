@@ -1661,12 +1661,27 @@ class SensitiveReviewGateTests(unittest.TestCase):
         inc_comment = {
             "id": 500,
             "created_at": "2026-12-31T00:30:00Z",
+            "updated_at": "2026-12-31T00:30:00Z",
             "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
             "body": inc_post["comments"][0]["body"],
         }
+        inc_edit_statuses = json.dumps([{
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [{"databaseId": 500, "lastEditedAt": None}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }])
         with patch(
             "subprocess.check_output",
-            side_effect=[json.dumps(pr_payload), "[]", "[]", json.dumps([[inc_comment]])],
+            side_effect=[
+                json.dumps(pr_payload), "[]", "[]", json.dumps([[inc_comment]]), inc_edit_statuses,
+            ],
         ):
             ev = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
         self.assertEqual(len(ev["evidence"]), 1)
@@ -1704,19 +1719,38 @@ class SensitiveReviewGateTests(unittest.TestCase):
             {
                 "id": 601,
                 "created_at": "2026-12-31T00:10:00Z",
+                "updated_at": "2026-12-31T00:10:00Z",
                 "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
                 "body": approved_post["comments"][0]["body"],
             },
             {
                 "id": 602,
                 "created_at": "2026-12-31T00:20:00Z",
+                "updated_at": "2026-12-31T00:20:00Z",
                 "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
                 "body": partial_blocker_post["comments"][0]["body"],
             },
         ]
+        override_edit_statuses = json.dumps([{
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [
+                                {"databaseId": 601, "lastEditedAt": None},
+                                {"databaseId": 602, "lastEditedAt": None},
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }])
         with patch(
             "subprocess.check_output",
-            side_effect=[json.dumps(pr_payload), "[]", "[]", json.dumps([comments_override])],
+            side_effect=[
+                json.dumps(pr_payload), "[]", "[]", json.dumps([comments_override]), override_edit_statuses,
+            ],
         ):
             ev2 = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
         ev2["mergeBaseSha"] = BASE_SHA

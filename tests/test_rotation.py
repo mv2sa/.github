@@ -311,12 +311,22 @@ class Rotation(unittest.TestCase):
         pr = dict(head=dict(sha="H"),base=dict(sha="B",ref="main"),labels=[])
         for base, sha, current in [("main","B",True),("main","A",False),("dev","B",False),("main",None,None)]:
             meta = dict(head="H",base=base,baseSha=sha,verdict="approved")
-            comment = dict(id=1,created_at="now",user=dict(login="github-actions[bot]"),
+            comment = dict(id=1,created_at="now",updated_at="now",user=dict(login="reviewerbot[bot]"),
                            body="<h3>Code Review Summary</h3>\n<!-- pr-review-advisory "+json.dumps(meta)+" -->")
-            with patch("subprocess.check_output",side_effect=[
-                json.dumps(pr),"[]","[]",json.dumps([[comment]])
-            ]):
-                row = collect("mv2sa/example",1)["evidence"][0]
+            edit_statuses = json.dumps([{
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "comments": {
+                                "nodes": [{"databaseId": 1, "lastEditedAt": None}],
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            },
+                        },
+                    },
+                },
+            }])
+            with patch("subprocess.check_output",side_effect=[json.dumps(pr),"[]","[]",json.dumps([[comment]]),edit_statuses]):
+                row = collect("mv2sa/example",1,review_bot="reviewerbot[bot]")["evidence"][0]
             self.assertTrue(row["advisory"])
             self.assertIs(row["current"],current)
 
@@ -1147,14 +1157,34 @@ cat response"""
         comment = dict(
             id=20,
             created_at="now",
-            user=dict(login="github-actions[bot]"),
+            updated_at="now",
+            user=dict(login="reviewerbot[bot]"),
             body="<h3>Code Review Summary</h3>\r\n"
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\r\n'
                  "<!-- pr-review-meta " + json.dumps(meta) + " -->",
         )
-        with patch("subprocess.check_output", side_effect=[
-            json.dumps(pr), json.dumps([reviews]), "[]", json.dumps([[comment]])
-        ]):
-            rows = collect("mv2sa/example", 1)["evidence"]
+        edit_statuses = json.dumps([{
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [{"databaseId": 20, "lastEditedAt": None}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }])
+        with patch(
+            "subprocess.check_output",
+            side_effect=[
+                json.dumps(pr),
+                json.dumps([reviews]),
+                "[]",
+                json.dumps([[comment]]),
+                edit_statuses,
+            ],
+        ):
+            rows = collect("mv2sa/example", 1, review_bot="reviewerbot[bot]")["evidence"]
         self.assertEqual([r["id"] for r in rows], [11, 20])
         self.assertEqual(rows[1]["trigger"], "copilot_fallback")
