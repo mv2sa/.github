@@ -37,7 +37,8 @@ digests for finding evidence.
   remain unknown and an invalid current head rejects the record.
 - A first-pass clean is an explicit `APPROVED` / `approved` review as the first
   observed event. It has zero correction exchanges. A comment-only review is
-  not a clean verdict.
+  not a clean verdict. An explicitly incomplete or policy-only approval leaves
+  clean coverage unknown; a blocking decision still counts as blocking.
 - A correction exchange is counted when a reviewer with a pending
   `CHANGES_REQUESTED` / `needs-changes` verdict reviews a previously unseen
   head SHA. A repeated review on the same or previously reviewed head is

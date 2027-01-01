@@ -165,6 +165,14 @@ def _event(
         if actor == "custom" and row.get("benchmark") is None and scope_status != "out_of_scope":
             scope_status = "unknown"
             unknown_reason = "benchmark_status_unknown"
+        if decision == "clean":
+            coverage = row.get("coverage")
+            if coverage is not None and str(coverage).upper() != "COMPLETE":
+                decision = "unknown"
+                unknown_reason = "incomplete_review_coverage"
+            elif row.get("kind") == "trust-boundary":
+                decision = "unknown"
+                unknown_reason = "policy_only_review"
 
     raw_head = row.get("head")
     head = raw_head.lower() if _valid_commit_sha(raw_head) else None
