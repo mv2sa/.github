@@ -1516,6 +1516,27 @@ jobs:
 
             core.setOutput("skip", "false");
 
+      - name: Load context decisions from the called workflow revision
+        id: context-source
+        if: steps.pr.outputs.skip != 'true'
+        env:
+          REVIEW_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ ! "$REVIEW_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Cannot load context decisions without an exact called workflow SHA."
+            exit 1
+          fi
+          source_dir="$(mktemp -d "$RUNNER_TEMP/mv2sa-review-source.XXXXXX")"
+          helper="$source_dir/review-context-decisions.py"
+          status="$(curl -q --silent --show-error --fail --proto '=https' --max-time 30 \
+            --output "$helper" --write-out '%{http_code}' \
+            "https://raw.githubusercontent.com/mv2sa/.github/$REVIEW_WORKFLOW_SHA/scripts/review-context-decisions.py")"
+          if [[ "$status" != 200 || ! -s "$helper" ]]; then
+            echo "::error::Context decisions download did not return the expected source file."
+            exit 1
+          fi
+          echo "path=$helper" >> "$GITHUB_OUTPUT"
+
       - name: Checkout PR target base revision (no persisted credentials)
         if: steps.pr.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1822,6 +1843,7 @@ jobs:
           REVIEW_REPOSITORY: ${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}
           REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
           BLIND_CONTEXT: ${{ inputs.blind-context }}
+          REVIEW_CONTEXT_CODE: ${{ steps.context-source.outputs.path }}
           BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           BASE_REF: ${{ steps.pr.outputs.base_ref }}
           REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
@@ -1832,8 +1854,11 @@ jobs:
           RESOLVED_MODELS: ${{ needs.gate.outputs.resolved-models }}
           RESOLVED_DELTA_MODELS: ${{ needs.gate.outputs.resolved-delta-models }}
         run: |
-          python3 - <<'PY'
-          import base64, hashlib, json, math, os, pathlib, re, subprocess, urllib.parse
+          python3 -I - <<'PY'
+          import base64, hashlib, json, os, pathlib, re, runpy, subprocess, urllib.parse
+
+          decisions = runpy.run_path(os.environ["REVIEW_CONTEXT_CODE"])
+          is_incomplete_review = decisions["is_incomplete_review"]
 
           ctx = pathlib.Path(".review-context")
           base_sha = os.environ["BASE_SHA"]
@@ -1847,79 +1872,17 @@ jobs:
           configured_models_delta = os.environ.get("CONFIGURED_DELTA_MODELS") or configured_models_full
           gh_token = os.environ["GH_TOKEN"]
 
-          raw_cap = os.environ.get("CONVERGENCE_CAP", "4").strip()
-          try:
-              parsed_cap = float(raw_cap) if raw_cap else 4.0
-              convergence_cap = int(math.floor(parsed_cap)) if math.isfinite(parsed_cap) and parsed_cap > 0 else 0
-          except ValueError:
-              convergence_cap = 4
-
-          # Parse /review [full] [optional focus] from line 1 safely (handles CRLF and whitespace).
-          first_line = comment_body.replace("\r\n", "\n").replace("\r", "\n").split("\n", 1)[0].strip()
-          rest = ""
-          if first_line == "/review":
-              rest = ""
-          elif first_line.startswith("/review ") or first_line.startswith("/review\t"):
-              rest = first_line[len("/review"):].strip()
-
-          force_full = False
-          focus = rest
-          if rest == "full":
-              force_full = True
-              focus = ""
-          elif rest.startswith("full ") or rest.startswith("full\t"):
-              force_full = True
-              focus = rest[len("full"):].strip()
-
+          convergence_cap = decisions["parse_convergence_cap"](os.environ.get("CONVERGENCE_CAP", "4"))
+          force_full, focus = decisions["parse_review_focus"](comment_body)
           (ctx / "focus.txt").write_text(focus, encoding="utf-8")
 
-          sha_re = re.compile(r"^[0-9a-f]{40}$")
-          meta_re = re.compile(r"^\s*<!-- pr-review-(?:meta|advisory) (\{[^{}\n]*\}) -->\s*$")
+          sha_re = decisions["SHA_RE"]
           issue_comments = json.loads((ctx / "issue-comments.json").read_text("utf-8"))
 
           review_bot_login = os.environ.get("REVIEW_BOT_LOGIN", "").strip()
           trusted_review_bots = {"github-actions[bot]"} | ({review_bot_login} if review_bot_login else set())
 
-          prior_reviews = []
-          for c in issue_comments:
-              if (c.get("user") or {}).get("login") not in trusted_review_bots:
-                  continue
-              body = c.get("body")
-              if not isinstance(body, str):
-                  continue
-              norm = body.replace("\r\n", "\n").strip()
-              if not norm.startswith("<h3>Code Review Summary</h3>"):
-                  continue
-              final_line = norm.split("\n")[-1]
-              m = meta_re.match(final_line)
-              if not m:
-                  continue
-              try:
-                  meta = json.loads(m.group(1))
-              except Exception:
-                  continue
-              if meta.get("kind") == "trust-boundary":
-                  continue
-              if meta.get("base") != base_ref:
-                  continue
-              prior_head_candidate = str(meta.get("head") or "")
-              if not sha_re.fullmatch(prior_head_candidate):
-                  continue
-              prior_reviews.append({
-                  "id": c.get("id", 0),
-                  "created_at": c.get("created_at", ""),
-                  "body": norm,
-                  "meta": meta,
-              })
-
-          def is_incomplete_review(item):
-              m = item["meta"]
-              if m.get("verdict") == "incomplete":
-                  return True
-              cov = m.get("coverage")
-              return cov is not None and (not isinstance(cov, str) or cov.upper() != "COMPLETE")
-
-          prior_reviews.sort(key=lambda item: item["id"])
+          prior_reviews = decisions["select_prior_reviews"](issue_comments, trusted_review_bots, base_ref)
           completed_prior_reviews = [item for item in prior_reviews if not is_incomplete_review(item)]
           review_round = len(completed_prior_reviews) + 1
           # Remove peer reviews from first-round rotation context or any blind-benchmark pass.
