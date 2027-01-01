@@ -537,9 +537,10 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             partial = source_failed(record)
             observed = parse_ts(record["collected_at"]) or now
             try:
-                # The PR endpoint supplied an explicit merge date even if other evidence failed.
+                # Auxiliary endpoint failures do not change what a fresh PR response says about its merge.
+                # Only a stale response can legitimately predate an established merge.
                 if (established_merge is not None and reported_merge != established_merge
-                        and (reported_merge is not None or not (partial or stale))):
+                        and (reported_merge is not None or not stale)):
                     raise ObservationConflict("merge", record["pr"].get("merged_at"))
                 if stale:
                     collection_failed = True
