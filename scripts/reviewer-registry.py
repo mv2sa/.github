@@ -81,13 +81,15 @@ def opencode_execution(route, revision, _response):
     if not isinstance(configured, list) or not isinstance(ordered, list) or not ordered:
         raise ValueError("Missing ordered attempts")
     configured = [route_ref(item) for item in configured]
-    if not configured or None in configured or len({canonical(item) for item in configured}) != len(configured):
+    if (not configured or None in configured or len(ordered) > len(configured)
+            or len({canonical(item) for item in configured}) != len(configured)):
         raise ValueError("Invalid configured routes")
 
     attempts = []
     for index, item in enumerate(ordered):
         identity = route_ref(item)
-        if identity is None or identity not in configured or type(item.get("index")) is not int or item["index"] != index:
+        # The CLI runner records every preceding candidate, even a skipped one.
+        if identity != configured[index] or type(item.get("index")) is not int or item["index"] != index:
             raise ValueError("Invalid attempt identity or order")
         outcome, reason = item.get("outcome"), item.get("failure_category")
         http, exit_code = item.get("http_status"), item.get("exit_code")

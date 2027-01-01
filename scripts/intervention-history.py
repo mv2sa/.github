@@ -418,7 +418,10 @@ def _extract_policy_snapshot_repos(
 
         for r_key in ("routing", "model", "effort", "prompt_digest", "severity_policy"):
             if r_key in obj:
-                routing_cfg[r_key] = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
+                value = _sanitize_value(obj[r_key], f"policy_snapshots[{idx}].{r_key}")
+                routing_cfg[r_key] = value
+                if value is None or _contains_unknown(value):
+                    missing_fields.append(f"{slug}:{r_key}")
 
         cohorts = _normalize_cohort_list(obj.get("affected_cohorts"), f"policy_snapshots[{idx}].affected_cohorts")
         if not cohorts and isinstance(obj.get("category"), str) and obj["category"]:

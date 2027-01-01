@@ -160,6 +160,9 @@ class RegistryTests(unittest.TestCase):
         rehearsal = dict(synthetic=True, route_digest=route_digest, offline_fixture=dict(revision=REVISION, route=evidence))
         request["rehearsal"] = rehearsal
         self.assertEqual(qualify()["stage"], "offline_compatible_in_rehearsal")
+        rehearsal["offline_fixture"]["route"] = dict(evidence, configured=[AZURE, route])
+        self.assertEqual(qualify()["stage"], "inactive")
+        rehearsal["offline_fixture"]["route"] = evidence
         subject = dict(repo="mv2sa/example", number=5, head=HEAD, base=BASE, base_ref="main", sender="fixture-sender")
         rehearsal["canary_authorization"] = dict(ref=RECEIPT, subject=subject, checks=dict(
             repo_eligible=True, reviewer_limit=True, restricted_route=True, spending_cap=True, human_gate=True))
@@ -291,6 +294,17 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(analyze(bundle(c))["cohorts"]["baseline"]["valid_matched_pairs"], 1)
         c["evidence"]["evidence"][-1]["coverage"] = "INCOMPLETE"
         self.assertEqual(analyze(bundle(c))["cohorts"]["baseline"]["valid_matched_pairs"], 0)
+        for configured, attempts, expected in (
+            ([AZURE, OPENAI], [attempt(AZURE)], "completed"),
+            ([AZURE, OPENAI], [attempt(OPENAI)], "disputed_route"),
+            ([AZURE, OPENAI], [attempt(OPENAI, "failed", "quota"), attempt(AZURE)], "disputed_route"),
+            ([AZURE, OPENAI], [attempt(AZURE, "skipped", "missing-credentials"), attempt(OPENAI)], "completed"),
+        ):
+            c = case()
+            c["evidence"]["evidence"][1] = report_row(2, 1, attempts, configured=configured)
+            with self.subTest(attempts=attempts):
+                arm = analyze(bundle(c))["cohorts"]["baseline"]["pairs"][0]["arms"][1]
+                self.assertEqual(arm["status"], expected)
 
     def test_fixture_protocol_alias_change_and_cohort_registration(self):
         adapters = {**REG["ADAPTERS"], "fixture-response": response_fixture_adapter}
@@ -484,6 +498,12 @@ class ComparisonTests(unittest.TestCase):
         sample["intervention_history"] = history(evidence["repo"], {1: {"copilot": False}, 2: {"copilot": "unknown"},
                                                                   3: {"copilot": False}})
         self.assertEqual(outcome()["status"], "uncertain_intervention")
+        for field in ("routing", "model", "effort", "prompt_digest", "severity_policy"):
+            with self.subTest(field=field):
+                sample["intervention_history"] = history(evidence["repo"], {
+                    1: {"copilot": False}, 2: {"copilot": False, field: "unknown"}, 3: {"copilot": False},
+                })
+                self.assertEqual(outcome()["status"], "uncertain_intervention")
         sample["intervention_history"] = history(evidence["repo"].upper(), {
             1: {"copilot": False}, 2: {"copilot": False, "unknowns": ["branch_rules"]}, 3: {"copilot": False},
         })
