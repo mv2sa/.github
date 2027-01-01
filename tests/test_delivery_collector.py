@@ -1581,29 +1581,43 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(integrity.bad_captures, {"1": {"30"}})
         self.assertEqual(integrity.unverified_history, {"1"})
 
-    def test_partial_read_preserves_an_explicit_merge_conflict_across_restart(self):
+    def test_partial_read_preserves_merge_conflicts_across_restart(self):
         week = C.parse_ts(READY) + timedelta(days=7)
         later = week + timedelta(days=1)
-        first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
         changed_merge = C.fmt_ts(C.parse_ts(READY) + timedelta(hours=1))
-        for reported in (changed_merge, None, READY):
-            with self.subTest(reported=reported), tempfile.TemporaryDirectory() as temporary, \
+        for reported, stale, prior_partial, conflicting in (
+            (changed_merge, False, False, True),
+            (changed_merge, True, False, True),
+            (None, False, False, True),
+            (None, False, True, True),
+            (None, True, False, False),
+            (READY, False, False, False),
+        ):
+            with self.subTest(reported=reported, stale=stale, prior_partial=prior_partial), \
+                    tempfile.TemporaryDirectory() as temporary, \
                     patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
                     patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
                 clock.now.return_value = later
                 state = C.new_state(self.window, [REPO])
                 bucket = state["repositories"][REPO]
+                first = record(at=week, state="closed", closed_at=READY, merged_at=READY)
+                outage = {"section": "review_evidence", "field": "reviews", "reason": "api_timeout"}
+                if prior_partial:
+                    first["missing_data"].append(outage)
                 bucket["pulls"]["1"] = self.observe(first, now=week)
                 before = json.loads(json.dumps(bucket["pulls"]["1"]))
-                partial = record(at=later, state="closed", closed_at=reported or READY, merged_at=reported)
-                partial["missing_data"].append({"section": "review_evidence", "field": "reviews", "reason": "api_timeout"})
+                self.assertEqual(before["source_failed"], prior_partial)
+                self.assertEqual(bool(before["captures"]), not prior_partial)
+                partial = record(at=later, state="closed", closed_at=reported or READY, merged_at=reported,
+                                 updated_at=READY if stale else C.fmt_ts(later))
+                partial["missing_data"].append(outage)
                 C.collect(state, self.protocol, self.inventory, set(), later, lambda *_: partial,
                           lambda *_: {"1": {}}, lambda _: None)
                 self.assertEqual(bucket["pulls"]["1"], before)
                 self.assertTrue(bucket["failed"])
-                if reported == changed_merge:
+                if conflicting:
                     self.assertEqual(bucket["conflict_evidence"], {"1": {
-                        "kind": "merge", "reported_at": changed_merge,
+                        "kind": "merge", "reported_at": reported,
                         "observed_at": C.fmt_ts(later), "event_id": None,
                     }})
                 else:
@@ -1615,7 +1629,7 @@ class CollectorTests(unittest.TestCase):
                     C.save_state(path, fd, state)
                 with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
                     result = C.main(["--day-zero", START, "--state-dir", str(path), "--export-records"])
-                    if reported == changed_merge:
+                    if conflicting:
                         self.assertEqual(result, 2)
                         self.assertEqual(output.getvalue(), "")
                         self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
