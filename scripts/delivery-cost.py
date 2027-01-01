@@ -1533,13 +1533,25 @@ def _account_author_specialist_and_local_retries(
     if pr_head is not None:
         _add_head(pr_head)
 
-    # Manual-only PR with zero AI activity and zero ledger/provenance telemetry.
+    # Manual-only PR with zero AI activity across baseline, ledger, and optional zero-AI provenance.
+    prov_has_ai_or_tokens = False
+    for p_kind, p_obj in prov_by_head.values():
+        p_info = _extract_current_revision_contributors(p_obj) if p_kind == "current" else _extract_prior_revision_contributors(p_obj)
+        if (
+            p_info["author_roles"]
+            or p_info["spec_roles"]
+            or p_info["all_models"]
+            or p_info["failed"]
+            or p_obj.get("coarse_tokens") is not None
+        ):
+            prov_has_ai_or_tokens = True
+            break
     if (
         auth_mode == "manual_only"
         and not author_models
         and not specialist_models
         and not ledger_rows
-        and not prov_by_head
+        and not prov_has_ai_or_tokens
         and not prov_head_mismatched
     ):
         author_acc.counts = {"roles": [], "models": [], "revisions_with_telemetry": 0, "manual_only": True}
@@ -1781,6 +1793,9 @@ def _account_author_specialist_and_local_retries(
         if expected["failed"] > head_failed:
             retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
             retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "granular_ledger_omits_failed_attempts")
+        elif expected.get("attempt_history_unavailable") and head_failed == 0:
+            retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
+            retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
 
     def _process_aggregate(
         head_tag: str,
@@ -1795,9 +1810,10 @@ def _account_author_specialist_and_local_retries(
         expected: dict[str, Any],
         is_current: bool,
     ) -> None:
-        nonlocal total_local_failed, total_local_skipped, current_head_failed_recorded, author_revs_with_tel
+        nonlocal total_local_failed, total_local_skipped, current_head_failed_recorded, author_revs_with_tel, spec_revs_with_tel
         all_models = expected["all_models"]
         has_unknown_model = expected["has_unknown_model"]
+        auth_roles = expected["author_roles"]
         spec_roles = expected["spec_roles"]
         rev_failed = expected["failed"]
         rev_skipped = expected["skipped"]
@@ -1807,16 +1823,33 @@ def _account_author_specialist_and_local_retries(
         total_local_skipped += rev_skipped
         if is_current:
             current_head_failed_recorded += rev_failed
-        mixed_roles = bool(spec_roles or rev_failed > 0)
+
+        # Route single-category aggregates directly to their contributing category;
+        # reserve unseparated fallback strictly for genuinely mixed-category work!
+        has_author = bool(auth_roles)
+        has_spec = bool(spec_roles)
+        has_retry = rev_failed > 0
+        if has_spec and not has_author and not has_retry:
+            primary_acc, primary_prefix = specialist_acc, "specialist_rev"
+            mixed_roles = False
+        elif has_retry and not has_author and not has_spec:
+            primary_acc, primary_prefix = retries_acc, "retry_rev"
+            mixed_roles = False
+        else:
+            primary_acc, primary_prefix = author_acc, "author_rev"
+            mixed_roles = bool(has_spec or has_retry)
 
         if tokens is not None or actual_cost_usd is not None:
-            author_revs_with_tel += 1
+            if primary_acc is specialist_acc:
+                spec_revs_with_tel += 1
+            elif primary_acc is author_acc:
+                author_revs_with_tel += 1
             shared_mode, shared_prov = _aggregate_billing_mode(all_models, billing_cfg, has_unknown_model=has_unknown_model)
             if len(all_models) == 1 and not has_unknown_model:
                 prov, model = next(iter(all_models))
                 _apply_model_usage_to_acc(
-                    author_acc,
-                    component=f"author_rev:{head_tag}",
+                    primary_acc,
+                    component=f"{primary_prefix}:{head_tag}",
                     provider=prov,
                     model=model,
                     tokens=tokens,
@@ -1833,8 +1866,8 @@ def _account_author_specialist_and_local_retries(
                 )
             else:
                 _apply_actual_and_subscription(
-                    author_acc,
-                    component=f"author_rev:{head_tag}",
+                    primary_acc,
+                    component=f"{primary_prefix}:{head_tag}",
                     mode_info=shared_mode,
                     provider=shared_prov,
                     tokens=tokens,
@@ -1849,7 +1882,7 @@ def _account_author_specialist_and_local_retries(
                     if has_unknown_model
                     else ("multi_model_unseparated_tokens" if len(all_models) > 1 else "model_identity_unknown")
                 )
-                author_acc.add_estimate_unknown(f"author_rev:{head_tag}", reason)
+                primary_acc.add_estimate_unknown(f"{primary_prefix}:{head_tag}", reason)
             if mixed_roles:
                 if spec_roles:
                     specialist_acc.add_actual_unknown(f"specialist:{head_tag}", "unseparated_from_pr_aggregate")
@@ -1873,10 +1906,10 @@ def _account_author_specialist_and_local_retries(
                 retries_acc.add_actual_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
                 retries_acc.add_estimate_unknown(f"local_retry:{head_tag}", "prior_revision_attempt_history_unavailable")
         else:
-            # Missing metrics on this head: record gaps for author AND this head's specialist/retry activity!
             miss_rsn = tok_miss or "revision_telemetry_missing"
-            author_acc.add_actual_unknown(f"author_rev:{head_tag}", miss_rsn)
-            author_acc.add_estimate_unknown(f"author_rev:{head_tag}", miss_rsn)
+            if has_author or not (has_spec or has_retry):
+                author_acc.add_actual_unknown(f"author_rev:{head_tag}", miss_rsn)
+                author_acc.add_estimate_unknown(f"author_rev:{head_tag}", miss_rsn)
             if spec_roles:
                 specialist_acc.add_actual_unknown(f"specialist:{head_tag}", miss_rsn)
                 specialist_acc.add_estimate_unknown(f"specialist:{head_tag}", miss_rsn)
@@ -2096,13 +2129,18 @@ def _account_hosted_reviews_and_retries(
                     "route": r.get("route") or {},
                 }
 
-    # Separate hosted_usage strictly by validated outcome (skipped ignored, failed never overwrites succeeded).
+    # Enforce delivery cutoff BEFORE indexing so matched references can never admit post-cutoff spend!
     usage_succeeded: dict[tuple[str, Any], dict[str, Any]] = {}
     usage_failed_indexed: dict[tuple[str, Any, int], dict[str, Any]] = {}
     usage_failed_unindexed: dict[tuple[str, Any], list[dict[str, Any]]] = {}
+    post_cutoff_excluded = 0
     for hu in hosted_usage_items:
         outcome = str(hu.get("outcome") or "succeeded").lower()
         if outcome == "skipped":
+            continue
+        hu_dt = _parse_ts(hu.get("submitted") or hu.get("occurred_at"))
+        if cutoff_dt is not None and hu_dt is not None and hu_dt > cutoff_dt:
+            post_cutoff_excluded += 1
             continue
         src = str(hu.get("source") or "comment")
         rid = hu.get("id")
@@ -2118,7 +2156,6 @@ def _account_hosted_reviews_and_retries(
     standard_reviews = 0
     benchmark_reviews = 0
     dismissed_reviews = 0
-    post_cutoff_excluded = 0
     hosted_failed_attempts = 0
     hosted_skipped_attempts = 0
     seen_review_ids: set[tuple[str, Any]] = set()
@@ -2515,7 +2552,7 @@ def _account_ci_and_ci_retries(
 
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     status_ci_refs: list[dict[str, Any]] = []
-    check_run_name_keys: set[tuple[str, str]] = set()
+    check_run_name_keys: set[tuple[str, str, str]] = set()
     consumed_ci_ids: set[int] = set()
     cutoff_excluded_ci_ids: set[int] = set()
     post_merge_excluded = 0
@@ -2534,7 +2571,9 @@ def _account_ci_and_ci_retries(
                 continue
             sha_k = str(ref.get("head_sha") or "")
             name_k = str(ref.get("name") or "")
-            check_run_name_keys.add((sha_k, name_k.lower()))
+            app_k = str(ref.get("app") or "").strip().lower()
+            if app_k:
+                check_run_name_keys.add((sha_k, name_k.lower(), app_k))
             groups.setdefault((sha_k, name_k, str(ref.get("app") or "")), []).append(ref)
         elif src == "commit_status":
             s_ts = _parse_ts(ref.get("created_at") or ref.get("updated_at"))
@@ -2566,6 +2605,11 @@ def _account_ci_and_ci_retries(
         nonlocal clock_skew_runs, external_ci_runs, total_wall_seconds, total_billable_minutes, used_private_ci_minutes
         cid = run.get("id")
         meta = ci_billing_map.get(int(cid)) if _is_int(cid) else None
+        # Enforce delivery cutoff on matched private ci_billing metadata too!
+        if meta is not None and cutoff_dt is not None:
+            meta_dt = _parse_ts(meta.get("started_at") or meta.get("occurred_at"))
+            if meta_dt is not None and meta_dt > cutoff_dt:
+                meta = None
         app_slug = str(run.get("app") or "").strip().lower()
         is_actions = app_slug in GITHUB_ACTIONS_APPS
         s_dt = _parse_ts(run.get("started_at"))
@@ -2628,14 +2672,19 @@ def _account_ci_and_ci_retries(
         # 1. Actual incremental spend & subscription usage (never fabricate actual USD from rate estimates!)
         if explicit_usd is not None and explicit_usd > 0:
             target_acc.add_actual(explicit_usd, "private_ci_billing")
-            if eff_mode == "subscription" and billable_min is not None:
-                target_acc.add_subscription(
-                    mode="subscription",
-                    provider=app_slug or "github-actions",
-                    requests=1,
-                    runner_minutes=Decimal(billable_min),
-                    minutes_private=minutes_from_private,
-                )
+            if eff_mode == "subscription":
+                if billable_min is not None:
+                    target_acc.add_subscription(
+                        mode="subscription",
+                        provider=app_slug or "github-actions",
+                        requests=1,
+                        runner_minutes=Decimal(billable_min),
+                        minutes_private=minutes_from_private,
+                    )
+                else:
+                    target_acc.mark_subscription_unknown(label, "ci_subscription_minutes_unavailable")
+            elif eff_mode == UNKNOWN:
+                target_acc.mark_subscription_unknown(label, "ci_subscription_usage_unknown")
         elif eff_mode == "public_free" and is_actions:
             target_acc.add_actual(Decimal("0"), "public_actions_runner")
         elif eff_mode == "subscription":
@@ -2705,20 +2754,22 @@ def _account_ci_and_ci_retries(
         effective_runs += 1
         _charge_run(final_run, ci_acc, f"ci_run:{final_run.get('id')}")
 
-    # Reconcile status-only CI references without consulting check_run_id-keyed ci_billing_map (distinct ID spaces!).
+    # Reconcile status-only CI references: never collapse with a check run by SHA+name alone without a proven shared producer!
     status_only_ci_count = 0
-    seen_status_keys: set[tuple[str, str]] = set()
+    seen_status_keys: set[tuple[str, str, str]] = set()
     for sref in status_ci_refs:
         sha_k = str(sref.get("head_sha") or "")
         ctx = str(sref.get("context") or sref.get("name") or UNKNOWN)
-        sk = (sha_k, ctx.lower())
-        if sk in check_run_name_keys or sk in seen_status_keys:
+        app_k = str(sref.get("app") or "").strip().lower()
+        sk_with_app = (sha_k, ctx.lower(), app_k)
+        if (app_k and sk_with_app in check_run_name_keys) or sk_with_app in seen_status_keys:
             continue
-        seen_status_keys.add(sk)
+        seen_status_keys.add(sk_with_app)
         status_only_ci_count += 1
         label = f"ci_status:{_safe_token(ctx)}"
         ci_acc.add_actual_unknown(label, "status_only_ci_billing_unknown")
         ci_acc.add_estimate_unknown(label, "status_only_ci_duration_unknown")
+        ci_acc.mark_subscription_unknown(label, "status_only_ci_subscription_unknown")
 
     # Reconcile unmatched private ci_billing_map rows instead of silently dropping known spend!
     unmatched_ci_billing_rows = 0
@@ -2746,8 +2797,11 @@ def _account_ci_and_ci_retries(
             used_private_ci_minutes = True
         if explicit_usd is not None and explicit_usd > 0:
             ci_acc.add_actual(explicit_usd, "private_ci_billing")
+            if str(meta.get("billing_mode") or UNKNOWN).strip().lower() in (UNKNOWN, "subscription"):
+                ci_acc.mark_subscription_unknown(label, "ci_subscription_usage_unknown")
         else:
             ci_acc.add_actual_unknown(label, "unmatched_ci_billing_row")
+            ci_acc.mark_subscription_unknown(label, "ci_subscription_usage_unknown")
         gap_rsn = "unmatched_ci_billing_cutoff_unverified" if (cutoff_dt is not None and row_dt is None) else "unmatched_ci_billing_row"
         ci_acc.add_estimate_unknown(label, gap_rsn)
         ci_acc.add_unknown(label, gap_rsn)
@@ -3017,41 +3071,55 @@ def _propagate_baseline_missing_data(
             if "attempts" in fld:
                 retries_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                 retries_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                retries_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
                 author_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                 author_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                author_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
             elif "internal_review" in fld:
                 specialist_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                 specialist_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                specialist_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
                 retries_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                 retries_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                retries_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
             else:
                 author_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                 author_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                author_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
                 if fld in ("pr_provenance_v1", "current", "revisions", "telemetry_status", "current.development", "current.development[]"):
                     specialist_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                     specialist_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                    specialist_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
                     retries_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
                     retries_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+                    retries_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
         elif sec == "review_evidence" and (
             fld in ("reviews", "comments", "central_reviewer", "at_merge_reconstruction")
             or fld.startswith("client:")
             or fld.startswith("comment:")
         ):
-            hosted_acc.add_actual_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            hosted_acc.add_estimate_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            retries_acc.add_actual_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            retries_acc.add_estimate_unknown(f"review_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            comp = f"review_source:{_safe_token(fld)}"
+            hosted_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
+            hosted_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+            hosted_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
         elif sec == "verification" and (
             fld in ("check_runs", "prior_check_runs", "commit_statuses")
             or fld.startswith("check_runs:")
         ):
-            ci_acc.add_actual_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            ci_acc.add_estimate_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            retries_acc.add_actual_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
-            retries_acc.add_estimate_unknown(f"ci_source:{_safe_token(fld)}", f"baseline_missing_{rsn}")
+            comp = f"ci_source:{_safe_token(fld)}"
+            ci_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
+            ci_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+            ci_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.add_actual_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.add_estimate_unknown(comp, f"baseline_missing_{rsn}")
+            retries_acc.mark_subscription_unknown(comp, f"baseline_missing_{rsn}")
         elif sec == "revisions" and fld == "commits":
             author_acc.add_actual_unknown("revisions_commits", f"baseline_missing_{rsn}")
             author_acc.add_estimate_unknown("revisions_commits", f"baseline_missing_{rsn}")
+            author_acc.mark_subscription_unknown("revisions_commits", f"baseline_missing_{rsn}")
 
 
 def record_digest(record: dict[str, Any]) -> str:
