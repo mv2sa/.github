@@ -2391,9 +2391,12 @@ class DeliveryCostPrivacyAndCLITests(unittest.TestCase):
         legacy_rec["pr"]["merged"] = False
         legacy_rec["categories"]["amortized_benchmark"] = {"status": "deferred_4_3_b", "deferred_item": "4.3_scope_b"}
         legacy_rec["totals"]["deferred_categories"] = ["amortized_benchmark"]
+        legacy_rec["totals"]["unknown_costs"] = []
         roll_leg = dc.build_cohort_rollup([legacy_rec, priv_2])
         self.assertEqual(roll_leg["overall"]["by_category"]["amortized_benchmark"]["equivalent_api_estimate"]["status"], "partial")
         self.assertEqual(roll_leg["overall"]["by_category"]["amortized_benchmark"]["equivalent_api_estimate"]["unknown_pr_count"], 1)
+        self.assertEqual(roll_leg["overall"]["unknown_cost_pr_count"], 2)
+        self.assertEqual(roll_leg["overall"]["unknown_reason_counts"].get("deferred_category"), 1)
         self.assertEqual(roll_leg["overall"]["subscription_usage"]["status"], "unknown")
         self.assertEqual(roll_leg["overall"]["subscription_usage"]["unknown_pr_count"], 1)
         #    (b) Unknown PR state stays in `unknown` cohort, NOT `closed_unmerged`!

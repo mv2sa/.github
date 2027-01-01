@@ -4116,10 +4116,20 @@ def _rollup_records_group(group: list[dict[str, Any]]) -> dict[str, Any]:
     unknown_pr_count = 0
     for r in group:
         ucs = (r.get("totals") or {}).get("unknown_costs") or []
-        if ucs:
+        cats = r.get("categories") or {}
+        missing_or_deferred = [
+            ck for ck in ALL_CATEGORY_KEYS
+            if not (isinstance(cats.get(ck), dict) and "actual_incremental_spend" in cats[ck])
+        ]
+        deferred_list = list((r.get("totals") or {}).get("deferred_categories") or [])
+        if ucs or missing_or_deferred or deferred_list:
             unknown_pr_count += 1
         for uc in ucs:
             rsn = str(uc.get("reason") or UNKNOWN)
+            reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
+        for ck in sorted(set(missing_or_deferred) | set(deferred_list)):
+            c_entry = cats.get(ck)
+            rsn = "deferred_category" if (isinstance(c_entry, dict) and str(c_entry.get("status") or "").startswith("deferred")) or ck in deferred_list else "missing_category"
             reason_counts[rsn] = reason_counts.get(rsn, 0) + 1
 
     # Scope over-allocation check per upkeep cost pool using exact rational 1/N summation!
