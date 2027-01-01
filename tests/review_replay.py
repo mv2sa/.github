@@ -13,7 +13,7 @@ import test_central_review as central
 import test_review_evidence as evidence
 from test_coderabbit_pilot import STEP as QUALIFY_STEP
 from test_review_failures import SCRIPT as INFERENCE_SCRIPT
-from test_sensitive_review_gate import INTAKE_WF, REVIEW_WF, make_review_body
+from test_sensitive_review_gate import INTAKE_WF, PUBLICATION_HELPER, REVIEW_WF, make_review_body
 
 
 DRIVER = Path(__file__).with_name("fixtures") / "review_replay.js"
@@ -233,7 +233,8 @@ class Replay:
             (root / "review-provenance.json").write_text(json.dumps(provenance))
             (root / "review-comment.md").write_text(markdown if markdown is not None else make_review_body(head=head, base=ref))
             return self.step("post", cwd=root, caller_repo=".github" if via_app else None, env=dict(
-                RUNNER_TEMP=directory, REVIEW_HEAD_SHA=head, BASE_SHA=base, BASE_REF=ref, DEFAULT_BRANCH="main",
+                RUNNER_TEMP=directory, REVIEW_PUBLICATION_CODE=str(PUBLICATION_HELPER),
+                REVIEW_HEAD_SHA=head, BASE_SHA=base, BASE_REF=ref, DEFAULT_BRANCH="main",
                 REVIEW_ROUND=str(round_number), REVIEW_MODE="full" if round_number == 1 else "delta",
                 TARGET_REPO=self.state["repository"]["name"] if via_app else "",
                 ROTATE=str(rotate).lower(), ENABLE_REVIEW_GATE=str(not rotate).lower(),
