@@ -3115,10 +3115,12 @@ def _extract_merge_wait_with_reviews(
     latest_by_actor: dict[str, tuple[datetime, str]] = {}
     candidates: list[datetime] = []
     for row in view.get("finalRevision") or []:
-        if row.get("advisory") or row.get("current") is not True or REV._is_incomplete_row(row):
+        if row.get("advisory") or row.get("current") is not True:
             continue
         state = str(row.get("state") or "").lower()
         if state not in REV.DECISION_STATES:
+            continue
+        if REV._is_incomplete_row(row) and state not in REV.BLOCKING_STATES:
             continue
         ts = submitted_lookup.get((row.get("source"), row.get("id")))
         if ts is not None and window_start <= ts <= window_end:

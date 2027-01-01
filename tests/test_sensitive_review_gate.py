@@ -1683,6 +1683,73 @@ class SensitiveReviewGateTests(unittest.TestCase):
         self.assertEqual(summary["pairs"]["matched"], [])
         self.assertTrue(summary["incomplete"])
 
+        # An earlier complete approval followed by a partial needs-changes review on the SAME head
+        # MUST override approvedOnFinal to False AND prevent merge-ready time in delivery-baseline.py!
+        approved_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="approved", coverage="COMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        partial_blocker_post = run_post_step(
+            make_review_body(head=HEAD_1, verdict="needs-changes", coverage="INCOMPLETE", tradeoff=False),
+            changed_paths=[".github/workflows/ci.yml"],
+            sensitive_paths=[".github/workflows/ci.yml"],
+        )
+        self.assertIsNone(approved_post["error"])
+        self.assertIsNone(partial_blocker_post["error"])
+        comments_override = [
+            {
+                "id": 601,
+                "created_at": "2026-12-31T00:10:00Z",
+                "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": approved_post["comments"][0]["body"],
+            },
+            {
+                "id": 602,
+                "created_at": "2026-12-31T00:20:00Z",
+                "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
+                "body": partial_blocker_post["comments"][0]["body"],
+            },
+        ]
+        with patch("subprocess.check_output", side_effect=[json.dumps(pr_payload), "[]", json.dumps([comments_override])]):
+            ev2 = rev["collect"]("mv2sa/agent-toolkit", 74, review_bot="mv2sa-pr-reviewer[bot]")
+        ev2["mergeBaseSha"] = BASE_SHA
+        rec2 = rev["reconstruct"](
+            ev2,
+            statuses=[{
+                "id": 700,
+                "context": "mv2sa/review-gate",
+                "state": "success",
+                "description": "#74@main | Approved — Review gate passed",
+                "created_at": "2026-12-31T00:15:00Z",
+                "creator": {"login": "github-actions[bot]"},
+            }],
+            label_events=[],
+        )
+        self.assertFalse(rec2["atMerge"]["approvedOnFinal"])
+
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("delivery_baseline_mod", ROOT / "scripts/delivery-baseline.py")
+        db_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(db_mod)
+        from datetime import datetime, timezone
+        merge_wait = db_mod._extract_merge_wait_with_reviews(
+            pr_payload,
+            ev2,
+            rec2,
+            verification={"final_head_summary": {"failed": 0}},
+            verif_state={
+                "effective_check_runs_by_head": {},
+                "effective_final_by_name_app": {},
+                "effective_statuses": {},
+            },
+            owner_wait_intervals=[],
+            draft_intervals=[],
+            window_start=datetime(2026, 12, 31, 0, 0, 0, tzinfo=timezone.utc),
+            window_end=datetime(2026, 12, 31, 1, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(merge_wait, [])
+
 
 if __name__ == "__main__":
     unittest.main()

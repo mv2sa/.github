@@ -48,7 +48,8 @@ def approved(row):
 
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
-    and no unresolved final-head dismissal could have been a blocker."""
+    and no unresolved final-head dismissal could have been a blocker.
+    Blocking decisions (needs-changes / changes_requested) always count even with INCOMPLETE coverage."""
     if unresolved_dismissals:
         return False
     latest = {}
@@ -57,8 +58,8 @@ def approved_on(final, unresolved_dismissals=False):
             r for r in final
             if not r.get("advisory")
             and r.get("current") is True
-            and not _is_incomplete_row(r)
             and str(r["state"]).lower() in DECISION_STATES
+            and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
         ),
         key=lambda r: (r["submitted"], r["id"]),
     ):
