@@ -935,15 +935,33 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(affected["scanned_through"], mark)
         self.assertEqual(healthy["last_success_at"], C.fmt_ts(now))
         self.assertEqual(restart["health"], state["health"])
+
+        def list_with_failure(repo, _):
+            if repo == REPO:
+                raise C.CollectionError("fixture_listing_failure")
+            return {}
+
         C.collect_with_health(
-            restart, self.protocol, inventory, set(), now,
-            lambda *_: record(at=now, state="closed", closed_at=READY),
-            lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None, backfill=True,
+            restart, self.protocol, inventory, set(), now, lambda *_: record(at=now, state="closed", closed_at=READY),
+            list_with_failure, lambda _: None, backfill=True,
+            enumerate_repo=Mock(side_effect=AssertionError("not due")),
+        )
+        self.assertEqual(affected["scanned_through"], mark)
+        self.assertTrue(affected["backfill_pending"])
+
+        later = now + timedelta(hours=6)
+        C.collect_with_health(
+            restart, self.protocol, inventory, set(), later,
+            lambda *_: record(at=later, state="closed", closed_at=READY),
+            lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None,
             enumerate_repo=Mock(side_effect=AssertionError("not due")),
         )
         self.assertEqual([row["head_sha"] for row in affected["pulls"]["1"]["record"]["revisions"]], [H1])
         self.assertTrue(affected["failed"])
-        self.assertEqual(affected["scanned_through"], mark)
+        self.assertEqual(affected["unverified_history"], ["1"])
+        self.assertEqual(affected["last_success_at"], mark)
+        self.assertEqual(affected["scanned_through"], C.fmt_ts(later))
+        self.assertFalse(affected["backfill_pending"])
         self.assertEqual(healthy["scanned_through"], C.fmt_ts(now))
 
     def test_missing_repository_history_cannot_be_exported_or_healthy_after_recreation(self):

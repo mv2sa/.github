@@ -61,10 +61,11 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
-  later runs replay the overlap or catch up from the last successful scan. Failed reads preserve
-  the last verified observation and remain due for retry even after the lifecycle cutoff. Other repositories still
-  make progress. Exit `2` signals a failed/partial run and prints only aggregate counts or a fixed
-  error code.
+  later runs replay the overlap or catch up from the last successful scan. Quarantined PR history
+  still blocks health and export, but a successful scan can advance the checkpoint. Failed reads
+  preserve the last verified observation and remain due for retry even after the lifecycle cutoff.
+  Other repositories still make progress. Exit `2` signals a failed/partial run and prints only
+  aggregate counts or a fixed error code.
 - The collector checks lifecycle changes through 90 days after window close. After that cutoff it
   finishes due follow-up reads; records still open can remain censored. The first invocation after
   the lifecycle cutoff plus 90 days and a seven-day reporting grace purges the evidence. Expiry

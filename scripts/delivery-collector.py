@@ -428,8 +428,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         else:
             policy_available = False
             counts["repositories_without_inventory"] += 1
-        failed = (not policy_available or bucket.get("enrollment_history_missing", False)
-                  or (repair is not None and bucket.get("failed", False)))
+        collection_failed = (not policy_available or bucket.get("enrollment_history_missing", False)
+                             or (repair is not None and bucket.get("failed", False)))
         if bucket.get("enrollment_history_missing"):
             counts["repositories_with_unverified_enrollment_history"] += 1
 
@@ -441,7 +441,6 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             bucket, BASE.record_digest, valid_capture, parse_ts)
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
-            failed = True
             counts["repositories_with_unverified_history"] += 1
         pending = set(bucket.get("pending_pulls", []))
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
@@ -461,7 +460,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                                if number in pulls or parse_ts(row.get("created_at")) is None
                                or parse_ts(row["created_at"]) < parse_ts(window["end"]))
             except CollectionError:
-                failed = True
+                collection_failed = True
                 counts["failed_listings"] += 1
 
         for number in sorted(numbers, key=int):
@@ -475,18 +474,18 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             try:
                 snapshot = fetch(repo, int(number))
             except (RuntimeError, OSError):
-                failed = True
+                collection_failed = True
                 pending.add(number)
                 counts["failed_pulls"] += 1
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
-                failed = True
+                collection_failed = True
                 pending.add(number)
                 counts["stale_pulls"] += 1
                 continue
             if source_failed(record):
-                failed = True
+                collection_failed = True
                 pending.add(number)
                 counts["partial_pulls"] += 1
                 if corrupt or (prior and not prior["source_failed"]):
@@ -512,15 +511,16 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                         observation["captures"][key] = original["captures"][key]
                 pulls[number] = observation
                 counts["retained_pulls"] += 1
-        if not failed:
+        # Quarantine blocks health and export without replaying a successful scan.
+        if should_scan and not collection_failed:
+            bucket["scanned_through"] = fmt_ts(now)
+        bucket["failed"] = collection_failed or bool(unverified_history)
+        if not bucket["failed"]:
             bucket["last_success_at"] = fmt_ts(now)
-            if should_scan:
-                bucket["scanned_through"] = fmt_ts(now)
         bucket["last_attempt_at"] = fmt_ts(now)
-        bucket["failed"] = failed
         bucket["pending_pulls"] = sorted(pending, key=int)
         if repair is None:
-            bucket["backfill_pending"] = bool(replay and should_scan and failed)
+            bucket["backfill_pending"] = bool(replay and should_scan and collection_failed)
         persist(state)
     return counts
 
