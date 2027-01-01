@@ -1679,7 +1679,7 @@ class ReadOnlyCollector(unittest.TestCase):
         native_id_collision=False, inline_annotations=None, annotation_rows=None,
         reparse_revision=None, reparsed_extra_rows=None, raw_comment_rows=None,
         reparsed_extra_failures=None, events_unavailable=False,
-        native_review_submitted="t2",
+        native_review_submitted="t2", report_coverage=None, report_scope_status=None,
     ):
         module_globals = MOD["collect"].__globals__
         rev = module_globals["REV"]
@@ -1713,6 +1713,7 @@ class ReadOnlyCollector(unittest.TestCase):
             )
             if isinstance(path, str) and path
         })
+        attested_paths = None if report_scope_status is not None else reviewed_paths
 
         def fake_json(path):
             nonlocal pr_reads
@@ -1764,7 +1765,14 @@ class ReadOnlyCollector(unittest.TestCase):
                 return events or []
             if "/issues/7/comments?" in path:
                 if raw_comment_rows is not None:
-                    return raw_comment_rows
+                    return [
+                        dict(
+                            row,
+                            node_id=row.get("node_id") or f"IC_kw_{row.get('id')}",
+                        )
+                        if isinstance(row, dict) else row
+                        for row in raw_comment_rows
+                    ]
                 if comment_mode == "missing":
                     return []
                 if comment_mode == "unavailable":
@@ -1784,10 +1792,16 @@ class ReadOnlyCollector(unittest.TestCase):
                     "baseSha": BASE,
                     "round": comment_round,
                 }
-                comment_meta["reviewedPaths"] = reviewed_paths
+                if attested_paths is not None:
+                    comment_meta["reviewedPaths"] = attested_paths
+                if report_coverage is not None:
+                    comment_meta["coverage"] = report_coverage
+                if report_scope_status is not None:
+                    comment_meta["reviewedPathsStatus"] = report_scope_status
                 heading = "" if comment_mode == "heading-removed" else "<h3>Code Review Summary</h3>\n"
                 return [{
                     "id": 1,
+                    "node_id": "IC_kw_1",
                     "created_at": "2026-12-31T12:00:00Z",
                     "updated_at": "2026-12-31T12:00:00Z",
                     "user": {"login": REVIEW_BOT, "type": "Bot"},
@@ -1840,9 +1854,10 @@ class ReadOnlyCollector(unittest.TestCase):
                 dict(source="comment", id=1, actor="custom", head=report_head, submitted="t1",
                      state="approved", mode="full", base="main", baseSha=BASE,
                      round=1 if report_head == H1 else None, current=report_head == H2,
-                     reviewedPaths=reviewed_paths),
+                     coverage=report_coverage, reviewedPaths=attested_paths,
+                     reviewedPathsStatus=report_scope_status),
             ],
-            "commentEditStatuses": {"1": None},
+            "commentEditStatuses": {"IC_kw_1": None},
             "failures": native_failures or [],
         }
         if native_pair:
@@ -1873,11 +1888,12 @@ class ReadOnlyCollector(unittest.TestCase):
             result = copy.deepcopy(evidence)
             platform_comments = raw_comment_rows or [{
                 "id": 1,
+                "node_id": "IC_kw_1",
                 "created_at": "2026-12-31T12:00:00Z",
                 "updated_at": "2026-12-31T12:00:00Z",
             }]
             result["commentEditStatuses"] = {
-                str(item["id"]): (
+                item.get("node_id") or f"IC_kw_{item['id']}": (
                     item.get("updated_at")
                     if item.get("updated_at") != item.get("created_at")
                     else None
@@ -1917,6 +1933,29 @@ class ReadOnlyCollector(unittest.TestCase):
         self.assertEqual(custom["final"]["scope"]["status"], "complete")
         self.assertEqual(custom["final"]["scope"]["expectedFiles"], 2)
         self.assertTrue(all(kind in ("json", "pages") for kind, _ in calls))
+
+    def test_incomplete_report_coverage_never_receives_first_or_final_full_scope_credit(self):
+        inventory = [{"filename": "src/a.py"}, {"filename": "src/b.py"}]
+        for report_head, phase in ((H1, "firstRound"), (H2, "final")):
+            with self.subTest(report_head=report_head, phase=phase):
+                result, _ = self.collect(
+                    2,
+                    report_head=report_head,
+                    compare_files=inventory,
+                    report_coverage="INCOMPLETE",
+                )
+                custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+                self.assertNotEqual(custom[phase]["scope"]["status"], "complete")
+                self.assertIn("exact_scope", result["unknowns"])
+
+    def test_size_limited_scope_attestation_is_explicitly_unknown(self):
+        result, _ = self.collect(2, report_scope_status="unknown_size_limit")
+        custom = next(item for item in result["reviewers"] if item["reviewer"] == "custom")
+        self.assertEqual(custom["final"]["scope"]["status"], "unknown")
+        self.assertEqual(
+            custom["final"]["scope"]["source"],
+            "publisher_scope_attestation_omitted_size_limit",
+        )
 
     def test_mutable_pull_file_listing_cannot_override_pinned_compare_paths(self):
         result, calls = self.collect(
@@ -2099,6 +2138,63 @@ class ReadOnlyCollector(unittest.TestCase):
                 self.assertEqual(result["reviewers"], [])
                 self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
                 self.assertIn("comment_report_reconciliation", result["unknowns"])
+
+    def test_new_same_revision_blocker_in_second_read_withholds_older_approval(self):
+        first_meta = {
+            "head": H2,
+            "verdict": "approved",
+            "mode": "full",
+            "base": "main",
+            "baseSha": BASE,
+            "reviewedPaths": ["src/a.py", "src/b.py"],
+        }
+        blocker_meta = dict(first_meta, verdict="needs-changes", coverage="INCOMPLETE")
+        comments = [
+            {
+                "id": 1,
+                "node_id": "IC_kw_1",
+                "created_at": "2026-12-31T12:00:00Z",
+                "updated_at": "2026-12-31T12:00:00Z",
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    "<!-- pr-review-meta " + json.dumps(first_meta) + " -->"
+                ),
+            },
+            {
+                "id": 2,
+                "node_id": "IC_kw_2",
+                "created_at": "2026-12-31T12:10:00Z",
+                "updated_at": "2026-12-31T12:10:00Z",
+                "user": {"login": REVIEW_BOT, "type": "Bot"},
+                "body": (
+                    "<h3>Code Review Summary</h3>\n"
+                    "<!-- pr-review-meta " + json.dumps(blocker_meta) + " -->"
+                ),
+            },
+        ]
+        second_read_blocker = dict(
+            source="comment",
+            id=2,
+            actor="custom",
+            head=H2,
+            submitted="2026-12-31T12:10:00Z",
+            state="needs-changes",
+            mode="full",
+            base="main",
+            baseSha=BASE,
+            coverage="INCOMPLETE",
+            reviewedPaths=["src/a.py", "src/b.py"],
+            current=True,
+        )
+        result, _ = self.collect(
+            2,
+            raw_comment_rows=comments,
+            reparsed_extra_rows=[second_read_blocker],
+        )
+        self.assertEqual(result["reviewers"], [])
+        self.assertIn("comment_report_reconciliation", result["unknowns"])
+        self.assertEqual(result["deduplication"]["excludedUnverifiedCommentReports"], 1)
 
     def test_pr_revision_drift_invalidates_mutable_current_file_inventory(self):
         changed_revisions = (

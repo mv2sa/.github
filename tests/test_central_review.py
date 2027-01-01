@@ -721,6 +721,7 @@ class CentralReviewTests(unittest.TestCase):
             id=42,
             created_at="now",
             updated_at="now",
+            node_id="IC_kw_42",
             user=dict(login="mv2sa-pr-reviewer[bot]"),
             body="<h3>Code Review Summary</h3>\n"
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\n'
@@ -731,7 +732,7 @@ class CentralReviewTests(unittest.TestCase):
                 "repository": {
                     "pullRequest": {
                         "comments": {
-                            "nodes": [{"databaseId": 42, "lastEditedAt": None}],
+                            "nodes": [{"id": "IC_kw_42", "lastEditedAt": None}],
                             "pageInfo": {"hasNextPage": False, "endCursor": None},
                         },
                     },

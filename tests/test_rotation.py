@@ -311,14 +311,15 @@ class Rotation(unittest.TestCase):
         pr = dict(head=dict(sha="H"),base=dict(sha="B",ref="main"),labels=[])
         for base, sha, current in [("main","B",True),("main","A",False),("dev","B",False),("main",None,None)]:
             meta = dict(head="H",base=base,baseSha=sha,verdict="approved")
-            comment = dict(id=1,created_at="now",updated_at="now",user=dict(login="reviewerbot[bot]"),
+            comment = dict(id=1,created_at="now",updated_at="now",node_id="IC_kw_1",
+                           user=dict(login="reviewerbot[bot]"),
                            body="<h3>Code Review Summary</h3>\n<!-- pr-review-advisory "+json.dumps(meta)+" -->")
             edit_statuses = json.dumps([{
                 "data": {
                     "repository": {
                         "pullRequest": {
                             "comments": {
-                                "nodes": [{"databaseId": 1, "lastEditedAt": None}],
+                                "nodes": [{"id": "IC_kw_1", "lastEditedAt": None}],
                                 "pageInfo": {"hasNextPage": False, "endCursor": None},
                             },
                         },
@@ -1158,6 +1159,7 @@ cat response"""
             id=20,
             created_at="now",
             updated_at="now",
+            node_id="IC_kw_20",
             user=dict(login="reviewerbot[bot]"),
             body="<h3>Code Review Summary</h3>\r\n"
                  '<!-- pr-review-provenance:v1 {"head_sha":"H","trigger":"copilot_fallback"} -->\r\n'
@@ -1168,7 +1170,7 @@ cat response"""
                 "repository": {
                     "pullRequest": {
                         "comments": {
-                            "nodes": [{"databaseId": 20, "lastEditedAt": None}],
+                            "nodes": [{"id": "IC_kw_20", "lastEditedAt": None}],
                             "pageInfo": {"hasNextPage": False, "endCursor": None},
                         },
                     },

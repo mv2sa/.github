@@ -21,6 +21,7 @@ POST_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "post")
 FAIL_STEP = next(
     s for s in REVIEW_STEPS if s.get("name", "").startswith("Record failed central review attempt")
 )
+IMMUTABLE_STEP = next(s for s in REVIEW_STEPS if s.get("id") == "immutable")
 INTAKE_STEP = next(s for s in INTAKE_WF["jobs"]["intake"]["steps"] if s.get("id") == "sync")
 
 DEFAULT_SENSITIVE_REGEX = REVIEW_WF[True]["workflow_call"]["inputs"]["sensitive-path-regex"]["default"]
@@ -78,6 +79,7 @@ def run_post_step(
     benchmark=False,
     enable_review_gate=True,
     progress_comment_id=0,
+    reviewable_paths=None,
 ):
     if sensitive_hit is None:
         sensitive_hit = len(sensitive_paths) > 0
@@ -89,6 +91,10 @@ def run_post_step(
         if sensitive_paths is not None:
             (ctx / "sensitive-paths.json").write_text(json.dumps(sensitive_paths), encoding="utf-8")
         (ctx / "pr.patch").write_text("", encoding="utf-8")
+        if reviewable_paths is not None:
+            (ctx / "reviewable-paths.json").write_text(
+                json.dumps(reviewable_paths), encoding="utf-8"
+            )
         (root / "review-comment.md").write_text(review_markdown, encoding="utf-8")
         (root / "review-provenance.json").write_text(
             json.dumps({
@@ -542,6 +548,98 @@ class IntakeHarness:
 
 
 class SensitiveReviewGateTests(unittest.TestCase):
+    def test_immutable_context_python_compiles_and_checks_merge_base_blobs(self):
+        lines = IMMUTABLE_STEP["run"].splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'")
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == "PY")
+        source = "\n".join(lines[start + 1:end]) + "\n"
+        compile(source, ".github/workflows/pr-review.yml:immutable", "exec")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+
+            git("init", "-q")
+            git("config", "user.name", "Review test")
+            git("config", "user.email", "review-test@example.invalid")
+            git("checkout", "-b", "base")
+            (root / "deleted.txt").write_text("merge-base deletion\n", encoding="utf-8")
+            (root / "huge-source.txt").write_bytes(b"x" * 1_000_000 + b"\n")
+            (root / "small-source.txt").write_text(
+                "small source marker\n" * 40, encoding="utf-8"
+            )
+            git("add", "--all")
+            git("commit", "-q", "-m", "merge base")
+            merge_base = git("rev-parse", "HEAD")
+
+            git("checkout", "-q", "-b", "pr")
+            (root / "huge-source.txt").rename(root / "huge-renamed.txt")
+            (root / "huge-renamed.txt").write_bytes(b"x" * 999_999 + b"\n")
+            (root / "small-source.txt").rename(root / "small-renamed.txt")
+            (root / "deleted.txt").unlink()
+            git("add", "--all")
+            git("commit", "-q", "-m", "PR changes")
+            head_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-q", "base")
+            (root / "small-source.txt").write_bytes(b"y" * 1_000_000 + b"\n")
+            (root / "deleted.txt").unlink()
+            git("add", "--all")
+            git("commit", "-q", "-m", "base branch advances")
+            base_sha = git("rev-parse", "HEAD")
+            self.assertNotEqual(merge_base, base_sha)
+
+            ctx = root / ".review-context"
+            (ctx / "head").mkdir(parents=True)
+            subprocess.run(
+                ["python3", "-c", source],
+                cwd=root,
+                env={
+                    **os.environ,
+                    "BASE_SHA": base_sha,
+                    "REVIEW_HEAD_SHA": head_sha,
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            changed = json.loads((ctx / "changed-paths.json").read_text(encoding="utf-8"))
+            reviewable = set(json.loads((ctx / "reviewable-paths.json").read_text(encoding="utf-8")))
+            self.assertIn("deleted.txt", changed)
+            self.assertIn("deleted.txt", reviewable)
+            self.assertIn("small-source.txt", reviewable)
+            self.assertIn("small-renamed.txt", reviewable)
+            self.assertIn("huge-renamed.txt", reviewable)
+            self.assertNotIn("huge-source.txt", reviewable)
+
+    def test_oversized_reviewed_paths_preserve_verdict_and_mark_scope_unknown(self):
+        paths = [
+            f"src/{index:04d}-{'x' * 36}.py"
+            for index in range(2_000)
+        ]
+        posted = run_post_step(
+            make_review_body(verdict="approved", coverage="COMPLETE"),
+            changed_paths=paths,
+            sensitive_paths=[],
+            sensitive_hit=False,
+            reviewable_paths=paths,
+        )
+        self.assertIsNone(posted["error"])
+        body = posted["comments"][0]["body"]
+        marker = body.rsplit("<!-- pr-review-meta ", 1)[1].split(" -->", 1)[0]
+        metadata = json.loads(marker)
+        self.assertEqual(metadata["verdict"], "approved")
+        self.assertEqual(metadata["reviewedPathsStatus"], "unknown_size_limit")
+        self.assertNotIn("reviewedPaths", metadata)
+
     def test_pr_review_workflow_never_skips_technical_review_on_sensitive_paths(self):
         for step in REVIEW_STEPS:
             cond = str(step.get("if", ""))
@@ -1662,6 +1760,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
             "id": 500,
             "created_at": "2026-12-31T00:30:00Z",
             "updated_at": "2026-12-31T00:30:00Z",
+            "node_id": "IC_kw_500",
             "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
             "body": inc_post["comments"][0]["body"],
         }
@@ -1670,7 +1769,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 "repository": {
                     "pullRequest": {
                         "comments": {
-                            "nodes": [{"databaseId": 500, "lastEditedAt": None}],
+                            "nodes": [{"id": "IC_kw_500", "lastEditedAt": None}],
                             "pageInfo": {"hasNextPage": False, "endCursor": None},
                         },
                     },
@@ -1720,6 +1819,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 "id": 601,
                 "created_at": "2026-12-31T00:10:00Z",
                 "updated_at": "2026-12-31T00:10:00Z",
+                "node_id": "IC_kw_601",
                 "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
                 "body": approved_post["comments"][0]["body"],
             },
@@ -1727,6 +1827,7 @@ class SensitiveReviewGateTests(unittest.TestCase):
                 "id": 602,
                 "created_at": "2026-12-31T00:20:00Z",
                 "updated_at": "2026-12-31T00:20:00Z",
+                "node_id": "IC_kw_602",
                 "user": {"login": "mv2sa-pr-reviewer[bot]", "type": "Bot"},
                 "body": partial_blocker_post["comments"][0]["body"],
             },
@@ -1737,8 +1838,8 @@ class SensitiveReviewGateTests(unittest.TestCase):
                     "pullRequest": {
                         "comments": {
                             "nodes": [
-                                {"databaseId": 601, "lastEditedAt": None},
-                                {"databaseId": 602, "lastEditedAt": None},
+                                {"id": "IC_kw_601", "lastEditedAt": None},
+                                {"id": "IC_kw_602", "lastEditedAt": None},
                             ],
                             "pageInfo": {"hasNextPage": False, "endCursor": None},
                         },

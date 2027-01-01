@@ -258,10 +258,12 @@ def _valid_report_metadata(meta):
     verdict = meta.get("verdict")
     mode = meta.get("mode")
     round_number = meta.get("round")
+    coverage = meta.get("coverage")
     reviewed_paths = meta.get("reviewedPaths")
+    reviewed_paths_status = meta.get("reviewedPathsStatus")
     return (
         isinstance(meta.get("head"), str) and bool(meta["head"])
-        and verdict in ("approved", "needs-changes")
+        and verdict in ("approved", "needs-changes", "incomplete")
         and (meta.get("base") is None or isinstance(meta.get("base"), str)
              and bool(meta["base"]))
         and (meta.get("baseSha") is None or isinstance(meta.get("baseSha"), str)
@@ -272,6 +274,15 @@ def _valid_report_metadata(meta):
             or isinstance(round_number, int)
             and not isinstance(round_number, bool)
             and round_number > 0
+        )
+        and (
+            coverage is None
+            or isinstance(coverage, str) and coverage.upper() in ("COMPLETE", "INCOMPLETE")
+        )
+        and (
+            reviewed_paths_status is None
+            or reviewed_paths_status == "unknown_size_limit"
+            and reviewed_paths is None
         )
         and (
             reviewed_paths is None
@@ -292,7 +303,9 @@ def _valid_report_row(row):
         base=row.get("base"),
         baseSha=row.get("baseSha"),
         round=row.get("round"),
+        coverage=row.get("coverage"),
         reviewedPaths=row.get("reviewedPaths"),
+        reviewedPathsStatus=row.get("reviewedPathsStatus"),
     )
     return (
         _valid_report_metadata(metadata)
@@ -304,6 +317,12 @@ def _valid_report_row(row):
         and (row.get("model") is None or isinstance(row.get("model"), str))
         and (row.get("provenance") is None or isinstance(row.get("provenance"), str))
         and (row.get("trigger") is None or isinstance(row.get("trigger"), str))
+        and (row.get("coverage") is None or row.get("coverage") in ("COMPLETE", "INCOMPLETE"))
+        and (
+            row.get("reviewedPathsStatus") is None
+            or row.get("reviewedPathsStatus") == "unknown_size_limit"
+            and row.get("reviewedPaths") is None
+        )
         and (
             row.get("reviewedPaths") is None
             or isinstance(row.get("reviewedPaths"), list)
@@ -331,8 +350,8 @@ def _annotate_comment_edit_statuses(comments, *status_maps):
     for comment in comments or []:
         if not isinstance(comment, dict):
             continue
-        comment_id = comment.get("id")
-        key = str(comment_id) if comment_id is not None else None
+        node_id = comment.get("node_id")
+        key = node_id if isinstance(node_id, str) and node_id else None
         known = bool(status_maps) and key is not None
         values = []
         for statuses in status_maps:
@@ -387,9 +406,13 @@ def _comment_report_revision_observations(comments, review_bot=None):
 
 
 def _platform_comment_route(comment, meta):
+    return REV["route"](_platform_comment_provenance(comment), meta)
+
+
+def _platform_comment_provenance(comment):
     body = comment.get("body")
     if not isinstance(body, str):
-        return REV["route"]("", meta)
+        return ""
     body = body.replace("\r\n", "\n")
     marker_count = len(re.findall(r"<!--\s*pr-review-provenance:v1\b", body))
     match = re.search(
@@ -406,7 +429,7 @@ def _platform_comment_route(comment, meta):
                 provenance = json.loads(match[1])
             except (ValueError, TypeError, RecursionError):
                 provenance = ""
-    return REV["route"](provenance, meta)
+    return provenance
 
 
 def _report_route_matches_comment(row, platform_route):
@@ -430,8 +453,10 @@ def _report_signature(row):
         row.get("base"),
         row.get("baseSha"),
         row.get("round"),
+        row.get("coverage"),
         row.get("kind"),
         tuple(row.get("reviewedPaths") or []),
+        row.get("reviewedPathsStatus"),
         row.get("advisory"),
         row.get("benchmark"),
         row.get("provenance"),
@@ -559,6 +584,8 @@ def _verified_comment_report_ids(
             unverified.add(report_id)
             continue
         platform_route = _platform_comment_route(comment, meta)
+        platform_provenance = _platform_comment_provenance(comment)
+        coverage = REV["_normalized_coverage"](meta, platform_provenance)
         reparsed = reparsed_by_id.get(report_id)
         evidence_signatures = {_report_signature(row) for row in rows}
         matches = len(evidence_signatures) == 1 and reparsed is not None
@@ -572,7 +599,9 @@ def _verified_comment_report_ids(
                 and meta.get("base") == row.get("base")
                 and meta.get("baseSha") == row.get("baseSha")
                 and meta.get("round") == row.get("round")
+                and coverage == row.get("coverage")
                 and meta.get("reviewedPaths") == row.get("reviewedPaths")
+                and meta.get("reviewedPathsStatus") == row.get("reviewedPathsStatus")
                 and _report_signature(row) == _report_signature(reparsed)
                 and _report_route_binding_matches(row)
                 and _report_route_matches_comment(row, platform_route)
@@ -583,6 +612,48 @@ def _verified_comment_report_ids(
             verified.add(report_id)
         else:
             unverified.add(report_id)
+    def report_revision(row):
+        revision = (row.get("head"), row.get("baseSha"), row.get("base"))
+        return revision if all(isinstance(value, str) and value for value in revision) else None
+
+    new_report_ids = set(reparsed_groups) - set(evidence_groups)
+    new_blocking_revisions = set()
+    for report_id in new_report_ids:
+        rows = reparsed_groups[report_id]
+        reparsed = reparsed_by_id.get(report_id)
+        if reparsed is None:
+            unverified.add(report_id)
+            continue
+        comment = comments_by_id.get(report_id)
+        if not _trusted_report_comment(comment, review_bot):
+            unverified.add(report_id)
+            continue
+        parsed = _comment_meta(comment)
+        if not parsed:
+            unverified.add(report_id)
+            continue
+        _marker, meta = parsed
+        if (
+            meta.get("kind") == "trust-boundary"
+            or reparsed.get("kind") == "trust-boundary"
+        ):
+            trust_boundary.add(report_id)
+            continue
+        unverified.add(report_id)
+        if (
+            reparsed.get("advisory") is True
+            or reparsed.get("benchmark") is True
+            or str(reparsed.get("state") or "").lower() not in ("needs-changes", "changes_requested")
+        ):
+            continue
+        revision = report_revision(reparsed)
+        if revision is not None:
+            new_blocking_revisions.add(revision)
+    if new_blocking_revisions:
+        for report_id, rows in evidence_groups.items():
+            if any(report_revision(row) in new_blocking_revisions for row in rows):
+                verified.discard(report_id)
+                unverified.add(report_id)
     return verified, unverified, trust_boundary
 
 
@@ -960,8 +1031,10 @@ def _normalized_reviews(snapshot, review_bot=None):
             mode=row.get("mode"),
             base=row.get("base"),
             baseSha=row.get("baseSha"),
+            coverage=row.get("coverage"),
             current=row.get("current"),
             reviewedPaths=row.get("reviewedPaths"),
+            reviewedPathsStatus=row.get("reviewedPathsStatus"),
             trigger=row.get("trigger"),
             route=row.get("route"),
         ))
@@ -1014,6 +1087,8 @@ def _scope_for(
         r for r in rows if r["reviewer"] == reviewer and r["head"] == head
         and r.get("source") == "comment" and not r.get("executionOnly")
         and r.get("mode") == "full"
+        and str(r.get("state") or "").lower() != "incomplete"
+        and r.get("coverage") in (None, "COMPLETE")
         and r.get("baseSha") == target_base_sha and r.get("base") == target_base_ref
     ]
     is_current_revision = (
@@ -1029,6 +1104,15 @@ def _scope_for(
     inventory_present = _scope_inventory_key(
         head, target_base_sha, target_base_ref
     ) in path_map
+    if report and report.get("reviewedPathsStatus") == "unknown_size_limit":
+        return dict(
+            status="unknown",
+            source="publisher_scope_attestation_omitted_size_limit",
+            expectedFiles=len(expected) if inventory_present else None,
+            coveredFiles=0,
+            coveredPaths=[],
+            uncoveredPaths=None,
+        )
     if report and inventory_present:
         inspected = report.get("reviewedPaths")
         if isinstance(inspected, list):

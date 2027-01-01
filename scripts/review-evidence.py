@@ -663,7 +663,7 @@ def _matches_inline_wrapper(review):
 def _valid_review_meta(meta):
     if not isinstance(meta, dict):
         return False
-    optional_text = ("base", "baseSha", "succeededModel", "kind")
+    optional_text = ("base", "baseSha", "succeededModel", "kind", "reviewedPathsStatus")
     optional_fields_valid = all(
         meta.get(key) is None
         or isinstance(meta.get(key), str) and bool(meta.get(key))
@@ -673,7 +673,9 @@ def _valid_review_meta(meta):
     round_number = meta.get("round")
     mode = meta.get("mode")
     benchmark = meta.get("benchmark")
+    coverage = meta.get("coverage")
     reviewed_paths = meta.get("reviewedPaths")
+    reviewed_paths_status = meta.get("reviewedPathsStatus")
     return (
         isinstance(meta.get("head"), str) and bool(meta["head"])
         and meta.get("verdict") in ("approved", "needs-changes", "incomplete")
@@ -691,6 +693,15 @@ def _valid_review_meta(meta):
         )
         and (mode is None or mode in ("full", "delta", "base-sync"))
         and (benchmark is None or isinstance(benchmark, bool))
+        and (
+            coverage is None
+            or isinstance(coverage, str) and coverage.upper() in ("COMPLETE", "INCOMPLETE")
+        )
+        and (
+            reviewed_paths_status is None
+            or reviewed_paths_status == "unknown_size_limit"
+            and reviewed_paths is None
+        )
         and (
             reviewed_paths is None
             or isinstance(reviewed_paths, list)
@@ -720,14 +731,14 @@ def _comment_is_unedited(comment):
 
 
 def _comment_edit_statuses(repo, number):
-    """Return authoritative GraphQL edit timestamps keyed by REST comment database ID."""
+    """Return authoritative GraphQL edit timestamps keyed by opaque REST node ID."""
     owner, name = repo.split("/", 1)
     query = """
       query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
         repository(owner: $owner, name: $name) {
           pullRequest(number: $number) {
             comments(first: 100, after: $endCursor) {
-              nodes { databaseId lastEditedAt }
+              nodes { id lastEditedAt }
               pageInfo { hasNextPage endCursor }
             }
           }
@@ -753,6 +764,8 @@ def _comment_edit_statuses(repo, number):
         raise ValueError("GitHub comment edit response has no pages")
     statuses = {}
     for index, page in enumerate(pages):
+        if not isinstance(page, dict) or page.get("errors") not in (None, []):
+            raise ValueError("GitHub comment edit response contains GraphQL errors")
         try:
             connection = page["data"]["repository"]["pullRequest"]["comments"]
             nodes = connection["nodes"]
@@ -777,16 +790,16 @@ def _comment_edit_statuses(repo, number):
         for node in nodes:
             if not isinstance(node, dict):
                 raise ValueError("GitHub comment edit node is malformed")
-            database_id = node.get("databaseId")
+            node_id = node.get("id")
             edited_at = node.get("lastEditedAt")
             if (
-                not isinstance(database_id, int)
-                or isinstance(database_id, bool)
-                or database_id < 1
+                not isinstance(node_id, str)
+                or not node_id
+                or "lastEditedAt" not in node
                 or edited_at is not None and not isinstance(edited_at, str)
             ):
                 raise ValueError("GitHub comment edit identity is malformed")
-            key = str(database_id)
+            key = node_id
             if key in statuses and statuses[key] != edited_at:
                 raise ValueError("GitHub comment edit identity conflicts")
             statuses[key] = edited_at
@@ -837,7 +850,9 @@ def collect(repo, number, review_bot=None):
         publisher = (comment.get("user") or {}).get("login")
         if not isinstance(publisher, str) or publisher.lower() not in trusted_bots:
             continue
-        comment_key = str(comment.get("id")) if comment.get("id") is not None else None
+        comment_key = comment.get("node_id")
+        if not isinstance(comment_key, str) or not comment_key:
+            comment_key = None
         if not _comment_is_unedited(
             dict(
                 comment,
@@ -929,6 +944,7 @@ def collect(repo, number, review_bot=None):
                     submitted=comment["created_at"], model=meta.get("succeededModel"),
                     state=verdict, round=meta.get("round"), mode=meta.get("mode"),
                     reviewedPaths=meta.get("reviewedPaths"),
+                    reviewedPathsStatus=meta.get("reviewedPathsStatus"),
                     kind=meta.get("kind"),
                     benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,

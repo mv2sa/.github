@@ -46,7 +46,9 @@ never prints PR, review, annotation or check text.
   and verified base/head binding does not alone prove full scope. Its publisher-generated
   `reviewedPaths` attestation must cover the complete enumerated inventory. The workflow derives
   that list from pinned text files exposed in the read-only context and excludes omitted, oversized
-  or binary file content. `base-sync` reports preserve their verdict and completion evidence but
+  or binary file content. If the comment-size limit requires omitting a large attestation, the
+  verdict is preserved and `reviewedPathsStatus: "unknown_size_limit"` explicitly withholds scope
+  credit. `base-sync` reports preserve their verdict and completion evidence but
   never receive full-scope credit. For historical and current full reports, the collector compares
   immutable base/head commit SHAs and independently confirms
   the exact head commit; the mutable PR file listing is never used as the scope inventory. GitHub's
@@ -108,6 +110,8 @@ never prints PR, review, annotation or check text.
   Native review IDs, actors, commits and states are checked against a later read; failure evidence
   from both report reads is reconciled by stable ID against that final read. Unmatched or conflicting
   failures remain visible with an evidence-gap reason rather than being dropped or duplicated.
+  Report identities seen on only one of the two collector reads are retained as an evidence gap; a
+  newly observed same-revision blocker also invalidates older decision credit for that revision.
 - **Report identity is rechecked against the platform comment.** The report/advisory marker,
   verdict, head, base ref, base SHA, mode and round must match the upstream evidence parsed from the
   same comment ID. Only supported verdicts and well-typed optional revision metadata are accepted.
@@ -115,9 +119,10 @@ never prints PR, review, annotation or check text.
   changed route provenance or changed PR head/base tuple also invalidates credit. A malformed
   provenance footer is not treated as legacy absence. When route provenance is present, its head,
   base SHA and base ref must match the report and remain stable across reads. Missing or edited
-  metadata is excluded from completion and scope credit. The collector requires the GraphQL
-  `lastEditedAt` field to be available and null, in addition to matching REST `created_at` and
-  `updated_at`, before trusting an App comment. This catches same-second edits. An edited,
+  metadata is excluded from completion and scope credit. The collector joins GraphQL comment IDs
+  to REST `node_id` values and requires a present, null `lastEditedAt` field with no GraphQL errors,
+  in addition to matching REST `created_at` and `updated_at`, before trusting an App comment. This
+  catches same-second edits without relying on a narrow numeric database ID. An edited,
   malformed or uncheckable publisher report remains an evidence gap and withholds approval rather
   than exposing an older decision as current. The same rule applies to reports, revision
   observations, receipts and workflow markers. Revision tuples from report rows and trusted

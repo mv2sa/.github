@@ -1559,9 +1559,9 @@ jobs:
                   p = tokens[i]
                   i += 1
                   all_paths.append(p)
-                   if not status.startswith("D"):
-                       head_paths.append(p)
-                   else:
+                  if not status.startswith("D"):
+                      head_paths.append(p)
+                  else:
                       deleted_paths.append(p)
 
           unique_paths = sorted(set(all_paths))
@@ -1594,17 +1594,26 @@ jobs:
               target.write_bytes(res.stdout)
               materialized_paths.add(rel)
 
+          merge_base_sha = subprocess.check_output(
+              ["git", "merge-base", base_sha, head_sha], text=True
+          ).strip()
+
           # Deleted text files are represented completely in pr.patch, so admit them only
-          # when their pinned base content is readable, text, and within the context limit.
+          # when their merge-base content is readable, text, and within the context limit.
           for rel in deleted_paths:
               if not safe_relative_path(rel):
                   continue
-              res = subprocess.run(["git", "show", f"{base_sha}:{rel}"], capture_output=True)
+              res = subprocess.run(["git", "show", f"{merge_base_sha}:{rel}"], capture_output=True)
               if res.returncode == 0 and reviewable_blob(res.stdout):
                   materialized_paths.add(rel)
 
           for old_path, new_path in rename_pairs:
-              if safe_relative_path(old_path) and new_path in materialized_paths:
+              if not safe_relative_path(old_path) or new_path not in materialized_paths:
+                  continue
+              res = subprocess.run(
+                  ["git", "show", f"{merge_base_sha}:{old_path}"], capture_output=True
+              )
+              if res.returncode == 0 and reviewable_blob(res.stdout):
                   materialized_paths.add(old_path)
 
           (ctx / "reviewable-paths.json").write_text(
@@ -3773,7 +3782,7 @@ jobs:
                 },
               };
               const provenanceMarker = `<!-- pr-review-provenance:v1 ${safeJson(provenancePayload)} -->`;
-              const canonicalMarker = `<!-- pr-review-meta ${safeJson({
+              const canonicalMetaFor = (includeReviewedPaths) => ({
                 schemaVersion: 2,
                 head: expectedHead,
                 base: baseRef,
@@ -3786,11 +3795,16 @@ jobs:
                 ...(benchmarkMode ? { benchmark: true } : {}),
                 round: reviewRound,
                 mode: reviewMode,
-                ...(reviewMode === "full" && Array.isArray(reviewedPaths)
+                ...(includeReviewedPaths && reviewMode === "full" && Array.isArray(reviewedPaths)
                   ? { reviewedPaths }
                   : {}),
+                ...(reviewMode === "full" && !includeReviewedPaths
+                  ? { reviewedPathsStatus: "unknown_size_limit" }
+                  : {}),
                 succeededModel: `${s.provider}/${s.model}`,
-              })} -->`;
+              });
+              const canonicalMarkerFor = (includeReviewedPaths) =>
+                `<!-- pr-review-meta ${safeJson(canonicalMetaFor(includeReviewedPaths))} -->`;
               const findingsMarkerFor = (status, findings) => `<!-- pr-review-findings:v1 ${safeJson({
                 schema_version: 1,
                 status,
@@ -3805,9 +3819,16 @@ jobs:
                 findingStatus = "invalid";
                 reviewFindings = [];
               }
-              const suffix = `\n${provenanceMarker}\n${canonicalMarker}`;
+              let canonicalMarker = canonicalMarkerFor(true);
+              let suffix = `\n${provenanceMarker}\n${canonicalMarker}`;
               let findingsMarker = findingsMarkerFor(findingStatus, reviewFindings);
               let result = `${decorated}\n${findingsMarker}${suffix}`;
+              if (Buffer.byteLength(result, "utf8") > 65_000) {
+                // Preserve the verdict but omit bulky scope evidence and record unknown scope.
+                canonicalMarker = canonicalMarkerFor(false);
+                suffix = `\n${provenanceMarker}\n${canonicalMarker}`;
+                result = `${decorated}\n${findingsMarker}${suffix}`;
+              }
               if (Buffer.byteLength(result, "utf8") > 65_000) {
                 // Keep the human-readable review and canonical verdict, but make oversized
                 // structured evidence explicitly incomplete instead of exceeding GitHub's limit.

@@ -36,6 +36,7 @@ def comment(cid, meta, provenance, created=BEFORE, user=REVIEW_BOT, marker="meta
     lines.append(f"<!-- pr-review-{marker} " + (meta if isinstance(meta, str) else json.dumps(meta)) + " -->")
     return dict(
         id=cid, created_at=created, updated_at=created,
+        node_id=f"IC_kw_{cid}",
         user=dict(login=user), body="\n".join(lines),
     )
 
@@ -46,7 +47,7 @@ def comment_edit_status_payload(comments):
         last_edited_at = row.get("_graphql_last_edited_at")
         if last_edited_at is None and row.get("updated_at") != row.get("created_at"):
             last_edited_at = row.get("updated_at")
-        nodes.append(dict(databaseId=row["id"], lastEditedAt=last_edited_at))
+        nodes.append(dict(id=row["node_id"], lastEditedAt=last_edited_at))
     return json.dumps([{
         "data": {
             "repository": {
@@ -112,6 +113,51 @@ def label(event, name, at):
 
 
 class RouteEvidence(unittest.TestCase):
+    def test_graphql_comment_ids_are_opaque_and_support_large_rest_ids(self):
+        large_id = 2**31 + 901
+        row = comment(large_id, meta(), prov())
+        result = run_collect([row])
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertEqual(result["commentEditStatuses"], {row["node_id"]: None})
+
+    def test_missing_edit_timestamp_or_graphql_errors_fail_closed(self):
+        pr = dict(head=dict(sha=H2), base=dict(sha=BASE, ref="main"), labels=[])
+        row = comment(903, meta(), prov())
+        good_shape = {
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": [{"id": row["node_id"]}],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
+                    },
+                },
+            },
+        }
+        error_shape = {
+            "data": good_shape["data"],
+            "errors": [{"message": "partial response"}],
+        }
+        for malformed in (good_shape, error_shape):
+            with self.subTest(malformed=malformed):
+                with patch(
+                    "subprocess.check_output",
+                    side_effect=[
+                        json.dumps(pr),
+                        "[]",
+                        "[]",
+                        json.dumps([[row]]),
+                        json.dumps([malformed]),
+                    ],
+                ):
+                    result = collect("mv2sa/example", 7, review_bot=REVIEW_BOT)
+                self.assertEqual(result["evidence"], [])
+                self.assertEqual(
+                    result["invalid"][0]["reason"],
+                    "comment_edit_status_unavailable",
+                )
+
     def test_graphql_edit_status_is_authoritative_for_same_second_edits(self):
         edited = comment(900, meta(), prov())
         edited["_graphql_last_edited_at"] = BEFORE
@@ -137,6 +183,30 @@ class RouteEvidence(unittest.TestCase):
                 ])
                 self.assertEqual(result["evidence"], [])
                 self.assertEqual(result["invalid"][0]["reason"], "malformed_review_meta")
+
+    def test_size_limited_scope_attestation_is_preserved_as_unknown(self):
+        result = run_collect([
+            comment(
+                904,
+                meta(reviewedPathsStatus="unknown_size_limit"),
+                prov(),
+            )
+        ])
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertEqual(result["evidence"][0]["reviewedPathsStatus"], "unknown_size_limit")
+        self.assertIsNone(result["evidence"][0]["reviewedPaths"])
+        malformed = run_collect([
+            comment(
+                905,
+                meta(reviewedPaths=["src/a.py"], reviewedPathsStatus="unknown_size_limit"),
+                prov(),
+            )
+        ])
+        self.assertEqual(malformed["evidence"], [])
+        self.assertEqual(
+            malformed["invalid"][0]["reason"],
+            "malformed_review_meta",
+        )
 
     def test_route_exposes_revision_binding_for_integrity_revalidation(self):
         result = route(prov(), meta())
@@ -214,6 +284,7 @@ class RouteEvidence(unittest.TestCase):
             "id": 2,
             "created_at": BEFORE,
             "updated_at": BEFORE,
+            "node_id": "IC_kw_2",
             "user": {"login": REVIEW_BOT},
             "body": body,
         }])["evidence"][0]
