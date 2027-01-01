@@ -125,7 +125,11 @@ API_PATH_RE = re.compile(
     r"issues/[1-9][0-9]{0,9}/events|deployments(?:/[1-9][0-9]{0,12}/statuses)?)"
     r"(?:\?[A-Za-z0-9_=&%.:+-]+)?$"
 )
-DEPLOY_CHECK_NAME_RE = re.compile(r"(?i)\b(?:deploy|release|publish|rollout|promote|ship)\b")
+DEPLOY_CHECK_NAME_RE = re.compile(
+    r"(?i)(?:\bdeploy(?:ment|ing|ed)?\b|\brollout\b|\bpromote\b|"
+    r"\brelease\b(?!.*\b(?:notes?|draft|check|lint|changelog)\b)|"
+    r"\bpublish\b(?!.*\b(?:test|coverage|report|results?|sarif|artifact|docs?|storybook)\b))"
+)
 
 
 class LinkageError(RuntimeError):
@@ -1215,6 +1219,7 @@ def _link_deployment_failures(
         cid = int(cr["id"]) if _is_int(cr.get("id")) else None
         cr_dep_id = int(cr["deployment_id"]) if _is_int(cr.get("deployment_id")) else None
         env = _safe_token(cr.get("environment"), UNKNOWN)
+        is_heuristic_only = bool(cr.get("name_heuristic_only") is True and cr_dep_id is None and env == UNKNOWN)
         exp_ids = set()
         if cr_dep_id is not None:
             exp_ids.add(("dep", cr_dep_id))
@@ -1230,11 +1235,11 @@ def _link_deployment_failures(
             "sha_env": (c_sha, env),
             "cand": {
                 "signal_class": "deployment_failure",
-                "confidence": "confirmed",
+                "confidence": "uncertain" if is_heuristic_only else "confirmed",
                 "occurred_at": fmt_ts(ev_dt),
                 "ev_dt": ev_dt,
-                "reason": "post_merge_deploy_check_failed_on_merge_sha",
-                "uncertainty_reason": None,
+                "reason": "post_merge_deploy_check_name_heuristic" if is_heuristic_only else "post_merge_deploy_check_failed_on_merge_sha",
+                "uncertainty_reason": "check_run_name_heuristic_only" if is_heuristic_only else None,
                 "environment": env,
                 "source_refs": [{
                     "kind": "deploy_check_run",
@@ -1900,9 +1905,92 @@ def collect_repo_followup_live(
             or any(pref in combined_lower for pref in target_sha_prefixes)
         )
 
-    # 1. Default-branch post-merge commits (deduped by (branch, sha) so multi-branch reverts retain membership!)
+    # Collect pull requests FIRST so backdated historical live runs can verify branch delivery via PR merged_at!
+    is_historical_live = eval_dt < (collected_at - timedelta(seconds=60))
+
+    # 1. Pull requests updated since earliest_merge - 2d (2-day buffer protects moving sort boundaries)
+    pr_floor = earliest_merge - timedelta(days=2)
+    prs_raw, prs_avail, prs_trunc = _paginate_list(
+        f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={{page}}",
+        max_pages=max_pages,
+        api_get=fetcher,
+        stop_check=lambda page: bool(page) and (parse_ts(page[-1].get("updated_at")) or latest_cutoff) < pr_floor,
+    )
+    target_pr_files: dict[str, list[str]] = {}
+    for pnum in sorted(target_pr_nums):
+        f_rows, f_ok, f_tr = _paginate_list(
+            f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
+            max_pages=min(max_pages, 5),
+            api_get=fetcher,
+        )
+        if not f_ok:
+            prs_avail = False
+        if f_tr:
+            prs_trunc = True
+        if f_ok:
+            target_pr_files[str(pnum)] = [
+                str(f["filename"]) for f in f_rows if isinstance(f.get("filename"), str)
+            ]
+
+    prs_out: list[dict[str, Any]] = []
+    seen_pr_nums: set[int] = set()
+    verified_pr_merge_ts_by_branch_sha: dict[tuple[str, str], str] = {}
+    for p in prs_raw:
+        pnum = p.get("number")
+        if not _is_int(pnum) or pnum < 1 or pnum in seen_pr_nums:
+            continue
+        seen_pr_nums.add(pnum)
+        base_obj = p.get("base") if isinstance(p.get("base"), dict) else {}
+        p_merged_at = p.get("merged_at")
+        is_merged = bool(p_merged_at)
+        p_labels = [
+            str(lbl["name"]) for lbl in (p.get("labels") or [])
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+        ]
+        msha_p = str(p.get("merge_commit_sha") or "").lower()
+        bref_p = str(base_obj.get("ref") or "").strip()
+        m_dt_p = parse_ts(p_merged_at) if is_merged else None
+        if is_merged and bref_p and SHA_RE.fullmatch(msha_p) and m_dt_p is not None and m_dt_p <= eval_dt:
+            verified_pr_merge_ts_by_branch_sha[(bref_p, msha_p)] = str(p_merged_at)
+        pr_entry: dict[str, Any] = {
+            "number": pnum,
+            "state": "merged" if is_merged else str(p.get("state") or "open").lower(),
+            "merged": is_merged,
+            "created_at": p.get("created_at"),
+            "merged_at": p_merged_at,
+            "merge_commit_sha": p.get("merge_commit_sha"),
+            "base_ref": base_obj.get("ref"),
+            "title": str(p.get("title") or ""),
+            "body": str(p.get("body") or ""),
+            "labels": p_labels,
+            "files": [],
+        }
+        # Reuse already-fetched files when a later target PR fixes an earlier target PR; otherwise fetch candidate fix/revert PR files.
+        ev_t = parse_ts(p_merged_at) if is_merged else parse_ts(p.get("created_at"))
+        if pnum in target_pr_nums:
+            pr_entry["files"] = list(target_pr_files.get(str(pnum), []))
+        elif ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
+            if _is_candidate_fix_or_revert(pr_entry["title"], pr_entry["body"], p_labels):
+                pf_rows, pf_ok, pf_tr = _paginate_list(
+                    f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
+                    max_pages=min(max_pages, 3),
+                    api_get=fetcher,
+                )
+                if not pf_ok:
+                    prs_avail = False
+                if pf_tr:
+                    prs_trunc = True
+                if pf_ok:
+                    pr_entry["files"] = [
+                        str(f["filename"]) for f in pf_rows if isinstance(f.get("filename"), str)
+                    ]
+        prs_out.append(pr_entry)
+
+    # 2. Default-branch post-merge commits (deduped by (branch, sha)).
+    #    For backdated historical live runs, REST /commits lacks push/delivery timestamps and walks side-branch
+    #    parents: only admit commits with verified pre-cutoff PR merge delivery and mark commits incomplete!
     commits_out: list[dict[str, Any]] = []
-    commits_avail = bool(base_refs)
+    commits_avail = bool(base_refs) and (not is_historical_live)
     commits_trunc = False
     seen_branch_shas: set[tuple[str, str]] = set()
     commit_files_cache: dict[str, list[str]] = {}
@@ -1929,11 +2017,20 @@ def collect_repo_followup_live(
             c_obj = c.get("commit") if isinstance(c.get("commit"), dict) else {}
             committer = c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
             author = c_obj.get("author") if isinstance(c_obj.get("author"), dict) else {}
+            raw_committed_at = committer.get("date") or author.get("date")
+            if is_historical_live:
+                # Never admit unverified constituent/side-branch commits before their branch delivery timestamp!
+                verified_ts = verified_pr_merge_ts_by_branch_sha.get((br, sha_low))
+                if verified_ts is None:
+                    continue
+                eff_committed_at: Any = verified_ts
+            else:
+                eff_committed_at = raw_committed_at
             msg = str(c_obj.get("message") or "")
             subj, _, body = msg.partition("\n")
             body_clean = body.lstrip("\n")
             c_files: list[str] = []
-            c_dt = parse_ts(committer.get("date") or author.get("date"))
+            c_dt = parse_ts(eff_committed_at)
             if (
                 c_dt is not None
                 and earliest_merge < c_dt <= latest_cutoff
@@ -1968,84 +2065,12 @@ def collect_repo_followup_live(
                         c_files = list(fetched_files)
             commits_out.append({
                 "sha": sha_low,
-                "committed_at": committer.get("date") or author.get("date"),
+                "committed_at": eff_committed_at,
                 "subject": subj,
                 "body": body_clean,
                 "branch": br,
                 "files": c_files,
             })
-
-    # 2. Pull requests updated since earliest_merge - 2d (2-day buffer protects moving sort boundaries)
-    pr_floor = earliest_merge - timedelta(days=2)
-    prs_raw, prs_avail, prs_trunc = _paginate_list(
-        f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={{page}}",
-        max_pages=max_pages,
-        api_get=fetcher,
-        stop_check=lambda page: bool(page) and (parse_ts(page[-1].get("updated_at")) or latest_cutoff) < pr_floor,
-    )
-    target_pr_files: dict[str, list[str]] = {}
-    for pnum in sorted(target_pr_nums):
-        f_rows, f_ok, f_tr = _paginate_list(
-            f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
-            max_pages=min(max_pages, 5),
-            api_get=fetcher,
-        )
-        if not f_ok:
-            prs_avail = False
-        if f_tr:
-            prs_trunc = True
-        if f_ok:
-            target_pr_files[str(pnum)] = [
-                str(f["filename"]) for f in f_rows if isinstance(f.get("filename"), str)
-            ]
-
-    prs_out: list[dict[str, Any]] = []
-    seen_pr_nums: set[int] = set()
-    for p in prs_raw:
-        pnum = p.get("number")
-        if not _is_int(pnum) or pnum < 1 or pnum in seen_pr_nums:
-            continue
-        seen_pr_nums.add(pnum)
-        base_obj = p.get("base") if isinstance(p.get("base"), dict) else {}
-        p_merged_at = p.get("merged_at")
-        is_merged = bool(p_merged_at)
-        p_labels = [
-            str(lbl["name"]) for lbl in (p.get("labels") or [])
-            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
-        ]
-        pr_entry: dict[str, Any] = {
-            "number": pnum,
-            "state": "merged" if is_merged else str(p.get("state") or "open").lower(),
-            "merged": is_merged,
-            "created_at": p.get("created_at"),
-            "merged_at": p_merged_at,
-            "merge_commit_sha": p.get("merge_commit_sha"),
-            "base_ref": base_obj.get("ref"),
-            "title": str(p.get("title") or ""),
-            "body": str(p.get("body") or ""),
-            "labels": p_labels,
-            "files": [],
-        }
-        # Reuse already-fetched files when a later target PR fixes an earlier target PR; otherwise fetch candidate fix/revert PR files.
-        ev_t = parse_ts(p_merged_at) if is_merged else parse_ts(p.get("created_at"))
-        if pnum in target_pr_nums:
-            pr_entry["files"] = list(target_pr_files.get(str(pnum), []))
-        elif ev_t is not None and earliest_merge < ev_t <= latest_cutoff:
-            if _is_candidate_fix_or_revert(pr_entry["title"], pr_entry["body"], p_labels):
-                pf_rows, pf_ok, pf_tr = _paginate_list(
-                    f"repos/{repo}/pulls/{pnum}/files?per_page=100&page={{page}}",
-                    max_pages=min(max_pages, 3),
-                    api_get=fetcher,
-                )
-                if not pf_ok:
-                    prs_avail = False
-                if pf_tr:
-                    prs_trunc = True
-                if pf_ok:
-                    pr_entry["files"] = [
-                        str(f["filename"]) for f in pf_rows if isinstance(f.get("filename"), str)
-                    ]
-        prs_out.append(pr_entry)
 
     # 3. Linked issue timelines (same-repo and cross-repo!)
     issue_candidates: set[tuple[str, int]] = set()
@@ -2157,6 +2182,7 @@ def collect_repo_followup_live(
                         "conclusion": concl,
                         "started_at": cr.get("started_at"),
                         "completed_at": cr.get("completed_at"),
+                        "name_heuristic_only": True,
                     })
             if len(runs) < 100 or (total_reported is not None and fetched >= total_reported):
                 break

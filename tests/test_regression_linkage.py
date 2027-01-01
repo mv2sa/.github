@@ -1046,27 +1046,34 @@ class RegressionLinkageTests(unittest.TestCase):
                 ], None)
             if path.startswith(f"repos/mv2sa/example/commits/{MERGE_SHA}/check-runs?"):
                 self.assertIn("filter=all", path)
-                return ({"total_count": 1, "check_runs": [
-                    {"id": 7701, "name": "Deploy to Production", "conclusion": "failure",
+                return ({"total_count": 2, "check_runs": [
+                    {"id": 7701, "name": "Deployment to Production", "conclusion": "failure",
+                     "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
+                    {"id": 7702, "name": "Publish Test Results", "conclusion": "failure",
                      "started_at": "2026-01-01T12:15:00Z", "completed_at": "2026-01-01T12:22:00Z"},
                 ]}, None)
             raise AssertionError(f"Unexpected API path: {path}")
 
+        live_now = rl.parse_ts("2026-01-20T00:00:00Z")
         live_snap = rl.collect_repo_followup_live(
             "mv2sa/example",
             [base],
             evaluated_at="2026-01-20T00:00:00Z",
             api_get=fake_api_get,
+            now_utc=live_now,
         )
         rec = rl.evaluate_pr_regressions(base, live_snap, evaluated_at="2026-01-20T00:00:00Z")
-        # d7 is mature & complete: confirmed revert (#99) + cross-repo reopened issue (#55)
-        # + failed deployment (8801, production) + failed deploy check run (7701, unknown env) = 4!
+        # d7 is mature & complete: confirmed revert (#99) + cross-repo reopened issue (#55) + failed deployment (8801) = 3!
+        # Name-heuristic check run ("Deployment to Production") lands in uncertain (never fabricates confirmed!),
+        # while "Publish Test Results" is ignored completely (0 links).
         # d30 and d90 stay immature_open -> None escapes; PR #105 is probable regression_fix (kept separate!).
         self.assertEqual(rec["windows"]["d7"]["status"], "mature_complete")
-        self.assertEqual(rec["windows"]["d7"]["confirmed_count"], 4)
+        self.assertEqual(rec["windows"]["d7"]["confirmed_count"], 3)
         self.assertEqual(rec["windows"]["d30"]["status"], "immature_open")
-        self.assertEqual(rec["follow_up_escapes"], {"7d": 4, "30d": None, "90d": None})
+        self.assertEqual(rec["follow_up_escapes"], {"7d": 3, "30d": None, "90d": None})
         self.assertEqual(len(rec["links"]["probable"]), 1)
+        self.assertEqual(len(rec["links"]["uncertain"]), 1)
+        self.assertEqual(rec["links"]["uncertain"][0]["uncertainty_reason"], "check_run_name_heuristic_only")
         self.assertTrue(any("mv2sa/tracker/issues/55/events" in p for p in seen_paths))
 
         # 3. observation-escapes export envelope separates probable/uncertain from confirmed follow_up_escapes!
@@ -1074,7 +1081,7 @@ class RegressionLinkageTests(unittest.TestCase):
         self.assertEqual(env["record_kind"], "observation_follow_up_escapes")
         self.assertEqual(env["evaluated_at"], "2026-01-20T00:00:00Z")
         entry = env["by_pr"]["mv2sa/example#42"]
-        self.assertEqual(entry["follow_up_escapes"], {"7d": 4, "30d": None, "90d": None})
+        self.assertEqual(entry["follow_up_escapes"], {"7d": 3, "30d": None, "90d": None})
         self.assertEqual(entry["probable_counts"]["30d"], 1)
         self.assertEqual(entry["immature_windows"], ["d30", "d90"])
 
@@ -1084,8 +1091,9 @@ class RegressionLinkageTests(unittest.TestCase):
                 return (None, "forbidden")
             return fake_api_get(path)
 
+        apr_now = rl.parse_ts("2026-04-15T00:00:00Z")
         snap_err = rl.collect_repo_followup_live(
-            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=failing_commits_api
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", api_get=failing_commits_api, now_utc=apr_now
         )
         rec_err = rl.evaluate_pr_regressions(base, snap_err, evaluated_at="2026-04-15T00:00:00Z")
         self.assertIn("commits:unavailable", rec_err["missing_sources"])
@@ -1101,7 +1109,7 @@ class RegressionLinkageTests(unittest.TestCase):
             return fake_api_get(path)
 
         snap_tr = rl.collect_repo_followup_live(
-            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=truncated_commits_api
+            "mv2sa/example", [base], evaluated_at="2026-04-15T00:00:00Z", max_pages=1, api_get=truncated_commits_api, now_utc=apr_now
         )
         rec_tr = rl.evaluate_pr_regressions(base, snap_tr, evaluated_at="2026-04-15T00:00:00Z")
         self.assertIn("commits:truncated", rec_tr["missing_sources"])
@@ -1149,13 +1157,12 @@ class RegressionLinkageTests(unittest.TestCase):
                         "--records", str(rec_path),
                         "--live",
                         "--incidents", str(inc_path),
-                        "--evaluated-at", "2026-01-20T00:00:00Z",
                         "--format", "observation-escapes",
                     ])
                 self.assertEqual(rc, 0, err_buf.getvalue())
                 cli_env = json.loads(out_buf.getvalue())
-                # 4 original + 1 staging incident = 5 confirmed escapes in mature 7d window!
-                self.assertEqual(cli_env["by_pr"]["mv2sa/example#42"]["follow_up_escapes"], {"7d": 5, "30d": None, "90d": None})
+                # Evaluated at current live UTC (all 7d/30d/90d mature): 3 original + 1 staging incident = 4 confirmed escapes!
+                self.assertEqual(cli_env["by_pr"]["mv2sa/example#42"]["follow_up_escapes"], {"7d": 4, "30d": 4, "90d": 4})
 
                 # Future --evaluated-at in --live mode MUST fail closed with exit 2 (never certify future maturity!)
                 out_f, err_f = io.StringIO(), io.StringIO()
@@ -1262,7 +1269,8 @@ class RegressionLinkageTests(unittest.TestCase):
                 return ({"total_count": 0, "check_runs": []}, None)
             raise AssertionError(f"Unexpected path: {path}")
 
-        snap_r2 = rl.collect_repo_followup_live("mv2sa/example", [base_main, base_rel], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r2)
+        apr_now = rl.parse_ts("2026-04-15T00:00:00Z")
+        snap_r2 = rl.collect_repo_followup_live("mv2sa/example", [base_main, base_rel], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r2, now_utc=apr_now)
         rec_main = rl.evaluate_pr_regressions(base_main, snap_r2, evaluated_at="2026-04-15T00:00:00Z")
         rec_rel = rl.evaluate_pr_regressions(base_rel, snap_r2, evaluated_at="2026-04-15T00:00:00Z")
         self.assertEqual(rec_main["windows"]["d7"]["confirmed_count"], 1)
@@ -1279,7 +1287,7 @@ class RegressionLinkageTests(unittest.TestCase):
                 return ({"total_count": 101, "check_runs": []}, None)
             return api_r2(path)
 
-        snap_scr = rl.collect_repo_followup_live("mv2sa/example", [base_main], evaluated_at="2026-04-15T00:00:00Z", api_get=short_check_runs_api)
+        snap_scr = rl.collect_repo_followup_live("mv2sa/example", [base_main], evaluated_at="2026-04-15T00:00:00Z", api_get=short_check_runs_api, now_utc=apr_now)
         rec_scr = rl.evaluate_pr_regressions(base_main, snap_scr, evaluated_at="2026-04-15T00:00:00Z")
         self.assertIn("deploy_check_runs:truncated", rec_scr["missing_sources"])
         self.assertEqual(rec_scr["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
@@ -1292,7 +1300,7 @@ class RegressionLinkageTests(unittest.TestCase):
                 return (None, "forbidden")
             return api_r2(path)
 
-        snap_fri = rl.collect_repo_followup_live("mv2sa/example", [base_ref_iss], evaluated_at="2026-04-15T00:00:00Z", api_get=fail_ref_issue_api)
+        snap_fri = rl.collect_repo_followup_live("mv2sa/example", [base_ref_iss], evaluated_at="2026-04-15T00:00:00Z", api_get=fail_ref_issue_api, now_utc=apr_now)
         rec_fri = rl.evaluate_pr_regressions(base_ref_iss, snap_fri, evaluated_at="2026-04-15T00:00:00Z")
         self.assertIn("issue_timelines:unavailable", rec_fri["missing_sources"])
         self.assertEqual(rec_fri["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
@@ -1325,11 +1333,47 @@ class RegressionLinkageTests(unittest.TestCase):
                 return ({"total_count": 0, "check_runs": []}, None)
             raise AssertionError(f"Unexpected path: {path}")
 
-        snap_r3 = rl.collect_repo_followup_live("mv2sa/example", [base_earlier, base_later], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r3)
+        snap_r3 = rl.collect_repo_followup_live("mv2sa/example", [base_earlier, base_later], evaluated_at="2026-04-15T00:00:00Z", api_get=api_r3, now_utc=apr_now)
         rec_earlier = rl.evaluate_pr_regressions(base_earlier, snap_r3, evaluated_at="2026-04-15T00:00:00Z")
         self.assertEqual(len(rec_earlier["links"]["probable"]), 1)
         self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["commits"][0]["files"], ["src/auth.py"])
         self.assertEqual(snap_r3["repositories"]["mv2sa/example"]["pull_requests"][0]["files"], ["src/auth.py"])
+
+        # 7. Round-4 fix: backdated historical --live run (evaluated_at=Jan 10, now_utc=Jan 25) MUST NOT count
+        #    a side-branch revert commit authored Jan 5 but merged Jan 20, and MUST mark commits incomplete!
+        pre_delivery_sha = "5" * 40
+
+        def api_hist(path: str):
+            rl._validate_api_path(path)
+            if path.startswith("repos/mv2sa/example/commits?sha=main"):
+                return ([
+                    {"sha": pre_delivery_sha, "commit": {"committer": {"date": "2026-01-05T10:00:00Z"}, "message": "Revert #42\n\nReverts #42"}},
+                ], None)
+            if path.startswith("repos/mv2sa/example/pulls?"):
+                return ([{
+                    "number": 300, "state": "closed", "merged_at": "2026-01-20T10:00:00Z", "created_at": "2026-01-05T09:00:00Z",
+                    "updated_at": "2026-01-20T10:00:00Z", "merge_commit_sha": "4" * 40, "base": {"ref": "main"},
+                    "title": "Revert #42", "body": "Reverts #42", "labels": [],
+                }], None)
+            if path.startswith("repos/mv2sa/example/pulls/42/files?"):
+                return ([{"filename": "src/auth.py"}], None)
+            if path.startswith("repos/mv2sa/example/deployments?"):
+                return ([], None)
+            if path.startswith("repos/mv2sa/example/commits/") and "/check-runs?" in path:
+                return ({"total_count": 0, "check_runs": []}, None)
+            raise AssertionError(f"Unexpected path: {path}")
+
+        snap_hist = rl.collect_repo_followup_live(
+            "mv2sa/example",
+            [base_earlier],
+            evaluated_at="2026-01-10T00:00:00Z",
+            api_get=api_hist,
+            now_utc=rl.parse_ts("2026-01-25T00:00:00Z"),
+        )
+        rec_hist = rl.evaluate_pr_regressions(base_earlier, snap_hist, evaluated_at="2026-01-10T00:00:00Z")
+        self.assertEqual(rec_hist["links"]["confirmed"], [])
+        self.assertIn("commits:unavailable", rec_hist["missing_sources"])
+        self.assertEqual(rec_hist["follow_up_escapes"], {"7d": None, "30d": None, "90d": None})
 
 
 if __name__ == "__main__":
