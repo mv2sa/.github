@@ -288,6 +288,15 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(metric["observed_reviewer_diagnostics"]["unknown_outcomes"], 1)
         self.assertEqual(metric["observed_reviewer_diagnostics"]["failure_categories"], {"unable_to_review": 1})
         self.assertEqual(metric["by_reviewer"][reviewer]["eligible_observations"], 1)
+        normalized = C.OBS._normalize_record(sample, self.protocol, 0, expected_reviewers={})
+        terminal = {"state": "closed", "at": C.fmt_ts(NOW)}
+        primary, observed, _, _ = C.EXCHANGE.evaluate(
+            normalized["exchange_record"], normalized, terminal, C.parse_ts(START), NOW,
+            inclusive=True, expected=[reviewer],
+        )
+        self.assertIsNone(primary)
+        self.assertIsNone(observed[0]["first_clean_achieved"])
+        self.assertIsNone(observed[0]["substantive_exchanges"])
 
     def test_missing_current_head_preserves_observed_and_expected_reviewer_denominators(self):
         reviewer = "copilot-pull-request-reviewer[bot]"
@@ -387,6 +396,61 @@ class CollectorTests(unittest.TestCase):
         sample["record_digest"] = "0" * 12
         with self.assertRaisesRegex(C.OBS.ProtocolError, "identity or digest"):
             self.report_exchanges(sample, NOW, expected)
+
+    def test_review_reread_recovers_unavailable_edit_status_but_not_an_observed_edit(self):
+        review = hosted_review(31, H1, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        for edit_at in (None, "2027-01-02T01:15:00Z"):
+            with self.subTest(edit_at=edit_at):
+                unreadable = dict(review, _commentEditStatusKnown=edit_at is not None,
+                                  _commentLastEditedAt=edit_at, updated_at=edit_at or READY)
+                earlier = self.observe(record(comments=[unreadable], review_bot="spell-decomposer[bot]",
+                                             compare_review_scope=scope))
+                later = NOW + timedelta(hours=1)
+                restored = self.observe(record(
+                    at=later, state="closed", comments=[review], review_bot="spell-decomposer[bot]",
+                    compare_review_scope=scope,
+                ), previous=earlier, now=later)["record"]
+                report = self.report_exchanges(restored, later, self.expected_reviewers(restored, "custom"))
+                self.assertEqual(report["eventual_clean_count"], int(edit_at is None))
+
+    def test_invalid_comment_affects_coverage_without_erasing_verified_earlier_clean(self):
+        review = hosted_review(31, H1, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        for at, expected_clean in (("2027-01-02T00:45:00Z", 0), ("2027-01-02T01:15:00Z", 1)):
+            with self.subTest(at=at):
+                unreadable = dict(hosted_review(32, H1, at, "approved"), _commentEditStatusKnown=False)
+                sample = self.observe(record(
+                    state="closed", comments=[review, unreadable], review_bot="spell-decomposer[bot]",
+                    compare_review_scope=scope,
+                ))["record"]
+                report = self.report_exchanges(sample, NOW, self.expected_reviewers(sample, "custom"))
+                self.assertEqual(report["eventual_clean_count"], expected_clean)
+                self.assertEqual(report["evaluated_clean_denominator"], 0)
+                self.assertEqual(report["observed_reviewer_diagnostics"]["first_clean_final_revision_unknown"],
+                                 expected_clean)
+
+    def test_review_and_comment_failure_ids_are_separate_platform_namespaces(self):
+        reviewer = "copilot-pull-request-reviewer[bot]"
+        native_failure = {"id": 50, "user": {"type": "Bot", "login": reviewer}, "state": "COMMENTED",
+                          "commit_id": H1, "submitted_at": READY,
+                          "body": "Copilot was unable to review this pull request"}
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        workflow_failure = dict(hosted_review(50, H1, READY, "approved"),
+                                body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+        sample = self.observe(record(
+            state="closed", reviews=[native_failure], compare_review_scope=scope,
+            comments=[workflow_failure, hosted_review(51, H1, "2027-01-02T01:15:00Z", "approved")],
+            review_bot="spell-decomposer[bot]",
+        ))["record"]
+        metric = self.report_exchanges(sample, NOW, self.expected_reviewers(sample, "custom", reviewer))
+        diagnostics = metric["observed_reviewer_diagnostics"]
+        self.assertEqual(diagnostics["observed_starts"], 2)
+        self.assertEqual(diagnostics["failed_attempts"], 2)
+        self.assertEqual(diagnostics["failure_categories"], {"quota": 1, "unable_to_review": 1})
+        self.assertEqual(diagnostics["conflicting_pairs"], 0)
+        self.assertEqual(diagnostics["by_reviewer"]["custom"]["eventual_clean"], 1)
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[

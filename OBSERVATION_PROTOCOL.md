@@ -64,6 +64,8 @@ reviews to the eligible start, actual lifecycle outcome, and report cutoff.
 Identical replays count once; conflicting IDs, failed reviewers and uncertain
 scope remain visible. Head-only native reviews do not earn exact scope credit.
 An execution failure without an assessment has an unknown exchange outcome.
+A verified re-read can recover temporarily unavailable comment edit status;
+observed edits and conflicting platform identities remain unresolved.
 An earlier scoped result survives a base advance, but final coverage requires
 the cutoff head and base together.
 An explicit first-pass verdict is separate from a zero exchange count after a

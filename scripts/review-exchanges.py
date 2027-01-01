@@ -205,6 +205,12 @@ def _event(
     }
 
 
+def _failure_source(row, require_scope):
+    if not require_scope:
+        return "failure"
+    return "comment" if row.get("actor") == "custom" else "review"
+
+
 def _record_events(record: dict[str, Any], *, require_scope=False) -> tuple[list[dict[str, Any]], dict[str, int]]:
     counts = {
         "advisory_excluded": 0,
@@ -221,7 +227,7 @@ def _record_events(record: dict[str, Any], *, require_scope=False) -> tuple[list
             raw_rows.append((row, str(row.get("source") or "review"), "review"))
     for row in record.get("failures") or []:
         if isinstance(row, dict):
-            raw_rows.append((row, "failure", "failure"))
+            raw_rows.append((row, _failure_source(row, require_scope), "failure"))
     for row in record.get("dismissedReviews") or []:
         if isinstance(row, dict):
             raw_rows.append((row, "review", "dismissed"))
@@ -281,7 +287,8 @@ def _record_events(record: dict[str, Any], *, require_scope=False) -> tuple[list
         if not isinstance(row, dict):
             counts["unattributed"] += 1
             continue
-        ev = _event(row, source="failure", record=record, kind="failure", require_scope=require_scope)
+        ev = _event(row, source=_failure_source(row, require_scope), record=record,
+                    kind="failure", require_scope=require_scope)
         if ev is None:
             counts["unattributed"] += 1
             continue
@@ -537,7 +544,8 @@ def _analyze_pair(
         ordered = kept
     ordered, sequence_ambiguous = _sort_events(ordered)
 
-    review_rounds = sum(1 for event in ordered if event["source"] != "failure")
+    review_events = [event for event in ordered if event["decision"] != "failure"]
+    review_rounds = len(review_events)
     failed_review_attempts = sum(1 for event in ordered if event["decision"] == "failure")
     failure_categories = {}
     if require_scope:
@@ -629,7 +637,6 @@ def _analyze_pair(
     first_unknown_round: int | None = None
     clean_seen = False
     unknown_seen = has_conflict or terminal_time_unknown
-    review_events = [event for event in ordered if event["source"] != "failure"]
     if unknown_seen and review_events:
         first_unknown_round = 1
     for round_number, event in enumerate(review_events, start=1):
@@ -901,7 +908,7 @@ def _analyze_pair(
     scope_base_sha = record.get("baseSha")
     if actor == "custom" and record.get("merged") is True:
         verified_merge_scope = any(
-            event["source"] != "failure" and event["scope_status"] == "verified"
+            event["decision"] != "failure" and event["scope_status"] == "verified"
             for event in ordered
         )
         merge_base_sha = record.get("mergeBaseSha")

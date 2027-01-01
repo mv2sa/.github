@@ -40,6 +40,8 @@ def project(evidence, failures, scope_verified, review_sources_available, has_pr
                 "state": safe_text(item.get("state"), 40), "coverage": safe_text(item.get("coverage"), 16),
                 "kind": safe_text(item.get("kind"), 40),
                 "failure_category": safe_text(item.get("kind"), 40) if source == "failure" else None,
+                **({"edit_status_unavailable": True} if source == "invalid"
+                    and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
@@ -72,12 +74,17 @@ def retain_history(previous, fresh):
     """Keep departed reviews as unresolved evidence, never restore their verdict."""
     if not fresh or fresh.get("version") != 1 or not previous or previous.get("version") != 1:
         return
-    ids = {(row.get("source"), row.get("id")) for row in fresh["rows"]}
+    ids = {_source_id(row) for row in fresh["rows"]}
+    invalid_ids = {identifier for kind, identifier in ids if kind == "invalid"}
     # A parsed native dismissal or newly invalid App comment supersedes its previous result.
     for source, invalidation in (("review", "dismissed"), ("comment", "invalid")):
         ids.update((source, identifier) for kind, identifier in tuple(ids) if kind == invalidation)
     prior_signatures = _signatures(previous["rows"])
     fresh_signatures = _signatures(fresh["rows"])
+    verified_rereads = {(row["id"], row["submitted"]) for row in fresh["rows"]
+                       if row["source"] == "comment" and type(row["id"]) is int and row["submitted"]
+                       and row.get("scope_verified") is True and row["id"] not in invalid_ids
+                       and len(fresh_signatures[_source_id(row)]) == 1}
     existing = {json.dumps(row, sort_keys=True) for row in fresh["rows"]}
 
     def retain(candidate):
@@ -88,7 +95,7 @@ def retain_history(previous, fresh):
 
     for row in previous["rows"]:
         source, identifier = row.get("source"), row.get("id")
-        identity = source, identifier
+        identity = _source_id(row)
         old = prior_signatures.get(identity, set())
         new = fresh_signatures.get(identity, set())
         if row.get("retained_conflict") is True or len(old) > 1 or (old and new and old != new):
@@ -99,14 +106,24 @@ def retain_history(previous, fresh):
         if identity in ids:
             # A previously conflicting source identity remains disputed on a later read.
             continue
+        if (source == "invalid" and row.get("edit_status_unavailable") is True
+                and (identifier, row.get("submitted")) in verified_rereads):
+            continue  # A fresh trusted read supplied the status that was unavailable before.
         retain(dict(row, scope_verified=False, missing_on_read=True))
     fresh["rows"].sort(key=_row_order)
+
+
+def _source_id(row):
+    source = row.get("source")
+    if source == "failure":
+        source = f"{COUNTER['_failure_source'](row, True)}_failure"
+    return source, row.get("id")
 
 
 def _signatures(rows):
     signatures = defaultdict(set)
     for row in rows:
-        source, identifier = row.get("source"), row.get("id")
+        source, identifier = _source_id(row)
         if isinstance(source, str) and type(identifier) is int and identifier > 0 and not row.get("retained_conflict"):
             payload = {key: value for key, value in row.items() if key not in ("scope_verified", "missing_on_read")}
             signatures[(source, identifier)].add(json.dumps(payload, sort_keys=True))
@@ -187,13 +204,13 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     projected = [row for row in data["rows"] if isinstance(row, dict) and inside(row)]
     actual_models: dict[str, set[str]] = {}
     not_timestamped = any(timestamp(row.get("submitted")) is None for row in projected)
-    data_complete = (data.get("source_complete") is True and not not_timestamped
-                     and not any(row.get("source") == "invalid" for row in projected))
+    # Timestamped invalid reports flow to the counter at their own position in the history.
+    data_complete = data.get("source_complete") is True and not not_timestamped
     signatures = _signatures(projected)
     for row in projected:
         actor = row["actor"]
         source = row.get("source")
-        identity = (source, row.get("id")) if type(row.get("id")) is int else None
+        identity = _source_id(row) if type(row.get("id")) is int else None
         disputed = row.get("retained_conflict") is True or len(signatures.get(identity, ())) > 1
         if source == "failure":
             category = row.get("failure_category")
