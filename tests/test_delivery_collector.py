@@ -831,6 +831,41 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
         self.assertEqual(report["cohorts"][0].get("pairs_matched", 0), 0)
 
+    def test_same_revision_on_both_sides_does_not_verify_window_close(self):
+        end = C.parse_ts(self.window["end"])
+        later = end + timedelta(days=2)
+        before = self.observe(record())
+        after = self.observe(record(at=later), previous=before, now=later)
+        self.assertEqual(len(after["observations"]), 1)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "current": True, "benchmark": True, "provenance_status": "present"}
+        after["record"]["review_evidence"]["entries"] = [
+            benchmark, dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]"),
+        ]
+        after["record"]["record_digest"] = C.BASE.record_digest(after["record"])
+        report, _ = self.health_report([after], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertNotIn("pairs_matched", report["cohorts"][0])
+
+    def test_closed_unmerged_pair_cannot_use_base_read_after_close(self):
+        close = NOW + timedelta(days=2)
+        later = close + timedelta(days=1)
+        entry = self.observe(record(
+            at=later, state="closed", closed_at=C.fmt_ts(close), base={"ref": "main", "sha": H2},
+        ), now=later)
+        benchmark = {"id": 91, "source": "comment", "actor": "custom", "head": H1, "submitted": READY,
+                     "base_ref": "main", "base_sha": H2, "benchmark": True, "provenance_status": "present",
+                     "current": True}
+        native = dict(benchmark, id=92, source="review", actor="copilot-pull-request-reviewer[bot]")
+        evidence = entry["record"]["review_evidence"]
+        evidence["entries"] = [benchmark, native]
+        self.assertEqual(evidence["at_merge_summary"]["scope"], "at_close")
+        evidence["at_merge_summary"]["final_revision_refs"] = [benchmark, native]
+        entry["record"]["record_digest"] = C.BASE.record_digest(entry["record"])
+        report, _ = self.health_report([entry], later, starts={"1": START})
+        self.assertEqual(report["cohorts"][0]["pair_coverage_unknown"], 1)
+        self.assertNotIn("pairs_matched", report["cohorts"][0])
+
     def test_health_ignores_reviews_after_a_close_followed_by_post_window_reopen(self):
         end = C.parse_ts(self.window["end"])
         closed = C.fmt_ts(end - timedelta(days=2))
@@ -971,8 +1006,68 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(collected["follow_up"]["7"], original)
         self.assertEqual(collected["captures"]["7"]["pr"]["additions"], 999)
         self.assertTrue(C.valid_capture(collected, "30"))
-        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture)
+        _, _, damaged = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture, C.parse_ts)
         self.assertEqual(damaged, {"1"})
+
+    def test_scheduled_health_quarantines_malformed_milestone_without_stopping_other_repositories(self):
+        other = "mv2sa/other-fixture"
+        self.protocol["enrolled_repositories"]["repositories"][other] = self.config
+        self.inventory["repositories"].append({"repo": other, "default_branch": "main"})
+        self.window = C._window(self.protocol, START)
+        now = C.parse_ts(READY) + timedelta(days=8)
+        snapshot = record(at=now, state="closed", closed_at=READY, merged_at=READY)
+        for damage in ("missing_snapshot", "retained_snapshot", "invalid_maps"):
+            with self.subTest(damage=damage):
+                state = C.new_state(self.window, [REPO, other])
+                entry = self.observe(snapshot, now=now)
+                entry["follow_up"]["7"] = None
+                if damage == "missing_snapshot":
+                    del entry["captures"]["7"]
+                if damage == "invalid_maps":
+                    entry["follow_up"] = None
+                    entry["captures"] = []
+                original_metadata = json.loads(json.dumps(entry["follow_up"]))
+                original_captures = json.loads(json.dumps(entry["captures"]))
+                affected, healthy = state["repositories"][REPO], state["repositories"][other]
+                affected["pulls"]["1"] = entry
+                counts, report = C.collect_with_health(
+                    state, self.protocol, self.inventory, set(), now, lambda *_: snapshot,
+                    lambda repo, _: {"1": {}} if repo == REPO else {}, lambda _: None,
+                    enumerate_repo=lambda repo, *_: {"starts": {"1": START} if repo == REPO else {}, "unknown": set()},
+                )
+                self.assertEqual(counts["repositories_with_unverified_history"], 1)
+                self.assertIn("follow_up_capture", report["blockers"][REPO]["digest_discrepancies"]["1"])
+                self.assertTrue(affected["failed"])
+                self.assertEqual(affected["unverified_history"], ["1"])
+                retained = affected["pulls"]["1"]
+                self.assertEqual(retained["follow_up"], original_metadata)
+                self.assertEqual(retained["captures"], original_captures)
+                self.assertEqual(healthy["last_success_at"], C.fmt_ts(now))
+
+    def test_export_rejects_both_corrupt_current_record_and_unverified_replacement(self):
+        state = C.new_state(self.window, [REPO])
+        entry = self.observe(record())
+        entry["record"]["pr"]["additions"] += 1
+        state["repositories"][REPO]["pulls"]["1"] = entry
+        later = NOW + timedelta(days=1)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ledger"
+            with patch.object(C.OBS, "validate_protocol", return_value=self.protocol), \
+                    patch.object(C, "datetime", Mock(wraps=datetime)) as clock:
+                clock.now.return_value = later
+                for rebuilt in (False, True):
+                    with self.subTest(rebuilt=rebuilt):
+                        if rebuilt:
+                            C.collect(state, self.protocol, self.inventory, set(), later,
+                                      lambda *_: record(at=later), lambda *_: {"1": {}}, lambda _: None)
+                            current = state["repositories"][REPO]["pulls"]["1"]["record"]
+                            self.assertEqual(current["record_digest"], C.BASE.record_digest(current))
+                        with C.locked_directory(path) as fd:
+                            C.save_state(path, fd, state)
+                        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                            self.assertEqual(C.main(["--day-zero", START, "--state-dir", str(path), "--export-records"]), 2)
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(errors.getvalue().strip(), "state_pull_history_not_verified")
 
     def test_replacing_corrupt_current_record_keeps_verified_earlier_milestones(self):
         state = C.new_state(self.window, [REPO])
@@ -1058,7 +1153,7 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(C.valid_capture(replaced, "7"))
         self.assertFalse(C.valid_capture(replaced, "30"))
         self.assertTrue(C.valid_capture(replaced, "90"))
-        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture)
+        _, invalid, unverified = C.HEALTH.repository_integrity(bucket, C.BASE.record_digest, C.valid_capture, C.parse_ts)
         self.assertEqual(invalid, {"1": {"30"}})
         self.assertEqual(unverified, {"1"})
 

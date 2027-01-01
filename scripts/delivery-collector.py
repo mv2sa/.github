@@ -437,7 +437,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if checkpoint and checkpoint > now:
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
-        corrupt_pulls, bad_captures, unverified_history = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_capture)
+        corrupt_pulls, bad_captures, unverified_history = HEALTH.repository_integrity(
+            bucket, BASE.record_digest, valid_capture, parse_ts)
         if unverified_history:
             bucket["unverified_history"] = sorted(unverified_history, key=int)
             failed = True
@@ -449,7 +450,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         should_scan = repair is None and now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
         numbers = set(repair[repo]) if repair is not None else pending | {
             number for number, item in pulls.items()
-            if due_for_refresh(item, window, now, lifecycle_pending=should_scan, blocked_captures=bad_captures.get(number, ()))
+            if bad_captures.get(number, ()) is not None
+            and due_for_refresh(item, window, now, lifecycle_pending=should_scan, blocked_captures=bad_captures.get(number, ()))
         }
         if should_scan:
             floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
@@ -463,6 +465,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 counts["failed_listings"] += 1
 
         for number in sorted(numbers, key=int):
+            if bad_captures.get(number, ()) is None:
+                continue
             prior = pulls.get(number)
             original = prior
             corrupt = number in corrupt_pulls
@@ -595,19 +599,21 @@ def main(argv=None):
             unverified_collectors = missing_collectors | {
                 repo for repo, bucket in state["repositories"].items() if bucket.get("enrollment_history_missing")
             }
-            if args.export_records:
-                if unverified_collectors:
-                    raise CollectionError("state_enrollment_history_not_verified")
-                print(json.dumps([item["record"] for repo in state["repositories"].values()
-                                  for item in repo["pulls"].values()], sort_keys=True))
-                return 0
-            if args.export_health:
-                health = dict(state.get("health", {}))
+            if args.export_records or args.export_health:
                 blockers = {}
                 for repo, bucket in state["repositories"].items():
-                    _, _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_capture)
+                    _, _, damaged = HEALTH.repository_integrity(bucket, BASE.record_digest, valid_capture, parse_ts)
                     if damaged:
                         blockers[repo] = sorted(damaged, key=int)
+                if args.export_records:
+                    if unverified_collectors:
+                        raise CollectionError("state_enrollment_history_not_verified")
+                    if blockers:
+                        raise CollectionError("state_pull_history_not_verified")
+                    print(json.dumps([item["record"] for repo in state["repositories"].values()
+                                      for item in repo["pulls"].values()], sort_keys=True))
+                    return 0
+                health = dict(state.get("health", {}))
                 if blockers:
                     health["current_integrity_blockers"] = blockers
                 if unverified_collectors:

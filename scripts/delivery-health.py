@@ -198,10 +198,10 @@ def _observed_starts(pulls, protocol, cutoff, inclusive, obs, base, parse):
     return observed
 
 
-def _record_gaps(entry, bucket, base, validate_capture):
+def _record_gaps(entry, bucket, *, corrupt, bad_capture):
     record = entry["record"]
     gaps = set()
-    if base.record_digest(record) != record.get("record_digest"):
+    if corrupt:
         gaps.add("record_digest")
     authorship = record["authorship"]
     if authorship.get("witness_digest") and authorship.get("body_digest") != authorship["witness_digest"]:
@@ -209,21 +209,30 @@ def _record_gaps(entry, bucket, base, validate_capture):
     ref = record["policy"].get("ref")
     if ref and not any(snapshot.get("ref", {}).get("digest") == ref["digest"] for snapshot in bucket["policy"]):
         gaps.add("policy_snapshot")
-    for key, milestone in entry["follow_up"].items():
-        if milestone.get("captured_at") and not validate_capture(entry, key):
-            gaps.add("follow_up_capture")
+    if bad_capture:
+        gaps.add("follow_up_capture")
     return sorted(gaps)
 
 
-def repository_integrity(bucket, record_digest, validate_capture):
+def repository_integrity(bucket, record_digest, validate_capture, parse):
     """Return currently corrupt records and historical damage that still cannot be certified."""
     corrupt = {number for number, entry in bucket["pulls"].items()
                if record_digest(entry["record"]) != entry["record"].get("record_digest")}
     bad_captures = {}
     for number, entry in bucket["pulls"].items():
-        metadata, captures = entry["follow_up"], entry.get("captures", {})
-        invalid = {key for key in metadata.keys() | captures.keys()
-                   if (key in captures or metadata[key].get("captured_at")) and not validate_capture(entry, key)}
+        metadata, captures = entry.get("follow_up"), entry.get("captures", {})
+        if not isinstance(metadata, dict) or not isinstance(captures, dict):
+            # There is no safe way to restore individual milestones from a broken map.
+            bad_captures[number] = None
+            continue
+        invalid = set()
+        for key in metadata.keys() | captures.keys():
+            milestone = metadata.get(key)
+            if not isinstance(milestone, dict) or parse(milestone.get("due_at")) is None:
+                invalid.add(key)
+            elif (key in captures or milestone.get("captured_at") is not None
+                  or milestone.get("record_digest") is not None) and not validate_capture(entry, key):
+                invalid.add(key)
         if invalid:
             bad_captures[number] = invalid
     return corrupt, bad_captures, corrupt | bad_captures.keys() | set(bucket.get("unverified_history", []))
@@ -231,17 +240,21 @@ def repository_integrity(bucket, record_digest, validate_capture):
 
 def _verified_refs(record, entry, outcome, cutoff, parse):
     evidence = record["review_evidence"]
+    observed = parse(record["collected_at"])
+    if entry.get("source_failed"):
+        return None
     if outcome["state"] in {"closed", "merged"}:
         scope, field = ("at_merge", "merged_at") if outcome["state"] == "merged" else ("at_close", "closed_at")
+        terminal = parse(outcome["at"])
+        # A close without a merge commit has no independent historical base SHA.
+        if terminal is None or (scope == "at_close" and observed != terminal):
+            return None
         summary = evidence["at_merge_summary"]
-        if summary["scope"] == scope and parse(record["pr"][field]) == parse(outcome["at"]):
+        if summary["scope"] == scope and parse(record["pr"][field]) == terminal:
             return {(row["source"], row["id"]) for row in summary["final_revision_refs"] if row["current"] is True}
         return None
-    if outcome["state"] != "open":
-        return None
-    latest = record["pr"]
-    observed = [row for row in entry["observations"] if parse(row["observed_at"]) <= cutoff]
-    if not observed or any(observed[-1].get(key) != latest[key] for key in ("head_sha", "base_sha", "base_ref")):
+    # Matching revisions on either side of a cutoff do not establish its revision.
+    if outcome["state"] != "open" or record["pr"]["state"] != "open" or observed != cutoff:
         return None
     return {(row["source"], row["id"]) for row in evidence["entries"] if row["current"] is True}
 
@@ -363,9 +376,9 @@ def reconcile(state, protocol, independent, now, obs, base, validate_capture, pa
             # A record frozen before a later label/scope change need not match current metadata.
             unknown["collector_starts_not_confirmed_independently"] += len(set(observed) - set(known))
         digests = {}
-        corrupt, _, unverified_history = repository_integrity(bucket, base.record_digest, validate_capture)
+        corrupt, bad_captures, unverified_history = repository_integrity(bucket, base.record_digest, validate_capture, parse)
         for number, entry in bucket["pulls"].items():
-            gaps = _record_gaps(entry, bucket, base, validate_capture)
+            gaps = _record_gaps(entry, bucket, corrupt=number in corrupt, bad_capture=number in bad_captures)
             if number in unverified_history and number not in corrupt:
                 gaps.append("unverified_history_after_digest_failure")
             if gaps:

@@ -77,7 +77,8 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 
 For private reporting, `--export-records` outputs an array accepted by
 `observation-protocol.py report --records`. Export only to a private destination and apply the same
-retention. This is not needed for routine collection.
+retention. Unverified repository or PR history blocks the entire export. This is not needed for
+routine collection.
 
 ## Collection health (2.8)
 
@@ -99,7 +100,9 @@ and prints aggregate counts; repository details stay in the private ledger.
 The report also retains unknown eligibility, reviewer attribution, evidenced benchmark pair
 attrition, and sample-size risks by policy, scope, risk, and model cohort. Pair attrition uses only
 assignments with a benchmark evidence marker. A missing marker or an unverified head or base
-never proves coverage. Current GitHub metadata cannot always confirm eligibility frozen before a
+never proves coverage. Agreement between reads on either side of a cutoff cannot verify an open
+PR's revision at the cutoff, and a later read cannot verify a closed PR's close-time base.
+Current GitHub metadata cannot always confirm eligibility frozen before a
 retarget or label change, so those cases stay unknown rather than becoming false missing starts.
 Recorded benchmark failures without a matching successful retry count toward attrition. A new
 snapshot cannot re-certify historical references from a digest-invalid record.
