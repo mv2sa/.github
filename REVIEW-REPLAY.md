@@ -177,3 +177,6 @@ recovery and historical pin paths are still needed. Replay the cutover and
 rollback with single dispatch, stale-revision and human-approval assertions
 intact. A passing offline replay does not validate the Actions scheduler,
 vendor activation, or credential binding on a real runner.
+
+Use the [retirement guide](RETIREMENT.md#handoff-to-workflow-consolidation-52)
+to decide whether the evidence is sufficient to remove any of those paths.
