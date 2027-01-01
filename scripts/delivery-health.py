@@ -247,7 +247,7 @@ def reconcile(state, protocol, independent, now, obs, base, ledger, validate_cap
             blockers[repo] = {"collector_missing": True}
             incomplete_total |= primary
             continue
-        if not ledger.readable_repository(bucket, parse):
+        if not ledger.readable_repository(bucket, state["window"], now, parse):
             blockers[repo] = {"repository_history_not_verified": True}
             incomplete_total |= primary
             continue
