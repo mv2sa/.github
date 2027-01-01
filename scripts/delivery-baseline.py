@@ -1286,6 +1286,9 @@ def collect_review_evidence_from_payloads(
                 id=comment.get("id"),
                 actor="custom",
                 submitted=comment.get("created_at"),
+                # The unedited workflow marker still establishes the lane when the route is invalid.
+                advisory=row["advisory"],
+                benchmark=row["benchmark"],
                 **({"editedAt": edited_at} if edited_at else {}),
                 reason=(
                     f"invalid_review_provenance_{path['status']}"

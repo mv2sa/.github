@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
 import json
 import re
 
@@ -11,6 +12,9 @@ VERSION = 1
 REVIEWER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,72}(?:\[bot\])?\Z")
 SOURCES = frozenset({"review", "comment", "dismissed", "failure", "invalid"})
 MODEL_COHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}\Z")
+SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED", "approved", "needs-changes", "incomplete")
+ATTEMPT_OUTCOMES = ("succeeded", "failed", "skipped", "unknown")
 
 
 def project(evidence, workflow_failures, scope_verified, route_valid, source_complete, has_privacy_leak):
@@ -35,28 +39,29 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             rows.append({
                 "source": origin,
                 "id": _positive_id(item.get("id")), "actor": actor.lower(),
-                "head": safe_text(item.get("head"), 40), "base": safe_text(item.get("base")),
-                "baseSha": safe_text(item.get("baseSha"), 40), "submitted": safe_text(item.get("submitted"), 64),
-                "state": safe_text(item.get("state"), 40), "coverage": safe_text(item.get("coverage"), 16),
-                "kind": safe_text(item.get("kind"), 40),
+                "head": _sha(item.get("head")), "base": safe_text(item.get("base")),
+                "baseSha": _sha(item.get("baseSha")), "submitted": safe_text(item.get("submitted"), 64),
+                "state": _choice(item.get("state"), REVIEW_STATES),
+                "coverage": _choice(item.get("coverage"), ("COMPLETE", "INCOMPLETE")),
+                "kind": _choice(item.get("kind"), ("trust-boundary",)),
                 "failure_category": safe_text(item.get("kind"), 40) if origin == "failure" else None,
                 **({"edit_status_unavailable": True} if origin == "invalid"
                     and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
+                "mode": _choice(item.get("mode"), ("full", "delta", "base-sync")),
+                "attestation_digest": _attestation_digest(item),
                 "scope_verified": origin == "comment" and scope_verified(item),
-                "route": ({"status": "present", "attempts": [{"outcome": a["outcome"]}
-                           for a in route.get("attempts", [])], "fallback": route.get("fallback")}
-                          if route.get("status") == "present" else None),
+                "route": _project_route(route),
                 "model_cohort": (safe_text(_model_name(route.get("succeeded")), 100)
                                  if route.get("status") == "present" else "unknown"),
             })
     for failure in workflow_failures:
         rows.append({
             "source": "failure", "actor": "custom", "id": _positive_id(failure["id"]),
-            "head": safe_text(failure["head"], 40), "base": safe_text(failure["base"]),
-            "baseSha": safe_text(failure["baseSha"], 40), "submitted": safe_text(failure["submitted"], 64),
+            "head": _sha(failure["head"]), "base": safe_text(failure["base"]),
+            "baseSha": _sha(failure["baseSha"]), "submitted": safe_text(failure["submitted"], 64),
             "failure_category": safe_text(failure["category"], 40),
         })
     return {"version": VERSION, "source_complete": source_complete, "rows": sorted(rows, key=_row_order)}
@@ -151,6 +156,34 @@ def _source_id(row):
 
 def _positive_id(value):
     return value if type(value) is int and value > 0 else None
+
+
+def _choice(value, choices, default=None):
+    return value if isinstance(value, str) and value in choices else default
+
+
+def _sha(value):
+    return value.lower() if isinstance(value, str) and SHA.fullmatch(value) else None
+
+
+def _attestation_digest(row):
+    paths = row.get("reviewedPaths")
+    if row.get("reviewedPathsSource") != "reviewer_inspection_attestation_v1" or not isinstance(paths, list):
+        return None
+    if not all(isinstance(path, str) and bool(path) for path in paths):
+        return None
+    # Keep agreement about the claimed paths, separately from a transient comparison lookup.
+    canonical = json.dumps(sorted(paths), separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _project_route(route):
+    if route.get("status") != "present":
+        return None
+    fallback = route.get("fallback")
+    return {"status": "present", "fallback": fallback if type(fallback) is bool else None,
+            "attempts": [{"outcome": _choice(attempt.get("outcome"), ATTEMPT_OUTCOMES, "unknown")}
+                         for attempt in route.get("attempts", [])]}
 
 
 def _signatures(rows):

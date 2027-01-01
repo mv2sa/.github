@@ -152,6 +152,56 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows(replay)))
         self.assertEqual(capture([good], at=later, previous=replay), replay)
 
+    def test_conflicting_review_mode_or_attested_paths_withhold_scope_credit(self):
+        reviewer = "spell-decomposer[bot]"
+        approval = hosted_review(31, H1, READY, "approved")
+        changed_mode = dict(approval, body=approval["body"].replace('"mode": "full"', '"mode": "delta"'))
+        changed_paths = dict(approval, body=approval["body"].replace('"private-fixture-name.py"', '"other.py"'))
+        compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comments, *, at=NOW, previous=None, look_up=compare):
+            return self.observe(record(at=at, comments=comments, review_bot=reviewer, compare_review_scope=look_up),
+                                previous=previous, now=at)
+
+        for label, variant in (("mode", changed_mode), ("paths", changed_paths)):
+            with self.subTest(projection=label):
+                copies = capture([approval, variant])["record"]["collection_evidence"]["review_exchange"]["rows"]
+                rows = C.REVIEW_EVIDENCE.production_rows(copies)
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(row.get("retained_conflict") and not row["scope_verified"] for row in rows))
+                self.assertNotIn("other.py", json.dumps(rows))
+
+        earliest = capture([approval], look_up=Mock(return_value=None))
+        fresh = capture([approval], at=NOW + timedelta(hours=1), previous=earliest)
+        rows = fresh["record"]["collection_evidence"]["review_exchange"]["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["scope_verified"])
+
+    def test_projected_attempt_outcomes_are_categorical(self):
+        approval = hosted_review(31, H1, READY, "approved")
+        bad = dict(approval, body=approval["body"].replace('"outcome": "succeeded"',
+                                                       '"outcome": "synthetic-relative-path.py"'))
+        collected = self.observe(record(comments=[bad], review_bot="spell-decomposer[bot]",
+                                        compare_review_scope=Mock(return_value={"paths": ["private-fixture-name.py"]})))
+        projection = collected["record"]["collection_evidence"]["review_exchange"]
+        self.assertEqual(projection["rows"][0]["route"]["attempts"], [{"outcome": "unknown"}])
+        self.assertNotIn("synthetic-relative-path.py", json.dumps(projection))
+
+    def test_invalid_provenance_keeps_known_non_production_lane(self):
+        reviewer = "spell-decomposer[bot]"
+        for lane in ("advisory", "benchmark"):
+            with self.subTest(lane=lane):
+                source = hosted_review(31, H1, READY, "approved", benchmark=lane == "benchmark")
+                body = source["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1)
+                if lane == "advisory":
+                    body = body.replace("<!-- pr-review-meta ", "<!-- pr-review-advisory ")
+                collected = self.observe(record(comments=[dict(source, body=body)], review_bot=reviewer))
+                rows = collected["record"]["collection_evidence"]["review_exchange"]["rows"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source"], "invalid")
+                self.assertIs(rows[0][lane], True)
+                self.assertEqual(C.REVIEW_EVIDENCE.production_rows(rows), [])
+
     def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
         analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
                     "scope_verified": True, "state": "approved"}
