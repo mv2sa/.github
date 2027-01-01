@@ -39,6 +39,10 @@ PAGE_SIZE = 100
 ADMIN_INVENTORY_FIELDS = {
     "branch_rules.classic_protection", "reviewers.repo_variables", "workflows.activation_states",
     "workflows.actions_permissions", "workflows.actions_workflow_permissions",
+    "central_review.variables", "central_review.has_private_key_secret",
+}
+INVENTORY_PERMISSION_GAPS = {
+    "central_review.app_installations", "reviewers.vendor_app_installations", "reviewers.central_review.app_installed",
 }
 
 
@@ -68,6 +72,19 @@ def new_state(window, repos):
         "window": window,
         "repositories": {repo: {"scanned_through": None, "policy": [], "pulls": {}} for repo in repos},
     }
+
+
+def stored_expiry(state):
+    if not isinstance(state, dict) or state.get("schema_version") != 1:
+        raise CollectionError("state_window_or_version_mismatch")
+    window = state["window"]
+    start, end, cutoff, expiry = (parse_ts(window[key]) for key in ("start", "end", "lifecycle_until", "expires_at"))
+    if (not all((start, end, cutoff, expiry)) or not start < end
+            or cutoff != end + LIFECYCLE_GRACE
+            or window["follow_up_days"] != list(OBS.REQUIRED_FOLLOW_UP_WINDOWS)
+            or expiry != cutoff + timedelta(days=max(OBS.REQUIRED_FOLLOW_UP_WINDOWS)) + RETENTION_GRACE):
+        raise CollectionError("invalid_state_retention")
+    return expiry
 
 
 @contextmanager
@@ -210,7 +227,8 @@ def source_failed(record):
         if gap["reason"] == "not_found" and str(gap["field"]).startswith("check_runs:"):
             # GitHub can no longer resolve an old force-pushed revision; retain the explicit gap.
             continue
-        if gap["reason"] in {"api_error", "gh_exec_error", "api_timeout", "invalid_json", "forbidden", "not_found"}:
+        if gap["reason"] in {"api_error", "gh_exec_error", "api_timeout", "invalid_json", "forbidden", "not_found",
+                             "central_config_unavailable"}:
             return True
     return not record["collection_evidence"]["timeline_available"]
 
@@ -271,12 +289,12 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     ))
     if base_uncertain:
         norm["is_default_base"] = None
-    status = OBS.start_exclusion(norm, eligibility, excluded)
+    status = OBS.start_exclusion(norm, eligibility, excluded, cutoff=end)
     if when and when < start:
         status = "historical_feasibility"
     elif when and when >= end:
         status = "post_window"
-    elif when and status != "draft_never_ready" and prior and prior["start_at"] == first and prior["eligibility"] in {
+    elif when and status not in {"draft_never_ready", "post_window"} and prior and prior["start_at"] == first and prior["eligibility"] in {
         "eligible", "observed_non_primary", "non_default_base", "bot_authored",
         "trivial_zero_diff", "pilot_or_synthetic",
     }:
@@ -323,7 +341,8 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
 
     follow_up, captures = {}, {}
     capture_ready = policy_available and not source_failed(record)
-    if pr["merged"] and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"]):
+    if (status in {"eligible", "observed_non_primary"} and pr["merged"]
+            and parse_ts(pr["merged_at"]) <= parse_ts(window["lifecycle_until"])):
         for days in window["follow_up_days"]:
             key = str(days)
             due = parse_ts(pr["merged_at"]) + timedelta(days=days)
@@ -352,8 +371,10 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
 
 
 def due_for_refresh(entry, window, now, *, lifecycle_pending):
+    if entry["source_failed"]:
+        return True
     if lifecycle_pending:
-        if entry["source_failed"] or entry["record"]["pr"]["state"] == "open":
+        if entry["record"]["pr"]["state"] == "open":
             return True
         if any(key not in entry.get("outcomes_at_cutoff", {}) and now >= parse_ts(window[key])
                for key in ("end", "lifecycle_until")):
@@ -362,14 +383,15 @@ def due_for_refresh(entry, window, now, *, lifecycle_pending):
                for key, item in entry["follow_up"].items())
 
 
-def inventory_source_failed(projection):
-    for item in projection["inventory_unknowns"]:
+def inventory_source_failed(unknowns):
+    for item in unknowns:
         reason, field = item["reason"], item["field"]
         # Inventory already consumes confirmed absence (for example, no workflow directory).
         # A 404 still present in its unknowns is a failed read, not a known empty source.
         if reason in {"api_error", "parse_error", "not_found", "file_too_large"}:
             return True
-        if (reason in {"forbidden", "unauthorized"} and field not in ADMIN_INVENTORY_FIELDS
+        if (reason in {"forbidden", "unauthorized", "requires_github_app_auth"}
+                and field not in ADMIN_INVENTORY_FIELDS | INVENTORY_PERMISSION_GAPS
                 and not field.startswith("workflows.activation.")):
             return True
     return False
@@ -384,6 +406,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
     retained_labels = labels | excluded
     counts = Counter()
     available_policy = {row["repo"].lower(): row for row in inventory["repositories"]}
+    shared_policy_failed = inventory_source_failed(inventory.get("central_review", {}).get("unknowns", []))
     for repo, bucket in state["repositories"].items():
         policy = available_policy.get(repo.lower())
         if policy is not None:
@@ -393,7 +416,7 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
             history = bucket["policy"]
             if not history or history[-1]["ref"]["digest"] != joined["ref"]["digest"]:
                 history.append(sanitize(joined))
-            policy_available = not inventory_source_failed(joined)
+            policy_available = not (shared_policy_failed or inventory_source_failed(joined["inventory_unknowns"]))
             if not policy_available:
                 counts["repositories_with_partial_inventory"] += 1
         else:
@@ -405,13 +428,15 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
         if checkpoint and checkpoint > now:
             raise CollectionError("collector_clock_regressed")
         pulls = bucket["pulls"]
+        pending = set(bucket.get("pending_pulls", []))
         # Keep looking for missed in-window starts until the lifecycle grace period ends.
         cutoff = parse_ts(window["lifecycle_until"])
-        should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or backfill)
-        numbers = {number for number, item in pulls.items()
-                   if due_for_refresh(item, window, now, lifecycle_pending=should_scan)}
+        replay = backfill or bucket.get("backfill_pending", False)
+        should_scan = now >= start and (now <= cutoff or checkpoint is None or checkpoint < cutoff or replay)
+        numbers = pending | {number for number, item in pulls.items()
+                             if due_for_refresh(item, window, now, lifecycle_pending=should_scan)}
         if should_scan:
-            floor = start if backfill or checkpoint is None else max(start, checkpoint - OVERLAP)
+            floor = start if replay or checkpoint is None else max(start, checkpoint - OVERLAP)
             try:
                 listed = enumerate_pulls(repo, floor)
                 numbers.update(number for number, row in listed.items()
@@ -426,20 +451,28 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 snapshot = fetch(repo, int(number))
             except (RuntimeError, OSError):
                 failed = True
+                pending.add(number)
                 counts["failed_pulls"] += 1
                 continue
             record = private_record(snapshot, retained_repos, retained_labels)
             prior = pulls.get(number)
             if prior and (record["pr"]["updated_at"] or "") < (prior["record"]["pr"]["updated_at"] or ""):
                 failed = True
+                pending.add(number)
                 counts["stale_pulls"] += 1
                 continue
+            if source_failed(record):
+                failed = True
+                pending.add(number)
+                counts["partial_pulls"] += 1
+                if prior and not prior["source_failed"]:
+                    # Keep the last successful snapshot and its confirmed cutoffs while retrying.
+                    continue
+            else:
+                pending.discard(number)
             observed = parse_ts(record["collected_at"]) or now
             observation = save_observation(prior, record, window, protocol, excluded, observed,
                                            policy_available=policy_available)
-            if source_failed(record):
-                failed = True
-                counts["partial_pulls"] += 1
             if observation is not None:
                 pulls[number] = observation
                 counts["retained_pulls"] += 1
@@ -449,6 +482,8 @@ def collect(state, protocol, inventory, labels, now, fetch, enumerate_pulls, per
                 bucket["scanned_through"] = fmt_ts(now)
         bucket["last_attempt_at"] = fmt_ts(now)
         bucket["failed"] = failed
+        bucket["pending_pulls"] = sorted(pending, key=int)
+        bucket["backfill_pending"] = bool(replay and should_scan and failed)
         persist(state)
     return counts
 
@@ -461,9 +496,15 @@ def main(argv=None):
     parser.add_argument("--export-records", action="store_true", help="Emit retained delivery records to a private destination.")
     args = parser.parse_args(argv)
     try:
-        labels = {item["name"] for item in json.loads((ROOT / "labels.json").read_text())["labels"]}
         path = args.state_dir.absolute()
         with locked_directory(path) as fd:
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            state = read_state(fd)
+            if state is not None:
+                if now >= stored_expiry(state):
+                    save_state(path, fd, dict(schema_version=1, window=state["window"], repositories={}, expired=True))
+                    print("[]" if args.export_records else '{"status":"retention_expired"}')
+                    return 0
             local_protocol = read_private_json(fd, "protocol.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             local_catalog = read_private_json(fd, "catalog.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             protocol = OBS.validate_protocol(
@@ -474,20 +515,21 @@ def main(argv=None):
             )
             repos = protocol["enrolled_repositories"]["repositories"]
             window = _window(protocol, args.day_zero)
-            state = read_state(fd) or new_state(window, repos)
-            if state.get("schema_version") != 1 or state.get("window") != window:
-                raise CollectionError("state_window_or_version_mismatch")
-            now = datetime.now(timezone.utc).replace(microsecond=0)
-            if now >= parse_ts(window["expires_at"]):
+            if state is None and now >= parse_ts(window["expires_at"]):
                 save_state(path, fd, dict(schema_version=1, window=window, repositories={}, expired=True))
                 print("[]" if args.export_records else '{"status":"retention_expired"}')
                 return 0
+            if state is None:
+                state = new_state(window, repos)
+            elif state["window"] != window:
+                raise CollectionError("state_window_or_version_mismatch")
             if set(state["repositories"]) != set(repos):
                 raise CollectionError("state_enrollment_mismatch")
             if args.export_records:
                 print(json.dumps([item["record"] for repo in state["repositories"].values()
                                   for item in repo["pulls"].values()], sort_keys=True))
                 return 0
+            labels = {item["name"] for item in json.loads((ROOT / "labels.json").read_text())["labels"]}
             inventory = read_private_json(fd, "inventory.json", max_bytes=BASE.MAX_INPUT_FILE_BYTES)
             if inventory is None:
                 inventory = INV.collect_inventory(INV.GhApiClient(), owner=next(iter(repos)).split("/")[0], repos=sorted(repos))

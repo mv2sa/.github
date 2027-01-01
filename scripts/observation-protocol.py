@@ -848,6 +848,37 @@ def _validate_terminal_state_timestamps(
         raise ProtocolError(f"records[{idx}] has state 'closed' without closed_at timestamp")
 
 
+def _normalize_collection_evidence(value, path):
+    if value is None:
+        return None
+    evidence = _require_dict(value, path)
+    normalized = {
+        key: _optional_bool(evidence.get(key), f"{path}.{key}", default=False)
+        for key in ("timeline_available", "comments_available", "abandoned")
+    }
+    for key in ("lifecycle", "checkpoints"):
+        normalized[key] = []
+        for idx, raw in enumerate(_require_list(evidence.get(key, []), f"{path}.{key}")):
+            name = f"{path}.{key}[{idx}]"
+            row = _require_dict(raw, name)
+            at = row.get("at")
+            item = dict(row, at=_fmt_utc_ts(_parse_utc_ts(at, f"{name}.at")) if at is not None else None)
+            if key == "lifecycle":
+                item["kind"] = _require_safe_token(row.get("kind"), f"{name}.kind")
+                item["id"] = _optional_non_neg_int(row.get("id"), f"{name}.id")
+                item["abandoned"] = _optional_bool(row.get("abandoned"), f"{name}.abandoned", default=False)
+            normalized[key].append(item)
+    if evidence.get("start") is not None:
+        start = _require_dict(evidence["start"], f"{path}.start")
+        for key in ("at", "window_start"):
+            if start.get(key) is not None:
+                _parse_utc_ts(start[key], f"{path}.start.{key}")
+        normalized["start"] = {key: _require_safe_token(start.get(key), f"{path}.start.{key}")
+                               for key in ("protocol_digest", "eligibility")}
+        normalized["start"]["window_start"] = start.get("window_start")
+    return normalized
+
+
 def _extract_delivery_baseline_ready_at(
     pr_sec: dict[str, Any],
     obs: dict[str, Any],
@@ -1062,9 +1093,10 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         ready_at, start_ambiguous, ready_upper_bound = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
         opened_ready = pr_sec.get("review_start_kind") == "opened_ready"
         draft_never_ready = draft and not opened_ready and ready_at is None and not start_ambiguous
+        non_draft_at = ready_at or (created_at if not start_ambiguous and (opened_ready or not draft) else None)
         start_rule = protocol["window"]["eligible_start_timestamp_rule"]
         if start_rule == "ready_for_review_or_created_at_utc":
-            eligible_start_at = ready_at or (created_at if not start_ambiguous and (opened_ready or not draft) else None)
+            eligible_start_at = non_draft_at
         else:
             eligible_start_at = created_at
 
@@ -1159,8 +1191,10 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "draft_never_ready": draft_never_ready,
             "start_ambiguous": start_ambiguous,
             "ready_upper_bound_at": ready_upper_bound,
-            "collection_evidence": raw.get("collection_evidence"),
+            "collection_evidence": _normalize_collection_evidence(raw.get("collection_evidence"),
+                                                                    f"records[{idx}].collection_evidence"),
             "collected_at": raw.get("collected_at"),
+            "non_draft_at": non_draft_at,
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
             "merged_at": merged_at,
@@ -1261,6 +1295,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
     has_primary_evidence = exchanges is not None and first_clean is not None
     raw_complete = _optional_bool(raw.get("complete"), f"records[{idx}].complete", default=False)
     effective_complete = raw_complete and (state == "open" or has_primary_evidence)
+    non_draft_raw = ready_at_raw or raw.get("eligible_start_at") or (created_at_raw if not draft else None)
 
     return {
         "repo": repo,
@@ -1276,6 +1311,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         "ready_upper_bound_at": None,
         "created_at": _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].created_at")) if created_at_raw is not None else None,
         "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw is not None else None,
+        "non_draft_at": _fmt_utc_ts(_parse_utc_ts(non_draft_raw, f"records[{idx}].ready_for_review_at")) if non_draft_raw is not None else None,
         "merged_at": merged_at,
         "closed_at": closed_at,
         "head_sha": head_sha,
@@ -1504,16 +1540,27 @@ def _within_cutoff(ts: datetime, *, end_dt: datetime, eval_dt: datetime, window_
     return ts < end_dt and ts <= eval_dt
 
 
-def start_exclusion(record, eligibility, excluded_labels):
+def readiness_exclusion(record, eligibility, cutoff, *, inclusive):
+    if not eligibility["require_non_draft_start_in_window"] or record["start_ambiguous"]:
+        return None
+    if record["draft_never_ready"] or record["eligible_start_at"] is None:
+        return "draft_never_ready"
+    if record["non_draft_at"]:
+        ready = _parse_utc_ts(record["non_draft_at"], "non_draft_at")
+        if ready > cutoff or (ready == cutoff and not inclusive):
+            return "post_window"
+    return None
+
+
+def start_exclusion(record, eligibility, excluded_labels, *, cutoff, inclusive=False):
     """Apply the same start exclusions when collecting and when reporting."""
     if record["pilot_or_synthetic"] or any(label in excluded_labels for label in record["labels"]):
         return "pilot_or_synthetic"
     if record["author_type"] == "bot" or record["author_type"] not in eligibility["allowed_author_types"]:
         return "bot_authored"
-    if eligibility["require_non_draft_start_in_window"] and not record["start_ambiguous"] and (
-        record["draft_never_ready"] or record["eligible_start_at"] is None
-    ):
-        return "draft_never_ready"
+    readiness = readiness_exclusion(record, eligibility, cutoff, inclusive=inclusive)
+    if readiness:
+        return readiness
     if eligibility["require_default_base_branch"] and record["is_default_base"] is False:
         return "non_default_base"
     if eligibility["require_non_zero_diff"] and (record["changed_files"] == 0 or record["total_lines"] == 0):
@@ -1665,10 +1712,12 @@ def build_report(
             continue
         facts = rec.get("collection_evidence") or {}
         frozen = facts.get("start") or {}
+        cutoff = end_dt if window_complete else eval_dt
         if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
             status = frozen.get("eligibility")
-            never_ready = elig_cfg["require_non_draft_start_in_window"] and rec["draft_never_ready"]
-            if status in {"eligible", "observed_non_primary"} and not never_ready:
+            if status in {"eligible", "observed_non_primary"} and not readiness_exclusion(
+                rec, elig_cfg, cutoff, inclusive=not window_complete
+            ):
                 eligible.append(rec)
                 continue
             if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
@@ -1678,7 +1727,7 @@ def build_report(
                 rec["complete"] = False
                 if status == "unknown_base":
                     rec["is_default_base"] = None
-        exclusion = start_exclusion(rec, elig_cfg, excluded_labels)
+        exclusion = start_exclusion(rec, elig_cfg, excluded_labels, cutoff=cutoff, inclusive=not window_complete)
         if exclusion:
             exclusions_by_reason[exclusion] += 1
             continue

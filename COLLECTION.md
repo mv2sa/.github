@@ -40,7 +40,9 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
 
 - Each run enumerates all PR states, in GitHub update order, continuing through pages to the
   repository's saved scan point minus two days. The first run and `--backfill` scan from day zero.
-  This includes PRs created before day zero that move from draft to ready during the window.
+  This includes PRs created before day zero that move from draft to ready during the window
+  under the first-ready rule. A PR that first becomes ready after the cutoff cannot enter a
+  cohort that requires a non-draft start.
   Confirmed starts outside the 30-day window are excluded. Other in-window candidates are retained
   with their eligibility or exclusion, including non-primary repositories and ambiguous starts.
 - The ledger records observed exact heads and bases, closed-unmerged and reopened states, trusted
@@ -58,13 +60,15 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   Those captures leave regression attribution to item 4.4.
 - State and scan checkpoints commit together per repository, with an exclusive lock and atomic
   replacement. A failed listing or required evidence read withholds that repository's checkpoint;
-  later runs replay the overlap or catch up from the last successful scan. Other repositories still
+  later runs replay the overlap or catch up from the last successful scan. Failed reads preserve
+  the last verified observation and remain due for retry even after the lifecycle cutoff. Other repositories still
   make progress. Exit `2` signals a failed/partial run and prints only aggregate counts or a fixed
   error code. Collection health and independent checks for silent omissions are item 2.8.
 - The collector checks lifecycle changes through 90 days after window close. After that cutoff it
   finishes due follow-up reads; records still open can remain censored. The first invocation after
   the lifecycle cutoff plus 90 days and a seven-day reporting grace purges the evidence. Expiry
-  keeps only the window metadata. The host must keep running for automatic pruning.
+  uses the original ledger deadline even if the current configuration changes, and keeps only
+  the window metadata. The host must keep running for automatic pruning.
 - The directory must be private (`0700`), and the ledger is written `0600`. It holds normalized
   delivery records and references: no PR/review text, arbitrary labels, local session IDs, raw API
   responses, or unenrolled issue links. Do not publish the ledger or keep copies beyond its

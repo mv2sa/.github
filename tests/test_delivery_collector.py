@@ -1,13 +1,16 @@
 """Offline collection, privacy, and recovery checks using sanitized GitHub-shaped inputs."""
 
 import importlib.util
+import io
 import json
 import stat
+import subprocess
 import tempfile
 import unittest
-from datetime import timedelta
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +36,7 @@ def event(kind, at=READY, number=5, **fields):
 
 
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
-           created=START, head=H1, draft=False, state="open", merged_at=None, **fields):
+           created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None, **fields):
     pr = {
         "created_at": created, "updated_at": C.fmt_ts(at), "draft": draft,
         "state": state, "closed_at": C.fmt_ts(at) if state == "closed" else None,
@@ -45,6 +48,7 @@ def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=Tru
         REPO, number, pr=pr, repo_meta={"default_branch": "main", "private": False},
         reviews=list(reviews), comments=list(comments), statuses=[], timeline_events=list(events),
         observed_at=at, timeline_available=timeline, include_collection_evidence=True,
+        central_reviewer=central_reviewer,
     )
 
 
@@ -181,6 +185,51 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(C.valid_capture(bucket["pulls"]["1"], "7"))
         self.assertEqual(bucket["policy"][-1]["inventory_unknowns"], unknowns)
 
+    def test_shared_inventory_and_reviewer_adapter_failures_hold_follow_up_until_recovery(self):
+        state = C.new_state(self.window, [REPO])
+        due = C.parse_ts(READY) + timedelta(days=7)
+        client = Mock()
+        client.get_repo.return_value = C.INV.ApiResult(ok=True, data={"default_branch": "main"})
+        client.get_branch_head_sha.return_value = C.INV.ApiResult(ok=False, reason="api_error")
+        client.list_actions_variables.return_value = C.INV.ApiResult(ok=True, data=[])
+        client.list_actions_secret_names.return_value = C.INV.ApiResult(ok=False, reason="forbidden")
+        client.list_directory.return_value = C.INV.ApiResult(ok=True, data=[{"type": "file", "name": "fixture.yml"}])
+        client.get_file_text.return_value = C.INV.ApiResult(ok=False, reason="requires_github_app_auth")
+        inventory = self.inventory
+
+        def run(central):
+            snapshot = record(at=due, state="closed", closed_at=READY, merged_at=READY, central_reviewer=central)
+            C.collect(state, self.protocol, inventory, set(), due, lambda *_: snapshot,
+                      lambda *_: {"1": {}}, lambda _: None)
+            return state["repositories"][REPO]
+
+        inventory["central_review"], _ = C.INV.collect_central_review_config(client, "mv2sa")
+        bucket = run({"status": "inactive"})
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
+        client.get_branch_head_sha.return_value = C.INV.ApiResult(ok=True, data=BASE)
+        inventory["central_review"], _ = C.INV.collect_central_review_config(client, "mv2sa")
+        unknowns = []
+        C.INV._inspect_workflows(client, REPO, "main", "mv2sa", BASE, unknowns)
+        inventory["repositories"][0]["unknowns"] = unknowns
+        run({"status": "inactive"})
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
+
+        inventory["repositories"][0]["unknowns"] = []
+        error = subprocess.TimeoutExpired("gh", 30, stderr=b"private diagnostics")
+        with patch.object(C.BASE.REV.subprocess, "check_output", side_effect=["[]", error]):
+            transient = C.BASE.REV.resolve_review_bot(REPO)
+        run(transient)
+        self.assertIsNone(bucket["scanned_through"])
+        self.assertFalse(C.valid_capture(bucket["pulls"]["1"], "7"))
+        forbidden = subprocess.CalledProcessError(1, "gh", stderr="gh: Resource not accessible by integration (HTTP 403)")
+        with patch.object(C.BASE.REV.subprocess, "check_output", side_effect=["[]", forbidden]):
+            expected = C.BASE.REV.resolve_review_bot(REPO)
+        run(expected)
+        self.assertEqual(bucket["scanned_through"], C.fmt_ts(due))
+        self.assertTrue(C.valid_capture(bucket["pulls"]["1"], "7"))
+
     def test_reports_preserve_observed_start_and_replay_close_before_late_reopen(self):
         final = C.parse_ts(self.window["end"]) + timedelta(days=2)
         close = C.fmt_ts(C.parse_ts(self.window["end"]) - timedelta(days=1))
@@ -229,6 +278,44 @@ class CollectorTests(unittest.TestCase):
                                     records=[older["record"], opened_ready["record"], lightweight])
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["exclusions"]["by_reason"]["draft_never_ready"], 2)
+
+    def test_draft_ready_after_close_is_excluded_and_has_no_follow_up_with_either_rule(self):
+        for rule in ("ready_for_review_or_created_at_utc", "created_at_utc"):
+            with self.subTest(rule=rule):
+                self.protocol["window"]["eligible_start_timestamp_rule"] = rule
+                self.protocol = C.OBS.validate_protocol(self.protocol)
+                self.window = C._window(self.protocol, START)
+                prior = self.observe(record(draft=True))
+                late = C.parse_ts(self.window["end"]) + timedelta(hours=1)
+                ready = C.fmt_ts(late)
+                merged = C.fmt_ts(late + timedelta(days=1))
+                run_at = C.parse_ts(merged) + timedelta(days=8)
+                refreshed = record(at=run_at, state="closed", closed_at=merged, merged_at=merged,
+                                   events=[event("ready_for_review", ready)])
+                outcome = self.observe(refreshed, previous=prior, now=run_at)
+                self.assertEqual(outcome["eligibility"], "post_window")
+                self.assertEqual(outcome["captures"], {})
+                report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(run_at),
+                                            records=[outcome["record"]])
+                self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 0)
+                self.assertEqual(report["exclusions"]["by_reason"]["post_window"], 1)
+
+    def test_report_cli_rejects_malformed_evidence_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "records.json"
+            for evidence in ("invalid", {"start": []}, {"lifecycle": [None]}, {"lifecycle": [{"at": []}]},
+                             {"lifecycle": [{"kind": "closed", "id": "invalid"}]}, {"checkpoints": [{"at": {}}]}):
+                with self.subTest(evidence=evidence):
+                    raw = record()
+                    raw["repository"]["repo"] = "mv2sa/.github"
+                    raw["collection_evidence"] = evidence
+                    path.write_text(json.dumps([raw]))
+                    with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
+                        result = C.OBS.main(["report", "--protocol", str(ROOT / "policy/observation-protocol.json"),
+                                             "--day-zero", START, "--evaluated-at", C.fmt_ts(NOW), "--records", str(path)])
+                    self.assertNotEqual(result, 0)
+                    self.assertIn("collection_evidence", errors.getvalue())
+                    self.assertNotIn("Traceback", errors.getvalue())
 
     def test_paginated_restart_backfill_preserves_older_observations(self):
         state = C.new_state(self.window, [REPO])
@@ -333,6 +420,30 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(observed["outcomes_at_cutoff"]["end"]["state"], "closed")
         self.assertEqual(report["censoring"]["closed_without_merge_before_clean"], 1)
 
+    def test_failed_late_backfill_preserves_verified_cutoffs_and_retries_after_restart(self):
+        state = C.new_state(self.window, [REPO])
+        cutoff = C.parse_ts(self.window["lifecycle_until"])
+        closed = record(at=cutoff, state="closed", closed_at=READY, events=[event("closed")])
+        C.collect(state, self.protocol, self.inventory, set(), cutoff, lambda *_: closed,
+                  lambda *_: {"1": {}}, lambda _: None)
+        bucket = state["repositories"][REPO]
+        original = bucket["pulls"]["1"]
+        late = cutoff + timedelta(days=1)
+        failed = record(at=late, state="closed", closed_at=READY, timeline=False)
+        C.collect(state, self.protocol, self.inventory, set(), late, lambda *_: failed,
+                  lambda *_: {"1": {}}, lambda _: None, backfill=True)
+        self.assertEqual(bucket["pulls"]["1"], original)
+        self.assertEqual(bucket["pending_pulls"], ["1"])
+        restart = json.loads(json.dumps(state))
+        successful = record(at=late, state="closed", closed_at=READY, events=[event("closed")])
+        C.collect(restart, self.protocol, self.inventory, set(), late, lambda *_: successful,
+                  lambda *_: {}, lambda _: None)
+        recovered = restart["repositories"][REPO]
+        self.assertEqual(recovered["pending_pulls"], [])
+        self.assertFalse(recovered["backfill_pending"])
+        self.assertEqual(recovered["pulls"]["1"]["record"]["collected_at"], C.fmt_ts(late))
+        self.assertEqual(recovered["pulls"]["1"]["outcomes_at_cutoff"], original["outcomes_at_cutoff"])
+
     def test_live_merge_commit_read_failure_is_recorded(self):
         merge_sha = "f" * 40
         raw = {
@@ -401,10 +512,10 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(retained["pr"]["labels"], ["size:S"])
         self.assertEqual(retained["follow_up"]["linked_issues"][0]["number"], 9)
 
-    def test_expired_window_purges_without_contacting_github(self):
+    def test_expired_window_purges_despite_missing_overlay_without_contacting_github(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "state"
-            original = C.OBS.validate_protocol(json.loads((ROOT / "policy/observation-protocol.json").read_text()))
+            original = self.protocol
             state = C.new_state(C._window(original, "2020-01-01T00:00:00Z"),
                                 original["enrolled_repositories"]["repositories"])
             with C.locked_directory(path) as fd:
@@ -415,6 +526,21 @@ class CollectorTests(unittest.TestCase):
             with C.locked_directory(path) as fd:
                 self.assertEqual(C.read_state(fd)["repositories"], {})
                 self.assertTrue(C.read_state(fd)["expired"])
+
+    def test_unexpired_window_rejects_overlay_drift_without_overwriting_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "state"
+            today = C.fmt_ts(datetime.now(timezone.utc).replace(microsecond=0))
+            original = self.protocol
+            state = C.new_state(C._window(original, today), [REPO])
+            with C.locked_directory(path) as fd:
+                C.save_state(path, fd, state)
+            with patch.object(C.INV, "collect_inventory") as inventory, redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(C.main(["--day-zero", today, "--state-dir", str(path)]), 2)
+                inventory.assert_not_called()
+            self.assertIn("state_window_or_version_mismatch", errors.getvalue())
+            with C.locked_directory(path) as fd:
+                self.assertEqual(C.read_state(fd), state)
 
 
 if __name__ == "__main__":
