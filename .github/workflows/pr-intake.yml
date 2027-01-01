@@ -2327,23 +2327,16 @@ jobs:
               { expectedHeadSha = null, expectedBaseRef = null, expectedMergeBaseSha = null } = {},
             ) => {
               const errors = [];
+              const contextErrors = [];
               const unfenced = provStripFencedCodeBlocks(body);
               const { blocks, contextBlocks, visibleText, unterminated, contextUnterminated } =
                 provExtractBlocksAndVisible(unfenced);
+              const contextPresent = contextUnterminated || contextBlocks.length > 0;
               if (unterminated) {
                 return {
                   ok: false,
                   present: true,
                   errors: ["unterminated <!-- pr-provenance:v1 comment (missing closing -->)"],
-                  digest: null,
-                  payload: null,
-                };
-              }
-              if (contextUnterminated) {
-                return {
-                  ok: false,
-                  present: true,
-                  errors: ["unterminated <!-- pr-provenance-context:v1 comment (missing closing -->)"],
                   digest: null,
                   payload: null,
                 };
@@ -2696,18 +2689,21 @@ jobs:
 
               let context = null;
               let contextDigest = null;
+              if (contextUnterminated) {
+                contextErrors.push("unterminated pr-provenance-context:v1 block");
+              }
               if (contextBlocks.length > 1) {
-                errors.push("multiple un-fenced pr-provenance-context:v1 blocks found");
-              } else if (contextBlocks.length === 1) {
+                contextErrors.push("multiple un-fenced pr-provenance-context:v1 blocks found");
+              } else if (!contextUnterminated && contextBlocks.length === 1) {
                 const rawContext = contextBlocks[0];
                 if (Buffer.byteLength(rawContext, "utf8") > 16384) {
-                  errors.push("pr-provenance-context:v1 payload exceeds 16384 bytes");
+                  contextErrors.push("pr-provenance-context:v1 payload exceeds 16384 bytes");
                 } else if (
                   PROV_SECRET_RE.test(rawContext) ||
                   PROV_CONTEXT_PATH_RE.test(rawContext) ||
                   PROV_CONTEXT_SESSION_ID_RE.test(rawContext)
                 ) {
-                  errors.push("pr-provenance-context:v1 payload contains sensitive local data");
+                  contextErrors.push("pr-provenance-context:v1 payload contains sensitive local data");
                 } else {
                   try {
                     context = JSON.parse(rawContext.trim());
@@ -2715,14 +2711,14 @@ jobs:
                       error => error.replace("pr-provenance:v1", "pr-provenance-context:v1"),
                     );
                     if (contextPrivacyErrors.length > 0) {
-                      errors.push("pr-provenance-context:v1 payload contains sensitive local data");
+                      contextErrors.push("pr-provenance-context:v1 payload contains sensitive local data");
                       context = null;
                     } else {
-                      provValidateContext(context, cur, payload.revisions, errors);
-                      if (errors.length === 0) contextDigest = provDigest12(context);
+                      provValidateContext(context, cur, payload.revisions, contextErrors);
+                      if (contextErrors.length === 0) contextDigest = provDigest12(context);
                     }
                   } catch (_) {
-                    errors.push("invalid JSON in pr-provenance-context:v1");
+                    contextErrors.push("invalid JSON in pr-provenance-context:v1");
                     context = null;
                   }
                 }
@@ -2733,6 +2729,8 @@ jobs:
                   ok: false,
                   present: true,
                   errors,
+                  contextErrors,
+                  contextStatus: contextPresent ? "invalid" : "absent",
                   digest: null,
                   payload: null,
                   context: null,
@@ -2743,10 +2741,12 @@ jobs:
                 ok: true,
                 present: true,
                 errors: [],
+                contextErrors,
+                contextStatus: contextErrors.length > 0 ? "invalid" : contextPresent ? "present" : "absent",
                 digest: provDigest12(payload),
                 payload,
-                context,
-                contextDigest,
+                context: contextErrors.length === 0 ? context : null,
+                contextDigest: contextErrors.length === 0 ? contextDigest : null,
                 visibleText,
               };
             };
@@ -3063,6 +3063,11 @@ jobs:
                 }
 
                 for (const { pr, authorPolicy, result } of evaluations) {
+                  if (authorPolicy.enforced && result.ok && result.contextStatus === "invalid") {
+                    core.warning(
+                      `PR #${pr.number}: optional provenance context is invalid; preserving the valid v1 core witness.`,
+                    );
+                  }
                   if (authorPolicy.enforced && result.ok && summaryDrift(result)) {
                     core.warning(`PR #${pr.number}: visible Provenance may differ from v1. Save the current PR body, then regenerate with toolkit provenance collect --base origin/<target-branch> --prior-body <saved-body-file> --format markdown.`);
                   }

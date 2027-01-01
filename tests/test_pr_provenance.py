@@ -235,8 +235,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         invalid = copy.deepcopy(context)
         invalid["current"]["head_sha"] = PRIOR_SHA
         rejected = run_validator(make_body(payload, context=invalid))
-        self.assertFalse(rejected["ok"])
-        self.assertTrue(any("does not match" in error for error in rejected["errors"]))
+        self.assertTrue(rejected["ok"], rejected)
+        self.assertEqual(rejected["contextStatus"], "invalid")
+        self.assertEqual(rejected["digest"], fixture["expected"]["core_digest"])
+        self.assertTrue(any("does not match" in error for error in rejected["contextErrors"]))
 
         stale_body = make_body(payload, context=invalid)
         stale_missing = []
@@ -328,7 +330,7 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 self.assertTrue(
                     any(
                         field in error
-                        for error in js_result["errors"]
+                        for error in [*js_result["errors"], *js_result["contextErrors"]]
                         for field in expected_fields
                     ),
                     js_result,
@@ -400,6 +402,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 ),
             },
         ]
+        self.assertEqual(
+            DELIVERY.REV.hosted_workflow_run_ids(statuses, HEAD_SHA, "mv2sa/example"),
+            [42],
+        )
         run_metadata = [{
             "id": 42,
             "run_attempt": 1,
@@ -658,6 +664,8 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         current = run_validator(make_body(payload, context=context))
         self.assertTrue(old["ok"], old)
         self.assertTrue(current["ok"], current)
+        self.assertEqual(old["contextStatus"], "absent")
+        self.assertEqual(current["contextStatus"], "present")
         self.assertEqual(current["digest"], old["digest"])
         self.assertEqual(current["context"], context)
         self.assertEqual(current["contextDigest"], python_canonical_digest12(context))
@@ -666,8 +674,12 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         stale = copy.deepcopy(context)
         stale["current"]["head_sha"] = "0" * 40
         rejected = run_validator(make_body(payload, context=stale))
-        self.assertFalse(rejected["ok"])
-        self.assertTrue(any("context.current.head_sha" in error for error in rejected["errors"]))
+        self.assertTrue(rejected["ok"], rejected)
+        self.assertEqual(rejected["contextStatus"], "invalid")
+        self.assertEqual(rejected["digest"], old["digest"])
+        self.assertTrue(
+            any("context.current.head_sha" in error for error in rejected["contextErrors"])
+        )
 
     def test_context_extension_rejects_privacy_duplicate_and_unknown_fields(self):
         payload = make_valid_payload()
@@ -675,8 +687,12 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         leaked = make_valid_context()
         leaked["current"]["skills"] = [{"id": "private", "version": "/home/example/private"}]
         rejected_leak = run_validator(make_body(payload, context=leaked))
-        self.assertFalse(rejected_leak["ok"])
-        self.assertTrue(any("sensitive local data" in error for error in rejected_leak["errors"]))
+        self.assertTrue(rejected_leak["ok"], rejected_leak)
+        self.assertEqual(rejected_leak["contextStatus"], "invalid")
+        self.assertIsNone(rejected_leak["context"])
+        self.assertTrue(
+            any("sensitive local data" in error for error in rejected_leak["contextErrors"])
+        )
 
         for private_value in ("C:/private/project", "ses_ab-cdefgh"):
             with self.subTest(private_value=private_value):
@@ -684,8 +700,9 @@ class PrProvenanceValidatorTests(unittest.TestCase):
                 private_context["current"]["toolkit"]["version"] = private_value
                 body = make_body(payload, context=private_context)
                 js_result = run_validator(body)
-                self.assertFalse(js_result["ok"])
-                self.assertTrue(any("sensitive local data" in error for error in js_result["errors"]))
+                self.assertTrue(js_result["ok"], js_result)
+                self.assertEqual(js_result["contextStatus"], "invalid")
+                self.assertTrue(any("sensitive local data" in error for error in js_result["contextErrors"]))
                 python_result = DELIVERY.REV.body_provenance_context(body, expected_head_sha=HEAD_SHA)
                 self.assertEqual(python_result["status"], "invalid")
                 self.assertTrue(
@@ -699,9 +716,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             "C:/private/project", r"\u0043:/private/project"
         )
         escaped_js_result = run_validator(escaped_path_body)
-        self.assertFalse(escaped_js_result["ok"])
+        self.assertTrue(escaped_js_result["ok"], escaped_js_result)
+        self.assertEqual(escaped_js_result["contextStatus"], "invalid")
         self.assertTrue(
-            any("sensitive local data" in error for error in escaped_js_result["errors"]),
+            any("sensitive local data" in error for error in escaped_js_result["contextErrors"]),
             escaped_js_result,
         )
         escaped_python_result = DELIVERY.REV.body_provenance_context(
@@ -716,10 +734,11 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             "C:/private/UNIQUE_CONTEXT_KEY", r"\u0043:/private/UNIQUE_CONTEXT_KEY"
         )
         private_key_js = run_validator(private_key_body)
-        self.assertFalse(private_key_js["ok"])
-        self.assertNotIn("UNIQUE_CONTEXT_KEY", json.dumps(private_key_js["errors"]))
+        self.assertTrue(private_key_js["ok"], private_key_js)
+        self.assertEqual(private_key_js["contextStatus"], "invalid")
+        self.assertNotIn("UNIQUE_CONTEXT_KEY", json.dumps(private_key_js["contextErrors"]))
         self.assertTrue(
-            any("sensitive local data" in error for error in private_key_js["errors"]),
+            any("sensitive local data" in error for error in private_key_js["contextErrors"]),
             private_key_js,
         )
         private_key_python = DELIVERY.REV.body_provenance_context(
@@ -735,17 +754,25 @@ class PrProvenanceValidatorTests(unittest.TestCase):
             + f"\n<!-- pr-provenance-context:v1 {{ invalid {malformed_marker} -->\n"
         )
         malformed_js = run_validator(malformed_body)
-        self.assertFalse(malformed_js["ok"])
-        self.assertNotIn(malformed_marker, json.dumps(malformed_js["errors"]))
+        self.assertTrue(malformed_js["ok"], malformed_js)
+        self.assertEqual(malformed_js["contextStatus"], "invalid")
+        self.assertNotIn(malformed_marker, json.dumps(malformed_js["contextErrors"]))
         malformed_python = DELIVERY.REV.body_provenance_context(malformed_body)
         self.assertEqual(malformed_python["status"], "invalid")
         self.assertNotIn(malformed_marker, json.dumps(malformed_python["errors"]))
 
+        unterminated_body = make_body(payload) + "\n<!-- pr-provenance-context:v1 { invalid"
+        unterminated_js = run_validator(unterminated_body)
+        self.assertTrue(unterminated_js["ok"], unterminated_js)
+        self.assertEqual(unterminated_js["contextStatus"], "invalid")
+        self.assertEqual(unterminated_js["digest"], python_canonical_digest12(payload))
+
         unknown = make_valid_context()
         unknown["current"]["untrusted"] = "ignored?"
         rejected_unknown = run_validator(make_body(payload, context=unknown))
-        self.assertFalse(rejected_unknown["ok"])
-        self.assertTrue(any("unknown keys" in error for error in rejected_unknown["errors"]))
+        self.assertTrue(rejected_unknown["ok"], rejected_unknown)
+        self.assertEqual(rejected_unknown["contextStatus"], "invalid")
+        self.assertTrue(any("unknown keys" in error for error in rejected_unknown["contextErrors"]))
 
     def test_unknown_context_keys_are_not_published_or_logged(self):
         private_key = "/tmp/opencode/private-context-UNIQUE-91d2"
@@ -755,9 +782,10 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         body = make_body(payload, context=context)
 
         js_result = run_validator(body)
-        self.assertFalse(js_result["ok"])
-        self.assertTrue(any("unknown keys" in error for error in js_result["errors"]))
-        self.assertNotIn(private_key, json.dumps(js_result["errors"]))
+        self.assertTrue(js_result["ok"], js_result)
+        self.assertEqual(js_result["contextStatus"], "invalid")
+        self.assertTrue(any("unknown keys" in error for error in js_result["contextErrors"]))
+        self.assertNotIn(private_key, json.dumps(js_result["contextErrors"]))
 
         python_result = DELIVERY.REV.body_provenance_context(
             body,
@@ -777,20 +805,28 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         published = self._run_gate_orchestrator(
             prs=[pr],
             perm_map={"mv2sa": {"permission": "admin"}},
-            enforcement="advisory",
+            enforcement="strict",
         )
         self.assertEqual(published["result"]["state"], "success")
-        self.assertIn("Advisory (would fail): context.current has unknown keys", published["result"]["description"])
+        self.assertIn(
+            f"OK v1 sha256:{python_canonical_digest12(payload)}",
+            published["result"]["description"],
+        )
         self.assertEqual(published["published"][-1]["state"], "success")
         self.assertNotIn(private_key, json.dumps(published["published"]))
         self.assertNotIn(private_key, json.dumps(published["logs"]))
-        self.assertTrue(any("unknown keys" in line for line in published["logs"]))
+        self.assertTrue(
+            any("optional provenance context is invalid" in line for line in published["logs"])
+        )
 
         duplicate = make_body(payload, context=make_valid_context())
         duplicate += "\n<!-- pr-provenance-context:v1 {} -->\n"
         rejected_duplicate = run_validator(duplicate)
-        self.assertFalse(rejected_duplicate["ok"])
-        self.assertTrue(any("multiple un-fenced" in error for error in rejected_duplicate["errors"]))
+        self.assertTrue(rejected_duplicate["ok"], rejected_duplicate)
+        self.assertEqual(rejected_duplicate["contextStatus"], "invalid")
+        self.assertTrue(
+            any("multiple un-fenced" in error for error in rejected_duplicate["contextErrors"])
+        )
 
     def test_missing_telemetry_allows_unknown_models_with_explicit_reason(self):
         payload = make_valid_payload()

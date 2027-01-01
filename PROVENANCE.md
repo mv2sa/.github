@@ -143,6 +143,11 @@ change `pr-provenance:v1` digest semantics or upstream `--format upstream`
 output. Consumers may compute the same canonical 12-hex digest for parity
 checks, but that digest is not a platform witness.
 
+The extension is independently optional: a malformed, stale, or privacy-invalid
+context block is rejected as context and reported as `invalid`, but does not
+invalidate an otherwise valid v1 core record or its commit-status witness.
+Consumers must not use rejected context data.
+
 The reusable `pr-intake.yml` workflow records its called-workflow SHA from
 GitHub's platform `job.workflow_sha` context in the fragment of the existing
 `mv2sa/pr-provenance` status target URL. Consumers accept it only from the
