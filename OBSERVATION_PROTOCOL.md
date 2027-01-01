@@ -28,6 +28,10 @@ paths, tokens, or session IDs.
 | **Quality safeguards & inconclusive criteria** | Requires 30 complete UTC days, explicit positive verification of pre-day-zero prerequisites (`1.7`, `2.7`, `2.8`, via a verified baseline manifest or `--prerequisites`; standalone reports default to unverified), zero unexplained mode discrepancies, sample/completeness/attribution/attrition thresholds (missing primary exchange evidence stays incomplete), and no coverage decline or escape increase. Any failed threshold yields `verdict: "inconclusive"`; any safeguard breach yields `verdict: "blocked_safeguard"`. |
 | **Historical feasibility** | Pre-day-zero PRs are kept strictly in `historical_feasibility` (`role: "feasibility_only"`, `excluded_from_prospective_metrics: true`) and never mixed into prospective denominators or metrics. |
 
+Protocol `1.0.1` removes the retired `mv2sa/gaia-terrarium-tracker` from
+prospective enrollment. Its earlier records remain available as historical
+evidence under the existing retention rules.
+
 ## Usage
 
 ```sh
