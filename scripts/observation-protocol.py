@@ -848,6 +848,37 @@ def _validate_terminal_state_timestamps(
         raise ProtocolError(f"records[{idx}] has state 'closed' without closed_at timestamp")
 
 
+def _normalize_collection_evidence(value, path):
+    if value is None:
+        return None
+    evidence = _require_dict(value, path)
+    normalized = {
+        key: _optional_bool(evidence.get(key), f"{path}.{key}", default=False)
+        for key in ("timeline_available", "comments_available", "abandoned")
+    }
+    for key in ("lifecycle", "checkpoints"):
+        normalized[key] = []
+        for idx, raw in enumerate(_require_list(evidence.get(key, []), f"{path}.{key}")):
+            name = f"{path}.{key}[{idx}]"
+            row = _require_dict(raw, name)
+            at = row.get("at")
+            item = dict(row, at=_fmt_utc_ts(_parse_utc_ts(at, f"{name}.at")) if at is not None else None)
+            if key == "lifecycle":
+                item["kind"] = _require_safe_token(row.get("kind"), f"{name}.kind")
+                item["id"] = _optional_non_neg_int(row.get("id"), f"{name}.id")
+                item["abandoned"] = _optional_bool(row.get("abandoned"), f"{name}.abandoned", default=False)
+            normalized[key].append(item)
+    if evidence.get("start") is not None:
+        start = _require_dict(evidence["start"], f"{path}.start")
+        for key in ("at", "window_start"):
+            if start.get(key) is not None:
+                _parse_utc_ts(start[key], f"{path}.start.{key}")
+        normalized["start"] = {key: _require_safe_token(start.get(key), f"{path}.start.{key}")
+                               for key in ("protocol_digest", "eligibility")}
+        normalized["start"]["window_start"] = start.get("window_start")
+    return normalized
+
+
 def _extract_delivery_baseline_ready_at(
     pr_sec: dict[str, Any],
     obs: dict[str, Any],
@@ -867,6 +898,10 @@ def _extract_delivery_baseline_ready_at(
         if val is not None:
             ts = _fmt_utc_ts(_parse_utc_ts(val, f"records[{idx}].{key}"))
             return ts, False, ts
+    if pr_sec.get("review_start_kind") == "unknown":
+        return None, True, None
+    if pr_sec.get("review_start_kind") == "opened_ready":
+        return None, False, None
 
     saw_ready_trigger = False
     ready_trigger_dts: list[datetime] = []
@@ -1018,6 +1053,21 @@ def _validate_scope_and_risk(
     return scope_bucket, risk_tier
 
 
+def _attributed_review_times(entries):
+    times = []
+    for row in entries if isinstance(entries, list) else []:
+        if not isinstance(row, dict) or not row.get("submitted"):
+            continue
+        if row.get("source") == "comment":
+            attributed = row.get("provenance_status") == "present" and bool(row.get("succeeded_model"))
+        else:
+            actor = row.get("actor")
+            attributed = row.get("source") == "review" and isinstance(actor, str) and actor.endswith("[bot]")
+        if attributed:
+            times.append(_parse_utc_ts(row["submitted"], "review submission timestamp"))
+    return times
+
+
 def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -> dict[str, Any]:
     """Normalize either a delivery_baseline v1 record or a lightweight observation record."""
     enrolled_by_lower = {
@@ -1056,9 +1106,12 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         created_at_raw = pr_sec.get("created_at")
         created_at = _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].pr.created_at")) if created_at_raw is not None else None
         ready_at, start_ambiguous, ready_upper_bound = _extract_delivery_baseline_ready_at(pr_sec, obs, timing, idx)
+        opened_ready = pr_sec.get("review_start_kind") == "opened_ready"
+        draft_never_ready = draft and not opened_ready and ready_at is None and not start_ambiguous
+        non_draft_at = ready_at or (created_at if not start_ambiguous and (opened_ready or not draft) else None)
         start_rule = protocol["window"]["eligible_start_timestamp_rule"]
         if start_rule == "ready_for_review_or_created_at_utc":
-            eligible_start_at = ready_at if ready_at is not None else (None if (draft or start_ambiguous) else created_at)
+            eligible_start_at = non_draft_at
         else:
             eligible_start_at = created_at
 
@@ -1150,15 +1203,20 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "pr_number": pr_number,
             "state": state,
             "draft": draft,
-            "draft_never_ready": draft and ready_at is None and not start_ambiguous,
+            "draft_never_ready": draft_never_ready,
             "start_ambiguous": start_ambiguous,
             "ready_upper_bound_at": ready_upper_bound,
+            "collection_evidence": _normalize_collection_evidence(raw.get("collection_evidence"),
+                                                                    f"records[{idx}].collection_evidence"),
+            "collected_at": raw.get("collected_at"),
+            "non_draft_at": non_draft_at,
             "created_at": created_at,
             "eligible_start_at": eligible_start_at,
             "merged_at": merged_at,
             "closed_at": closed_at,
             "head_sha": head_sha,
             "is_default_base": is_default_base,
+            "base_branch_unknown": base_branch_unknown,
             "author_type": author_type,
             "labels": labels,
             "changed_files": changed_files,
@@ -1173,6 +1231,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "compromised_pair": compromised_pair,
             "complete": base_complete and obs_complete,
             "reviewer_attributed": reviewer_attributed and obs_attributed,
+            "attributed_review_times": _attributed_review_times(entries) if obs_attributed and raw.get("collection_evidence") is not None else [],
             "substantive_exchanges": substantive_exchanges,
             "first_clean_achieved": first_clean,
             "first_clean_at": first_clean_at,
@@ -1252,6 +1311,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
     has_primary_evidence = exchanges is not None and first_clean is not None
     raw_complete = _optional_bool(raw.get("complete"), f"records[{idx}].complete", default=False)
     effective_complete = raw_complete and (state == "open" or has_primary_evidence)
+    non_draft_raw = ready_at_raw or raw.get("eligible_start_at") or (created_at_raw if not draft else None)
 
     return {
         "repo": repo,
@@ -1261,12 +1321,13 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
         "draft_never_ready": _optional_bool(
             raw.get("draft_never_ready"),
             f"records[{idx}].draft_never_ready",
-            default=(draft and ready_at_raw is None and eligible_start_raw is None),
+            default=(draft and ready_at_raw is None and raw.get("eligible_start_at") is None),
         ),
         "start_ambiguous": False,
         "ready_upper_bound_at": None,
         "created_at": _fmt_utc_ts(_parse_utc_ts(created_at_raw, f"records[{idx}].created_at")) if created_at_raw is not None else None,
         "eligible_start_at": _fmt_utc_ts(_parse_utc_ts(eligible_start_raw, f"records[{idx}].eligible_start_at")) if eligible_start_raw is not None else None,
+        "non_draft_at": _fmt_utc_ts(_parse_utc_ts(non_draft_raw, f"records[{idx}].ready_for_review_at")) if non_draft_raw is not None else None,
         "merged_at": merged_at,
         "closed_at": closed_at,
         "head_sha": head_sha,
@@ -1495,6 +1556,70 @@ def _within_cutoff(ts: datetime, *, end_dt: datetime, eval_dt: datetime, window_
     return ts < end_dt and ts <= eval_dt
 
 
+def readiness_exclusion(record, eligibility, cutoff, *, inclusive):
+    if not eligibility["require_non_draft_start_in_window"] or record["start_ambiguous"]:
+        return None
+    if record["draft_never_ready"] or record["eligible_start_at"] is None:
+        return "draft_never_ready"
+    if record["non_draft_at"]:
+        ready = _parse_utc_ts(record["non_draft_at"], "non_draft_at")
+        if ready > cutoff or (ready == cutoff and not inclusive):
+            return "post_window"
+    return None
+
+
+def start_exclusion(record, eligibility, excluded_labels, *, cutoff, inclusive=False):
+    """Apply the same start exclusions when collecting and when reporting."""
+    if record["pilot_or_synthetic"] or any(label in excluded_labels for label in record["labels"]):
+        return "pilot_or_synthetic"
+    if record["author_type"] == "bot" or record["author_type"] not in eligibility["allowed_author_types"]:
+        return "bot_authored"
+    readiness = readiness_exclusion(record, eligibility, cutoff, inclusive=inclusive)
+    if readiness:
+        return readiness
+    if eligibility["require_default_base_branch"] and record["is_default_base"] is False:
+        return "non_default_base"
+    if eligibility["require_non_zero_diff"] and (record["changed_files"] == 0 or record["total_lines"] == 0):
+        return "trivial_zero_diff"
+    return None
+
+
+def collection_outcome_at(pr, facts, observed_at, cutoff, *, inclusive=False):
+    """Read a collector's terminal outcome at the cutoff, independent of the latest PR state."""
+    unknown = {"state": UNKNOWN, "at": None, "detail": UNKNOWN}
+    def within(at):
+        return at < cutoff or (inclusive and at == cutoff)
+
+    merged = pr.get("merged_at")
+    if merged and within(_parse_utc_ts(merged, "merge timestamp")):
+        return {"state": "merged", "at": merged, "detail": "merged"}
+    observed = _parse_utc_ts(observed_at, "collected_at") if observed_at else None
+    if observed is None or observed < cutoff or not facts.get("timeline_available"):
+        return unknown
+    transitions = []
+    for event in facts.get("lifecycle", []):
+        if event["kind"] not in {"closed", "reopened", "merged"}:
+            continue
+        if not event["at"]:
+            return unknown
+        at = _parse_utc_ts(event["at"], "lifecycle timestamp")
+        transitions.append((at, event.get("id") or 0, event["kind"], event.get("abandoned")))
+    if pr.get("closed_at"):
+        at = _parse_utc_ts(pr["closed_at"], "close timestamp")
+        if not any(item[0] == at and item[2] in {"closed", "merged"} for item in transitions):
+            transitions.append((at, 0, "closed", facts.get("abandoned")))
+    latest = max(transitions, default=None)
+    if pr["state"] == "open" and latest and latest[2] in {"closed", "merged"} and within(latest[0]):
+        # There was a reopen, but its timestamp is missing; don't infer which state applied.
+        return unknown
+    event = max((item for item in transitions if within(item[0])), default=None)
+    if event is None or event[2] == "reopened":
+        return {"state": "open", "at": None, "detail": "open"}
+    at, _, kind, abandoned = event
+    return {"state": kind, "at": _fmt_utc_ts(at),
+            "detail": ("abandoned" if abandoned else "closed_unmerged") if kind == "closed" else kind}
+
+
 def _is_clean_by_cutoff(
     first_clean: bool | None,
     first_clean_at: str | None,
@@ -1601,25 +1726,26 @@ def build_report(
         if elig_cfg["require_primary_exchange_cohort"] and repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]:
             exclusions_by_reason["non_primary_exchange_cohort"] += 1
             continue
-        if rec["pilot_or_synthetic"] or any(lbl in excluded_labels for lbl in rec["labels"]):
-            exclusions_by_reason["pilot_or_synthetic"] += 1
-            continue
-        if rec["author_type"] == "bot" or rec["author_type"] not in elig_cfg["allowed_author_types"]:
-            exclusions_by_reason["bot_authored"] += 1
-            continue
-        if elig_cfg["require_non_draft_start_in_window"] and not rec["start_ambiguous"] and (
-            rec["draft_never_ready"] or rec["eligible_start_at"] is None
-        ):
-            exclusions_by_reason["draft_never_ready"] += 1
-            continue
-        if elig_cfg["require_default_base_branch"] and not rec["is_default_base"]:
-            exclusions_by_reason["non_default_base"] += 1
-            continue
-        if elig_cfg["require_non_zero_diff"] and (
-            (rec["changed_files"] is not None and rec["changed_files"] == 0)
-            or (rec["total_lines"] is not None and rec["total_lines"] == 0)
-        ):
-            exclusions_by_reason["trivial_zero_diff"] += 1
+        facts = rec.get("collection_evidence") or {}
+        frozen = facts.get("start") or {}
+        cutoff = end_dt if window_complete else eval_dt
+        if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
+            status = frozen.get("eligibility")
+            if status in {"eligible", "observed_non_primary"} and not readiness_exclusion(
+                rec, elig_cfg, cutoff, inclusive=not window_complete
+            ):
+                eligible.append(rec)
+                continue
+            if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
+                exclusions_by_reason[status] += 1
+                continue
+            if status in {"unknown_start", "unknown_base"}:
+                rec["complete"] = False
+                if status == "unknown_base":
+                    rec["is_default_base"] = None
+        exclusion = start_exclusion(rec, elig_cfg, excluded_labels, cutoff=cutoff, inclusive=not window_complete)
+        if exclusion:
+            exclusions_by_reason[exclusion] += 1
             continue
 
         eligible.append(rec)
@@ -1627,18 +1753,14 @@ def build_report(
     all_historical, cross_hist_dupes = _dedupe_records(norm_hist + separated_historical)
 
     n_eligible = len(eligible)
-    complete_count = sum(1 for r in eligible if r["complete"])
-    incomplete_count = n_eligible - complete_count
     ambiguous_draft_starts_count = sum(1 for r in eligible if r["start_ambiguous"])
-    attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
-    unattributed_count = n_eligible - attributed_count
-
     # Censoring at half-open window boundary (or evaluation time if window is still open)
     open_censored: list[dict[str, Any]] = []
     closed_before_clean: list[dict[str, Any]] = []
     merged_prs: list[dict[str, Any]] = []
     cap_reached_count = 0
     clean_by_key: dict[tuple[str, int], bool] = {}
+    unknown_outcomes = 0
 
     for r in eligible:
         key = (r["repo"].lower(), r["pr_number"])
@@ -1651,7 +1773,37 @@ def build_report(
             closed_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
         )
 
-        is_censored = r["state"] == "open" or (not merged_in_cutoff and not closed_in_cutoff)
+        state = r["state"]
+        facts = r.get("collection_evidence")
+        if facts is not None:
+            cutoff = end_dt if window_complete else eval_dt
+            outcome = collection_outcome_at(r, facts, r.get("collected_at"), cutoff, inclusive=not window_complete)
+            state = outcome["state"]
+            merged_in_cutoff = state == "merged"
+            closed_in_cutoff = state == "closed"
+            if state == UNKNOWN:
+                unknown_outcomes += 1
+                r["complete"] = False
+            earliest = _parse_utc_ts(r["eligible_start_at"], "eligible_start_at") if r["eligible_start_at"] else None
+            if elig_cfg["require_non_draft_start_in_window"]:
+                if r["start_ambiguous"]:
+                    earliest = None
+                elif earliest is not None and r["non_draft_at"]:
+                    earliest = max(earliest, _parse_utc_ts(r["non_draft_at"], "non_draft_at"))
+            terminal = _parse_utc_ts(outcome["at"], "terminal timestamp") if outcome["at"] else None
+
+            def in_interval(at):
+                return (earliest is not None and max(start_dt, earliest) <= at
+                        and (terminal is None or at <= terminal)
+                        and _within_cutoff(at, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete)
+                )
+
+            capped = any(in_interval(_parse_utc_ts(item["at"], "checkpoint timestamp"))
+                         for item in facts["checkpoints"] if item["at"])
+            r["reviewer_attributed"] = any(in_interval(at) for at in r["attributed_review_times"])
+        else:
+            capped = r["convergence_cap_reached"]
+        is_censored = state == "open" or (not merged_in_cutoff and not closed_in_cutoff)
         effective_clean = _is_clean_by_cutoff(
             r["first_clean_achieved"],
             r["first_clean_at"],
@@ -1669,9 +1821,13 @@ def build_report(
         else:
             if not effective_clean:
                 closed_before_clean.append(r)
-        if r["convergence_cap_reached"]:
+        if capped:
             cap_reached_count += 1
 
+    attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
+    unattributed_count = n_eligible - attributed_count
+    complete_count = sum(1 for r in eligible if r["complete"])
+    incomplete_count = n_eligible - complete_count
     censored_keys = {(r["repo"].lower(), r["pr_number"]) for r in open_censored}
     attrition_count = sum(
         1 for r in eligible if (not r["complete"]) or ((r["repo"].lower(), r["pr_number"]) in censored_keys)
@@ -1969,7 +2125,8 @@ def build_report(
             "by_reason": dict(sorted(exclusions_by_reason.items())),
         },
         "censoring": {
-            "open_at_window_close": len(open_censored),
+            "open_at_window_close": len(open_censored) - unknown_outcomes,
+            "outcome_unknown_at_cutoff": unknown_outcomes,
             "censored_rate": _rate(len(open_censored), n_eligible),
             "closed_without_merge_before_clean": len(closed_before_clean),
             "merged_in_window": len(merged_prs),

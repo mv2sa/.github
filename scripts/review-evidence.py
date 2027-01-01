@@ -48,13 +48,32 @@ FENCED_CODE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 FENCED_CODE_CLOSE = re.compile(r"^ {0,3}(`+|~+)[ \t]*$")
 
 
+def _normalized_coverage(meta, bound=None):
+    raw = meta.get("coverage")
+    if raw is None and isinstance(bound, dict):
+        raw = bound.get("coverage")
+    if raw is None:
+        return "INCOMPLETE" if str(meta.get("verdict") or "").lower() == "incomplete" else None
+    if isinstance(raw, str) and raw.upper() in ("COMPLETE", "INCOMPLETE"):
+        return raw.upper()
+    return "INCOMPLETE"
+
+
+def _is_incomplete_row(row):
+    if str(row.get("state") or "").lower() == "incomplete":
+        return True
+    cov = row.get("coverage")
+    return cov is not None and str(cov).upper() != "COMPLETE"
+
+
 def approved(row):
-    return str(row["state"]).lower() == "approved"
+    return str(row["state"]).lower() == "approved" and not _is_incomplete_row(row)
 
 
 def approved_on(final, unresolved_dismissals=False):
     """Approved only when each actor's latest verified decision is non-blocking, one approved,
-    and no unresolved final-head dismissal could have been a blocker."""
+    and no unresolved final-head dismissal could have been a blocker.
+    Blocking decisions (needs-changes / changes_requested) always count even with INCOMPLETE coverage."""
     if unresolved_dismissals:
         return False
     latest = {}
@@ -64,6 +83,7 @@ def approved_on(final, unresolved_dismissals=False):
             if not r.get("advisory")
             and r.get("current") is True
             and str(r["state"]).lower() in DECISION_STATES
+            and (not _is_incomplete_row(r) or str(r["state"]).lower() in BLOCKING_STATES)
         ),
         key=lambda r: (r["submitted"], r["id"]),
     ):
@@ -659,6 +679,7 @@ def collect(repo, number, review_bot=None):
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
         schema = meta.get("schemaVersion")
+        cov = _normalized_coverage(meta, bound)
         row = dict(source="comment", actor="custom", head=head, id=comment["id"],
                    advisory=match[1] == "advisory", base=meta.get("base"), baseSha=meta.get("baseSha"),
                    submitted=comment["created_at"], model=meta.get("succeededModel"),
@@ -666,6 +687,8 @@ def collect(repo, number, review_bot=None):
                    benchmark=True if meta.get("benchmark") or trigger == "benchmark"
                    else False if isinstance(schema, int) and schema >= 2 else None,
                    provenance=path["status"], route=path)
+        if cov is not None:
+            row["coverage"] = cov
         if bound.get("handled_comment_id"):
             row["handledCommentId"] = bound["handled_comment_id"]
         if trigger:
@@ -759,10 +782,28 @@ def _is_trusted_status(status):
     return (status.get("creator") or {}).get("login") == STATUS_PUBLISHER
 
 
+def _strip_gate_prefix(description, number, base_ref):
+    if not base_ref or not isinstance(description, str):
+        return None
+    full_prefix = f"#{number}@{base_ref} | "
+    if description.startswith(full_prefix):
+        return description[len(full_prefix):]
+    base_hash = hashlib.sha256(base_ref.encode("utf-8")).hexdigest()[:12]
+    head = f"#{number}@"
+    tail = f"…~{base_hash} | "
+    if not description.startswith(head):
+        return None
+    tail_idx = description.find(tail, len(head))
+    if tail_idx < 0:
+        return None
+    prefix_base = description[len(head):tail_idx]
+    if not base_ref.startswith(prefix_base):
+        return None
+    return description[tail_idx + len(tail):]
+
+
 def _gate_prefix_ok(description, number, base_ref):
-    if not base_ref:
-        return False
-    return (description or "").startswith(f"#{number}@{base_ref} | ")
+    return _strip_gate_prefix(description, number, base_ref) is not None
 
 
 def _prov_prefix_ok(description, number, base_ref):
@@ -946,8 +987,17 @@ def reconstruct(evidence, statuses, label_events):
         final = [r for r in scoped if r["head"] == head]
         return dict(
             labels=_labels_at(label_events, until), gate=gate, provenance=prov,
-            finalRevision=[dict(_ref(r), actor=r["actor"], state=r["state"], current=r["current"],
-                                advisory=bool(r.get("advisory"))) for r in final],
+            finalRevision=[
+                dict(
+                    _ref(r),
+                    actor=r["actor"],
+                    state=r["state"],
+                    current=r["current"],
+                    advisory=bool(r.get("advisory")),
+                    **({"coverage": r["coverage"]} if r.get("coverage") is not None else {}),
+                )
+                for r in final
+            ],
             approvedOnFinal=approved_on(final, unresolved_dismissals=unresolved_final),
             priorRevisions=[dict(head=h, reviews=[dict(_ref(r), actor=r["actor"], state=r["state"])
                                                   for r in scoped if r["head"] == h])
@@ -993,7 +1043,7 @@ def reconstruct(evidence, statuses, label_events):
         (missing if any_trusted_prov else absent_gates).append("provenance_status_at_merge")
     elif not merge_view["provenance"].get("witnessFinalized"):
         missing.append("provenance_witness_unfinalized")
-    if not merge_view["finalRevision"]:
+    if not [r for r in merge_view["finalRevision"] if not _is_incomplete_row(r)]:
         missing.append("no_review_on_final_revision")
     if post_merge_base_changed or (
         not merge_base_sha and any(r["actor"] == "custom" for r in merge_view["finalRevision"])
@@ -1060,36 +1110,49 @@ def at_merge(repo, number, review_bot=None):
     return dict(evidence, reconstruction=reconstruct(evidence, statuses, events))
 
 
+def _review_config_output(args):
+    return subprocess.check_output(["gh", *args], text=True, timeout=30, stderr=subprocess.PIPE)
+
+
+def _review_config_failure(error, source):
+    detail = getattr(error, "stderr", None) or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode("utf-8", errors="replace")
+    detail = detail.lower()
+    permission_gap = re.search(r"\bhttp (401|403)\b", detail) and any(
+        phrase in detail for phrase in ("resource not accessible", "requires admin", "insufficient permission")
+    )
+    reason = "central_config_permission_unavailable" if permission_gap else "central_config_unavailable"
+    return dict(status="unverified", login=None, source=source, reason=reason)
+
+
 def _resolve_central_bot_from_runs(client_id):
     """Read REVIEW_BOT_LOGIN from a successful main-branch central-pr-review run bound to `client_id`."""
     try:
-        runs = json.loads(subprocess.check_output([
-            "gh", "api",
+        runs = json.loads(_review_config_output([
+            "api",
             "repos/mv2sa/.github/actions/workflows/central-pr-review.yml/runs?branch=main&status=completed&per_page=5",
         ]))
         for run in runs.get("workflow_runs") or []:
             if run.get("conclusion") != "success":
                 continue
-            jobs = json.loads(subprocess.check_output([
-                "gh", "api", f"repos/mv2sa/.github/actions/runs/{run['id']}/jobs",
+            jobs = json.loads(_review_config_output([
+                "api", f"repos/mv2sa/.github/actions/runs/{run['id']}/jobs",
             ]))
             discover = next((j for j in jobs.get("jobs") or []
                              if j.get("name") == "Discover PRs needing custom review"), None)
             if not discover:
                 continue
-            log = subprocess.check_output(
-                ["gh", "run", "view", str(run["id"]), "--repo", "mv2sa/.github",
-                 "--job", str(discover["id"]), "--log"],
-                text=True,
-            )
+            log = _review_config_output(["run", "view", str(run["id"]), "--repo", "mv2sa/.github",
+                                         "--job", str(discover["id"]), "--log"])
             cid = re.search(r"Mint read-only GitHub App token[^\n]*?\bclient-id:\s*(\S+)", log)
             if not cid or cid[1] != client_id:
                 continue
             m = re.search(r"Scan installed repositories[^\n]*?\bREVIEW_BOT_LOGIN:\s*([a-zA-Z0-9_.-]+\[bot\])(?:\s|$)", log)
             if m:
                 return dict(status="configured", login=m[1], source=f"central_workflow_run:{run['id']}")
-    except (subprocess.CalledProcessError, ValueError, KeyError):
-        pass
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return _review_config_failure(error, "central_workflow_run")
     return None
 
 
@@ -1099,27 +1162,27 @@ def resolve_review_bot(repo, review_bot=None):
         return dict(status="configured", login=review_bot, source="cli")
     # 1. Check trusted default-branch workflows in the target repo for a literal review-bot-login.
     try:
-        wf_list = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/contents/.github/workflows"]))
+        wf_list = json.loads(_review_config_output(["api", f"repos/{repo}/contents/.github/workflows"]))
         if isinstance(wf_list, list):
             for entry in wf_list:
                 name = entry.get("name") or ""
                 if not name.endswith((".yml", ".yaml")):
                     continue
-                blob = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/contents/.github/workflows/{name}"]))
+                blob = json.loads(_review_config_output(["api", f"repos/{repo}/contents/.github/workflows/{name}"]))
                 raw = base64.b64decode(blob.get("content") or "").decode("utf-8", errors="replace")
                 if "pr-intake.yml" not in raw:
                     continue
                 m = re.search(r"^\s*review-bot-login:\s*['\"]?([a-zA-Z0-9_.-]+\[bot\])['\"]?\s*$", raw, re.M)
                 if m:
                     return dict(status="configured", login=m[1], source=f"repo_workflow:{name}")
-    except (subprocess.CalledProcessError, ValueError, KeyError):
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     # 2. Check trusted account-level variables in mv2sa/.github.
     try:
-        data = json.loads(subprocess.check_output(["gh", "api", "repos/mv2sa/.github/actions/variables"]))
+        data = json.loads(_review_config_output(["api", "repos/mv2sa/.github/actions/variables"]))
         vars_map = {v["name"]: (v.get("value") or "").strip() for v in data.get("variables") or [] if "name" in v}
-    except (subprocess.CalledProcessError, ValueError, KeyError):
-        return dict(status="unverified", login=None, source="central_variable", reason="central_config_unavailable")
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return _review_config_failure(error, "central_variable")
     if vars_map.get("CENTRAL_REVIEW_BOT_LOGIN"):
         return dict(status="configured", login=vars_map["CENTRAL_REVIEW_BOT_LOGIN"], source="central_variable")
     if vars_map.get("CENTRAL_REVIEW_APP_CLIENT_ID"):
@@ -1200,8 +1263,14 @@ def report(entries, central_reviewer=None):
             r for r in final
             if r["actor"] != "custom" and r.get("current") is True and str(r.get("state") or "").upper() != "UNKNOWN"
         ]
-        verified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is True]
-        unverified_custom = [r for r in final if r["actor"] == "custom" and r.get("current") is None]
+        verified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is True and not _is_incomplete_row(r)
+        ]
+        unverified_custom = [
+            r for r in final
+            if r["actor"] == "custom" and r.get("current") is None and not _is_incomplete_row(r)
+        ]
 
         if verified_native and verified_custom:
             pairs["matched"].append(key)
