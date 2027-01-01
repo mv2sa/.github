@@ -988,6 +988,128 @@ class WorkflowCompatibilityTests(unittest.TestCase):
                     f"PEP 701 double-quoted nested f-string in {script_name}:{idx}",
                 )
 
+    def test_pass2_edge_cases_changed_wf_missing_dep_unknown_sec_perms_potential_triggers_mixed_review_target_unsup_and_raw_pin(self):
+        revs = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1, "scripts/dep.py": "v1\n"}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V2_OPTIONAL}},  # dep.py deleted at target!
+            SHA_3: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V4_BREAKING, "scripts/dep.py": "v1\n"}},
+        })
+        # 1. Changed, assessed workflow with target-missing dependency must NEVER get keep_pin or bare migration_required.
+        cat_dep_req = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                dependencies=["scripts/dep.py"], assessed_through=SHA_2,
+                changes=[_change("req-2", SHA_2, "Required fix.", "required_fix", "required", "incompatible_missing_required", ["approval"], ["acme/.github#1001"])],
+            )
+        })
+        c_dep_req = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/dreq", [_caller(ref=SHA_1)])], head_sha=SHA_2),
+            compatibility_catalog=cat_dep_req, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_dep_req["migration_recommendation"], "review_required_before_migration")
+        self.assertIn("declared_dependency_missing", {u["code"] for u in c_dep_req["uncertainty"]})
+
+        cat_dep_clean = _compat_catalog({"pr-intake.yml": _wf_spec(dependencies=["scripts/dep.py"], assessed_through=SHA_2)})
+        c_dep_clean = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/dcln", [_caller(ref=SHA_1)])], head_sha=SHA_2),
+            compatibility_catalog=cat_dep_clean, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_dep_clean["compatibility"], "unknown")
+        self.assertEqual(c_dep_clean["migration_recommendation"], "unknown_insufficient_evidence")
+
+        # 2. Unknown secrets and unknown permissions mappings must still run unobserved contract diffing.
+        cat_v4 = _compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_3)})
+        c_unk_sp = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/usp", [_caller(ref=SHA_1, with_map={"pr-number": {"kind": "literal", "value": 1}, "new-required-token": {"kind": "literal", "value": "t"}, "soft-size-limit": {"kind": "literal", "value": "4000"}}, secrets={"mode": "unknown"}, permissions={"mode": "unknown"})])], head_sha=SHA_3),
+            compatibility_catalog=cat_v4, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_unk_sp["compatibility"], "unknown")
+        self.assertEqual(c_unk_sp["migration_recommendation"], "review_required_before_migration")
+        self.assertTrue({"workflow_secret_newly_required", "workflow_permissions_increased"}.issubset({d["kind"] for d in c_unk_sp["interface_differences"]}))
+
+        # 3. Potential applicability on change propagates to trigger checks and breaking_caller_change -> unknown + review_required (NOT incompatible_caller_requirements).
+        cat_pot_trig = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_2,
+                changes=[_change(
+                    "pot-break", SHA_2, "Conditional breaking change.", "breaking_caller_change", "review_required",
+                    "compatible", ["triggers"], ["acme/.github#1002"],
+                    applies_when={"inputs": {"provenance-only": True}},
+                    required_triggers={"pull_request_target": ["closed"]},
+                )],
+            )
+        })
+        c_pt = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/pt", [_caller(ref=SHA_1, with_map={"pr-number": {"kind": "literal", "value": 1}, "provenance-only": {"kind": "expression", "expression": "${{ vars.P }}"}}, triggers={"pull_request_target": ["opened"]})])], head_sha=SHA_2),
+            compatibility_catalog=cat_pot_trig, rev_source=revs, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_pt["compatibility"], "unknown")
+        self.assertEqual(c_pt["migration_recommendation"], "review_required_before_migration")
+        self.assertEqual([d["severity"] for d in c_pt["interface_differences"] if d["kind"] == "missing_required_trigger_types"], ["unverified_breaking"])
+
+        # 4. Confirmed required_fix combined with a separate behavior_change requiring review -> review_required_before_migration.
+        revs_mix = _rev_source({
+            SHA_1: {"parents": [], "files": {".github/workflows/pr-intake.yml": WF_V1}},
+            SHA_2: {"parents": [SHA_1], "files": {".github/workflows/pr-intake.yml": WF_V2_OPTIONAL}},
+            SHA_3: {"parents": [SHA_2], "files": {".github/workflows/pr-intake.yml": WF_V2_OPTIONAL + "# req\n"}},
+        })
+        cat_mix = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_3,
+                changes=[
+                    _change("beh-2", SHA_2, "Material rubric change.", "behavior_change", "review_required", "review_required", ["routing"], ["acme/.github#1003"]),
+                    _change("req-3", SHA_3, "Required gate fix.", "required_fix", "required", "incompatible_missing_required", ["approval"], ["acme/.github#1004"]),
+                ],
+            )
+        })
+        c_mix = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/mix", [_caller(ref=SHA_1)])], head_sha=SHA_3),
+            compatibility_catalog=cat_mix, rev_source=revs_mix, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_mix["compatibility"], "incompatible_missing_required")
+        self.assertEqual(c_mix["migration_necessity"], "required")
+        self.assertEqual(c_mix["migration_recommendation"], "review_required_before_migration")
+
+        # 5. Older caller targeting an explicitly unsupported target_sha must NOT get bare migration_required or optional_upgrade.
+        cat_unsup_target = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_3,
+                supported_revisions=[{"commit_sha": SHA_3, "status": "unsupported", "rationale": "Broken target.", "evidence": ["acme/.github#1005"]}],
+                changes=[_change("req-3", SHA_3, "Required fix.", "required_fix", "required", "incompatible_missing_required", ["approval"], ["acme/.github#1006"])],
+            )
+        })
+        c_ut = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/ut", [_caller(ref=SHA_1)])], head_sha=SHA_3),
+            compatibility_catalog=cat_unsup_target, rev_source=revs_mix, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_ut["migration_recommendation"], "review_required_before_migration")
+        self.assertTrue(any("declared unsupported" in p for p in c_ut["known_prerequisites"]))
+
+        # 6. Raw missing or non-string pin_status must fail closed as malformed_caller_observation (not normalized to "unknown" -> keep_pin).
+        raw_bad_caller = _caller(ref=SHA_1)
+        del raw_bad_caller["pin_status"]
+        c_raw = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/raw-bad", [raw_bad_caller])], head_sha=SHA_1),
+            compatibility_catalog=_compat_catalog({"pr-intake.yml": _wf_spec(assessed_through=SHA_1)}),
+            rev_source=revs_mix, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_raw["compatibility"], "unknown")
+        self.assertEqual(c_raw["migration_recommendation"], "unknown_insufficient_evidence")
+        self.assertIn("malformed_caller_observation", {u["code"] for u in c_raw["uncertainty"]})
+
+        # 7. Conditional unsupported entry on pinned revision with dynamic input fails closed (not keep_pin).
+        cat_cond_unsup = _compat_catalog({
+            "pr-intake.yml": _wf_spec(
+                assessed_through=SHA_1,
+                supported_revisions=[{"commit_sha": SHA_1, "status": "unsupported", "applies_when": {"inputs": {"provenance-only": False}}, "rationale": "Unsupported.", "evidence": ["acme/.github#1007"]}],
+            )
+        })
+        c_cu = wc.evaluate_workflow_compatibility(
+            _inventory([_repo_record("acme/cu", [_caller(ref=SHA_1, pin_status="current", with_map={"pr-number": {"kind": "literal", "value": 1}, "provenance-only": {"kind": "expression", "expression": "${{ vars.P }}"}})])], head_sha=SHA_1),
+            compatibility_catalog=cat_cond_unsup, rev_source=revs_mix, inventory_source="synthetic_fixture",
+        )["callers"][0]
+        self.assertEqual(c_cu["compatibility"], "unknown")
+        self.assertEqual(c_cu["migration_recommendation"], "review_required_before_migration")
+
 
 if __name__ == "__main__":
     unittest.main()
