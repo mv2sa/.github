@@ -1053,6 +1053,21 @@ def _validate_scope_and_risk(
     return scope_bucket, risk_tier
 
 
+def _attributed_review_times(entries):
+    times = []
+    for row in entries if isinstance(entries, list) else []:
+        if not isinstance(row, dict) or not row.get("submitted"):
+            continue
+        if row.get("source") == "comment":
+            attributed = row.get("provenance_status") == "present" and bool(row.get("succeeded_model"))
+        else:
+            actor = row.get("actor")
+            attributed = row.get("source") == "review" and isinstance(actor, str) and actor.endswith("[bot]")
+        if attributed:
+            times.append(_parse_utc_ts(row["submitted"], "review submission timestamp"))
+    return times
+
+
 def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -> dict[str, Any]:
     """Normalize either a delivery_baseline v1 record or a lightweight observation record."""
     enrolled_by_lower = {
@@ -1216,6 +1231,7 @@ def _normalize_record(raw: dict[str, Any], protocol: dict[str, Any], idx: int) -
             "compromised_pair": compromised_pair,
             "complete": base_complete and obs_complete,
             "reviewer_attributed": reviewer_attributed and obs_attributed,
+            "attributed_review_times": _attributed_review_times(entries) if obs_attributed and raw.get("collection_evidence") is not None else [],
             "substantive_exchanges": substantive_exchanges,
             "first_clean_achieved": first_clean,
             "first_clean_at": first_clean_at,
@@ -1738,9 +1754,6 @@ def build_report(
 
     n_eligible = len(eligible)
     ambiguous_draft_starts_count = sum(1 for r in eligible if r["start_ambiguous"])
-    attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
-    unattributed_count = n_eligible - attributed_count
-
     # Censoring at half-open window boundary (or evaluation time if window is still open)
     open_censored: list[dict[str, Any]] = []
     closed_before_clean: list[dict[str, Any]] = []
@@ -1771,10 +1784,23 @@ def build_report(
             if state == UNKNOWN:
                 unknown_outcomes += 1
                 r["complete"] = False
-            capped = any(item["at"] and _within_cutoff(
-                _parse_utc_ts(item["at"], "checkpoint timestamp"),
-                end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
-            ) for item in facts.get("checkpoints", []))
+            earliest = _parse_utc_ts(r["eligible_start_at"], "eligible_start_at") if r["eligible_start_at"] else None
+            if elig_cfg["require_non_draft_start_in_window"]:
+                if r["start_ambiguous"]:
+                    earliest = None
+                elif earliest is not None and r["non_draft_at"]:
+                    earliest = max(earliest, _parse_utc_ts(r["non_draft_at"], "non_draft_at"))
+            terminal = _parse_utc_ts(outcome["at"], "terminal timestamp") if outcome["at"] else None
+
+            def in_interval(at):
+                return (earliest is not None and max(start_dt, earliest) <= at
+                        and (terminal is None or at <= terminal)
+                        and _within_cutoff(at, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete)
+                )
+
+            capped = any(in_interval(_parse_utc_ts(item["at"], "checkpoint timestamp"))
+                         for item in facts["checkpoints"] if item["at"])
+            r["reviewer_attributed"] = any(in_interval(at) for at in r["attributed_review_times"])
         else:
             capped = r["convergence_cap_reached"]
         is_censored = state == "open" or (not merged_in_cutoff and not closed_in_cutoff)
@@ -1798,6 +1824,8 @@ def build_report(
         if capped:
             cap_reached_count += 1
 
+    attributed_count = sum(1 for r in eligible if r["reviewer_attributed"])
+    unattributed_count = n_eligible - attributed_count
     complete_count = sum(1 for r in eligible if r["complete"])
     incomplete_count = n_eligible - complete_count
     censored_keys = {(r["repo"].lower(), r["pr_number"]) for r in open_censored}

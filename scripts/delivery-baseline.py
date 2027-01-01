@@ -4455,6 +4455,9 @@ def collect_pr_live(
 ) -> dict[str, Any]:
     repo = validate_repo_slug(repo)
     endpoint_errors: list[dict[str, Any]] = []
+    if include_collection_evidence and observed_at is None:
+        # Evidence fetched on this pass cannot certify a cutoff after the read began.
+        observed_at = datetime.now(timezone.utc)
 
     pr, err = _gh_api_json(f"repos/{repo}/pulls/{number}")
     if err is not None or not isinstance(pr, dict):

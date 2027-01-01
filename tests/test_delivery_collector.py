@@ -247,6 +247,60 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 1)
         self.assertEqual(report["exclusions"]["by_reason"]["draft_never_ready"], 1)
 
+    def test_checkpoint_and_attribution_counts_only_use_events_in_eligible_interval(self):
+        end = self.window["end"]
+        evaluated = C.parse_ts(end) + timedelta(days=3)
+
+        def snapshot(number, checkpoint, review):
+            return self.observe(record(
+                number, at=evaluated, created="2026-12-20T10:00:00Z",
+                events=[event("ready_for_review", READY)],
+                comments=[dict(CAP, created_at=checkpoint)],
+                reviews=[{"id": 71, "user": {"type": "Bot", "login": "fixture-reviewer[bot]"},
+                          "state": "COMMENTED", "commit_id": H1, "submitted_at": review}],
+            ), now=evaluated)["record"]
+
+        before_ready = "2027-01-01T10:00:00Z"
+        at_end = snapshot(1, end, end)
+        historical = snapshot(2, before_ready, before_ready)
+        eligible = snapshot(3, READY, READY)
+        late = snapshot(4, C.fmt_ts(evaluated), C.fmt_ts(evaluated))
+        report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(evaluated),
+                                    records=[at_end, historical, eligible, late])
+        self.assertEqual(report["sample_and_completeness"]["eligible_starts"], 4)
+        self.assertEqual(report["sample_and_completeness"]["reviewer_attributed_records"], 1)
+        self.assertEqual(report["censoring"]["convergence_cap_reached"], 1)
+
+    def test_live_read_crossing_due_time_does_not_certify_the_earlier_snapshot(self):
+        due = C.parse_ts(READY) + timedelta(days=7)
+        clock = Mock(wraps=datetime)
+        instant = due - timedelta(seconds=1)
+        clock.now.side_effect = lambda *_: instant
+        pull = {
+            "created_at": START, "updated_at": READY, "closed_at": READY, "draft": False,
+            "state": "closed", "merged_at": READY, "head": {"sha": H1},
+            "base": {"ref": "main", "sha": BASE},
+        }
+
+        def request(path, **_kwargs):
+            nonlocal instant
+            if path.endswith("/pulls/1"):
+                return pull, None
+            if path == f"repos/{REPO}":
+                return {"default_branch": "main"}, None
+            if path.endswith("/check-runs?filter=all&per_page=100"):
+                instant = due + timedelta(seconds=1)
+            return [], None
+
+        with patch.object(C.BASE, "datetime", clock), patch.object(C.BASE, "_gh_api_json", side_effect=request):
+            snapshot = C.BASE.collect_pr_live(REPO, 1, central_reviewer={}, include_collection_evidence=True)
+        self.assertGreater(instant, due)
+        observed = C.parse_ts(snapshot["collected_at"])
+        self.assertLess(observed, due)
+        entry = self.observe(snapshot, now=observed)
+        self.assertFalse(C.valid_capture(entry, "7"))
+        self.assertTrue(C.due_for_refresh(entry, self.window, instant, lifecycle_pending=False))
+
     def test_retargeting_does_not_hide_known_exclusions_or_override_protocol(self):
         self.protocol["eligible_starts"]["require_non_zero_diff"] = False
         self.protocol = C.OBS.validate_protocol(self.protocol)

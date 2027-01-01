@@ -49,8 +49,9 @@ PR event is evidence of when policy was **observed**; policy at the earlier even
   convergence checkpoint references, and abandonment when GitHub explicitly records `not_planned`.
   Open work stays open. Earlier revision, review, and verification references survive retries and
   subsequent changes; historical evidence cannot satisfy the current revision. The timeline also
-  retains GitHub events recovered between visits. Reports use the frozen start classification and
-  replay terminal events at the reporting cutoff instead of substituting today's PR state.
+  retains GitHub events recovered between visits. Reports use the frozen start classification,
+  replay terminal events at the reporting cutoff, and count attributed reviews and cap events
+  only inside the eligible interval.
   GitHub does not expose every intermediate head
   or historical scope, and a deleted or unwitnessed event cannot be reconstructed from today's head.
 - The collector refreshes open PRs and recently updated PRs, records successful 7/30/90-day
