@@ -144,9 +144,9 @@ class Replay:
                     EXPECTED_BASE_REF=self.pr["base"]["ref"])
 
     def step(self, name, *, event=None, event_name="workflow_dispatch", run=19, env=None,
-             fault=None, change=None, publisher=BOT, cwd=None):
+             fault=None, change=None, publisher=BOT, cwd=None, caller_repo=None):
         number = str(self.pr["number"])
-        context = dict(repo=dict(owner="mv2sa", repo=self.state["repository"]["name"]),
+        context = dict(repo=dict(owner="mv2sa", repo=caller_repo or self.state["repository"]["name"]),
                        serverUrl="https://github.com", eventName=event_name, payload=event or {}, runId=run)
         data = dict(state=self.state, script=SCRIPTS[name], context=context,
                     fault=fault, change=change, publisher=publisher)
@@ -185,7 +185,7 @@ class Replay:
     def route(self, policy, *, target=None, protected=True, attempt=1, via_app=False, **options):
         target = target or dict(head_sha=self.pr["head"]["sha"], base_sha=self.pr["base"]["sha"],
                                 base_ref=self.pr["base"]["ref"], comment_id=0)
-        return self.step("route", publisher=APP if via_app else BOT, env=dict(
+        return self.step("route", publisher=APP if via_app else BOT, caller_repo=".github" if via_app else None, env=dict(
             CENTRAL_TRIGGER="rotation", ROTATION_PROTECTED=str(protected).lower(), ENABLE_REVIEW_GATE="false",
             GITHUB_RUN_ATTEMPT=str(attempt),
             TARGET_REPO=target.get("repo", self.state["repository"]["name"]) if via_app else "",
@@ -199,7 +199,7 @@ class Replay:
     def pin_rotation(self, route, *, via_app=False, review_bot=None, **options):
         if review_bot is None:
             review_bot = APP if via_app else ""
-        return self.step("pr", env=dict(
+        return self.step("pr", caller_repo=".github" if via_app else None, env=dict(
             ROTATE="true", ENABLE_REVIEW_GATE="false", ROUTED_HEAD=route["head"],
             TARGET_REPO=self.state["repository"]["name"] if via_app else "", REVIEW_BOT_LOGIN=review_bot,
             ROUTED_BASE_SHA=route["baseSha"], ROUTED_BASE_REF=route["baseRef"],
@@ -209,7 +209,7 @@ class Replay:
         ), **options)
 
     def publish(self, pinned, *, markdown=None, provenance=None, sensitive=False, rotate=False, round_number=1,
-                comment_id=0, progress_id=0, patch_text="", **options):
+                comment_id=0, progress_id=0, patch_text="", via_app=False, **options):
         head, base, ref = (pinned[key] for key in ("head_sha", "base_sha", "base_ref"))
         paths = [file["filename"] for file in self.state["files"]]
         if provenance is None:
@@ -225,9 +225,10 @@ class Replay:
             (ctx / "pr.patch").write_text(patch_text)
             (root / "review-provenance.json").write_text(json.dumps(provenance))
             (root / "review-comment.md").write_text(markdown if markdown is not None else make_review_body(head=head, base=ref))
-            return self.step("post", cwd=root, env=dict(
+            return self.step("post", cwd=root, caller_repo=".github" if via_app else None, env=dict(
                 RUNNER_TEMP=directory, REVIEW_HEAD_SHA=head, BASE_SHA=base, BASE_REF=ref, DEFAULT_BRANCH="main",
                 REVIEW_ROUND=str(round_number), REVIEW_MODE="full" if round_number == 1 else "delta",
+                TARGET_REPO=self.state["repository"]["name"] if via_app else "",
                 ROTATE=str(rotate).lower(), ENABLE_REVIEW_GATE=str(not rotate).lower(),
                 HANDLED_COMMENT_ID=str(comment_id), PROGRESS_COMMENT_ID=str(progress_id),
             ), **options)
@@ -269,16 +270,19 @@ class Replay:
 
 def infer(replay, route, responses):
     """Run the workflow shell with a fake CLI, clock, and public GitHub reads."""
+    repo = replay.state["repository"]["full_name"]
+    number = str(replay.pr["number"])
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / ".review-context").mkdir()
         (root / ".review-context/focus.txt").touch()
         for name, body in {
             "date": 'case "$1" in +%s) echo "${CLOCK%???}";; +%s%3N) echo "$CLOCK";; *) exit 1;; esac',
-            "curl": '''case "${@: -1}" in
-  */pulls/7) cat pr.json;;
-  */repos/mv2sa/example) cat repo.json;;
-  */issues/comments/*) cat request.json;;
+            "curl": '''api="$GITHUB_API_URL/repos/$REVIEW_REPOSITORY"
+case "${@: -1}" in
+  "$api/pulls/$PR_NUMBER") cat pr.json;;
+  "$api") cat repo.json;;
+  "$api/issues/comments/$REQUEST_ID") cat request.json;;
   *) exit 1;;
 esac''',
             "opencode": '''while [[ "$1" != -m ]]; do shift; done
@@ -300,12 +304,12 @@ exit "$(cat "$provider.exit")"''',
             (root / f"{provider}.exit").write_text(str(exit_code))
         result = subprocess.run(["bash", "-e", "-c", INFERENCE_SCRIPT], cwd=root, text=True, capture_output=True,
                                 timeout=10, env=dict(PATH=f"{root}:/usr/bin:/bin", RUNNER_TEMP=directory,
-                                ROTATE="true", REVIEW_REPOSITORY="mv2sa/example", GITHUB_API_URL="https://api.github.com",
+                                ROTATE="true", REVIEW_REPOSITORY=repo, GITHUB_API_URL="https://api.github.com",
                                 CLOCK=str(replay.state["now"]), ROUTE_EXPIRES=route["expires"], ROUTE_REPO_ID=route["repoId"],
                                 ALLOW_HIGH_RISK=route["allowHighRisk"], ACTIVE_MODELS=route["models"],
                                 REQUEST_ID=route.get("requestId", ""), REQUESTER=route.get("requester", ""),
                                 REQUEST_BODY=route["command"],
-                                PR_NUMBER="7", REVIEW_HEAD_SHA=route["head"], BASE_REF=route["baseRef"],
+                                PR_NUMBER=number, REVIEW_HEAD_SHA=route["head"], BASE_REF=route["baseRef"],
                                 BASE_SHA=route["baseSha"], REVIEW_ROUND="1", REVIEW_MODE="full",
                                 AZURE_API_KEY="synthetic-azure", AZURE_RESOURCE_NAME="example", OPENAI_API_KEY="synthetic-openai"))
         attempts = root / "invocations"

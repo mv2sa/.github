@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const { state, script, context, fault, change, publisher } = JSON.parse(fs.readFileSync(0, 'utf8'));
 const { pr, repository } = state;
 const effects = [], outputs = {}, notices = [], calls = {};
+let targetError = null;
 
 const SystemDate = Date;
 global.Date = class extends SystemDate {
@@ -15,7 +16,16 @@ const stamp = () => {
   return { id: ++state.nextId, created_at: new Date().toISOString() };
 };
 const bot = { login: publisher, type: 'Bot' };
-const api = (name, handle) => async (args) => {
+const checkTarget = (method, args, numberField) => {
+  if (`${args.owner}/${args.repo}` !== repository.full_name) {
+    targetError ??= `Unexpected repository for ${method}: ${args.owner}/${args.repo}`;
+  } else if (numberField && args[numberField] !== pr.number) {
+    targetError ??= `Unexpected PR number for ${method}: ${args[numberField]}`;
+  }
+  if (targetError) throw new Error(targetError);
+};
+const api = (name, handle, numberField) => async (args) => {
+  checkTarget(name, args, numberField);
   const count = calls[name] = (calls[name] || 0) + 1;
   if (change?.method === name && change.at === count) {
     Object.assign(pr, change.pr);
@@ -39,26 +49,30 @@ const github = {
   paginate: async (endpoint, args) => {
     if (typeof endpoint === 'function') return endpoint(args);
     assert.equal(endpoint, 'GET /repos/{owner}/{repo}/rules/branches/{branch}');
+    checkTarget(endpoint, args);
     return state.rules;
   },
-  graphql: async () => ({ repository: { pullRequest: { closingIssuesReferences: { totalCount: 0 } } } }),
+  graphql: async (_query, args) => {
+    checkTarget('graphql', args, 'number');
+    return { repository: { pullRequest: { closingIssuesReferences: { totalCount: 0 } } } };
+  },
   rest: {
     pulls: {
-      get: api('pulls.get', () => ({ data: pr })),
+      get: api('pulls.get', () => ({ data: pr }), 'pull_number'),
       list: api('pulls.list', () => pr.state === 'open' ? [pr] : []),
-      listFiles: api('pulls.listFiles', () => state.files),
-      listReviews: api('pulls.listReviews', () => state.reviews),
+      listFiles: api('pulls.listFiles', () => state.files, 'pull_number'),
+      listReviews: api('pulls.listReviews', () => state.reviews, 'pull_number'),
       createReview: api('pulls.createReview', ({ event, commit_id, body }) => {
         const { id, created_at } = stamp();
         state.reviews.push({ id, user: bot, commit_id, body, state: 'COMMENTED', submitted_at: created_at });
         effects.push(['review', event, commit_id]);
-      }),
+      }, 'pull_number'),
     },
     issues: {
-      getLabel: async () => ({ data: {} }),
-      listEvents: api('issues.listEvents', () => state.timeline),
-      listEventsForTimeline: api('issues.listEventsForTimeline', () => state.timeline),
-      listComments: api('issues.listComments', () => state.comments),
+      getLabel: api('issues.getLabel', () => ({ data: {} })),
+      listEvents: api('issues.listEvents', () => state.timeline, 'issue_number'),
+      listEventsForTimeline: api('issues.listEventsForTimeline', () => state.timeline, 'issue_number'),
+      listComments: api('issues.listComments', () => state.comments, 'issue_number'),
       getComment: api('issues.getComment', ({ comment_id }) => {
         const data = state.comments.find(c => c.id === comment_id);
         if (!data) throw Object.assign(new Error('comment unavailable'), { status: 404 });
@@ -71,7 +85,7 @@ const github = {
         state.timeline.push({ ...entry, event: 'commented', actor: bot });
         effects.push(['comment', data.id]);
         return { data };
-      }),
+      }, 'issue_number'),
       updateComment: api('issues.updateComment', ({ comment_id, body }) => {
         const comment = state.comments.find(c => c.id === comment_id);
         assert.ok(comment, 'updates require an existing comment');
@@ -90,13 +104,13 @@ const github = {
           pr.labels.push({ name });
           labelEvent('labeled', name);
         }
-      }),
+      }, 'issue_number'),
       removeLabel: api('issues.removeLabel', ({ name }) => {
         effects.push(['label-', name]);
         if (!pr.labels.some(label => label.name === name)) return;
         pr.labels = pr.labels.filter(label => label.name !== name);
         labelEvent('unlabeled', name);
-      }),
+      }, 'issue_number'),
     },
     repos: {
       get: api('repos.get', () => ({ data: repository })),
@@ -120,7 +134,8 @@ const github = {
       }),
     },
     actions: {
-      createWorkflowDispatch: api('actions.createWorkflowDispatch', ({ workflow_id, ref, inputs }) => {
+      createWorkflowDispatch: api('actions.createWorkflowDispatch', ({ workflow_id, ref, inputs, ...target }) => {
+        checkTarget('actions.createWorkflowDispatch inputs', { ...target, number: Number(inputs['pr-number']) }, 'number');
         effects.push(['dispatch', workflow_id, ref, inputs]);
       }),
     },
@@ -148,4 +163,4 @@ const step = new AsyncFunction('github', 'context', 'core', 'require', 'fetch', 
 step(github, context, core, require, fetchChecks, advanceClock).then(
   () => ({ error: null }),
   error => ({ error: error.message }),
-).then(result => console.log(JSON.stringify({ ...result, state, effects, outputs, notices, calls })));
+).then(result => console.log(JSON.stringify({ ...result, error: targetError ?? result.error, state, effects, outputs, notices, calls })));

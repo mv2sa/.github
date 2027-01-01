@@ -52,7 +52,7 @@ class ReviewReplayTests(unittest.TestCase):
             self.assertIn(reason, matching[-1]["description"])
 
     def legacy_env(self, target):
-        return dict(CENTRAL_TRIGGER=target["trigger"], EXPECTED_HEAD=target["head_sha"],
+        return dict(CENTRAL_TRIGGER=target["trigger"], TARGET_REPO=target["repo"], EXPECTED_HEAD=target["head_sha"],
                     EXPECTED_BASE_SHA=target["base_sha"], EXPECTED_BASE_REF=target["base_ref"],
                     COMMAND_ID=str(target["comment_id"]), CENTRAL_TRIGGER_COMMENT_ID=str(target["comment_id"]),
                     COMMENTER=target["commenter"], REVIEW_BOT_LOGIN=APP)
@@ -71,11 +71,11 @@ class ReviewReplayTests(unittest.TestCase):
         [target] = replay.scan()
         self.assertEqual((target["trigger"], target["head_sha"], target["comment_id"]), ("manual", HEAD, command))
         legacy = self.legacy_env(target)
-        claim = replay.step("claim", env=legacy, publisher=APP)
+        claim = replay.step("claim", env=legacy, publisher=APP, caller_repo=".github")
         [effect] = self.effects(claim)
         self.assertEqual(effect[0], "comment")
         self.assertEqual(claim["outputs"]["allowed"], "true")
-        first = replay.step("pr", env=legacy)
+        first = replay.step("pr", env=legacy, caller_repo=".github")
         self.assertEqual(self.effects(first), [])
         self.assertEqual(first["outputs"]["skip"], "false")
         inline = [{"path": "src/example.js", "line": 1, "severity": "P1", "title": "Missing result",
@@ -83,7 +83,7 @@ class ReviewReplayTests(unittest.TestCase):
         findings = (make_review_body(head=HEAD, verdict="needs-changes")
                     .replace("**Blockers:** 0 (0 P0 Critical, 0 P1 High)", "**Blockers:** 1 (0 P0 Critical, 1 P1 High)")
                     .replace("No technical blockers in this pass.", f"<!-- pr-review-inline {json.dumps(inline)} -->"))
-        posted = replay.publish(first["outputs"], markdown=findings, comment_id=command, publisher=APP,
+        posted = replay.publish(first["outputs"], markdown=findings, comment_id=command, publisher=APP, via_app=True,
                                 patch_text="diff --git a/src/example.js b/src/example.js\n"
                                            "--- a/src/example.js\n+++ b/src/example.js\n@@ -1 +1 @@\n-old\n+change\n")
         self.assertEqual([e[0] for e in self.effects(posted)], ["comment", "review", "dispatch"])
@@ -93,7 +93,7 @@ class ReviewReplayTests(unittest.TestCase):
         self.gate(replay, "failure", "review:needs-changes")
         self.assertEqual(replay.labels, {"owner:keep", "size:XS", "review:needs-changes"})
         self.assertEqual(replay.scan(), [])
-        duplicate = replay.step("pr", env=legacy)
+        duplicate = replay.step("pr", env=legacy, caller_repo=".github")
         self.assertEqual(self.effects(duplicate), [])
         self.assertEqual(duplicate["outputs"]["skip"], "true")
 
@@ -108,11 +108,11 @@ class ReviewReplayTests(unittest.TestCase):
         second_command = replay.request()
         [target] = replay.scan()
         self.assertEqual((target["head_sha"], target["comment_id"]), (NEXT_HEAD, second_command))
-        self.assertEqual(self.effects(replay.step("claim", env=self.legacy_env(target), publisher=APP)), [])
-        second = replay.step("pr", env=self.legacy_env(target))
+        self.assertEqual(self.effects(replay.step("claim", env=self.legacy_env(target), publisher=APP, caller_repo=".github")), [])
+        second = replay.step("pr", env=self.legacy_env(target), caller_repo=".github")
         self.assertEqual(self.effects(second), [])
         self.assertEqual(second["outputs"]["skip"], "false")
-        posted = replay.publish(second["outputs"], round_number=2, comment_id=second_command, publisher=APP)
+        posted = replay.publish(second["outputs"], round_number=2, comment_id=second_command, publisher=APP, via_app=True)
         self.assertEqual(self.effects(posted)[1], ["dispatch", "pr-intake.yml", "main", {"pr-number": "7"}])
         self.effects(replay.intake())
         self.gate(replay, "success", "Approved")
@@ -129,13 +129,14 @@ class ReviewReplayTests(unittest.TestCase):
         replay.assessment(COPILOT)
         command = replay.request()
         [target] = replay.scan()
-        denied = replay.step("claim", env=self.legacy_env(target), publisher=APP,
+        denied = replay.step("claim", env=self.legacy_env(target), publisher=APP, caller_repo=".github",
                              fault=fault("issues.createComment", status=403))
         self.assertIn("403", denied["error"])
         self.assertEqual(denied["effects"], [])
         self.assertNotIn("allowed", denied["outputs"])
 
-        marker = replay.step("gate_failure", env={"TRIGGER": "manual", "COMMENT_ID": str(command)}, publisher=APP)
+        marker = replay.step("gate_failure", env={"TRIGGER": "manual", "COMMENT_ID": str(command), "TARGET_REPO": "example"},
+                             publisher=APP, caller_repo=".github")
         self.assertEqual([e[0] for e in self.effects(marker)], ["comment"])
         self.assertIn("(gate failed)", replay.state["comments"][-1]["body"])
         self.assertEqual([row["actor"] for row in replay.collect()["evidence"]], [COPILOT])
@@ -143,7 +144,7 @@ class ReviewReplayTests(unittest.TestCase):
         command = replay.request()
         [target] = replay.scan()
         self.assertEqual(target["comment_id"], command)
-        allowed = replay.step("claim", env=self.legacy_env(target), publisher=APP)
+        allowed = replay.step("claim", env=self.legacy_env(target), publisher=APP, caller_repo=".github")
         self.assertEqual([e[0] for e in self.effects(allowed)], ["comment"])
         self.assertEqual(allowed["outputs"]["allowed"], "true")
 
@@ -586,6 +587,21 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(self.effects(replay.route(app_policy, target=target, via_app=True)), [])
         self.assertEqual(replay.scan(app_policy), [])
 
+    def test_fixture_rejects_wrong_repository_and_pull_request_targets(self):
+        for override, mismatch in (({"TARGET_REPO": "another-repo"}, "repository"), ({"NUMBER": "8"}, "PR number")):
+            with self.subTest(mismatch=mismatch):
+                replay = Replay()
+                policy = dict(rotation_policy("sourcery"), qualified={"sourcery": APP})
+                env = dict(replay.snapshot(), CENTRAL_TRIGGER="rotation", ROTATION_PROTECTED="true",
+                           TARGET_REPO="example", APP_SLUG="spell-decomposer", REVIEW_BOT_LOGIN=APP,
+                           ROTATION_POLICIES=json.dumps({"example": policy, "another-repo": policy}),
+                           ENABLE_REVIEW_GATE="false")
+                rejected = replay.step("route", publisher=APP, caller_repo=".github", env={**env, **override})
+                self.assertIn(f"Unexpected {mismatch}", rejected["error"] or "")
+                self.assertEqual(rejected["effects"], [])
+                accepted = replay.step("route", publisher=APP, caller_repo=".github", env=env)
+                self.assertEqual(self.effects(accepted).count(["label+", "sourcery-review"]), 1)
+
     def test_discovery_and_routing_share_the_audited_workflow_tree(self):
         replay = Replay()
         old_policy = rotation_policy("sourcery")
@@ -722,7 +738,8 @@ class ReviewReplayTests(unittest.TestCase):
                 self.assertEqual(self.effects(pin), [])
                 self.assertEqual(pin["outputs"]["skip"], "false")
                 pinned = pin["outputs"]
-                progress = replay.step("progress", env=review_env(pinned), publisher=sender)
+                progress = replay.step("progress", env=dict(review_env(pinned), TARGET_REPO="example" if via_app else ""),
+                                       publisher=sender, caller_repo=".github" if via_app else None)
                 [progress_write] = self.effects(progress)
                 self.assertIn("already exists", replay.pin_rotation(route, via_app=via_app)["error"])
                 self.assertEqual(replay.scan(policy), [])
@@ -745,6 +762,7 @@ class ReviewReplayTests(unittest.TestCase):
                     if case == "no coverage":
                         markdown = make_review_body(head=HEAD, include_coverage_field=False)
                     posted = replay.publish(pinned, markdown=markdown, provenance=provenance, rotate=True, publisher=sender,
+                                            via_app=via_app,
                                             comment_id=command, progress_id=progress_write[1],
                                             fault=fault("issues.createComment", status=403) if case == "publication denied" else None)
                     if case == "publication denied":
