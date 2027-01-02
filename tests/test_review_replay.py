@@ -687,6 +687,55 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(replay.step("copilot_fallback", event=watcher, event_name="workflow_run")["outputs"], {})
         self.assertEqual([r["actor"] for r in replay.collect()["evidence"]], [COPILOT])
 
+    def test_overlapping_fallback_targets_consume_one_serialized_worker(self):
+        for first in ("central", "watcher"):
+            with self.subTest(first=first):
+                replay = Replay()
+                replay.assessment(COPILOT, "Copilot was unable to review this pull request: quota.")
+                [target] = replay.scan()
+                self.assertEqual((target["trigger"], target["head_sha"], target["base_sha"]),
+                                 ("copilot_fallback", HEAD, BASE))
+                central = self.legacy_env(target)
+                legacy = {"REVIEW_BOT_LOGIN": APP}
+                for candidate in (
+                    replay.step("copilot_fallback", env=central, caller_repo=".github"),
+                    replay.step("copilot_fallback", event=watcher_event(), event_name="workflow_run"),
+                ):
+                    self.assertEqual(self.effects(candidate), [])
+                    self.assertEqual(candidate["outputs"], dict(allowed="true", event="pull_request_review",
+                                     prNumber="7", head=HEAD, baseRef="main", baseSha=BASE))
+
+                actor = APP if first == "central" else BOT
+                first_env, second_env = (central, legacy) if first == "central" else (legacy, central)
+                claim = replay.step("claim", env=first_env, publisher=actor)
+                self.assertEqual([e[0] for e in self.effects(claim)], ["comment"])
+                self.assertEqual(claim["outputs"]["allowed"], "true")
+                self.assertEqual(self.effects(replay.step("claim", env=second_env)), [])
+
+                pinned_env = dict(COPILOT_FALLBACK="true", FALLBACK_EVENT="pull_request_review",
+                                  ROUTED_HEAD=HEAD, ROUTED_BASE_SHA=BASE, ROUTED_BASE_REF="main")
+                pinned = replay.step("pr", env={**first_env, **pinned_env}, publisher=actor)
+                self.assertEqual(self.effects(pinned), [])
+                self.assertEqual(pinned["outputs"]["skip"], "false")
+                progress = replay.step("progress", env=review_env(pinned["outputs"]), publisher=actor)
+                [write] = self.effects(progress)
+                published = replay.publish(pinned["outputs"], progress_id=write[1], publisher=actor)
+                self.assertEqual([e[0] for e in self.effects(published)], ["comment", "delete", "dispatch"])
+                self.assertNotIn("review:approved", replay.labels)
+
+                # This is delivery under serialization. The API fixture doesn't
+                # make central and downstream Actions concurrency groups shared.
+                late = replay.step("pr", env={**second_env, **pinned_env}, run=20)
+                self.assertEqual(late["outputs"]["skip"], "true")
+                self.assertEqual(self.effects(late), [])
+                self.assertEqual(replay.scan(), [])
+                # The shared Actions login can suppress a duplicate without
+                # being attributed as independently verified hosted coverage.
+                collected = replay.collect()["evidence"]
+                expected = [("custom", HEAD, True)] if actor == APP else []
+                self.assertEqual([(r["actor"], r["head"], r["current"]) for r in collected], expected)
+                self.assertEqual(replay.state["comments"][-1]["user"]["login"], actor)
+
     def test_silent_later_push_is_not_a_missed_first_ready_review(self):
         replay = Replay()
         replay.advance(1800)

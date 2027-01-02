@@ -160,7 +160,8 @@ class Replay:
         result = subprocess.run(
             ["node", str(DRIVER)], input=json.dumps(data), text=True, capture_output=True,
             env={"PATH": os.environ["PATH"], "PR_NUMBER": number, "NUMBER": number,
-                 "GITHUB_RUN_ATTEMPT": "1", **(env or {})}, cwd=cwd, timeout=10, check=True,
+                 "GITHUB_RUN_ATTEMPT": "1", "REVIEW_DISPATCH_CODE": str(central.DISPATCH_HELPER),
+                 **(env or {})}, cwd=cwd, timeout=10, check=True,
         )
         receipt = json.loads(result.stdout)
         self.state = receipt.pop("state")

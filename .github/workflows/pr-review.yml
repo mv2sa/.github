@@ -675,6 +675,26 @@ jobs:
             const body = `<!-- mv2sa-rotation-deferred:${pr.base.repo.id}:${number}:v1:${revision} -->\n` +
               `Rotation is paused for this comparison after a rejected dispatch check. See Actions run ${context.runId}.`;
             await github.rest.issues.createComment({...repo,issue_number:number,body});
+      - name: Load dispatch decisions from the called workflow revision
+        id: dispatch-source
+        if: ${{ !inputs.rotate && (github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback') }}
+        env: &dispatch_source_env
+          REVIEW_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: &load_dispatch_source |
+          if [[ ! "$REVIEW_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Cannot load dispatch decisions without an exact called workflow SHA."
+            exit 1
+          fi
+          source_dir="$(mktemp -d "$RUNNER_TEMP/mv2sa-dispatch-source.XXXXXX")"
+          helper="$source_dir/review-dispatch.cjs"
+          status="$(curl -q --silent --show-error --fail --proto '=https' --max-time 30 \
+            --output "$helper" --write-out '%{http_code}' \
+            "https://raw.githubusercontent.com/mv2sa/.github/$REVIEW_WORKFLOW_SHA/scripts/review-dispatch.cjs")"
+          if [[ "$status" != 200 || ! -s "$helper" ]]; then
+            echo "::error::Dispatch decisions download did not return the expected source file."
+            exit 1
+          fi
+          echo "path=$helper" >> "$GITHUB_OUTPUT"
       - name: Verify Copilot review failure fallback
         id: copilot_fallback
         if: ${{ !inputs.rotate && (github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback') }}
@@ -687,6 +707,7 @@ jobs:
           EXPECTED_BASE_SHA: ${{ inputs.expected-base-sha }}
           EXPECTED_BASE_REF: ${{ inputs.expected-base-ref }}
           REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login || (steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug)) || '' }}
+          REVIEW_DISPATCH_CODE: ${{ steps.dispatch-source.outputs.path }}
         with:
           github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
@@ -794,22 +815,15 @@ jobs:
               core.notice(`PR author ${authorLogin} does not have maintainer/write access; skipping Copilot fallback.`);
               return;
             }
-            const isCopilotUser = u => ['copilot-pull-request-reviewer[bot]', 'Copilot'].includes(u?.login);
-            const isCopilotFailure = r =>
-              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-              String(r.state || '').toUpperCase() === 'COMMENTED' &&
-              /^Copilot was unable to review this pull request\b/i.test(String(r.body || '').trim());
+            const { copilotReviewState, hasLegacyReviewRecord, isCopilotUser } = require(process.env.REVIEW_DISPATCH_CODE);
             const reviews = await github.paginate(github.rest.pulls.listReviews, {...pull, per_page: 100});
-            const copilotOnHead = reviews.filter(r =>
-              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-              r.commit_id === pr.head.sha &&
-              !['PENDING', 'DISMISSED'].includes(String(r.state || '').toUpperCase()));
-            if (copilotOnHead.some(r => !isCopilotFailure(r))) {
+            const copilot = copilotReviewState(reviews, pr.head.sha);
+            if (copilot === 'reviewed') {
               core.notice(`Copilot already submitted a review on current head ${pr.head.sha}; skipping fallback.`);
               return;
             }
-            const hasCopilotFailure = copilotOnHead.some(isCopilotFailure);
-            let triggerEvent = centralMode ? (hasCopilotFailure ? 'pull_request_review' : 'pull_request') : wfRun.event;
+            const hasCopilotFailure = copilot === 'failed';
+            const triggerEvent = centralMode ? (hasCopilotFailure ? 'pull_request_review' : 'pull_request') : wfRun.event;
             if (triggerEvent === 'pull_request_review') {
               if (!hasCopilotFailure) {
                 core.notice(`No active Copilot failure on current head ${pr.head.sha}; skipping fallback.`);
@@ -844,20 +858,7 @@ jobs:
             const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
             const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100});
-            const botComments = comments.filter(c => trustedBots.has(c.user?.login));
-            const hasCustomReviewForRevision = botComments.some(c => {
-              const text = String(c.body || '').replace(/\r\n/g, '\n');
-              const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-              if (!m) return false;
-              try {
-                const meta = JSON.parse(m[1]);
-                return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                  (!meta.baseSha || meta.baseSha === pr.base.sha);
-              } catch {
-                return false;
-              }
-            });
-            if (hasCustomReviewForRevision) {
+            if (hasLegacyReviewRecord(comments, trustedBots, pr)) {
               core.notice(`Custom review or prior central attempt already recorded for ${pr.head.sha}; skipping Copilot fallback.`);
               return;
             }
@@ -1149,6 +1150,12 @@ jobs:
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
 
+      - name: Load dispatch decisions from the called workflow revision
+        id: dispatch-source
+        if: needs.gate.outputs.copilot-fallback == 'true' || inputs.central-trigger == 'benchmark'
+        env: *dispatch_source_env
+        run: *load_dispatch_source
+
       - name: Pin exact PR base and head SHAs
         id: pr
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -1170,6 +1177,7 @@ jobs:
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
           FALLBACK_EVENT: ${{ needs.gate.outputs.fallback-event }}
+          REVIEW_DISPATCH_CODE: ${{ steps.dispatch-source.outputs.path }}
           ROUTE_REPO_ID: ${{ needs.gate.outputs.roster-repo-id }}
           ROUTE_EXPIRES: ${{ needs.gate.outputs.route-expires }}
           RECEIPT_ID: ${{ needs.gate.outputs.receipt-id }}
@@ -1293,99 +1301,50 @@ jobs:
                 return;
               }
             }
-            if (process.env.COPILOT_FALLBACK === "true") {
-              if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === "review:approved")) {
-                core.notice(`PR #${prNumber} already holds review:approved; skipping Copilot fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              const isCopilotUser = (u) => ["copilot-pull-request-reviewer[bot]", "Copilot"].includes(u?.login);
-              const isCopilotFailure = (r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                String(r.state || "").toUpperCase() === "COMMENTED" &&
-                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
-              const reviews = await github.paginate(github.rest.pulls.listReviews, {
-                owner,
-                repo,
-                pull_number: prNumber,
-                per_page: 100,
-              });
-              const copilotOnHead = reviews.filter((r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                r.commit_id === pr.head.sha &&
-                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()));
-              const hasFailureOnHead = copilotOnHead.some(isCopilotFailure);
-              if (copilotOnHead.some((r) => !isCopilotFailure(r))) {
-                core.notice(`Copilot submitted a substantive review on ${pr.head.sha}; skipping fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              if (process.env.FALLBACK_EVENT === "pull_request_review" && !hasFailureOnHead) {
-                core.notice(`No active Copilot failure review on ${pr.head.sha}; skipping fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              if (process.env.FALLBACK_EVENT === "pull_request" && !hasFailureOnHead &&
-                  (pr.requested_reviewers?.some(isCopilotUser) || reviews.some(r => isCopilotUser(r.user)))) {
-                core.notice(`Copilot activity exists on PR #${prNumber}; skipping silent-skip fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: prNumber,
-                per_page: 100,
-              });
-              const alreadyReviewed = comments.some((c) => {
-                if (!trustedBots.has(c.user?.login)) return false;
-                const text = String(c.body || "").replace(/\r\n/g, "\n");
-                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-                if (!m) return false;
-                try {
-                  const meta = JSON.parse(m[1]);
-                  return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                    (!meta.baseSha || meta.baseSha === pr.base.sha);
-                } catch {
-                  return false;
-                }
-              });
-              if (alreadyReviewed) {
-                core.notice(`Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-            } else if (process.env.CENTRAL_TRIGGER === "benchmark") {
+            const copilotFallback = process.env.COPILOT_FALLBACK === "true";
+            const benchmark = !copilotFallback && process.env.CENTRAL_TRIGGER === "benchmark";
+            if (copilotFallback || benchmark) {
               const expectedHead = String(process.env.EXPECTED_HEAD || "").trim();
-              if (expectedHead && pr.head.sha !== expectedHead) {
+              if (benchmark && expectedHead && pr.head.sha !== expectedHead) {
                 core.notice(`PR #${prNumber} head moved from Copilot-reviewed ${expectedHead} to ${pr.head.sha}; skipping stale benchmark.`);
                 core.setOutput("skip", "true");
                 return;
               }
               if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === "review:approved")) {
-                core.notice(`PR #${prNumber} already holds review:approved; skipping benchmark.`);
+                core.notice(`PR #${prNumber} already holds review:approved; skipping ${benchmark ? "benchmark" : "Copilot fallback"}.`);
                 core.setOutput("skip", "true");
                 return;
               }
-              const isCopilotFailure = (r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                String(r.state || "").toUpperCase() === "COMMENTED" &&
-                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
+              const { copilotReviewState, hasLegacyReviewRecord, isCopilotUser } = require(process.env.REVIEW_DISPATCH_CODE);
               const reviews = await github.paginate(github.rest.pulls.listReviews, {
                 owner,
                 repo,
                 pull_number: prNumber,
                 per_page: 100,
               });
-              const hasCopilotReview = reviews.some((r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                r.commit_id === pr.head.sha &&
-                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()) &&
-                !isCopilotFailure(r));
-              if (!hasCopilotReview) {
+              const copilot = copilotReviewState(reviews, pr.head.sha);
+              if (benchmark && copilot !== "reviewed") {
                 core.notice(`No substantive Copilot review on ${pr.head.sha}; skipping benchmark.`);
                 core.setOutput("skip", "true");
                 return;
+              }
+              if (copilotFallback && copilot === "reviewed") {
+                core.notice(`Copilot submitted a substantive review on ${pr.head.sha}; skipping fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              if (copilotFallback && copilot !== "failed") {
+                if (process.env.FALLBACK_EVENT === "pull_request_review") {
+                  core.notice(`No active Copilot failure review on ${pr.head.sha}; skipping fallback.`);
+                  core.setOutput("skip", "true");
+                  return;
+                }
+                if (process.env.FALLBACK_EVENT === "pull_request" &&
+                    (pr.requested_reviewers?.some(isCopilotUser) || reviews.some(r => isCopilotUser(r.user)))) {
+                  core.notice(`Copilot activity exists on PR #${prNumber}; skipping silent-skip fallback.`);
+                  core.setOutput("skip", "true");
+                  return;
+                }
               }
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
@@ -1393,21 +1352,10 @@ jobs:
                 issue_number: prNumber,
                 per_page: 100,
               });
-              const alreadyBenchmarked = comments.some((c) => {
-                if (!trustedBots.has(c.user?.login)) return false;
-                const text = String(c.body || "").replace(/\r\n/g, "\n");
-                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-                if (!m) return false;
-                try {
-                  const meta = JSON.parse(m[1]);
-                  return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                    (!meta.baseSha || meta.baseSha === pr.base.sha);
-                } catch {
-                  return false;
-                }
-              });
-              if (alreadyBenchmarked) {
-                core.notice(`Benchmark or custom review already recorded for ${pr.head.sha}; skipping duplicate.`);
+              if (hasLegacyReviewRecord(comments, trustedBots, pr)) {
+                core.notice(benchmark
+                  ? `Benchmark or custom review already recorded for ${pr.head.sha}; skipping duplicate.`
+                  : `Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
                 core.setOutput("skip", "true");
                 return;
               }
