@@ -80,6 +80,13 @@ no longer assigned or provisioned. Preserve past assignments and existing
 `no-ants-allowed` exclusions. The exclusion label is no longer provisioned and
 still suppresses CodeAnt where an installation has the matching exclusion rule.
 
+To test the exclusion, start with a draft and apply `no-ants-allowed` before
+marking it ready. Record the label and ready-event timestamps. Check CodeAnt's
+review history for that revision and compare it with an eligible PR without
+the exclusion under the same settings. Silence on both PRs is inconclusive.
+This test covers the draft-to-ready transition only. A PR opened ready can
+reach CodeAnt before a workflow adds the label.
+
 Let the workflow manage trigger labels. Adding one manually can spend review
 capacity. Removing `sourcery-review` does not establish whether review succeeded.
 
