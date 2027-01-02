@@ -16,6 +16,7 @@ MODEL_COHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}\Z")
 SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED", "approved", "needs-changes", "incomplete")
 ATTEMPT_OUTCOMES = ("succeeded", "failed", "skipped", "unknown")
+LANES = ("advisory", "benchmark")
 
 
 def project(evidence, workflow_failures, scope_verified, route_valid, source_complete, has_privacy_leak):
@@ -39,6 +40,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             route = item.get("route") or {}
             scope = scope_verified(item) if origin == "comment" else False
             edited = _timestamp(item.get("verifiedEditAt")) if origin == "invalid" else None
+            claim = item.get("laneClaim") if origin == "invalid" else None
             rows.append({
                 "source": origin,
                 "id": _positive_id(item.get("id")), "actor": actor.lower(),
@@ -53,6 +55,8 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 **({"edited_at": edited.isoformat()} if edited is not None else {}),
                 **({"edit_status_unavailable": True} if origin == "invalid"
                     and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
+                **({"lane_claim": {lane: claim.get(lane) for lane in LANES}} if isinstance(claim, dict)
+                   and all(claim.get(lane) is None or type(claim[lane]) is bool for lane in LANES) else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
@@ -186,6 +190,9 @@ def retain_history(previous, fresh, *, previous_at=None, recovering=False):
         elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
             retain(dict(row, retained_conflict=True, scope_verified=False))
         else:
+            if not recovering and identity not in quarantined and _matches_verified_lane(row, fresh_copies[0]):
+                for copy in fresh_copies:
+                    copy.update({lane: row.get(lane) for lane in LANES})
             if (len(old) == 1 and old == fresh_shapes and prior_scope
                     and all(copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified") is True
                             for copy in fresh_copies)):
@@ -207,6 +214,7 @@ def _carry_scope_history(prior, copies, history):
             if edited:
                 copy["edited_comment"] = True
                 copy.pop("edit_status_unavailable", None)
+                copy.pop("lane_claim", None)
             if first_edit is not None:
                 copy["edited_at"] = first_edit.isoformat()
             if history is not None:
@@ -234,6 +242,12 @@ def _same_publication(prior, current):
     return prior.get("submitted") is not None and all(prior.get(key) == current.get(key) for key in ("actor", "submitted"))
 
 
+def _matches_verified_lane(prior, current):
+    return (prior["source"] in ("comment", "invalid") and not prior.get("edited_comment")
+            and current.get("edit_status_unavailable") is True and any(prior.get(lane) is True for lane in LANES)
+            and current.get("lane_claim") == {lane: prior.get(lane) for lane in LANES})
+
+
 def _superseded(prior, fresh, shapes):
     """Only a platform dismissal, invalidation, or verified re-read supersedes an earlier row."""
     if len(shapes) != 1:
@@ -245,19 +259,28 @@ def _superseded(prior, fresh, shapes):
     if transition == ("review", "dismissed"):
         return True
     if transition == ("comment", "invalid"):
+        if current.get("lane_claim") is not None and any(prior.get(lane) is True for lane in LANES):
+            return _matches_verified_lane(prior, current)
         # A newly non-production classification must not erase a possibly production assessment.
-        return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True)
-                   for lane in ("advisory", "benchmark"))
+        return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True) for lane in LANES)
+    if transition == ("invalid", "invalid") and _matches_verified_lane(prior, current):
+        return True
+    if (transition == ("invalid", "invalid") and prior.get("edit_status_unavailable") is True
+            and current.get("edit_status_unavailable") is True and "lane_claim" not in prior):
+        # A marker read for the first time is still unresolved, not evidence of a change.
+        return _signature(prior) == _signature({key: value for key, value in current.items() if key != "lane_claim"})
     if transition == ("invalid", "invalid") and any(row.get("edited_comment") is True for row in (prior, current)):
-        return _signature({key: value for key, value in prior.items() if key != "edit_status_unavailable"}) == _signature(
-            {key: value for key, value in current.items() if key != "edit_status_unavailable"})
+        temporary = ("edit_status_unavailable", "lane_claim")
+        return _signature({key: value for key, value in prior.items() if key not in temporary}) == _signature(
+            {key: value for key, value in current.items() if key not in temporary})
     if transition == ("comment", "comment") and "route_identity_digest" not in prior and "route_identity_digest" in current:
         # A pre-fingerprint projection must be refreshed, not mistaken for a conflicting route.
         return _signature(prior) == _signature({key: value for key, value in current.items()
                                                 if key != "route_identity_digest"})
     # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
-            and current["source"] == "comment")
+            and current["source"] == "comment"
+            and all(prior.get(lane) is None or prior[lane] == current.get(lane) for lane in LANES))
 
 
 def platform_source(row):

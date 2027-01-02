@@ -202,6 +202,65 @@ class CollectorTests(unittest.TestCase):
                 self.assertIs(rows[0][lane], True)
                 self.assertEqual(C.REVIEW_EVIDENCE.production_rows(rows), [])
 
+    def test_edit_status_gap_keeps_only_an_agreeing_verified_non_production_lane(self):
+        reviewer = "spell-decomposer[bot]"
+        production = hosted_review(31, H1, READY, "approved")
+        advisory = dict(production, body=production["body"].replace("<!-- pr-review-meta ", "<!-- pr-review-advisory "))
+        benchmark = hosted_review(31, H1, READY, "approved", benchmark=True)
+        route_benchmark = dict(production, body=production["body"].replace(
+            '"trust": "platform_verified"', '"trust": "platform_verified", "trigger": "benchmark"'))
+        bad_route = dict(benchmark, body=benchmark["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+
+        def capture(comments, *, hour=0, previous=None):
+            at = NOW + timedelta(hours=hour)
+            return self.observe(record(at=at, comments=comments, review_bot=reviewer), previous=previous, now=at)
+
+        def rows(entry):
+            return entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+
+        filter_production = C.REVIEW_EVIDENCE.production_rows
+        for label, lane, comment in (("advisory", "advisory", advisory), ("metadata", "benchmark", benchmark),
+                                     ("route", "benchmark", route_benchmark), ("invalid route", "benchmark", bad_route)):
+            with self.subTest(marker=label):
+                gap = dict(comment, _commentEditStatusKnown=False)
+                prior = capture([comment])
+                missing_status = capture([gap], hour=1, previous=prior)
+                repeated = capture([gap], hour=2, previous=missing_status)
+                for entry in (missing_status, repeated):
+                    invalid, = rows(entry)
+                    self.assertEqual(invalid["source"], "invalid")
+                    self.assertTrue(invalid[lane])
+                    self.assertFalse(invalid["scope_verified"])
+                    self.assertEqual(filter_production(rows(entry)), [])
+
+                # The unchecked marker cannot supply a lane by itself.
+                legacy = capture([gap])
+                self.assertEqual(len(filter_production(rows(legacy))), 1)
+                rows(legacy)[0].pop("lane_claim")
+                legacy["record"]["record_digest"] = C.BASE.record_digest(legacy["record"])
+                unclassified, = filter_production(rows(capture([gap], hour=1, previous=legacy)))
+                self.assertFalse(unclassified.get("retained_conflict"))
+                production_gap = dict(production, _commentEditStatusKnown=False)
+                disagreeing = capture([production_gap], hour=1, previous=prior)
+                self.assertEqual(len(filter_production(rows(disagreeing))), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in filter_production(rows(disagreeing))))
+                duplicate = capture([gap, production_gap], hour=1, previous=prior)
+                self.assertEqual(len(filter_production(rows(duplicate))), 3)
+                self.assertTrue(all(row["retained_conflict"] for row in filter_production(rows(duplicate))))
+
+                # A verified reread with a changed lane is also competing evidence.
+                changed = capture([production], hour=3, previous=repeated)
+                conflicts = filter_production(rows(changed))
+                self.assertEqual(len(conflicts), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in conflicts))
+
+                edited_at = C.fmt_ts(NOW)
+                for edited in (dict(comment, _commentLastEditedAt=edited_at, updated_at=edited_at),
+                               dict(gap, updated_at=edited_at)):
+                    unresolved = filter_production(rows(capture([edited], hour=1, previous=prior)))
+                    self.assertTrue(unresolved)
+                    self.assertTrue(all(not row.get("scope_verified") for row in unresolved))
+
     def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
         analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
                     "scope_verified": True, "state": "approved"}

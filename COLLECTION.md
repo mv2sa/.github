@@ -97,6 +97,8 @@ production failure. A fingerprint distinguishes normalized route identities befo
 are sanitized, without storing the configured or attempted models. An invalid report is one
 unresolved observation. A verified re-read can recover unavailable edit-status metadata, but
 cannot clear a known edit or conflict.
+When edit status is temporarily unavailable, a matching marker can retain a previously verified
+advisory or benchmark classification without contributing a verdict or verified scope.
 An unavailable comparison keeps earlier verified scope only for the same unedited attestation
 and immutable revision. A scope proof from a complete read survives a later source gap, but scope
 is not credited until the source is complete again. A conflicting claim or a completed negative

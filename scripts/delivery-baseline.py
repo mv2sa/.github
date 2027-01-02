@@ -1103,6 +1103,15 @@ def _parse_trusted_review_comment_meta(
     return "ok", match[1], meta, body
 
 
+def _review_comment_lanes(marker, meta, trigger):
+    benchmark = None
+    if meta.get("benchmark") or trigger == "benchmark":
+        benchmark = True
+    elif _is_int(meta.get("schemaVersion")) and meta["schemaVersion"] >= 2:
+        benchmark = False
+    return {"advisory": marker == "advisory", "benchmark": benchmark}
+
+
 def collect_review_evidence_from_payloads(
     repo: str,
     number: int,
@@ -1211,12 +1220,23 @@ def collect_review_evidence_from_payloads(
                     else _comment_edited_at(comment)
                 )
                 verified_edit = parse_ts(last_edited_at) if status_known else None
+                lane_claim = None
+                submitted = comment.get("created_at")
+                if (not status_known and not edited_at and isinstance(submitted, str)
+                        and comment.get("updated_at") == submitted):
+                    # Check for disagreement with a previously verified lane, without trusting this read on its own.
+                    _, marker, meta, normalized_body = _parse_trusted_review_comment_meta(comment, trusted_bots)
+                    if meta is not None:
+                        prov = REV._comment_provenance(normalized_body)
+                        trigger = prov.get("trigger") if REV.route(prov, meta)["status"] == "present" else None
+                        lane_claim = _review_comment_lanes(marker, meta, trigger)
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
-                    submitted=comment.get("created_at"),
+                    submitted=submitted,
                     **({"editedAt": edited_at} if edited_at else {}),
                     **({"verifiedEditAt": fmt_ts(verified_edit)} if verified_edit else {}),
+                    **({"laneClaim": lane_claim} if lane_claim is not None else {}),
                     reason=(
                         "edited_publisher_comment"
                         if status_known else "comment_edit_status_unavailable"
@@ -1249,14 +1269,12 @@ def collect_review_evidence_from_payloads(
         path = REV.route(prov, meta)
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
-        schema = meta.get("schemaVersion")
         cov = REV._normalized_coverage(meta, bound)
         row: dict[str, Any] = dict(
             source="comment",
             actor="custom",
             head=head,
             id=comment.get("id"),
-            advisory=marker_kind == "advisory",
             base=meta.get("base"),
             baseSha=meta.get("baseSha"),
             submitted=comment.get("created_at"),
@@ -1267,13 +1285,7 @@ def collect_review_evidence_from_payloads(
             kind=meta.get("kind"),
             reviewedPaths=meta.get("reviewedPaths"),
             reviewedPathsSource=meta.get("reviewedPathsSource"),
-            benchmark=(
-                True
-                if meta.get("benchmark") or trigger == "benchmark"
-                else False
-                if _is_int(schema) and schema >= 2
-                else None
-            ),
+            **_review_comment_lanes(marker_kind, meta, trigger),
             provenance=path["status"],
             route=path,
         )
