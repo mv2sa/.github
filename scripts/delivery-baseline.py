@@ -1112,6 +1112,17 @@ def _review_comment_lanes(marker, meta, trigger):
     return {"advisory": marker == "advisory", "benchmark": benchmark}
 
 
+def _review_claim_digest(marker, meta, provenance):
+    """Fingerprint the structured publication markers without retaining comment text."""
+    if provenance == "":
+        return None  # The provenance parser could not establish a structured claim.
+    try:
+        canonical = json.dumps((marker, meta, provenance), sort_keys=True, separators=(",", ":"))
+    except (RecursionError, ValueError):
+        return None
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def collect_review_evidence_from_payloads(
     repo: str,
     number: int,
@@ -1220,23 +1231,21 @@ def collect_review_evidence_from_payloads(
                     else _comment_edited_at(comment)
                 )
                 verified_edit = parse_ts(last_edited_at) if status_known else None
-                lane_claim = None
+                claim_digest = None
                 submitted = comment.get("created_at")
                 if (not status_known and not edited_at and isinstance(submitted, str)
                         and comment.get("updated_at") == submitted):
-                    # Check for disagreement with a previously verified lane, without trusting this read on its own.
+                    # Check for a changed claim without trusting this read on its own.
                     _, marker, meta, normalized_body = _parse_trusted_review_comment_meta(comment, trusted_bots)
                     if meta is not None:
-                        prov = REV._comment_provenance(normalized_body)
-                        trigger = prov.get("trigger") if REV.route(prov, meta)["status"] == "present" else None
-                        lane_claim = _review_comment_lanes(marker, meta, trigger)
+                        claim_digest = _review_claim_digest(marker, meta, REV._comment_provenance(normalized_body))
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
                     submitted=submitted,
                     **({"editedAt": edited_at} if edited_at else {}),
                     **({"verifiedEditAt": fmt_ts(verified_edit)} if verified_edit else {}),
-                    **({"laneClaim": lane_claim} if lane_claim is not None else {}),
+                    **({"claimDigest": claim_digest} if claim_digest is not None else {}),
                     reason=(
                         "edited_publisher_comment"
                         if status_known else "comment_edit_status_unavailable"
@@ -1266,6 +1275,7 @@ def collect_review_evidence_from_payloads(
             continue
         head, verdict = meta["head"], meta["verdict"]
         prov: Any = REV._comment_provenance(body)
+        claim_digest = _review_claim_digest(marker_kind, meta, prov)
         path = REV.route(prov, meta)
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
@@ -1286,6 +1296,7 @@ def collect_review_evidence_from_payloads(
             reviewedPaths=meta.get("reviewedPaths"),
             reviewedPathsSource=meta.get("reviewedPathsSource"),
             **_review_comment_lanes(marker_kind, meta, trigger),
+            **({"claimDigest": claim_digest} if claim_digest is not None else {}),
             provenance=path["status"],
             route=path,
         )
@@ -1303,6 +1314,7 @@ def collect_review_evidence_from_payloads(
                 # The unedited workflow marker still establishes the lane when the route is invalid.
                 advisory=row["advisory"],
                 benchmark=row["benchmark"],
+                **({"claimDigest": claim_digest} if claim_digest is not None else {}),
                 **({"editedAt": edited_at} if edited_at else {}),
                 reason=(
                     f"invalid_review_provenance_{path['status']}"

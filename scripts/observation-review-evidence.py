@@ -40,7 +40,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             route = item.get("route") or {}
             scope = scope_verified(item) if origin == "comment" else False
             edited = _timestamp(item.get("verifiedEditAt")) if origin == "invalid" else None
-            claim = item.get("laneClaim") if origin == "invalid" else None
+            claim = item.get("claimDigest")
             rows.append({
                 "source": origin,
                 "id": _positive_id(item.get("id")), "actor": actor.lower(),
@@ -55,8 +55,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 **({"edited_at": edited.isoformat()} if edited is not None else {}),
                 **({"edit_status_unavailable": True} if origin == "invalid"
                     and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
-                **({"lane_claim": {lane: claim.get(lane) for lane in LANES}} if isinstance(claim, dict)
-                   and all(claim.get(lane) is None or type(claim[lane]) is bool for lane in LANES) else {}),
+                **({"claim_digest": claim} if isinstance(claim, str) and re.fullmatch(r"[0-9a-f]{64}", claim) else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
@@ -214,7 +213,7 @@ def _carry_scope_history(prior, copies, history):
             if edited:
                 copy["edited_comment"] = True
                 copy.pop("edit_status_unavailable", None)
-                copy.pop("lane_claim", None)
+                copy.pop("claim_digest", None)
             if first_edit is not None:
                 copy["edited_at"] = first_edit.isoformat()
             if history is not None:
@@ -245,7 +244,7 @@ def _same_publication(prior, current):
 def _matches_verified_lane(prior, current):
     return (prior["source"] in ("comment", "invalid") and not prior.get("edited_comment")
             and current.get("edit_status_unavailable") is True and any(prior.get(lane) is True for lane in LANES)
-            and current.get("lane_claim") == {lane: prior.get(lane) for lane in LANES})
+            and prior.get("claim_digest") is not None and current.get("claim_digest") == prior["claim_digest"])
 
 
 def _superseded(prior, fresh, shapes):
@@ -259,27 +258,27 @@ def _superseded(prior, fresh, shapes):
     if transition == ("review", "dismissed"):
         return True
     if transition == ("comment", "invalid"):
-        if current.get("lane_claim") is not None and any(prior.get(lane) is True for lane in LANES):
-            return _matches_verified_lane(prior, current)
+        if (current.get("edit_status_unavailable") is True and current.get("claim_digest") is not None
+                and prior.get("claim_digest") is not None and current["claim_digest"] != prior["claim_digest"]):
+            return False
         # A newly non-production classification must not erase a possibly production assessment.
         return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True) for lane in LANES)
     if transition == ("invalid", "invalid") and _matches_verified_lane(prior, current):
         return True
-    if (transition == ("invalid", "invalid") and prior.get("edit_status_unavailable") is True
-            and current.get("edit_status_unavailable") is True and "lane_claim" not in prior):
-        # A marker read for the first time is still unresolved, not evidence of a change.
-        return _signature(prior) == _signature({key: value for key, value in current.items() if key != "lane_claim"})
     if transition == ("invalid", "invalid") and any(row.get("edited_comment") is True for row in (prior, current)):
-        temporary = ("edit_status_unavailable", "lane_claim")
+        temporary = ("edit_status_unavailable", "claim_digest")
         return _signature({key: value for key, value in prior.items() if key not in temporary}) == _signature(
             {key: value for key, value in current.items() if key not in temporary})
-    if transition == ("comment", "comment") and "route_identity_digest" not in prior and "route_identity_digest" in current:
+    if transition in (("comment", "comment"), ("invalid", "invalid")):
         # A pre-fingerprint projection must be refreshed, not mistaken for a conflicting route.
+        added = {key for key in ("route_identity_digest", "claim_digest") if key not in prior}
         return _signature(prior) == _signature({key: value for key, value in current.items()
-                                                if key != "route_identity_digest"})
+                                                if key not in added})
     # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
             and current["source"] == "comment"
+            and (not any(prior.get(lane) is True for lane in LANES) or prior.get("claim_digest") is None
+                 or current.get("claim_digest") == prior["claim_digest"])
             and all(prior.get(lane) is None or prior[lane] == current.get(lane) for lane in LANES))
 
 
@@ -369,7 +368,7 @@ def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
                                                     if key not in ("scope_verified", "scope_lookup_unavailable",
                                                                    "scope_verified_before_gap", "missing_on_read",
-                                                                   "scope_history", "edited_comment", "edited_at")}
+                                                                   "scope_history", "edited_comment", "edited_at", "lane_claim")}
     return json.dumps(value, sort_keys=True)
 
 

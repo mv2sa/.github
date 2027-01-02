@@ -236,7 +236,8 @@ class CollectorTests(unittest.TestCase):
                 # The unchecked marker cannot supply a lane by itself.
                 legacy = capture([gap])
                 self.assertEqual(len(filter_production(rows(legacy))), 1)
-                rows(legacy)[0].pop("lane_claim")
+                rows(legacy)[0].pop("lane_claim", None)
+                rows(legacy)[0].pop("claim_digest", None)
                 legacy["record"]["record_digest"] = C.BASE.record_digest(legacy["record"])
                 unclassified, = filter_production(rows(capture([gap], hour=1, previous=legacy)))
                 self.assertFalse(unclassified.get("retained_conflict"))
@@ -260,6 +261,45 @@ class CollectorTests(unittest.TestCase):
                     unresolved = filter_production(rows(capture([edited], hour=1, previous=prior)))
                     self.assertTrue(unresolved)
                     self.assertTrue(all(not row.get("scope_verified") for row in unresolved))
+
+    def test_edit_status_gap_cannot_recover_lane_for_a_changed_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        report = hosted_review(31, H1, READY, "approved", benchmark=True)
+
+        def capture(comments, *, hour=0, previous=None):
+            at = NOW + timedelta(hours=hour)
+            value = record(at=at, comments=comments, review_bot=reviewer)
+            return self.observe(value, previous=previous, now=at)
+
+        def production(entry):
+            rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+            return C.REVIEW_EVIDENCE.production_rows(rows)
+
+        prior = capture([report])
+        unchanged_gap = dict(report, _commentEditStatusKnown=False)
+        remembered = capture([unchanged_gap], hour=1, previous=prior)
+        for label, changed in (
+            ("head", report["body"].replace(H1, H2)),
+            ("base", report["body"].replace(BASE, H2)),
+            ("attestation", report["body"].replace("private-fixture-name.py", "different-fixture.py")),
+            ("route", report["body"].replace('"provider": "azure"', '"provider": "fixture-provider"')),
+        ):
+            with self.subTest(claim=label):
+                gap = dict(report, body=changed, _commentEditStatusKnown=False)
+                for captured in (capture([report, gap]), capture([gap], hour=1, previous=prior)):
+                    conflicts = production(captured)
+                    self.assertEqual(len(conflicts), 2)
+                    self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in conflicts))
+                duplicates = production(capture([unchanged_gap, gap], hour=1, previous=prior))
+                self.assertEqual(len(duplicates), 3)
+                self.assertTrue(all(row["retained_conflict"] for row in duplicates))
+                reread = production(capture([dict(report, body=changed)], hour=2, previous=remembered))
+                self.assertEqual(len(reread), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in reread))
+
+        rendered = dict(report, body=report["body"].replace("Source review prose", "Different fixture prose"),
+                        _commentEditStatusKnown=False)
+        self.assertEqual(production(capture([rendered], hour=1, previous=prior)), [])
 
     def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
         analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
