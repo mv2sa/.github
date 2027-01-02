@@ -165,7 +165,10 @@ def _read_json(path: str, label: str) -> Any:
 
 def _read_records_bundle(path: str, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read sanitized PR records (and optional envelope historical_records) from JSON or JSONL."""
-    raw_text = DR._read_input_text(path)
+    return _parse_records_bundle(DR._read_input_text(path), label)
+
+
+def _parse_records_bundle(raw_text: str, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     stripped = raw_text.strip()
     if not stripped:
         return [], []
@@ -1063,9 +1066,7 @@ def _exchange_record(raw, pr, merge, path, expected_reviewers):
     key = EXCHANGE.expectation_key(raw)
     if "review_exchange" not in facts and key not in expected_reviewers:
         return {}
-    identity = f"delivery:v1:{raw['repository']['repo'].lower()}#{pr['number']}"
-    if raw.get("record_id") != identity or BASE.record_digest(raw) != raw.get("record_digest"):
-        raise ProtocolError(f"{path} has an invalid delivery record identity or digest")
+    _verify_delivery_record(raw, raw["repository"]["repo"], pr["number"], path)
     return {"exchange_record": {
         "base_ref": pr.get("base_ref"), "base_sha": pr.get("base_sha"),
         "collected_at": raw.get("collected_at"), "merge_base_sha": merge.get("merge_base_sha"),
@@ -1073,6 +1074,11 @@ def _exchange_record(raw, pr, merge, path, expected_reviewers):
         "projection": facts.get("review_exchange"), "expectation_key": key,
         "head_sha": pr.get("head_sha"), "frozen": facts.get("review_exchange_at_cutoff"),
     }}
+
+
+def _verify_delivery_record(raw, repo, number, path):
+    if raw.get("record_id") != f"delivery:v1:{repo.lower()}#{number}" or BASE.record_digest(raw) != raw.get("record_digest"):
+        raise ProtocolError(f"{path} has an invalid delivery record identity or digest")
 
 
 def _normalize_reviewer_expectations(raw):
@@ -1897,6 +1903,66 @@ def _apply_collected_exchanges(record, exchange, expected, outcome_state):
     return observed, diagnostics, failures
 
 
+def _partition_report_starts(records, protocol, start_dt, eval_dt, end_dt, protocol_digest, *, include_observed=False):
+    enrolled_map = {slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()}
+    excluded_labels = set(protocol["exclusions"]["excluded_labels"])
+    elig_cfg = protocol["eligible_starts"]
+    window_complete = eval_dt >= end_dt
+    cutoff = end_dt if window_complete else eval_dt
+    window_start = _fmt_utc_ts(start_dt)
+    eligible, observed_only, separated_historical = [], [], []
+    exclusions, observed_exclusions = Counter(), Counter()
+
+    for rec in records:
+        repo_cfg = enrolled_map.get(rec["repo"].lower())
+        non_primary = repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]
+        accepted, rejected = (observed_only, observed_exclusions) if include_observed and non_primary else (eligible, exclusions)
+        if rec["start_ambiguous"]:
+            if _is_demonstrably_historical(rec, start_dt):
+                separated_historical.append(rec)
+                continue
+            # Creation alone can bound an unresolved first-ready timestamp from below.
+            ts_raw = rec["created_at"]
+        else:
+            ts_raw = rec["eligible_start_at"] or rec["created_at"]
+        rec_dt = _parse_utc_ts(ts_raw, "record.timestamp") if ts_raw else None
+        if not rec["start_ambiguous"] and rec_dt is not None and rec_dt < start_dt:
+            separated_historical.append(rec)
+            continue
+        if rec_dt is not None and not _within_cutoff(rec_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete):
+            rejected["post_window"] += 1
+            continue
+
+        if (include_observed or elig_cfg["require_enrolled_repository"]) and repo_cfg is None:
+            exclusions["unenrolled_repository"] += 1
+            continue
+        if non_primary and (include_observed or elig_cfg["require_primary_exchange_cohort"]):
+            exclusions["non_primary_exchange_cohort"] += 1
+            if not include_observed:
+                continue
+        frozen = (rec.get("collection_evidence") or {}).get("start") or {}
+        if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == window_start:
+            status = frozen.get("eligibility")
+            if status in {"eligible", "observed_non_primary"} and not readiness_exclusion(
+                rec, elig_cfg, cutoff, inclusive=not window_complete
+            ):
+                accepted.append(rec)
+                continue
+            if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
+                rejected[status] += 1
+                continue
+            if status in {"unknown_start", "unknown_base"}:
+                rec["complete"] = False
+                if status == "unknown_base":
+                    rec["is_default_base"] = None
+        exclusion = start_exclusion(rec, elig_cfg, excluded_labels, cutoff=cutoff, inclusive=not window_complete)
+        if exclusion:
+            rejected[exclusion] += 1
+        else:
+            accepted.append(rec)
+    return eligible, exclusions, separated_historical, observed_only, observed_exclusions
+
+
 def build_report(
     protocol: dict[str, Any],
     *,
@@ -1978,72 +2044,10 @@ def build_report(
             if ts_raw is not None and _parse_utc_ts(ts_raw, f"historical[{idx}]") >= start_dt:
                 raise ProtocolError("historical input contains a record on or after day_zero_utc")
 
-    enrolled_map = {slug.lower(): cfg for slug, cfg in protocol["enrolled_repositories"]["repositories"].items()}
-    excluded_labels = set(protocol["exclusions"]["excluded_labels"])
     elig_cfg = protocol["eligible_starts"]
-
-    eligible: list[dict[str, Any]] = []
-    exclusions_by_reason: Counter[str] = Counter()
-    separated_historical: list[dict[str, Any]] = []
-
-    for rec in norm_input:
-        if rec["start_ambiguous"]:
-            # If terminated strictly before day_zero_utc, the start is demonstrably historical.
-            if _is_demonstrably_historical(rec, start_dt):
-                separated_historical.append(rec)
-                continue
-            # Cannot claim historical or draft_never_ready without an authoritative first-ready timestamp.
-            # Only exclude as post_window if created_at itself is already outside the cutoff.
-            created_dt = _parse_utc_ts(rec["created_at"], "record.created_at") if rec["created_at"] else None
-            if created_dt is not None and not _within_cutoff(
-                created_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete
-            ):
-                exclusions_by_reason["post_window"] += 1
-                continue
-        else:
-            ts_raw = rec["eligible_start_at"] or rec["created_at"]
-            rec_dt = _parse_utc_ts(ts_raw, "record.timestamp") if ts_raw else None
-
-            # Strictly separate pre-day-zero historical feasibility data
-            if rec_dt is not None and rec_dt < start_dt:
-                separated_historical.append(rec)
-                continue
-
-            # Enforce half-open [start_utc, end_utc) AND interim as-of cutoff (rec_dt <= eval_dt)
-            if rec_dt is not None and not _within_cutoff(rec_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete):
-                exclusions_by_reason["post_window"] += 1
-                continue
-
-        repo_cfg = enrolled_map.get(rec["repo"].lower())
-        if elig_cfg["require_enrolled_repository"] and repo_cfg is None:
-            exclusions_by_reason["unenrolled_repository"] += 1
-            continue
-        if elig_cfg["require_primary_exchange_cohort"] and repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]:
-            exclusions_by_reason["non_primary_exchange_cohort"] += 1
-            continue
-        facts = rec.get("collection_evidence") or {}
-        frozen = facts.get("start") or {}
-        cutoff = end_dt if window_complete else eval_dt
-        if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == _fmt_utc_ts(start_dt):
-            status = frozen.get("eligibility")
-            if status in {"eligible", "observed_non_primary"} and not readiness_exclusion(
-                rec, elig_cfg, cutoff, inclusive=not window_complete
-            ):
-                eligible.append(rec)
-                continue
-            if status in {"pilot_or_synthetic", "bot_authored", "draft_never_ready", "non_default_base", "trivial_zero_diff"}:
-                exclusions_by_reason[status] += 1
-                continue
-            if status in {"unknown_start", "unknown_base"}:
-                rec["complete"] = False
-                if status == "unknown_base":
-                    rec["is_default_base"] = None
-        exclusion = start_exclusion(rec, elig_cfg, excluded_labels, cutoff=cutoff, inclusive=not window_complete)
-        if exclusion:
-            exclusions_by_reason[exclusion] += 1
-            continue
-
-        eligible.append(rec)
+    eligible, exclusions_by_reason, separated_historical, _, _ = _partition_report_starts(
+        norm_input, protocol, start_dt, eval_dt, end_dt, protocol_digest,
+    )
 
     all_historical, cross_hist_dupes = _dedupe_records(norm_hist + separated_historical)
 

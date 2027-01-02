@@ -95,6 +95,49 @@ The current hosted APIs can leave expectations or exact scope unknown despite
 successful collection. This input joins existing evidence; it does not call
 reviewers, establish readiness, or authorize an observation window.
 
+### Descriptive observation (report schema 1)
+
+`descriptive-observation.py` reads the same private collector export offline.
+It uses the frozen start rules and lifecycle cutoff, reports observed-only
+repositories separately, and does not change `report` or protocol `1.0.2`.
+
+```sh
+python3 scripts/descriptive-observation.py --protocol policy/observation-protocol.json \
+  --window-start 2027-01-01T00:00:00Z --evaluated-at 2027-01-02T06:48:08Z \
+  --records records.json --health health.json
+```
+
+The JSON report counts dated reviewer activity visible in cutoff-compatible evidence,
+records with multiple distinct revision IDs in compatible PR history snapshots, and
+elapsed seconds from a frozen eligible start to a verified terminal event. Commit
+membership does not establish a change to the PR head, a push, or a correction.
+Unknown lifecycle stays separate from verified open-at-close censoring and unmerged
+closure. Review dispositions (including verified non-clean), substantive
+corrections, active time and charges are not evaluated. Inputs explicitly bound
+to another window or protocol, or with inconsistent observation timestamps, are
+rejected. Later snapshots do not fill earlier revision or missing-evidence counts.
+
+For historical replay, use `--records-sha256` and `--records-read-completed-at`
+together. Take both values from the same separately retained run receipt: the
+exact export checksum and an upper bound on when all its source reads completed.
+Use a completion bound rounded up if the receipt has limited precision. A read
+start time or a checksum computed at report time is insufficient. A checksum
+mismatch rejects the export. The tool verifies the bytes; it relies on the retained
+receipt for the completion bound, which must be before the exclusive close or at
+or before an interim cutoff to count revision snapshots, missingness, or review
+activity. Legacy saved review projections do not carry their own completion bound,
+so they cannot bypass the export-level cutoff. Open and unmerged lifecycle states
+require a verified export and a timeline read that began at or after the cutoff.
+Without a receipt, the report retains frozen starts and dated merges while
+snapshot-dependent facts stay unknown. This compatibility path does not establish
+reconciliation.
+
+The optional health export shows reported reconciliation cutoffs and whether
+counts are lower bounds. Even matching cutoff and counts do not bind that export
+to the report's start population. Descriptive readiness remains unverified;
+strict H1 stays held and economics is unverified independently. The offline
+report does not authorize collection or start or backdate an H1 baseline.
+
 ## Verification
 
 ```sh
