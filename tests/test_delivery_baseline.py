@@ -991,6 +991,16 @@ class DeliveryBaselineRecordTests(unittest.TestCase):
         self.assertTrue(reconstruction["atMerge"]["approvedOnFinal"])
         self.assertFalse(reconstruction["latest"]["approvedOnFinal"])
 
+    def test_inventory_app_observations_do_not_change_baseline_records(self):
+        snapshot = _full_snapshot(with_agent_spans=True)
+        original = db.build_from_snapshot(snapshot)
+        snapshot["inventory"]["required_check_app_observations"] = [
+            {"repo": "mv2sa/example", "base_ref": "main", "context": "Validate", "app_id": 41, "source": "ruleset"},
+        ]
+        with_capture = db.build_from_snapshot(snapshot)
+        for field in ("policy", "verification", "timing", "record_digest"):
+            self.assertEqual(with_capture[field], original[field])
+
     def test_joins_all_domains_by_reference_and_respects_privacy(self):
         # 1. Real inventory-rules.py shape (context names without app bindings) reports matched_unattested, never verified.
         snap_real_inv = _full_snapshot(with_agent_spans=True)

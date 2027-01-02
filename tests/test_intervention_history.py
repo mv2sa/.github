@@ -215,6 +215,32 @@ class InterventionHistoryTests(unittest.TestCase):
         self.assertIn("missing_repository_observation", u_reasons)
         self.assertIn("missing_policy_telemetry", u_reasons)
 
+    def test_inventory_app_observations_do_not_split_unchanged_policy(self) -> None:
+        legacy = {
+            "generated_at": "2027-01-02T00:00:00Z",
+            "repositories": [{"repo": "mv2sa/example", "required_checks": {"status": "known", "contexts": ["Validate"]}}],
+        }
+        capture = copy.deepcopy(legacy)
+        capture["generated_at"] = "2027-01-03T00:00:00Z"
+        capture["required_check_app_observations"] = [
+            {"repo": "mv2sa/example", "base_ref": "main", "context": "Validate", "app_id": 41, "source": "ruleset"},
+        ]
+        next_capture = copy.deepcopy(capture)
+        next_capture["generated_at"] = "2027-01-04T00:00:00Z"
+        next_capture["required_check_app_observations"][0]["app_id"] = 42
+        changed_rule = copy.deepcopy(next_capture)
+        changed_rule["generated_at"] = "2027-01-05T00:00:00Z"
+        changed_rule["repositories"][0]["required_checks"]["contexts"].append("Release check")
+
+        history = IH.build_intervention_history(
+            policy_snapshots=[legacy, capture, next_capture, changed_rule],
+            window_start_utc="2027-01-01T00:00:00Z",
+            window_end_utc="2027-01-07T00:00:00Z",
+        )
+        self.assertEqual(len(history["interventions"]), 1)
+        self.assertEqual(history["interventions"][0]["timestamp_utc"], changed_rule["generated_at"])
+        self.assertTrue(history["interventions"][0]["splits_window"])
+
     def test_real_delivery_baseline_v1_quality_attribution_and_route_conflicts(self) -> None:
         # Multi-entry PR 50: 2 clean entries from different reviewers + 1 nested fallback + 1 conflict + 1 quota failure
         db_records = [
