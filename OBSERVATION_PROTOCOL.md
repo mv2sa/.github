@@ -118,6 +118,12 @@ are not evaluated. Inputs explicitly bound to another window or protocol, or
 with inconsistent observation timestamps, are rejected. Later snapshots do not
 fill earlier revision or missing-evidence counts.
 
+For older exports without a digest-bound observation time, pass `--records-sha256`
+with the SHA-256 from a separately retained export receipt. A mismatch rejects
+the file. Without a saved checksum or a digest-bound timestamp, snapshot-dependent
+facts stay unknown; dated merges and saved review projections remain usable.
+A checksum taken at report time does not establish provenance or reconciliation.
+
 The optional health export shows reported reconciliation cutoffs and whether
 counts are lower bounds. Even matching cutoff and counts do not bind that export
 to the report's start population. Descriptive readiness remains unverified;

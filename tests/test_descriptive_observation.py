@@ -1,8 +1,14 @@
 """Exercise the descriptive report with sanitized collector records."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from datetime import timedelta
+import hashlib
+import io
+import json
+from pathlib import Path
 import runpy
+from tempfile import TemporaryDirectory
 import unittest
 
 from tests import test_delivery_collector as collector
@@ -38,6 +44,7 @@ class DescriptiveObservationTests(unittest.TestCase):
         review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                   "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
         merged = self.record(1, state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
+        merged["collection_evidence"]["review_exchange"]["revision_observed_at"] = merged["collected_at"]
         # A commit in the history need not have been the PR head at any time.
         merged["revisions"].append({"head_sha": collector.H2, "observed_source": "commit", "observed_at": READY})
         merged["record_digest"] = C.BASE.record_digest(merged)
@@ -103,6 +110,74 @@ class DescriptiveObservationTests(unittest.TestCase):
                 self.assertEqual(C.BASE.record_digest(sample), sample["record_digest"])
                 with self.assertRaisesRegex(D["OP"].ProtocolError, "observation timestamp"):
                     self.report([sample])
+
+    def test_merged_snapshot_without_a_bound_time_keeps_only_dated_terminal_evidence(self):
+        review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                  "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
+        sample = self.record(1, at=NOW + timedelta(hours=2), state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
+        original = self.report([sample])["primary"]
+        for field in ("collected_at", "first_observed_at", "last_observed_at"):
+            sample[field] = C.fmt_ts(NOW)
+        self.assertEqual(C.BASE.record_digest(sample), sample["record_digest"])
+        backdated = self.report([sample])["primary"]
+        self.assertEqual(backdated, original)
+        self.assertEqual(backdated["lifecycle"]["merged"], 1)
+        self.assertEqual(backdated["terminal_elapsed_seconds"]["records"], 1)
+        self.assertEqual(backdated["revisions"]["unknown_records"], 1)
+        self.assertEqual(backdated["records_without_cutoff_missingness"], 1)
+        self.assertEqual(backdated["review_activity"]["records_without_projection"], 1)
+
+        evidence = sample["collection_evidence"]
+        evidence["review_exchange_at_cutoff"] = {
+            "cutoff": C.fmt_ts(self.end), "collected_at": C.fmt_ts(NOW), "retargets": [],
+            "projection": evidence["review_exchange"], "head_sha": collector.H1, "base_ref": "main",
+        }
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        frozen = self.report([sample], evaluated=self.end)["primary"]
+        self.assertEqual(frozen["review_activity"]["observed_reviewer_starts"], 1)
+        self.assertEqual(frozen["revisions"]["unknown_records"], 1)
+
+    def test_legacy_snapshot_without_a_bound_time_cannot_prove_open_lifecycle(self):
+        sample = self.record(1)
+        sample["collection_evidence"].pop("review_exchange")
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        original = self.report([sample], evaluated=self.end)["primary"]
+        for field in ("collected_at", "first_observed_at", "last_observed_at"):
+            sample[field] = C.fmt_ts(self.end)
+        self.assertEqual(C.BASE.record_digest(sample), sample["record_digest"])
+        advanced = self.report([sample], evaluated=self.end)["primary"]
+        self.assertEqual(advanced, original)
+        self.assertEqual(advanced["lifecycle"]["unknown"], 1)
+        self.assertEqual(advanced["right_censored_at_close"], 0)
+
+    def test_saved_export_checksum_binds_the_exact_bytes_read_by_cli(self):
+        sample = self.record(1, state="closed", merged_at=C.fmt_ts(NOW))
+        data = (json.dumps([sample], indent=2) + "\r\n").encode("utf-8")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            protocol = root / "protocol.json"
+            records = root / "records.json"
+            protocol.write_text(json.dumps(self.protocol), encoding="utf-8")
+            records.write_bytes(data)
+            args = ["--protocol", str(protocol), "--window-start", START, "--evaluated-at", C.fmt_ts(NOW),
+                    "--records", str(records), "--records-sha256", hashlib.sha256(data).hexdigest()]
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(D["main"](args), 0, stderr.getvalue())
+            report = json.loads(stdout.getvalue())
+            self.assertTrue(report["saved_export_checksum_matched"])
+            self.assertEqual(report["primary"]["revisions"]["records_with_snapshot"], 1)
+            self.assertFalse(report["start_reconciliation"]["bound_to_report_population"])
+
+            for field in ("collected_at", "first_observed_at", "last_observed_at"):
+                sample[field] = READY
+            self.assertEqual(C.BASE.record_digest(sample), sample["record_digest"])
+            records.write_bytes((json.dumps([sample], indent=2) + "\r\n").encode("utf-8"))
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(D["main"](args), 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("checksum does not match", stderr.getvalue())
 
     def test_checkpoint_counts_do_not_certify_an_exact_population(self):
         sample = self.record(1)

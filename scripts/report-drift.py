@@ -1191,7 +1191,7 @@ def _decode_json_no_duplicates(raw_text: str, *, label: str) -> Any:
         raise ValueError(f"{label} is not valid JSON: {exc.msg}") from exc
 
 
-def _read_input_text(raw_path: str) -> str:
+def _checked_input_path(raw_path: str) -> str:
     if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
         raise ValueError("Invalid input file path")
     resolved = os.path.realpath(raw_path)
@@ -1205,6 +1205,11 @@ def _read_input_text(raw_path: str) -> str:
         raise ValueError("Input file does not exist or is not a regular file")
     if os.path.getsize(resolved) > MAX_INPUT_FILE_BYTES:
         raise ValueError("Input file exceeds maximum allowed size")
+    return resolved
+
+
+def _read_input_text(raw_path: str) -> str:
+    resolved = _checked_input_path(raw_path)
     with open(resolved, "r", encoding="utf-8") as handle:
         return handle.read()
 

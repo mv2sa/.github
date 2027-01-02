@@ -165,7 +165,10 @@ def _read_json(path: str, label: str) -> Any:
 
 def _read_records_bundle(path: str, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read sanitized PR records (and optional envelope historical_records) from JSON or JSONL."""
-    raw_text = DR._read_input_text(path)
+    return _parse_records_bundle(DR._read_input_text(path), label)
+
+
+def _parse_records_bundle(raw_text: str, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     stripped = raw_text.strip()
     if not stripped:
         return [], []
