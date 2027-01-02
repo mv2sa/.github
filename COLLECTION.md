@@ -100,6 +100,7 @@ cannot clear a known edit or conflict.
 When edit status is temporarily unavailable, matching structured publication markers can retain
 a previously verified advisory or benchmark classification without contributing a verdict or
 verified scope. A changed marker or route remains unresolved even when its lane has not changed.
+The verified claim is remembered through the gap for both production and non-production review.
 An unavailable comparison keeps earlier verified scope only for the same unedited attestation
 and immutable revision. A scope proof from a complete read survives a later source gap, but scope
 is not credited until the source is complete again. A conflicting claim or a completed negative

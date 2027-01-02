@@ -152,6 +152,7 @@ def retain_history(previous, fresh, *, previous_at=None, recovering=False):
     def retain(candidate):
         if recovering:
             candidate.pop("scope_history", None)
+            candidate.pop("verified_claim_digest", None)
         signature = _signature(candidate, include_observation_status=True)
         if signature not in existing:
             existing.add(signature)
@@ -189,9 +190,15 @@ def retain_history(previous, fresh, *, previous_at=None, recovering=False):
         elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
             retain(dict(row, retained_conflict=True, scope_verified=False))
         else:
-            if not recovering and identity not in quarantined and _matches_verified_lane(row, fresh_copies[0]):
+            claim_digest = _verified_claim_digest(row)
+            if (not recovering and identity not in quarantined and claim_digest is not None
+                    and fresh_copies[0].get("edit_status_unavailable") is True
+                    and _same_publication(row, fresh_copies[0])):
+                verified_lane = _matches_verified_lane(row, fresh_copies[0])
                 for copy in fresh_copies:
-                    copy.update({lane: row.get(lane) for lane in LANES})
+                    copy["verified_claim_digest"] = claim_digest
+                    if verified_lane:
+                        copy.update({lane: row.get(lane) for lane in LANES})
             if (len(old) == 1 and old == fresh_shapes and prior_scope
                     and all(copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified") is True
                             for copy in fresh_copies)):
@@ -214,6 +221,7 @@ def _carry_scope_history(prior, copies, history):
                 copy["edited_comment"] = True
                 copy.pop("edit_status_unavailable", None)
                 copy.pop("claim_digest", None)
+                copy.pop("verified_claim_digest", None)
             if first_edit is not None:
                 copy["edited_at"] = first_edit.isoformat()
             if history is not None:
@@ -241,10 +249,23 @@ def _same_publication(prior, current):
     return prior.get("submitted") is not None and all(prior.get(key) == current.get(key) for key in ("actor", "submitted"))
 
 
+def _verified_claim_digest(row):
+    if row.get("edited_comment") is True:
+        return None
+    if row.get("edit_status_unavailable") is not True or any(row.get(lane) is True for lane in LANES):
+        return row.get("claim_digest")
+    if row.get("verified_claim_digest") is not None:
+        return row["verified_claim_digest"]
+    # A previous projection can already have retained the earlier scoped row through a gap.
+    saved = _saved_scope(row)
+    return saved.get("claim_digest") if saved is not None else None
+
+
 def _matches_verified_lane(prior, current):
+    verified = _verified_claim_digest(prior)
     return (prior["source"] in ("comment", "invalid") and not prior.get("edited_comment")
             and current.get("edit_status_unavailable") is True and any(prior.get(lane) is True for lane in LANES)
-            and prior.get("claim_digest") is not None and current.get("claim_digest") == prior["claim_digest"])
+            and verified is not None and current.get("claim_digest") == verified)
 
 
 def _superseded(prior, fresh, shapes):
@@ -255,16 +276,24 @@ def _superseded(prior, fresh, shapes):
     if not _same_publication(prior, current):
         return False
     transition = prior["source"], current["source"]
+    verified, claimed = _verified_claim_digest(prior), current.get("claim_digest")
+    if verified is not None and claimed is not None and verified != claimed:
+        return False
     if transition == ("review", "dismissed"):
         return True
     if transition == ("comment", "invalid"):
-        if (current.get("edit_status_unavailable") is True and current.get("claim_digest") is not None
-                and prior.get("claim_digest") is not None and current["claim_digest"] != prior["claim_digest"]):
+        if (verified is not None and claimed is None and not current.get("edited_comment")
+                and not current.get("edit_status_unavailable")):
             return False
         # A newly non-production classification must not erase a possibly production assessment.
         return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True) for lane in LANES)
     if transition == ("invalid", "invalid") and _matches_verified_lane(prior, current):
         return True
+    if (transition == ("invalid", "invalid") and verified is not None
+            and prior.get("edit_status_unavailable") is True and current.get("edit_status_unavailable") is True
+            and (claimed is None or prior.get("claim_digest") is None)
+            and all(current.get(lane) is None for lane in LANES)):
+        return True  # A missing marker cannot replace the verified claim remembered for the gap.
     if transition == ("invalid", "invalid") and any(row.get("edited_comment") is True for row in (prior, current)):
         temporary = ("edit_status_unavailable", "claim_digest")
         return _signature({key: value for key, value in prior.items() if key not in temporary}) == _signature(
@@ -277,8 +306,6 @@ def _superseded(prior, fresh, shapes):
     # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
             and current["source"] == "comment"
-            and (not any(prior.get(lane) is True for lane in LANES) or prior.get("claim_digest") is None
-                 or current.get("claim_digest") == prior["claim_digest"])
             and all(prior.get(lane) is None or prior[lane] == current.get(lane) for lane in LANES))
 
 
@@ -368,7 +395,8 @@ def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
                                                     if key not in ("scope_verified", "scope_lookup_unavailable",
                                                                    "scope_verified_before_gap", "missing_on_read",
-                                                                   "scope_history", "edited_comment", "edited_at", "lane_claim")}
+                                                                   "scope_history", "edited_comment", "edited_at",
+                                                                   "lane_claim", "verified_claim_digest")}
     return json.dumps(value, sort_keys=True)
 
 

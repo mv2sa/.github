@@ -301,6 +301,50 @@ class CollectorTests(unittest.TestCase):
                         _commentEditStatusKnown=False)
         self.assertEqual(production(capture([rendered], hour=1, previous=prior)), [])
 
+    def test_edit_status_gap_cannot_clear_a_verified_production_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        initial = hosted_review(31, H1, READY, "approved")
+        changed = hosted_review(31, H2, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comments, *, hour=0, previous=None, head=H1):
+            at = NOW + timedelta(hours=hour)
+            value = record(at=at, comments=comments, review_bot=reviewer, head=head, compare_review_scope=scope)
+            return self.observe(value, previous=previous, now=at)
+
+        def production(entry):
+            rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+            return C.REVIEW_EVIDENCE.production_rows(rows)
+
+        prior = capture([initial])
+        self.assertTrue(production(prior)[0]["scope_verified"])
+        gap = dict(initial, _commentEditStatusKnown=False)
+        unreadable = dict(gap, body="<h3>Code Review Summary</h3>\nMissing fixture metadata")
+        for first_gap, second_gap in ((gap, unreadable), (unreadable, gap)):
+            with self.subTest(first_readable=first_gap is gap):
+                partial = capture([first_gap], hour=1, previous=prior)
+                partial = capture([second_gap], hour=2, previous=partial)
+                for claim in (initial, changed):
+                    result = capture([claim], hour=3, previous=partial, head=H1 if claim is initial else H2)
+                    rows = production(result)
+                    if claim is initial:
+                        self.assertEqual(len(rows), 1)
+                        self.assertTrue(rows[0]["scope_verified"])
+                    else:
+                        self.assertEqual(len(rows), 2)
+                        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows))
+
+    def test_invalid_provenance_cannot_replace_a_verified_same_lane_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        benchmark = hosted_review(31, H1, READY, "approved", benchmark=True)
+        invalid = dict(benchmark, body=benchmark["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+        prior = self.observe(record(comments=[benchmark], review_bot=reviewer))
+        at = NOW + timedelta(hours=1)
+        result = self.observe(record(at=at, comments=[invalid], review_bot=reviewer), previous=prior, now=at)
+        rows = C.REVIEW_EVIDENCE.production_rows(result["record"]["collection_evidence"]["review_exchange"]["rows"])
+        self.assertEqual({row["source"] for row in rows}, {"comment", "invalid"})
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows))
+
     def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
         analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
                     "scope_verified": True, "state": "approved"}
