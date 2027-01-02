@@ -33,6 +33,8 @@ class DescriptiveObservationTests(unittest.TestCase):
         return D["build_report"](self.protocol, records, window_start=START, evaluated_at=C.fmt_ts(evaluated), health=health)
 
     def test_primary_lifecycle_revision_and_observed_only_counts_are_separate(self):
+        self.protocol["eligible_starts"]["require_primary_exchange_cohort"] = False
+        self.fixture.window = C._window(self.protocol, START)
         review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                   "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
         merged = self.record(1, state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
@@ -77,7 +79,30 @@ class DescriptiveObservationTests(unittest.TestCase):
         self.assertEqual(primary["revisions"]["unknown_records"], 1)
         self.assertEqual(primary["review_activity"]["records_without_projection"], 1)
         self.assertEqual(primary["review_activity"]["observed_reviewer_starts"], 0)
+        self.assertEqual(primary["missing_evidence_by_section"], {})
+        self.assertEqual(primary["records_without_cutoff_missingness"], 1)
         self.assertIsNone(primary["right_censored_at_close"])
+
+    def test_rejects_exports_bound_to_another_window_or_protocol(self):
+        sample = self.record(1)
+        with self.assertRaisesRegex(D["OP"].ProtocolError, "different window"):
+            D["build_report"](self.protocol, [sample], window_start="2027-01-01T01:00:00Z",
+                              evaluated_at=C.fmt_ts(NOW))
+        sample["collection_evidence"]["start"]["protocol_digest"] = "f" * 12
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        with self.assertRaisesRegex(D["OP"].ProtocolError, "different protocol"):
+            self.report([sample])
+
+    def test_rejects_backdated_collection_metadata_even_when_digest_is_unchanged(self):
+        later = NOW + timedelta(hours=2)
+        for fields in (("collected_at",), ("collected_at", "first_observed_at", "last_observed_at")):
+            with self.subTest(fields=fields):
+                sample = self.record(1, at=later)
+                for field in fields:
+                    sample[field] = C.fmt_ts(NOW)
+                self.assertEqual(C.BASE.record_digest(sample), sample["record_digest"])
+                with self.assertRaisesRegex(D["OP"].ProtocolError, "observation timestamp"):
+                    self.report([sample])
 
     def test_checkpoint_counts_do_not_certify_an_exact_population(self):
         sample = self.record(1)

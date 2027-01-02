@@ -114,7 +114,9 @@ membership does not establish a change to the PR head, a push, or a correction.
 Unknown lifecycle stays separate
 from verified open-at-close censoring and unmerged closure. Review dispositions
 (including verified non-clean), substantive corrections, active time and charges
-are not evaluated. Later revision snapshots do not fill earlier cutoffs.
+are not evaluated. Inputs explicitly bound to another window or protocol, or
+with inconsistent observation timestamps, are rejected. Later snapshots do not
+fill earlier revision or missing-evidence counts.
 
 The optional health export shows reported reconciliation cutoffs and whether
 counts are lower bounds. Even matching cutoff and counts do not bind that export

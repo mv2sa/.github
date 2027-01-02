@@ -1932,7 +1932,9 @@ def _partition_report_starts(records, protocol, start_dt, eval_dt, end_dt, proto
             exclusions["unenrolled_repository"] += 1
             continue
         accepted, rejected = eligible, exclusions
-        if elig_cfg["require_primary_exchange_cohort"] and repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]:
+        if (include_observed or elig_cfg["require_primary_exchange_cohort"]) and (
+            repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]
+        ):
             exclusions["non_primary_exchange_cohort"] += 1
             if not include_observed:
                 continue

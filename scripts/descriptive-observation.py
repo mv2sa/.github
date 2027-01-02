@@ -14,18 +14,13 @@ from types import SimpleNamespace
 
 
 OP = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("observation-protocol.py"))))
+LEDGER = runpy.run_path(str(Path(__file__).with_name("delivery-ledger.py")))
 MISSING_SECTIONS = frozenset({"authorship", "merge", "policy", "pr", "repository", "review_evidence",
                               "revisions", "timing", "verification"})
 OBSERVED_REVISION_SOURCES = ("commit", "timeline_commit", "force_push", "review")
 
 
-def _revision_id_count(raw, cutoff, inclusive):
-    observed = raw.get("collected_at")
-    if not observed:
-        return None
-    at = OP._parse_utc_ts(observed, "record.collected_at")
-    if at > cutoff or (at == cutoff and not inclusive):
-        return None  # The latest revision list is not a frozen cutoff view.
+def _revision_id_count(raw):
     revision_ids = [raw["pr"].get("head_sha")]
     revisions = raw.get("revisions")
     if isinstance(revisions, list):
@@ -40,13 +35,16 @@ def _summarize(records, repositories, cutoff, inclusive):
     by_repo = Counter(dict.fromkeys(repositories, 0))
     missing, activity = Counter(), Counter()
     elapsed, revision_id_counts = [], []
-    without_frozen_start = 0
+    without_frozen_start = missingness_unavailable = 0
     for row in records:
         by_repo[row["repo"].lower()] += 1
         data = row["descriptive_evidence"]
         if data["revision_id_count"] is not None:
             revision_id_counts.append(data["revision_id_count"])
-        missing.update(data["missing_sections"])
+        if data["missing_sections"] is None:
+            missingness_unavailable += 1
+        else:
+            missing.update(data["missing_sections"])
         outcome = OP.collection_outcome_at(row, row["collection_evidence"] or {}, row["collected_at"],
                                            cutoff, inclusive=inclusive)
         lifecycle[outcome["detail"]] += 1
@@ -79,6 +77,7 @@ def _summarize(records, repositories, cutoff, inclusive):
                             "observed_reviewer_starts": activity["observed_reviewer_starts"],
                             "observed_failed_attempts": activity["observed_failed_attempts"]},
         "missing_evidence_by_section": dict(sorted(missing.items())),
+        "records_without_cutoff_missingness": missingness_unavailable,
         "verified_non_clean_outcomes": None,  # This report does not assess review dispositions.
     }
 
@@ -118,7 +117,20 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None):
         row = OP._normalize_record(raw, protocol, idx, expected_reviewers={})
         if "exchange_record" not in row:
             OP._verify_delivery_record(raw, row["repo"], row["pr_number"], f"records[{idx}]")
+        observed_at = LEDGER["observation_time"](raw, OP.BASE.parse_ts)
+        projection = (row.get("exchange_record") or {}).get("projection")
+        revision_at = projection.get("revision_observed_at") if isinstance(projection, dict) else None
+        if observed_at is None or (revision_at is not None and OP.BASE.parse_ts(revision_at) != observed_at):
+            raise OP.ProtocolError(f"records[{idx}] has an inconsistent observation timestamp")
+        compatible = observed_at < cutoff or (inclusive and observed_at == cutoff)
         frozen = (row["collection_evidence"] or {}).get("start") or {}
+        if frozen.get("protocol_digest") not in (None, digest):
+            raise OP.ProtocolError(f"records[{idx}] is bound to a different protocol")
+        bound_start = frozen.get("window_start")
+        if bound_start is not None:
+            if OP._parse_utc_ts(bound_start, "frozen window start") != start:
+                raise OP.ProtocolError(f"records[{idx}] is bound to a different window")
+            frozen["window_start"] = start_utc
         frozen_at = raw["collection_evidence"]["start"].get("at") if frozen else None
         frozen_start = OP._parse_utc_ts(frozen_at, "frozen start") if frozen_at is not None else None
         usable_start = (frozen_start is not None and OP._fmt_utc_ts(frozen_start) == row["eligible_start_at"]
@@ -127,9 +139,9 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None):
         sections = (item.get("section") if isinstance(item, dict) else None for item in raw.get("missing_data") or [])
         row["descriptive_evidence"] = {
             "frozen_start": frozen_start if usable_start else None,
-            "revision_id_count": _revision_id_count(raw, cutoff, inclusive),
+            "revision_id_count": _revision_id_count(raw) if compatible else None,
             "missing_sections": sorted({section if isinstance(section, str) and section in MISSING_SECTIONS else "other"
-                                         for section in sections}),
+                                         for section in sections}) if compatible and raw.get("missing_data") is not None else None,
         }
         normalized.append(row)
     normalized, duplicates = OP._dedupe_records(normalized)
