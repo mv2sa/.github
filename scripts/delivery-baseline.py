@@ -3933,14 +3933,7 @@ def compute_timing(
 
     all_timing_ready = (
         spans_status == "measured"
-        and timeline_available
-        and issue_events_available
-        and comments_available
-        and reviews_available
-        and ci_status == "measured"
-        and statuses_available
-        and not req_unattested
-        and not hold_perm_uncertain
+        and merge_all_sources
         and not push_time_reason
         and not censored
     )

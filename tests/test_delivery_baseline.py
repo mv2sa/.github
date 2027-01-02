@@ -2501,6 +2501,7 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         record = db.build_from_snapshot(snapshot)
         self.assertEqual(record["verification"]["required_checks_coverage"], "verified")
         self.assertFalse(record["incomplete"])
+        self.assertEqual(record["timing"]["status"], "measured")
         self.assertEqual(record["policy"]["required_check_app_ids"], [required])
         check_ref = next(row for row in record["verification"]["refs"] if row["id"] == matched_run["id"])
         self.assertEqual(check_ref["app_id"], 41)
@@ -2535,6 +2536,8 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         post_cutoff = db.build_from_snapshot(snapshot)
         self.assertEqual(post_cutoff["verification"]["required_checks_coverage"], "verified_against_current_policy")
         self.assertTrue(post_cutoff["incomplete"])
+        self.assertEqual(post_cutoff["timing"]["timeline_partition"]["merge_wait"]["status"], "partial")
+        self.assertEqual(post_cutoff["timing"]["status"], "partial")
 
         # A same-name status exposes a creator account ID, never the required GitHub App ID.
         snapshot["statuses"].append({
