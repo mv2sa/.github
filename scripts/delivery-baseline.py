@@ -1103,6 +1103,26 @@ def _parse_trusted_review_comment_meta(
     return "ok", match[1], meta, body
 
 
+def _review_comment_lanes(marker, meta, trigger):
+    benchmark = None
+    if meta.get("benchmark") or trigger == "benchmark":
+        benchmark = True
+    elif _is_int(meta.get("schemaVersion")) and meta["schemaVersion"] >= 2:
+        benchmark = False
+    return {"advisory": marker == "advisory", "benchmark": benchmark}
+
+
+def _review_claim_digest(marker, meta, provenance):
+    """Fingerprint the structured publication markers without retaining comment text."""
+    if provenance == "":
+        return None  # The provenance parser could not establish a structured claim.
+    try:
+        canonical = json.dumps((marker, meta, provenance), sort_keys=True, separators=(",", ":"))
+    except (RecursionError, ValueError):
+        return None
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def collect_review_evidence_from_payloads(
     repo: str,
     number: int,
@@ -1211,12 +1231,21 @@ def collect_review_evidence_from_payloads(
                     else _comment_edited_at(comment)
                 )
                 verified_edit = parse_ts(last_edited_at) if status_known else None
+                claim_digest = None
+                submitted = comment.get("created_at")
+                if (not status_known and not edited_at and isinstance(submitted, str)
+                        and comment.get("updated_at") == submitted):
+                    # Check for a changed claim without trusting this read on its own.
+                    _, marker, meta, normalized_body = _parse_trusted_review_comment_meta(comment, trusted_bots)
+                    if meta is not None:
+                        claim_digest = _review_claim_digest(marker, meta, REV._comment_provenance(normalized_body))
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
-                    submitted=comment.get("created_at"),
+                    submitted=submitted,
                     **({"editedAt": edited_at} if edited_at else {}),
                     **({"verifiedEditAt": fmt_ts(verified_edit)} if verified_edit else {}),
+                    **({"claimDigest": claim_digest} if claim_digest is not None else {}),
                     reason=(
                         "edited_publisher_comment"
                         if status_known else "comment_edit_status_unavailable"
@@ -1246,17 +1275,16 @@ def collect_review_evidence_from_payloads(
             continue
         head, verdict = meta["head"], meta["verdict"]
         prov: Any = REV._comment_provenance(body)
+        claim_digest = _review_claim_digest(marker_kind, meta, prov)
         path = REV.route(prov, meta)
         bound = prov if path["status"] == "present" else {}
         trigger = bound.get("trigger")
-        schema = meta.get("schemaVersion")
         cov = REV._normalized_coverage(meta, bound)
         row: dict[str, Any] = dict(
             source="comment",
             actor="custom",
             head=head,
             id=comment.get("id"),
-            advisory=marker_kind == "advisory",
             base=meta.get("base"),
             baseSha=meta.get("baseSha"),
             submitted=comment.get("created_at"),
@@ -1267,13 +1295,8 @@ def collect_review_evidence_from_payloads(
             kind=meta.get("kind"),
             reviewedPaths=meta.get("reviewedPaths"),
             reviewedPathsSource=meta.get("reviewedPathsSource"),
-            benchmark=(
-                True
-                if meta.get("benchmark") or trigger == "benchmark"
-                else False
-                if _is_int(schema) and schema >= 2
-                else None
-            ),
+            **_review_comment_lanes(marker_kind, meta, trigger),
+            **({"claimDigest": claim_digest} if claim_digest is not None else {}),
             provenance=path["status"],
             route=path,
         )
@@ -1291,6 +1314,7 @@ def collect_review_evidence_from_payloads(
                 # The unedited workflow marker still establishes the lane when the route is invalid.
                 advisory=row["advisory"],
                 benchmark=row["benchmark"],
+                **({"claimDigest": claim_digest} if claim_digest is not None else {}),
                 **({"editedAt": edited_at} if edited_at else {}),
                 reason=(
                     f"invalid_review_provenance_{path['status']}"
@@ -4464,13 +4488,15 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
             return None  # The lookup supplied no comparison, rather than a negative scope result.
         return bool(result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
 
-    _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
+    invalid_attempts = []
+    _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login, invalid_attempts=invalid_attempts)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
                  "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"],
-                 "benchmark": row["trigger"] == "benchmark"}
+                 "benchmark": row["trigger"] == "benchmark", "claimDigest": row.get("claimDigest")}
                 for row in attempts]
     return exchange["project"](
-        evidence, failures, verify_scope, REV._positive_decision_route_valid,
+        dict(evidence, invalid=[*evidence.get("invalid", ()), *invalid_attempts]),
+        failures, verify_scope, REV._positive_decision_route_valid,
         available and not evidence["unresolvedWrappers"], has_privacy_leak,
     )
 

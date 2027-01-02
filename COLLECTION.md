@@ -97,22 +97,33 @@ production failure. A fingerprint distinguishes normalized route identities befo
 are sanitized, without storing the configured or attempted models. An invalid report is one
 unresolved observation. A verified re-read can recover unavailable edit-status metadata, but
 cannot clear a known edit or conflict.
+When edit status is temporarily unavailable, matching structured publication markers can retain
+a previously verified advisory or benchmark classification without contributing a verdict or
+verified scope. A changed marker or route remains unresolved even when its lane has not changed.
+The verified claim is remembered through the gap for both production and non-production review.
 An unavailable comparison keeps earlier verified scope only for the same unedited attestation
 and immutable revision. A scope proof from a complete read survives a later source gap, but scope
 is not credited until the source is complete again. A conflicting claim or a completed negative
 comparison cannot inherit that proof. Ledger repair from saved captures requires a fresh scope
-comparison because the repair can replay older captures out of order.
+comparison because the repair can replay older captures out of order. Repair retains verified claim
+identity through a missing marker without restoring historical scope. Disagreement across saved
+captures stays quarantined regardless of replay order.
 If a verified comment later changes or disappears, the ledger retains its earlier scoped observation
 and the last verified unedited observation time. That evidence is available only through the time
 it was verified. Known edit timestamps can rule out earlier scope, but a latest edit timestamp
 cannot prove the comment was unedited before that edit.
 Collection after the window saves the last in-window review view separately. Later observations
 remain available for current review and lifecycle work without replacing the frozen view.
+An empty captured view is preserved separately from missing evidence.
 Older records without the projection are still readable and cannot supply missing review evidence.
 
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the
 normalized contradiction and the earlier evidence. A later read that omits the contradiction is
 not proof of resolution; the collector does not automatically clear this quarantine.
+
+Within a capture, malformed workflow attempts from trusted, unedited comments remain unresolved
+so another copy of the same comment cannot establish a definite failure. The projection retains a
+fingerprint of workflow request, dispatch, and run identifiers to detect disagreements.
 
 ## Collection health (2.8)
 

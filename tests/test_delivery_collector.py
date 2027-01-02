@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -201,6 +202,149 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(rows[0]["source"], "invalid")
                 self.assertIs(rows[0][lane], True)
                 self.assertEqual(C.REVIEW_EVIDENCE.production_rows(rows), [])
+
+    def test_edit_status_gap_keeps_only_an_agreeing_verified_non_production_lane(self):
+        reviewer = "spell-decomposer[bot]"
+        production = hosted_review(31, H1, READY, "approved")
+        advisory = dict(production, body=production["body"].replace("<!-- pr-review-meta ", "<!-- pr-review-advisory "))
+        benchmark = hosted_review(31, H1, READY, "approved", benchmark=True)
+        route_benchmark = dict(production, body=production["body"].replace(
+            '"trust": "platform_verified"', '"trust": "platform_verified", "trigger": "benchmark"'))
+        bad_route = dict(benchmark, body=benchmark["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+
+        def capture(comments, *, hour=0, previous=None):
+            at = NOW + timedelta(hours=hour)
+            return self.observe(record(at=at, comments=comments, review_bot=reviewer), previous=previous, now=at)
+
+        def rows(entry):
+            return entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+
+        filter_production = C.REVIEW_EVIDENCE.production_rows
+        for label, lane, comment in (("advisory", "advisory", advisory), ("metadata", "benchmark", benchmark),
+                                     ("route", "benchmark", route_benchmark), ("invalid route", "benchmark", bad_route)):
+            with self.subTest(marker=label):
+                gap = dict(comment, _commentEditStatusKnown=False)
+                prior = capture([comment])
+                missing_status = capture([gap], hour=1, previous=prior)
+                repeated = capture([gap], hour=2, previous=missing_status)
+                for entry in (missing_status, repeated):
+                    invalid, = rows(entry)
+                    self.assertEqual(invalid["source"], "invalid")
+                    self.assertTrue(invalid[lane])
+                    self.assertFalse(invalid["scope_verified"])
+                    self.assertEqual(filter_production(rows(entry)), [])
+
+                # The unchecked marker cannot supply a lane by itself.
+                legacy = capture([gap])
+                self.assertEqual(len(filter_production(rows(legacy))), 1)
+                rows(legacy)[0].pop("lane_claim", None)
+                rows(legacy)[0].pop("claim_digest", None)
+                legacy["record"]["record_digest"] = C.BASE.record_digest(legacy["record"])
+                unclassified, = filter_production(rows(capture([gap], hour=1, previous=legacy)))
+                self.assertFalse(unclassified.get("retained_conflict"))
+                production_gap = dict(production, _commentEditStatusKnown=False)
+                disagreeing = capture([production_gap], hour=1, previous=prior)
+                self.assertEqual(len(filter_production(rows(disagreeing))), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in filter_production(rows(disagreeing))))
+                duplicate = capture([gap, production_gap], hour=1, previous=prior)
+                self.assertEqual(len(filter_production(rows(duplicate))), 3)
+                self.assertTrue(all(row["retained_conflict"] for row in filter_production(rows(duplicate))))
+
+                # A verified reread with a changed lane is also competing evidence.
+                changed = capture([production], hour=3, previous=repeated)
+                conflicts = filter_production(rows(changed))
+                self.assertEqual(len(conflicts), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in conflicts))
+
+                edited_at = C.fmt_ts(NOW)
+                for edited in (dict(comment, _commentLastEditedAt=edited_at, updated_at=edited_at),
+                               dict(gap, updated_at=edited_at)):
+                    unresolved = filter_production(rows(capture([edited], hour=1, previous=prior)))
+                    self.assertTrue(unresolved)
+                    self.assertTrue(all(not row.get("scope_verified") for row in unresolved))
+
+    def test_edit_status_gap_cannot_recover_lane_for_a_changed_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        report = hosted_review(31, H1, READY, "approved", benchmark=True)
+
+        def capture(comments, *, hour=0, previous=None):
+            at = NOW + timedelta(hours=hour)
+            value = record(at=at, comments=comments, review_bot=reviewer)
+            return self.observe(value, previous=previous, now=at)
+
+        def production(entry):
+            rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+            return C.REVIEW_EVIDENCE.production_rows(rows)
+
+        prior = capture([report])
+        unchanged_gap = dict(report, _commentEditStatusKnown=False)
+        remembered = capture([unchanged_gap], hour=1, previous=prior)
+        for label, changed in (
+            ("head", report["body"].replace(H1, H2)),
+            ("base", report["body"].replace(BASE, H2)),
+            ("attestation", report["body"].replace("private-fixture-name.py", "different-fixture.py")),
+            ("route", report["body"].replace('"provider": "azure"', '"provider": "fixture-provider"')),
+        ):
+            with self.subTest(claim=label):
+                gap = dict(report, body=changed, _commentEditStatusKnown=False)
+                for captured in (capture([report, gap]), capture([gap], hour=1, previous=prior)):
+                    conflicts = production(captured)
+                    self.assertEqual(len(conflicts), 2)
+                    self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in conflicts))
+                duplicates = production(capture([unchanged_gap, gap], hour=1, previous=prior))
+                self.assertEqual(len(duplicates), 3)
+                self.assertTrue(all(row["retained_conflict"] for row in duplicates))
+                reread = production(capture([dict(report, body=changed)], hour=2, previous=remembered))
+                self.assertEqual(len(reread), 2)
+                self.assertTrue(all(row["retained_conflict"] for row in reread))
+
+        rendered = dict(report, body=report["body"].replace("Source review prose", "Different fixture prose"),
+                        _commentEditStatusKnown=False)
+        self.assertEqual(production(capture([rendered], hour=1, previous=prior)), [])
+
+    def test_edit_status_gap_cannot_clear_a_verified_production_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        initial = hosted_review(31, H1, READY, "approved")
+        changed = hosted_review(31, H2, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comments, *, hour=0, previous=None, head=H1):
+            at = NOW + timedelta(hours=hour)
+            value = record(at=at, comments=comments, review_bot=reviewer, head=head, compare_review_scope=scope)
+            return self.observe(value, previous=previous, now=at)
+
+        def production(entry):
+            rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+            return C.REVIEW_EVIDENCE.production_rows(rows)
+
+        prior = capture([initial])
+        self.assertTrue(production(prior)[0]["scope_verified"])
+        gap = dict(initial, _commentEditStatusKnown=False)
+        unreadable = dict(gap, body="<h3>Code Review Summary</h3>\nMissing fixture metadata")
+        for first_gap, second_gap in ((gap, unreadable), (unreadable, gap)):
+            with self.subTest(first_readable=first_gap is gap):
+                partial = capture([first_gap], hour=1, previous=prior)
+                partial = capture([second_gap], hour=2, previous=partial)
+                for claim in (initial, changed):
+                    result = capture([claim], hour=3, previous=partial, head=H1 if claim is initial else H2)
+                    rows = production(result)
+                    if claim is initial:
+                        self.assertEqual(len(rows), 1)
+                        self.assertTrue(rows[0]["scope_verified"])
+                    else:
+                        self.assertEqual(len(rows), 2)
+                        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows))
+
+    def test_invalid_provenance_cannot_replace_a_verified_same_lane_claim(self):
+        reviewer = "spell-decomposer[bot]"
+        benchmark = hosted_review(31, H1, READY, "approved", benchmark=True)
+        invalid = dict(benchmark, body=benchmark["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+        prior = self.observe(record(comments=[benchmark], review_bot=reviewer))
+        at = NOW + timedelta(hours=1)
+        result = self.observe(record(at=at, comments=[invalid], review_bot=reviewer), previous=prior, now=at)
+        rows = C.REVIEW_EVIDENCE.production_rows(result["record"]["collection_evidence"]["review_exchange"]["rows"])
+        self.assertEqual({row["source"] for row in rows}, {"comment", "invalid"})
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows))
 
     def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
         analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
@@ -439,6 +583,74 @@ class CollectorTests(unittest.TestCase):
                     self.assertEqual(len(rows), 1)
                     self.assertIs(rows[0]["scope_verified"], comparison is not None)
 
+    def test_ledger_repair_keeps_claim_identity_through_a_missing_marker(self):
+        reviewer = "spell-decomposer[bot]"
+        merged = C.parse_ts(READY) + timedelta(minutes=30)
+        merged_at = C.fmt_ts(merged)
+        week = merged + timedelta(days=7)
+        original = hosted_review(31, H1, READY, "approved")
+        missing_marker = dict(original, body="<h3>Code Review Summary</h3>", _commentEditStatusKnown=False)
+        changed = dict(original, body=original["body"].replace('"provider": "azure"', '"provider": "fixture-provider"'))
+        paths = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comment, at):
+            return record(at=at, state="closed", closed_at=merged_at, merged_at=merged_at,
+                          comments=[comment], review_bot=reviewer, compare_review_scope=paths)
+
+        def rows(entry):
+            projection = entry["record"]["collection_evidence"]["review_exchange"]
+            return C.REVIEW_EVIDENCE.production_rows(projection["rows"])
+
+        entry = self.observe(capture(original, week), now=week)
+        saved = deepcopy(entry["captures"]["7"])
+        verified = rows(entry)[0]["claim_digest"]
+        entry["record"]["pr"]["additions"] = 999  # Only the milestone remains digest-verified.
+        state = C.new_state(self.window, [REPO])
+        state["repositories"][REPO]["pulls"]["1"] = entry
+
+        def refresh(ledger, comment, at):
+            C.collect(ledger, self.protocol, self.inventory, set(), at, lambda *_: capture(comment, at),
+                      Mock(side_effect=AssertionError("explicit repair must not enumerate")),
+                      lambda _: None, repair={REPO: {"1"}})
+            return ledger["repositories"][REPO]["pulls"]["1"]
+
+        repaired = refresh(state, missing_marker, week + timedelta(hours=1))
+        self.assertEqual(repaired["captures"]["7"], saved)
+        gap, = rows(repaired)
+        self.assertFalse(gap["scope_verified"])
+        self.assertNotIn("scope_history", gap)
+        self.assertEqual(gap.get("verified_claim_digest"), verified)
+
+        matching = refresh(deepcopy(state), original, week + timedelta(hours=2))
+        unchanged, = rows(matching)
+        self.assertTrue(unchanged["scope_verified"])
+        disputed = refresh(state, changed, week + timedelta(hours=2))
+        self.assertEqual(len(rows(disputed)), 2)
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows(disputed)))
+
+    def test_repair_quarantines_disagreement_between_saved_gap_identities_in_either_order(self):
+        reviewer = "spell-decomposer[bot]"
+        first = hosted_review(31, H1, READY, "approved")
+        second = hosted_review(31, H1, READY, "approved", base=H2)
+        missing_marker = dict(first, body="<h3>Code Review Summary</h3>", _commentEditStatusKnown=False)
+        paths = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comment, hours, previous=None, recovery_history=None):
+            at = NOW + timedelta(hours=hours)
+            value = record(at=at, comments=[comment], review_bot=reviewer, compare_review_scope=paths)
+            return self.observe(value, now=at, previous=previous, recovery_history=recovery_history)
+
+        earlier = capture(missing_marker, 1, capture(first, 0))
+        other = capture(missing_marker, 2, capture(second, 1))
+        for anchor, history in ((earlier, other), (other, earlier)):
+            with self.subTest(anchor=anchor["last_attempt_at"]):
+                repair = capture(missing_marker, 3, anchor, [history["record"]])
+                result = capture(first, 4, repair)
+                projection = result["record"]["collection_evidence"]["review_exchange"]
+                rows = C.REVIEW_EVIDENCE.production_rows(projection["rows"])
+                self.assertGreaterEqual(len(rows), 2)
+                self.assertTrue(all(row.get("retained_conflict") and not row["scope_verified"] for row in rows))
+
     def test_native_review_and_workflow_failure_ids_are_distinct(self):
         native_failure = {"id": 50, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                           "state": "COMMENTED", "commit_id": H1, "submitted_at": READY,
@@ -487,6 +699,94 @@ class CollectorTests(unittest.TestCase):
         known_production = filter_production(rows(capture([production])))
         self.assertEqual(len(known_production), 1)
         self.assertFalse(known_production[0].get("retained_conflict"))
+
+    def test_malformed_workflow_attempt_cannot_hide_a_conflicting_failure(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        comment = hosted_review(50, H1, READY, "approved")
+        valid = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        production_rows = C.BASE._review_evidence_module("observation-review-evidence")["production_rows"]
+
+        def capture(comments):
+            sample = record(comments=comments, review_bot="spell-decomposer[bot]")
+            return production_rows(sample["collection_evidence"]["review_exchange"]["rows"])
+
+        for label, marker in (("head", json.dumps(dict(payload, head="invalid-fixture-head"))),
+                              ("base", json.dumps(dict(payload, baseSha=None))),
+                              ("outcome", json.dumps(dict(payload, outcome=None))),
+                              ("run", json.dumps(dict(payload, runId="invalid-fixture-run"))),
+                              ("payload", '{"head":'), ("shape", json.dumps([payload]))):
+            with self.subTest(field=label):
+                malformed = dict(comment, body=f"<!-- pr-review-attempt {marker} -->")
+                for copies in ([valid, malformed], [malformed, valid]):
+                    rows = capture(copies)
+                    self.assertEqual({row["source"] for row in rows}, {"failure", "invalid"})
+                    self.assertTrue(all(row.get("retained_conflict") is True for row in rows))
+                invalid, = capture([malformed])
+                self.assertEqual(invalid["source"], "invalid")
+                self.assertFalse(invalid["scope_verified"])
+                self.assertNotIn("invalid-fixture-head", json.dumps(invalid))
+
+        malformed = dict(payload, head=None, trigger="benchmark")
+        malformed_benchmark = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(malformed)} -->")
+        self.assertEqual(capture([malformed_benchmark]), [])
+        multiline_payload = json.dumps(dict(payload, trigger="benchmark"), indent=2)
+        multiline = dict(comment, body=f"<!-- pr-review-attempt {multiline_payload} -->")
+        self.assertEqual(capture([multiline]), [])
+        conflicts = capture([valid, multiline])
+        self.assertEqual(len(conflicts), 2)
+        self.assertTrue(all(row.get("retained_conflict") for row in conflicts))
+        multiline_production = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(payload, indent=2)} -->")
+        production_unknown, = capture([multiline_production])
+        self.assertEqual(production_unknown["source"], "invalid")
+        broken_json = dict(comment, body='<!-- pr-review-attempt {\n"trigger": "benchmark",\n} -->')
+        unknown, = capture([broken_json])
+        self.assertIsNone(unknown.get("benchmark"))
+        self.assertEqual(unknown["source"], "invalid")
+        untrusted = dict(malformed_benchmark, user={"login": "untrusted-fixture[bot]"})
+        failure, = capture([valid, untrusted])
+        self.assertEqual(failure["failure_category"], "quota")
+        self.assertFalse(failure.get("retained_conflict"))
+
+        for marker in ('inline <!-- pr-review-attempt [] -->',
+                       '<!-- pr-review-attempt {\n"outcome": "failed"\n} -->',
+                       '<!-- pr-review-attempt ["<!-- fixture text"] -->'):
+            with self.subTest(footer=marker):
+                copies = capture([valid, dict(comment, body=marker)])
+                self.assertEqual({row["source"] for row in copies}, {"failure", "invalid"})
+                self.assertTrue(all(row.get("retained_conflict") is True for row in copies))
+
+        for marker in ('<!-- pr-review-attempt [] -->\n<!-- other fixture footer -->',
+                       '<!-- other footer quoting <!-- pr-review-attempt [] -->'):
+            failure, = capture([valid, dict(comment, body=marker)])
+            self.assertEqual(failure["source"], "failure")
+            self.assertFalse(failure.get("retained_conflict"))
+
+    def test_workflow_attempt_identity_disagreement_is_unresolved(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota",
+                   "commentId": 100001, "dispatchId": 100002, "runId": 100003}
+        comment = hosted_review(50, H1, READY, "approved")
+        production_rows = C.BASE._review_evidence_module("observation-review-evidence")["production_rows"]
+
+        def claim(fields):
+            return dict(comment, body=f"<!-- pr-review-attempt {json.dumps(fields)} -->")
+
+        def capture(comments):
+            sample = record(comments=comments, review_bot="spell-decomposer[bot]")
+            return production_rows(sample["collection_evidence"]["review_exchange"]["rows"])
+
+        original = claim(payload)
+        for key in ("commentId", "dispatchId", "runId"):
+            with self.subTest(identity=key):
+                changed = claim(dict(payload, **{key: 100004}))
+                for copies in ([original, changed], [changed, original]):
+                    rows = capture(copies)
+                    self.assertEqual(len(rows), 2)
+                    self.assertTrue(all(row.get("retained_conflict") is True for row in rows))
+                    self.assertTrue(all(key not in row for row in rows))
+
+        rows = capture([original, claim(dict(reversed(list(payload.items()))))])
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(any(row.get("retained_conflict") for row in rows))
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
@@ -643,7 +943,15 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(entry["record"]["follow_up"]["observation_windows"][f"d{days}"]["status"],
                              "not_evaluated")
         self.assertEqual(len(entry["captures"]), 3)
-        self.assertEqual(len({capture["record_digest"] for capture in entry["captures"].values()}), 1)
+        week, month, quarter = (entry["captures"][key] for key in ("7", "30", "90"))
+        self.assertNotIn("review_exchange_at_cutoff", week["collection_evidence"])
+        frozen = month["collection_evidence"].get("review_exchange_at_cutoff")
+        self.assertIsNotNone(frozen)
+        self.assertIs(frozen["projection"]["source_complete"], True)
+        self.assertEqual(frozen["projection"]["rows"], [])
+        self.assertEqual(quarter["collection_evidence"]["review_exchange_at_cutoff"], frozen)
+        self.assertNotEqual(week["record_digest"], month["record_digest"])
+        self.assertEqual(month["record_digest"], quarter["record_digest"])
         for days in (7, 30, 90):
             key = str(days)
             self.assertTrue(C.valid_capture(entry, key))

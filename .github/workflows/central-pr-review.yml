@@ -583,6 +583,8 @@ jobs:
                       pr_number: pr.number,
                       trigger: 'benchmark',
                       head_sha: pr.head.sha,
+                      base_sha: pr.base.sha,
+                      base_ref: pr.base.ref,
                       commenter: pr.user.login,
                       comment_body: '/review',
                       comment_id: 0,

@@ -44,6 +44,15 @@ paths, tokens, or session IDs.
   provenance, unknown policy snapshot fields, missing evidence sources, and
   snapshot gaps exceeding `--max-gap-hours` (default `168` hours / 7 days) are
   explicitly flagged under `uncertain_intervals` and on overlapping segments.
+  `policy_coverage` (semantics version `6`) lists half-open policy intervals per
+  concrete repository. Snapshots at the same time are reconciled together.
+  Coverage stops at missing evidence, the snapshot age limit, or window close.
+  When the next known policy, reviewer pin, or caller configuration differs,
+  the period from the last known observation to detection stays uncovered.
+  Configured caller inputs remain distinct from values observed at execution.
+  A missing caller input map cannot stand in for an observed empty map.
+  Closing or later snapshots can withhold earlier coverage but cannot add it.
+  Older manifests remain readable but cannot prove prospective policy coverage.
 
 ## Usage
 

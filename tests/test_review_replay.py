@@ -10,7 +10,7 @@ import yaml
 
 import test_reconcile_review_gates as reconcile
 from review_replay import APP, BASE, BOT, COPILOT, GATE, HEAD, NEXT_HEAD, WORKFLOW_TREE, Replay, infer, rotation_policy, timestamp
-from test_coderabbit_pilot import LABEL_SKIP, READY_LABEL_SKIP, SKIP_HINT
+from test_coderabbit_pilot import READY_LABEL_SKIP
 from test_pr_provenance import make_body, make_valid_payload
 from test_sensitive_review_gate import make_review_body, run_trust_step
 
@@ -138,7 +138,7 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(denied["effects"], [])
         self.assertNotIn("allowed", denied["outputs"])
 
-        marker = replay.step("gate_failure", env={"TRIGGER": "manual", "COMMENT_ID": str(command), "TARGET_REPO": "example"},
+        marker = replay.step("gate_failure", env=dict(self.legacy_env(target), TRIGGER="manual", COMMENT_ID=str(command)),
                              publisher=APP, caller_repo=".github")
         self.assertEqual([e[0] for e in self.effects(marker)], ["comment"])
         self.assertIn("(gate failed)", replay.state["comments"][-1]["body"])
@@ -150,6 +150,75 @@ class ReviewReplayTests(unittest.TestCase):
         allowed = replay.step("claim", env=self.legacy_env(target), publisher=APP, caller_repo=".github")
         self.assertEqual([e[0] for e in self.effects(allowed)], ["comment"])
         self.assertEqual(allowed["outputs"]["allowed"], "true")
+
+    def test_gate_failure_cannot_stamp_a_stale_or_ineligible_comparison(self):
+        replay = Replay()
+        replay.assessment(COPILOT, "Copilot was unable to review this pull request: quota.")
+        [selected] = replay.scan()
+        env = dict(self.legacy_env(selected), TRIGGER=selected["trigger"])
+        for field, value in (("head", {**replay.pr["head"], "sha": NEXT_HEAD}),
+                             ("base", {**replay.pr["base"], "sha": "d" * 40}),
+                             ("base", {**replay.pr["base"], "ref": "release"}),
+                             ("draft", True), ("state", "closed")):
+            with self.subTest(field=field, value=value):
+                previous = deepcopy(replay.state)
+                result = replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github",
+                                     change={"method": "pulls.get", "at": 1, "pr": {field: value}})
+                self.assertEqual(self.effects(result), [])
+                if field == "base":
+                    [replacement] = replay.scan()
+                    self.assertEqual((replacement["base_sha"], replacement["base_ref"]), (value["sha"], value["ref"]))
+                replay.state = previous
+
+        unbound = replay.step("gate_failure", env={**env, "EXPECTED_BASE_SHA": ""},
+                              publisher=APP, caller_repo=".github")
+        self.assertEqual(self.effects(unbound), [])
+        live = replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github")
+        self.assertEqual([effect[0] for effect in self.effects(live)], ["comment"])
+        self.assertEqual(replay.scan(), [])
+
+    def test_failure_markers_with_braces_prevent_automatic_redispatch(self):
+        for reporter in ("gate_failure", "review_failure"):
+            with self.subTest(reporter=reporter):
+                replay = Replay()
+                base_ref = "stable/{release}"
+                replay.pr["base"]["ref"] = base_ref
+                replay.assessment(COPILOT)
+                [selected] = replay.scan(benchmarkPct=100)
+                gate_env = dict(replay.snapshot(), TARGET_REPO="example", TRIGGER="benchmark")
+                env = gate_env if reporter == "gate_failure" else dict(gate_env, **review_env(pin_values(replay)))
+                result = replay.step(reporter, env=env, publisher=APP, caller_repo=".github")
+                self.assertEqual([effect[0] for effect in self.effects(result)], ["comment"])
+                marker = replay.state["comments"][-1]["body"].splitlines()[-1]
+                record = json.loads(marker.removeprefix("<!-- pr-review-attempt ").removesuffix(" -->"))
+                self.assertEqual((record["head"], record["baseSha"], record["base"], record["outcome"]),
+                                 (HEAD, BASE, base_ref, "failed"))
+                self.assertEqual(replay.scan(benchmarkPct=100), [])
+                pin_env = dict(self.legacy_env(selected), ENABLE_REVIEW_GATE="false")
+                pinned = replay.step("pr", env=pin_env, caller_repo=".github")
+                self.assertEqual(self.effects(pinned), [])
+                self.assertEqual(pinned["outputs"].get("skip"), "true")
+                self.assertEqual([row["actor"] for row in replay.collect()["evidence"]], [COPILOT])
+                self.assertEqual((replay.state["statuses"], replay.labels), ([], set()))
+
+    def test_queued_benchmark_requires_discovered_base(self):
+        replay = Replay()
+        replay.assessment(COPILOT)
+        [selected] = replay.scan(benchmarkPct=100)
+        self.assertEqual((selected["trigger"], selected["head_sha"], selected.get("base_sha"), selected.get("base_ref")),
+                         ("benchmark", HEAD, BASE, "main"))
+        env = dict(self.legacy_env(selected), ENABLE_REVIEW_GATE="false")
+        ready = replay.step("pr", env=env, caller_repo=".github")
+        self.assertEqual(self.effects(ready), [])
+        self.assertEqual(ready["outputs"]["skip"], "false")
+        for field, value in (("sha", "d" * 40), ("ref", "release")):
+            with self.subTest(field=field):
+                original = replay.pr["base"][field]
+                replay.pr["base"][field] = value
+                stale = replay.step("pr", env=env, caller_repo=".github")
+                self.assertEqual(self.effects(stale), [])
+                self.assertEqual(stale["outputs"]["skip"], "true")
+                replay.pr["base"][field] = original
 
     def test_out_of_order_review_and_tradeoff_decisions(self):
         for first_name in ("review:approved", "human:tradeoff-approved"):
@@ -414,54 +483,59 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-assignment:")), 1)
         self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 4)
 
-    def test_coderabbit_pilot_receipt_is_not_a_vendor_assessment(self):
-        replay = Replay(draft=True, path="README.md")
-        repo = dict(replay.state["repository"], id=1494876355, name="agent-toolkit", full_name="mv2sa/agent-toolkit",
-                    owner={"login": "mv2sa", "id": 2573094})
-        replay.state["repository"] = replay.pr["base"]["repo"] = replay.pr["head"]["repo"] = repo
-        replay.pr["head"]["ref"] = "qualify/70-coderabbit"
-        replay.pr["user"]["id"] = repo["owner"]["id"]
-        quoted = LABEL_SKIP.replace("> Use the checkbox", f"{SKIP_HINT}\n> Use the checkbox")
-        skip_id = replay.comment("coderabbitai[bot]", quoted)
-        replay.state["checks"] = [{"name": "CodeRabbit", "conclusion": "skipped"}]
-        env = dict(APP_SLUG="spell-decomposer", PHASE="reserve", EXPECTED_HEAD=HEAD, EXPECTED_BASE=BASE)
-        reserved = replay.step("qualify", env=env, publisher=APP)
-        self.assertEqual([e[0] for e in self.effects(reserved)], ["comment"])
-        self.assertEqual(replay.labels, set())
-        self.assertEqual(replay.collect()["evidence"], [])
-        replay.set_draft(False)
-        legacy = replay.step("claim", env={"REVIEW_BOT_LOGIN": APP}, publisher=APP)
-        self.assertEqual(self.effects(legacy), [])
-        self.assertNotIn("allowed", legacy["outputs"])
-        next(c for c in replay.state["comments"] if c["id"] == skip_id)["body"] = READY_LABEL_SKIP
-        env["PHASE"] = "dispatch"
-        no_native = replay.step("qualify", env=env, publisher=APP)
-        self.assertIn("Native Copilot has not assessed", no_native["error"])
-        self.assertEqual(no_native["effects"], [])
-        replay.assessment(COPILOT)
-        dispatch = replay.step("qualify", env=env, publisher=APP)
-        self.assertEqual([e[0] for e in self.effects(dispatch)], ["comment", "label+", "edit"])
-        self.assertEqual(dispatch["effects"][1], ["label+", "reviewer:coderabbit"])
-        self.assertEqual([r["actor"] for r in replay.collect()["evidence"]], [COPILOT])
-        self.assertEqual(replay.step("qualify", env=env, publisher=APP)["effects"], [])
+    def test_retired_pilot_receipts_preserve_assignment_without_coverage(self):
+        # Sanitized shapes from the historical reservation and dispatch. The
+        # positive label could already have been delivered with a pending receipt.
+        digest = "a2da989702ce16b12aa35da223be2c4c0133eb376a6eae526a012e65107fc350"
+        seed = "1494876355:7:v1"
+        for dispatch, labeled in ((None, False), ("pending", False), ("pending", True), ("recorded", True)):
+            with self.subTest(dispatch=dispatch, labeled=labeled):
+                replay = Replay(draft=True, path="README.md")
+                repo = dict(replay.state["repository"], id=1494876355, name="agent-toolkit", full_name="mv2sa/agent-toolkit")
+                replay.state["repository"] = replay.pr["base"]["repo"] = replay.pr["head"]["repo"] = repo
+                replay.comment(APP, f"<!-- mv2sa-assignment:{seed}:coderabbit -->\n"
+                               f"Initial revision: {digest}\nQualification only: mv2sa/.github#70.")
+                self.assertEqual(replay.scan(), [])
+                replay.set_draft(False)
+                if dispatch:
+                    replay.assessment(COPILOT)
+                    message = (f"Label dispatch pending for {HEAD}." if dispatch == "pending" else
+                               f"Dispatch recorded. Label applied to {HEAD}; verify vendor coverage separately.")
+                    replay.comment(APP, f"<!-- mv2sa-dispatch:{seed}:coderabbit:{digest} -->\n{message} Run: 19")
+                if labeled:
+                    replay.label("reviewer:coderabbit", actor=APP)
+                    replay.comment("coderabbitai[bot]", f"Reviewed `{HEAD}`. No blocking findings on the README change.")
+                command = replay.request()
+                persisted = deepcopy(replay.state)
 
-        replay.advance(120)
-        next(c for c in replay.state["comments"] if c["id"] == skip_id)["body"] = (
-            f"Reviewed `{HEAD}`. No blocking findings on the README change."
-        )  # The pilot published a conversation assessment, not a PR review.
-        # A substantive comment fences an otherwise eligible unassigned route.
+                for trigger in ("manual", "copilot_fallback"):
+                    late_claim = replay.step("claim", caller_repo=".github", publisher=APP, env=dict(
+                        replay.snapshot(), CENTRAL_TRIGGER=trigger, TARGET_REPO="agent-toolkit",
+                        REVIEW_BOT_LOGIN=APP, COMMENTER="maintainer", COMMAND_ID=str(command),
+                    ))
+                    self.assertEqual(self.effects(late_claim), [])
+                    self.assertNotIn("allowed", late_claim["outputs"])
+                policy = rotation_policy("sourcery")
+                self.assertEqual(replay.scan(policy, intakeByRepo={"agent-toolkit": "on:\n  workflow_dispatch:\n"}), [])
+                self.assertEqual(replay.scan(eventName="workflow_dispatch", inputRepo="agent-toolkit",
+                                            inputPr=7, inputForce=True), [])
+                self.assertEqual([r["actor"] for r in replay.collect()["evidence"]], [COPILOT] if dispatch else [])
+                self.assertEqual(replay.state, persisted)
+                self.assertNotIn("review:approved", replay.labels)
+
+                replay.pr["head"]["sha"] = NEXT_HEAD
+                self.assertEqual(replay.scan(), [])
+                self.assertEqual(replay.latest()["finalRevision"], [])
+                replay.pr["state"] = "closed"
+                self.assertEqual(replay.scan(), [])
+
+        # The real rotation guard still rejects an otherwise eligible new
+        # assignment if a conversation assessment already exists.
         comparison = Replay(path="README.md")
-        [assessment] = [c for c in replay.state["comments"] if c["id"] == skip_id]
-        comparison.comment(assessment["user"]["login"], assessment["body"])
+        comparison.comment("coderabbitai[bot]", f"Reviewed `{HEAD}`. No blocking findings on the README change.")
         blocked = comparison.route(rotation_policy("sourcery"))
         self.assertIn("Unscheduled reviewer activity", blocked["error"])
         self.assertEqual(blocked["effects"], [])
-        replay.pr["head"]["sha"] = NEXT_HEAD
-        replay.state["checks"] = [{"name": "CodeRabbit", "conclusion": "skipped"}]
-        self.assertEqual(replay.scan(), [])
-        self.assertEqual(replay.latest()["finalRevision"], [])
-        self.assertEqual(replay.labels, {"reviewer:coderabbit"})
-        self.assertEqual(len(review_records(replay, "<!-- mv2sa-dispatch:")), 1)
 
     def test_heydeer_requires_a_live_authorized_fork_request(self):
         replay = Replay(author="outsider", fork=True)

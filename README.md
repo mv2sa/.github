@@ -148,6 +148,12 @@ python3 scripts/intervention-history.py derive --bundle examples/intervention-hi
 
 See [`INTERVENTION_HISTORY.md`](INTERVENTION_HISTORY.md) for input sources, mid-window segmentation, operational-failure separation, and verification tests.
 
+## Infrastructure retirement decisions
+
+Use the [retirement guide](RETIREMENT.md) when assessing an automated reviewer, workflow,
+benchmark, or compatibility path. It links the existing evidence sources and shows how to weigh
+an outcome against the upkeep it would require.
+
 ## Reusable workflows
 
 ### `pr-intake.yml`

@@ -1085,27 +1085,36 @@ jobs:
           PR_NUMBER: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
           TRIGGER: ${{ inputs.central-trigger }}
           COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          EXPECTED_BASE_SHA: ${{ inputs.expected-base-sha }}
+          EXPECTED_BASE_REF: ${{ inputs.expected-base-ref }}
         with:
           github-token: ${{ steps.gate_fail_token.outputs.token }}
           script: |
             const owner = context.repo.owner;
             const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER || 0);
-            if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            const { EXPECTED_HEAD: head, EXPECTED_BASE_SHA: baseSha, EXPECTED_BASE_REF: base } = process.env;
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !head || !baseSha || !base) return;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== "open" || pr.draft || pr.head.sha !== head ||
+                pr.base.sha !== baseSha || pr.base.ref !== base) return;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const payload = {
-              head: pr.head.sha,
-              base: pr.base.ref,
-              baseSha: pr.base.sha,
+              head,
+              base,
+              baseSha,
               trigger: process.env.TRIGGER,
               commentId: Number(process.env.COMMENT_ID || 0),
               outcome: "failed",
               status: "INCOMPLETE",
             };
+            // The payload is flat. Escape literal braces inside the object for existing readers.
+            const fields = JSON.stringify(payload).slice(1, -1)
+              .replace(/{/g, "\\u007b").replace(/}/g, "\\u007d").replace(/-->/g, "--\\u003e");
             const body = [
               `Central automated PR review is **INCOMPLETE** (gate failed) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; check provider secrets/vars and comment \`/review\` to retry.`,
-              `<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`,
+              `<!-- pr-review-attempt {${fields}} -->`,
             ].join("\n");
             await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
 
@@ -1356,9 +1365,9 @@ jobs:
                 return;
               }
             } else if (process.env.CENTRAL_TRIGGER === "benchmark") {
-              const expectedHead = String(process.env.EXPECTED_HEAD || "").trim();
-              if (expectedHead && pr.head.sha !== expectedHead) {
-                core.notice(`PR #${prNumber} head moved from Copilot-reviewed ${expectedHead} to ${pr.head.sha}; skipping stale benchmark.`);
+              if (pr.head.sha !== process.env.EXPECTED_HEAD || pr.base.sha !== process.env.EXPECTED_BASE_SHA ||
+                  pr.base.ref !== process.env.EXPECTED_BASE_REF) {
+                core.notice(`PR #${prNumber} comparison moved after discovery; skipping stale benchmark.`);
                 core.setOutput("skip", "true");
                 return;
               }
@@ -3849,7 +3858,10 @@ jobs:
               `Automated PR review is **INCOMPLETE** (failed) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; ${followup}`,
             ];
             if (process.env.TRIGGER || process.env.RECEIPT_ID) {
-              lines.push(`<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`);
+              // Keep braces in string values readable by historical attempt readers.
+              const fields = JSON.stringify(payload).slice(1, -1)
+                .replace(/{/g, "\\u007b").replace(/}/g, "\\u007d").replace(/-->/g, "--\\u003e");
+              lines.push(`<!-- pr-review-attempt {${fields}} -->`);
             }
             const body = lines.join("\n");
             if (Number.isInteger(progressCommentId) && progressCommentId > 0) {

@@ -449,7 +449,13 @@ CONTEXT_SECRET_RE = re.compile(
     r"AKIA[0-9A-Z]{16}|op:[0-9a-f]{32,}|-----BEGIN [A-Z ]+ PRIVATE KEY-----)"
 )
 CONTEXT_PATH_RE = re.compile(r"(?:/home/|/Users/|[A-Za-z]:[/\\])")
-CONTEXT_SESSION_RE = re.compile(r"\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b")
+CONTEXT_SESSION_RE = re.compile(
+    r"(?:\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b|"
+    r"(?<![A-Za-z0-9])(?:ses|msg)_[A-Za-z0-9]{8,}(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])thread:(?:subagent:[0-9a-f]{8,64}|delegated-task:[A-Za-z0-9._:%-]{6,200})(?![A-Za-z0-9])|"
+    r"(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f]))",
+    re.IGNORECASE,
+)
 
 
 def _context_exact_keys(value, expected, label, errors):

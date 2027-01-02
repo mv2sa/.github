@@ -232,6 +232,26 @@ class PrProvenanceValidatorTests(unittest.TestCase):
         self.assertEqual(authorship["context"]["revisions"][0]["toolkit"]["version"], "1.2.1")
         self.assertEqual({item["head_sha"] for item in revisions}, {payload["current"]["head_sha"], PRIOR_SHA})
 
+        external_session_id = "01234567-89ab-cdef-0123-456789abcdef"
+        escaped_session_id = "".join(f"\\u{ord(char):04x}" for char in external_session_id)
+        for encoded_value in (external_session_id, escaped_session_id):
+            with self.subTest(encoded_value=encoded_value):
+                private_context = copy.deepcopy(context)
+                private_context["current"]["toolkit"]["version"] = external_session_id
+                body = make_body(payload, context=private_context).replace(
+                    external_session_id, encoded_value
+                )
+                consumer_result = run_validator(body)
+                self.assertTrue(consumer_result["ok"], consumer_result)
+                self.assertEqual(consumer_result["digest"], fixture["expected"]["core_digest"])
+                self.assertEqual(consumer_result["contextStatus"], "invalid")
+                self.assertIsNone(consumer_result["context"])
+                python_result = DELIVERY.REV.body_provenance_context(
+                    body,
+                    expected_head_sha=payload["current"]["head_sha"],
+                )
+                self.assertEqual(python_result["status"], "invalid")
+
         invalid = copy.deepcopy(context)
         invalid["current"]["head_sha"] = PRIOR_SHA
         rejected = run_validator(make_body(payload, context=invalid))
