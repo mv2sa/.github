@@ -2499,18 +2499,28 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         matched_run = dict(snapshot["check_runs"][-1], app={"id": 41, "slug": "github-actions"})
         snapshot["check_runs"][-1] = matched_run
         record = db.build_from_snapshot(snapshot)
-        self.assertEqual(record["verification"]["required_checks_coverage"], "verified")
-        self.assertFalse(record["incomplete"])
-        self.assertEqual(record["timing"]["status"], "measured")
+        self.assertEqual(record["verification"]["required_checks_coverage"], "verified_against_policy_snapshot")
+        self.assertTrue(record["incomplete"])
+        self.assertEqual(record["timing"]["status"], "partial")
         self.assertEqual(record["policy"]["required_check_app_ids"], [required])
         check_ref = next(row for row in record["verification"]["refs"] if row["id"] == matched_run["id"])
         self.assertEqual(check_ref["app_id"], 41)
+
+        # A check matching an earlier snapshot is not proof the App remained required at merge.
+        snapshot["inventory"]["generated_at"] = snapshot["pr"]["merged_at"]
+        concurrent = db.build_from_snapshot(snapshot)
+        self.assertEqual(concurrent["verification"]["required_checks_coverage"], "verified_against_policy_snapshot")
+        self.assertTrue(concurrent["incomplete"])
+        snapshot["inventory"]["repositories"][0]["required_checks"]["checks"] = [dict(required, app_id=42)]
+        changed_rule = db.build_from_snapshot(snapshot)
+        self.assertEqual(changed_rule["verification"]["required_checks_coverage"], "partial")
+        snapshot["inventory"]["repositories"][0]["required_checks"]["checks"] = [required]
 
         other_app = dict(matched_run, id=9001, app={"id": 42, "slug": "github-actions"}, conclusion="failure",
                          started_at="2026-01-01T10:52:00Z", completed_at="2026-01-01T10:54:00Z")
         snapshot["check_runs"].append(other_app)
         mixed = db.build_from_snapshot(snapshot)
-        self.assertEqual(mixed["verification"]["required_checks_coverage"], "verified")
+        self.assertEqual(mixed["verification"]["required_checks_coverage"], "verified_against_policy_snapshot")
         for bucket in ("correction_wait", "merge_wait"):
             self.assertEqual(mixed["timing"]["category_totals"][bucket], record["timing"]["category_totals"][bucket])
         snapshot["check_runs"].pop()
@@ -2546,6 +2556,50 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         })
         verification = db.build_from_snapshot(snapshot)["verification"]
         self.assertEqual(verification["required_checks_coverage"], "partial")
+
+    def test_numeric_app_match_withholds_an_older_pass_when_rerun_scope_is_unknown(self):
+        snapshot = _full_snapshot(with_agent_spans=True)
+        inventory = snapshot["inventory"]
+        inventory["generated_at"] = "2026-01-05T00:00:00Z"
+        inventory["repositories"][0]["required_checks"]["checks"] = [{"context": "Validate", "app_id": 41}]
+        runs = snapshot["check_runs"]
+        matched_run = dict(runs[-1], app={"id": 41, "slug": "github-actions"})
+        runs[-1] = matched_run
+        rerun = dict(matched_run, id=9001, conclusion="failure", started_at="2026-01-01T10:52:00Z",
+                     completed_at="2026-01-01T10:54:00Z")
+        for changes, expected in (
+            ({"head_sha": None}, "partial"),
+            ({"head_sha": "invalid"}, "partial"),
+            ({"id": None}, "partial"),
+            ({"app": {"slug": "github-actions"}}, "partial"),
+            ({"started_at": None, "completed_at": None}, "partial"),
+            ({"head_sha": H1}, "verified_against_current_policy"),
+            ({"head_sha": None, "app": {"id": 42, "slug": "github-actions"}}, "verified_against_current_policy"),
+            ({"head_sha": None, "started_at": "2026-01-01T10:20:00Z",
+              "completed_at": "2026-01-01T10:22:00Z"}, "verified_against_current_policy"),
+            ({"head_sha": None, "started_at": "2026-01-01T11:01:00Z",
+              "completed_at": "2026-01-01T11:02:00Z"}, "verified_against_current_policy"),
+        ):
+            with self.subTest(changes=changes):
+                runs.append(dict(rerun, **changes))
+                verification = db.build_from_snapshot(snapshot)["verification"]
+                self.assertEqual(verification["required_checks_coverage"], expected)
+                runs.pop()
+
+    def test_correction_wait_is_partial_when_app_binding_is_from_after_merge(self):
+        snapshot = _full_snapshot(with_agent_spans=True)
+        inventory = snapshot["inventory"]
+        inventory["generated_at"] = "2026-01-05T00:00:00Z"
+        inventory["repositories"][0]["required_checks"]["checks"] = [{"context": "Validate", "app_id": 42}]
+        runs = snapshot["check_runs"]
+        runs[-1] = dict(runs[-1], app={"id": 42, "slug": "github-actions"})
+        runs.append(dict(runs[-1], id=9001, app={"id": 41, "slug": "github-actions"}, conclusion="failure",
+                         started_at="2026-01-01T10:27:00Z", completed_at="2026-01-01T10:29:00Z"))
+        record = db.build_from_snapshot(snapshot)
+        self.assertEqual(record["verification"]["required_checks_coverage"], "verified_against_current_policy")
+        correction_wait = record["timing"]["timeline_partition"]["correction_wait"]
+        self.assertEqual(correction_wait["status"], "partial")
+        self.assertEqual(correction_wait["reason"], "required_check_app_policy_interval_unverified")
 
     def test_r4_p1_6_missing_revision_coverage_propagates_to_incomplete_and_dependent_buckets(self):
         # Complete snapshot with H1+H2, final head checked, but checked_revisions omits H1 -> incomplete: True!

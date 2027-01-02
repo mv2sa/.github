@@ -60,8 +60,10 @@ evidence remains digest-significant.
 For required checks, inventory preserves positive GitHub App IDs from effective rulesets
 and classic protection. The baseline matches those IDs to cutoff check runs with their
 own returned head SHA. A name match or a commit status's creator account cannot prove
-the required app. Unbound checks remain unattested. A snapshot collected after merge or
-close can show a match against current policy, but leaves coverage at the cutoff unverified.
+the required app. A possibly newer run with ambiguous source or revision prevents credit
+for an older matching pass. A policy snapshot can show an App match, but does not establish
+its effective interval, even if captured before or at the same timestamp as merge or close.
+Cutoff coverage and timing that relies on the binding remain incomplete.
 
 ## Deduplication Rules
 
