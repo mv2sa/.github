@@ -88,11 +88,33 @@ For private reporting, `--export-records` outputs an array accepted by
 retention. Unverified repository or PR history blocks the entire export. This is not needed for
 routine collection.
 
-Each capture includes a versioned `collection_evidence.review_exchange` projection with review
-and attempt references, revision and verdict metadata, and exact file scope when verified.
-It omits review text and paths. Platform review IDs and hosted comment IDs are distinct, and
-conflicting copies in the same capture cannot supply scope credit. Known advisory and benchmark
-activity is separate from production scoring. The projection describes the current capture.
+New captures retain a versioned `collection_evidence.review_exchange` projection: review and
+attempt references, revision and verdict metadata, and exact file-scope verification when available.
+The projection contains neither review text nor paths. Advisory and benchmark evidence stays
+separate from production scoring; distinct platform identities stay separate even if their numeric
+IDs match. Benchmark failure markers are retained so a conflicting copy cannot look like a verified
+production failure. A fingerprint distinguishes normalized route identities before display labels
+are sanitized, without storing the configured or attempted models. An invalid report is one
+unresolved observation. A verified re-read can recover unavailable edit-status metadata, but
+cannot clear a known edit or conflict.
+When edit status is temporarily unavailable, matching structured publication markers can retain
+a previously verified advisory or benchmark classification without contributing a verdict or
+verified scope. A changed marker or route remains unresolved even when its lane has not changed.
+The verified claim is remembered through the gap for both production and non-production review.
+An unavailable comparison keeps earlier verified scope only for the same unedited attestation
+and immutable revision. A scope proof from a complete read survives a later source gap, but scope
+is not credited until the source is complete again. A conflicting claim or a completed negative
+comparison cannot inherit that proof. Ledger repair from saved captures requires a fresh scope
+comparison because the repair can replay older captures out of order. Repair retains verified claim
+identity through a missing marker without restoring historical scope. Disagreement across saved
+captures stays quarantined regardless of replay order.
+If a verified comment later changes or disappears, the ledger retains its earlier scoped observation
+and the last verified unedited observation time. That evidence is available only through the time
+it was verified. Known edit timestamps can rule out earlier scope, but a latest edit timestamp
+cannot prove the comment was unedited before that edit.
+Collection after the window saves the last in-window review view separately. Later observations
+remain available for current review and lifecycle work without replacing the frozen view.
+Older records without the projection are still readable and cannot supply missing review evidence.
 
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the
 normalized contradiction and the earlier evidence. A later read that omits the contradiction is

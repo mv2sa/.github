@@ -16,6 +16,7 @@ MODEL_COHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}\Z")
 SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED", "approved", "needs-changes", "incomplete")
 ATTEMPT_OUTCOMES = ("succeeded", "failed", "skipped", "unknown")
+LANES = ("advisory", "benchmark")
 
 
 def project(evidence, workflow_failures, scope_verified, route_valid, source_complete, has_privacy_leak):
@@ -94,6 +95,30 @@ def rows_from(projection):
     return rows
 
 
+def rows_at(projection, cutoff, *, inclusive=False):
+    """Use a saved unedited observation only for a horizon it actually covers."""
+    rows = rows_from(projection)
+    if rows is None:
+        return None
+    signatures, quarantined = _signatures(rows), _quarantined_ids(rows)
+    result = []
+    for row in rows:
+        saved = _saved_scope(row)
+        identity = _source_id(row)
+        if saved is not None and len(signatures.get(identity, ())) == 1 and identity not in quarantined:
+            through = _timestamp(row["scope_history"].get("verified_unedited_through"))
+            submitted = _timestamp(row.get("submitted"))
+            edited = _timestamp(row.get("edited_at"))
+            edit_outside = row.get("edited_at") is None or (
+                edited is not None and through is not None and edited >= through
+                and (edited > cutoff or not inclusive and edited == cutoff)
+            )
+            if through is not None and submitted is not None and submitted <= through and cutoff <= through and edit_outside:
+                row = saved
+        result.append(row)
+    return result
+
+
 def production_rows(rows):
     """Omit known advisory/benchmark events, retaining inconsistent copies as unresolved."""
     shapes = _signatures(rows)
@@ -108,6 +133,184 @@ def production_rows(rows):
     return result
 
 
+def retain_history(previous, fresh, *, previous_at=None, recovering=False):
+    """Keep missing or contradictory observations unresolved across snapshots."""
+    old_rows, new_rows = rows_from(previous), rows_from(fresh)
+    if old_rows is None or new_rows is None:
+        return
+    previous_complete = previous.get("source_complete") is True
+    fresh_complete = fresh.get("source_complete") is True
+    prior_signatures = _signatures(old_rows)
+    fresh_signatures = _signatures(new_rows)
+    quarantined = _quarantined_ids(old_rows + new_rows)
+    fresh_by_id = defaultdict(list)
+    for row in new_rows:
+        if _positive_id(row.get("id")) is not None:
+            fresh_by_id[_source_id(row)].append(row)
+    existing = {_signature(row, include_observation_status=True) for row in new_rows}
+
+    def retain(candidate):
+        if recovering:
+            candidate.pop("scope_history", None)
+        signature = _signature(candidate, include_observation_status=True)
+        if signature not in existing:
+            existing.add(signature)
+            new_rows.append(candidate)
+
+    for row in old_rows:
+        identity = _source_id(row)
+        old = prior_signatures.get(identity, set())
+        fresh_shapes = fresh_signatures.get(identity, set())
+        fresh_copies = fresh_by_id.get(identity, ())
+        # A ledger repair can replay captures out of order. Require a fresh comparison there.
+        prior_scope = (not recovering and identity not in quarantined and row["source"] == "comment"
+                       and row.get("attestation_digest")
+                       and (row.get("scope_verified_before_gap") is True
+                            or previous_complete and row.get("scope_verified") is True))
+        history = None
+        if not recovering and previous_at is not None and len(old) == 1 and identity not in quarantined:
+            history = row.get("scope_history")
+            if prior_scope and previous_complete and row.get("scope_verified") is True and not row.get("missing_on_read"):
+                saved = dict(row)
+                saved.pop("scope_history", None)
+                history = {"verified_unedited_through": previous_at.isoformat(), "row": saved}
+        if identity in quarantined or len(old) > 1:
+            retain(dict(row, retained_conflict=True, scope_verified=False))
+        elif not fresh_copies:
+            missing = dict(row, missing_on_read=True, scope_verified=False)
+            missing.pop("scope_history", None)
+            if prior_scope and not fresh_complete:
+                missing["scope_verified_before_gap"] = True
+            else:
+                missing.pop("scope_verified_before_gap", None)
+            if history is not None:
+                missing["scope_history"] = history
+            retain(missing)
+        elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
+            retain(dict(row, retained_conflict=True, scope_verified=False))
+        else:
+            claim_digest = _verified_claim_digest(row)
+            if (claim_digest is not None
+                    and fresh_copies[0].get("edit_status_unavailable") is True
+                    and _same_publication(row, fresh_copies[0])):
+                # Identity is still useful during repair. Replay cannot supply current lane or scope credit.
+                verified_lane = not recovering and _matches_verified_lane(row, fresh_copies[0])
+                for copy in fresh_copies:
+                    copy["verified_claim_digest"] = claim_digest
+                    if verified_lane:
+                        copy.update({lane: row.get(lane) for lane in LANES})
+            if (len(old) == 1 and old == fresh_shapes and prior_scope
+                    and all(copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified") is True
+                            for copy in fresh_copies)):
+                for copy in fresh_copies:
+                    copy["scope_verified"] = fresh_complete
+                    if not fresh_complete:
+                        # Preserve the earlier complete read as evidence, without scoring the gap.
+                        copy["scope_verified_before_gap"] = True
+            _carry_scope_history(row, fresh_copies, history)
+    new_rows.sort(key=_row_order)
+
+
+def _carry_scope_history(prior, copies, history):
+    edited = any(row.get("edited_comment") is True for row in (prior, *copies))
+    first_edit = min((at for row in (prior, *copies) if (at := _timestamp(row.get("edited_at"))) is not None),
+                     default=None)
+    for copy in copies:
+        if copy["source"] == "invalid" and (edited or copy.get("edit_status_unavailable") is True):
+            if edited:
+                copy["edited_comment"] = True
+                copy.pop("edit_status_unavailable", None)
+                copy.pop("claim_digest", None)
+                copy.pop("verified_claim_digest", None)
+            if first_edit is not None:
+                copy["edited_at"] = first_edit.isoformat()
+            if history is not None:
+                copy["scope_history"] = history
+        elif (copy["source"] == "comment" and isinstance(history, dict)
+              and (copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified_before_gap") is True)):
+            saved = history.get("row")
+            if isinstance(saved, dict) and _signature(saved) == _signature(copy):
+                copy["scope_history"] = history
+
+
+def _saved_scope(row):
+    history = row.get("scope_history")
+    saved = history.get("row") if isinstance(history, dict) else None
+    invalidated = row["source"] == "invalid" and (row.get("edited_comment") or row.get("edit_status_unavailable"))
+    if (isinstance(saved, dict) and saved.get("source") == "comment" and saved.get("scope_verified") is True
+            and saved.get("attestation_digest") and saved.get("id") == row.get("id")
+            and _same_publication(saved, row)
+            and (invalidated or _signature(row) == _signature(saved))):
+        return saved
+    return None
+
+
+def _same_publication(prior, current):
+    return prior.get("submitted") is not None and all(prior.get(key) == current.get(key) for key in ("actor", "submitted"))
+
+
+def _verified_claim_digest(row):
+    if row.get("edited_comment") is True:
+        return None
+    if row.get("edit_status_unavailable") is not True or any(row.get(lane) is True for lane in LANES):
+        digest = row.get("claim_digest")
+    elif row.get("verified_claim_digest") is not None:
+        digest = row["verified_claim_digest"]
+    else:
+        # A previous projection can already have retained the earlier scoped row through a gap.
+        saved = _saved_scope(row)
+        digest = saved.get("claim_digest") if saved is not None else None
+    return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def _matches_verified_lane(prior, current):
+    verified = _verified_claim_digest(prior)
+    return (prior["source"] in ("comment", "invalid") and not prior.get("edited_comment")
+            and current.get("edit_status_unavailable") is True and any(prior.get(lane) is True for lane in LANES)
+            and verified is not None and current.get("claim_digest") == verified)
+
+
+def _superseded(prior, fresh, shapes):
+    """Only a platform dismissal, invalidation, or verified re-read supersedes an earlier row."""
+    if len(shapes) != 1:
+        return False
+    current = fresh[0]
+    if not _same_publication(prior, current):
+        return False
+    transition = prior["source"], current["source"]
+    verified, claimed = _verified_claim_digest(prior), current.get("claim_digest")
+    if verified is not None and claimed is not None and verified != claimed:
+        return False
+    if transition == ("review", "dismissed"):
+        return True
+    if transition == ("comment", "invalid"):
+        if (verified is not None and claimed is None and not current.get("edited_comment")
+                and not current.get("edit_status_unavailable")):
+            return False
+        # A newly non-production classification must not erase a possibly production assessment.
+        return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True) for lane in LANES)
+    if transition == ("invalid", "invalid") and _matches_verified_lane(prior, current):
+        return True
+    if (transition == ("invalid", "invalid") and verified is not None
+            and prior.get("edit_status_unavailable") is True and current.get("edit_status_unavailable") is True
+            and (claimed is None or prior.get("claim_digest") is None)
+            and all(current.get(lane) is None for lane in LANES)):
+        return True  # A missing marker cannot replace the verified claim remembered for the gap.
+    if transition == ("invalid", "invalid") and any(row.get("edited_comment") is True for row in (prior, current)):
+        temporary = ("edit_status_unavailable", "claim_digest")
+        return _signature({key: value for key, value in prior.items() if key not in temporary}) == _signature(
+            {key: value for key, value in current.items() if key not in temporary})
+    if transition in (("comment", "comment"), ("invalid", "invalid")):
+        # A pre-fingerprint projection must be refreshed, not mistaken for a conflicting route.
+        added = {key for key in ("route_identity_digest", "claim_digest") if key not in prior}
+        return _signature(prior) == _signature({key: value for key, value in current.items()
+                                                if key not in added})
+    # A parsed comment has independently verified edit status. Scope can still be unknown.
+    return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
+            and current["source"] == "comment"
+            and all(prior.get(lane) is None or prior[lane] == current.get(lane) for lane in LANES))
+
+
 def platform_source(row):
     source = row["source"]
     if source == "failure":
@@ -120,8 +323,19 @@ def _source_id(row):
 
 
 def _quarantined_ids(rows):
-    return {_source_id(row) for row in rows
-            if row.get("retained_conflict") is True and _positive_id(row.get("id")) is not None}
+    quarantined = set()
+    claims = defaultdict(set)
+    for row in rows:
+        if _positive_id(row.get("id")) is None:
+            continue
+        identity = _source_id(row)
+        if row.get("retained_conflict") is True:
+            quarantined.add(identity)
+        verified = _verified_claim_digest(row)
+        if verified is not None:
+            claims[identity].add(verified)
+    # Replayed gaps can have identical row shapes but remember different verified claims.
+    return quarantined | {identity for identity, verified in claims.items() if len(verified) > 1}
 
 
 def _positive_id(value):
@@ -179,7 +393,7 @@ def _project_route(route):
     fallback = route.get("fallback")
     return {"status": "present", "fallback": fallback if type(fallback) is bool else None,
             "attempts": [{"outcome": _choice(attempt.get("outcome"), ATTEMPT_OUTCOMES, "unknown")}
-                          for attempt in route.get("attempts", [])]}
+                         for attempt in route.get("attempts", [])]}
 
 
 def _signatures(rows):
@@ -193,7 +407,9 @@ def _signatures(rows):
 def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
                                                     if key not in ("scope_verified", "scope_lookup_unavailable",
-                                                                   "edited_comment", "edited_at")}
+                                                                   "scope_verified_before_gap", "missing_on_read",
+                                                                   "scope_history", "edited_comment", "edited_at",
+                                                                   "lane_claim", "verified_claim_digest")}
     return json.dumps(value, sort_keys=True)
 
 
