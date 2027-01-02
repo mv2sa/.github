@@ -197,7 +197,7 @@ vendor settings and Copilot quota are not fully observable with this token.
 | --- | --- |
 | Ready, Draft, push, close, and native Copilot | GitHub owns lifecycle and native execution; Copilot draft and push reviews are off on `.github` and Toolkit. The watcher is a zero-permission compatibility signal for opened/Ready and explicit failure. Keep the template and its worker support for standalone callers. A central poll must independently establish first-ready absence from branch activity; it cannot substitute a later push for that witness. |
 | Account-local `/review` pilot and standalone rotation example | The owner-only pilot calls the local `pr-review.yml` without model secrets. It is dormant with both pilot variables absent and explicitly excludes central operation. `examples/review-rotation.yml` is a template, not an observed deployment. Both already delegate selection, reservation and dispatch to the shared gate. Keep their distinct admission conditions. |
-| Toolkit #70 qualification | The old protected App job reserved its one draft and applied one positive label on the same comparison. Its three manual runs ended with the [recorded dispatch](https://github.com/mv2sa/.github/actions/runs/53086323132). [Retire the dedicated writer](REVIEW.md#completed-toolkit-coderabbit-qualification); neither central nor intake takes over its historical reservations or receipts. |
+| Toolkit #70 qualification | The old protected App job reserved its one draft and applied one positive label on the same comparison. Its three manual runs ended with the [recorded dispatch](https://github.com/mv2sa/.github/actions/runs/53086323132). [The dedicated writer is retired](REVIEW.md#completed-toolkit-coderabbit-qualification); neither central nor intake takes over its historical reservations or receipts. |
 | Standalone legacy `/review` | Gaia's retained `issue_comment` caller pins `pr-review.yml` at `9fae7d113a04c174d9ba171c3c4ab247601b0e0c`, with Contents/Issues read, Pull requests/Actions write, its own credentials, and required `mv2sa/review-gate`. [Recent run](https://github.com/mv2sa/gaia-terrarium-tracker/actions/runs/53217604236). Keep its pin and gate; the observed central configuration does not dispatch intake and cannot be treated as a replacement. |
 | Central schedule, `repository_dispatch` and `workflow_dispatch` | All three were observed ([schedule](https://github.com/mv2sa/.github/actions/runs/53191048248), [repository dispatch](https://github.com/mv2sa/.github/actions/runs/53221115910), [manual](https://github.com/mv2sa/.github/actions/runs/53106770430)). Keep the triggers and maintainer checks. Discovery reads with an installation token restricted to read, unifies legacy manual/fallback targets, and hands dispatch to the reusable gate with a single-repo token. It applies the existing advisory cohort rules for rotation; the four observed rotation entries were paused. A protected forced request cannot displace an existing rotation claim. |
 | Publication and reconciliation | The custom worker publishes verdict and evidence for the pinned comparison. Vendors publish their own execution results. Autofallback and blind benchmark eligibility share the same native evidence reader, but a sampled advisory report never clears approval. Intake remains the gate writer when configured; `.github` self-intake is provenance-only. Human approval is separate. |
@@ -212,6 +212,12 @@ helper in its exact workflow checkout. The reusable jobs fetch it without a
 token or redirects at `job.workflow_sha`, before any target repository checkout.
 It is a declared 5.4 dependency; old pins keep their embedded logic and the
 assessed-through revision remains unchanged.
+
+A recorded source download failure blocks automatic retry on the same live
+central comparison. If the PR closed, became draft, or moved head or base after
+discovery, the failure handler leaves the replacement comparison untouched.
+The attempt report records a failed workflow, without asserting inference,
+review coverage or approval.
 
 ### Supported sequencing and rollback
 

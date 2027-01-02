@@ -1086,19 +1086,25 @@ jobs:
           PR_NUMBER: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
           TRIGGER: ${{ inputs.central-trigger }}
           COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          EXPECTED_BASE_SHA: ${{ inputs.expected-base-sha }}
+          EXPECTED_BASE_REF: ${{ inputs.expected-base-ref }}
         with:
           github-token: ${{ steps.gate_fail_token.outputs.token }}
           script: |
             const owner = context.repo.owner;
             const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER || 0);
-            if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) return;
+            const { EXPECTED_HEAD: head, EXPECTED_BASE_SHA: baseSha, EXPECTED_BASE_REF: base } = process.env;
+            if (!repo || !Number.isSafeInteger(prNumber) || prNumber <= 0 || !head || !baseSha || !base) return;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== "open" || pr.draft || pr.head.sha !== head ||
+                pr.base.sha !== baseSha || pr.base.ref !== base) return;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const payload = {
-              head: pr.head.sha,
-              base: pr.base.ref,
-              baseSha: pr.base.sha,
+              head,
+              base,
+              baseSha,
               trigger: process.env.TRIGGER,
               commentId: Number(process.env.COMMENT_ID || 0),
               outcome: "failed",
@@ -1305,8 +1311,9 @@ jobs:
             const benchmark = !copilotFallback && process.env.CENTRAL_TRIGGER === "benchmark";
             if (copilotFallback || benchmark) {
               const expectedHead = String(process.env.EXPECTED_HEAD || "").trim();
-              if (benchmark && expectedHead && pr.head.sha !== expectedHead) {
-                core.notice(`PR #${prNumber} head moved from Copilot-reviewed ${expectedHead} to ${pr.head.sha}; skipping stale benchmark.`);
+              if (benchmark && (pr.head.sha !== expectedHead || pr.base.sha !== process.env.EXPECTED_BASE_SHA ||
+                  pr.base.ref !== process.env.EXPECTED_BASE_REF)) {
+                core.notice(`PR #${prNumber} comparison moved after discovery; skipping stale benchmark.`);
                 core.setOutput("skip", "true");
                 return;
               }
@@ -3760,14 +3767,21 @@ jobs:
             }
 
       - name: Record failed central review attempt to prevent poll retry loops
-        if: failure() && (inputs.target-repo == '' || steps.app_token.outputs.token != '') && steps.pr.outputs.skip != 'true' && steps.pr.outputs.head_sha != '' && steps.post.outputs.posted != 'true'
+        if: >-
+          failure() && (inputs.target-repo == '' || steps.app_token.outputs.token != '') &&
+          steps.pr.outputs.skip != 'true' && steps.post.outputs.posted != 'true' &&
+          (steps.pr.outputs.head_sha != '' ||
+            ((inputs.central-trigger == 'copilot_fallback' || inputs.central-trigger == 'benchmark') &&
+              (steps.dispatch-source.outcome == 'failure' || steps.pr.outcome == 'failure')))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
-          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
-          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha || inputs.expected-head }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha || inputs.expected-base-sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref || inputs.expected-base-ref }}
+          DISPATCH_SOURCE_FAILED: ${{ steps.dispatch-source.outcome == 'failure' }}
+          PIN_INCOMPLETE: ${{ steps.pr.outputs.head_sha == '' }}
           TRIGGER: ${{ inputs.central-trigger }}
           COMMENT_ID: ${{ needs.gate.outputs.request-id || inputs.central-trigger-comment-id || github.event.comment.id }}
           RECEIPT_ID: ${{ needs.gate.outputs.receipt-id }}
@@ -3778,12 +3792,21 @@ jobs:
             const owner = context.repo.owner;
             const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
             const prNumber = Number(process.env.PR_NUMBER);
+            const { REVIEW_HEAD_SHA: head, BASE_SHA: baseSha, BASE_REF: base } = process.env;
+            const sourceFailed = process.env.DISPATCH_SOURCE_FAILED === "true";
+            if (process.env.PIN_INCOMPLETE === "true") {
+              // No pin was retained. Record the discovery snapshot only if it is still live.
+              if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !head || !baseSha || !base) return;
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              if (pr.state !== "open" || pr.draft || pr.head.sha !== head ||
+                  pr.base.sha !== baseSha || pr.base.ref !== base) return;
+            }
             const progressCommentId = Number(process.env.PROGRESS_COMMENT_ID || 0);
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const payload = {
-              head: process.env.REVIEW_HEAD_SHA,
-              base: process.env.BASE_REF,
-              baseSha: process.env.BASE_SHA,
+              head,
+              base,
+              baseSha,
               trigger: process.env.TRIGGER,
               commentId: Number(process.env.COMMENT_ID || 0),
               outcome: "failed",
@@ -3793,8 +3816,9 @@ jobs:
             const followup = process.env.RECEIPT_ID
               ? "Inspect the associated dispatch receipt. This revision will not be resent automatically."
               : "Comment `/review` to retry.";
+            const reason = sourceFailed ? "dispatch source load failed" : "failed";
             const lines = [
-              `Automated PR review is **INCOMPLETE** (failed) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; ${followup}`,
+              `Automated PR review is **INCOMPLETE** (${reason}) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; ${followup}`,
             ];
             if (process.env.TRIGGER || process.env.RECEIPT_ID) {
               lines.push(`<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`);

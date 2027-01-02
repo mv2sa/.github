@@ -138,7 +138,7 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual(denied["effects"], [])
         self.assertNotIn("allowed", denied["outputs"])
 
-        marker = replay.step("gate_failure", env={"TRIGGER": "manual", "COMMENT_ID": str(command), "TARGET_REPO": "example"},
+        marker = replay.step("gate_failure", env=dict(self.legacy_env(target), TRIGGER="manual", COMMENT_ID=str(command)),
                              publisher=APP, caller_repo=".github")
         self.assertEqual([e[0] for e in self.effects(marker)], ["comment"])
         self.assertIn("(gate failed)", replay.state["comments"][-1]["body"])
@@ -740,6 +740,78 @@ class ReviewReplayTests(unittest.TestCase):
                 expected = [("custom", HEAD, True)] if actor == APP else []
                 self.assertEqual([(r["actor"], r["head"], r["current"]) for r in collected], expected)
                 self.assertEqual(replay.state["comments"][-1]["user"]["login"], actor)
+
+    def test_gate_failure_does_not_mark_a_newer_comparison_attempted(self):
+        replay = Replay()
+        replay.assessment(COPILOT, "Copilot was unable to review this pull request: quota.")
+        [selected] = replay.scan()
+        env = dict(self.legacy_env(selected), TRIGGER=selected["trigger"])
+        for changed in ({"base": {**replay.pr["base"], "sha": "d" * 40}},
+                        {"head": {**replay.pr["head"], "sha": NEXT_HEAD}}, {"draft": True}, {"state": "closed"}):
+            with self.subTest(change=changed):
+                previous = deepcopy(replay.state)
+                result = replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github",
+                                     change={"method": "pulls.get", "at": 1, "pr": changed})
+                self.assertEqual(self.effects(result), [])
+                if "base" in changed:
+                    [new_target] = replay.scan()
+                    self.assertEqual(new_target["base_sha"], changed["base"]["sha"])
+                replay.state = previous
+
+        result = replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github")
+        self.assertEqual([e[0] for e in self.effects(result)], ["comment"])
+        self.assertEqual(replay.scan(), [])
+        self.assertEqual(replay.collect()["evidence"], [])
+        self.assertEqual(replay.state["statuses"], [])
+
+    def test_dispatch_loader_failure_fences_only_its_verified_benchmark(self):
+        workflow = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
+        failure_step = next(step for step in workflow["jobs"]["review"]["steps"]
+                            if step["name"].startswith("Record failed central review attempt"))
+        self.assertIn("steps.dispatch-source.outcome == 'failure'", failure_step["if"])
+        self.assertIn("steps.pr.outcome == 'failure'", failure_step["if"])
+        self.assertEqual(failure_step["env"]["PIN_INCOMPLETE"], "${{ steps.pr.outputs.head_sha == '' }}")
+        for key, output, fallback in (("REVIEW_HEAD_SHA", "head_sha", "expected-head"),
+                                      ("BASE_SHA", "base_sha", "expected-base-sha"),
+                                      ("BASE_REF", "base_ref", "expected-base-ref")):
+            self.assertEqual(failure_step["env"][key], f"${{{{ steps.pr.outputs.{output} || inputs.{fallback} }}}}")
+
+        replay = Replay()
+        replay.assessment(COPILOT)
+        [selected] = replay.scan(benchmarkPct=100)
+        self.assertEqual((selected["trigger"], selected["head_sha"], selected["base_sha"], selected["base_ref"]),
+                         ("benchmark", HEAD, BASE, "main"))
+        pin_env = dict(self.legacy_env(selected), ENABLE_REVIEW_GATE="false")
+        candidate = replay.step("pr", env=pin_env, caller_repo=".github")
+        self.assertEqual(self.effects(candidate), [])
+        self.assertEqual(candidate["outputs"]["skip"], "false")
+
+        env = dict(review_env(selected), TRIGGER="benchmark", PIN_INCOMPLETE="true", TARGET_REPO="example")
+        unbound = replay.step("review_failure", env={**env, "BASE_SHA": ""}, publisher=APP, caller_repo=".github")
+        self.assertEqual(self.effects(unbound), [])
+        for source_failed in ("true", "false"):
+            with self.subTest(source_failed=source_failed):
+                previous = deepcopy(replay.state)
+                if source_failed == "false":
+                    interrupted = replay.step("pr", env=pin_env, caller_repo=".github", fault=fault("pulls.listReviews"))
+                    self.assertIn("503", interrupted["error"])
+                    self.assertNotIn("head_sha", interrupted["outputs"])
+                result = replay.step("review_failure", env={**env, "DISPATCH_SOURCE_FAILED": source_failed},
+                                     publisher=APP, caller_repo=".github")
+                self.assertEqual([e[0] for e in self.effects(result)], ["comment"])
+                self.assertEqual(replay.scan(benchmarkPct=100), [])
+                self.assertEqual([review["actor"] for review in replay.collect()["evidence"]], [COPILOT])
+                self.assertEqual((replay.state["statuses"], replay.labels), ([], set()))
+                replay.state = previous
+
+        replay.pr["base"]["sha"] = "d" * 40
+        stale = replay.step("review_failure", env=env, publisher=APP, caller_repo=".github", run=20)
+        self.assertEqual(self.effects(stale), [])
+        [new_target] = replay.scan(benchmarkPct=100)
+        self.assertEqual(new_target["base_sha"], replay.pr["base"]["sha"])
+        old_pin = replay.step("pr", env=pin_env, caller_repo=".github")
+        self.assertEqual(self.effects(old_pin), [])
+        self.assertEqual(old_pin["outputs"]["skip"], "true")
 
     def test_silent_later_push_is_not_a_missed_first_ready_review(self):
         replay = Replay()
