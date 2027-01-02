@@ -102,6 +102,12 @@ and immutable revision. A scope proof from a complete read survives a later sour
 is not credited until the source is complete again. A conflicting claim or a completed negative
 comparison cannot inherit that proof. Ledger repair from saved captures requires a fresh scope
 comparison because the repair can replay older captures out of order.
+If a verified comment later changes or disappears, the ledger retains its earlier scoped observation
+and the last verified unedited observation time. That evidence is available only through the time
+it was verified. Known edit timestamps can rule out earlier scope, but a latest edit timestamp
+cannot prove the comment was unedited before that edit.
+Collection after the window saves the last in-window review view separately. Later observations
+remain available for current review and lifecycle work without replacing the frozen view.
 Older records without the projection are still readable and cannot supply missing review evidence.
 
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the

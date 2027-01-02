@@ -1210,11 +1210,13 @@ def collect_review_evidence_from_payloads(
                     if isinstance(last_edited_at, str) and last_edited_at
                     else _comment_edited_at(comment)
                 )
+                verified_edit = parse_ts(last_edited_at) if status_known else None
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
                     submitted=comment.get("created_at"),
                     **({"editedAt": edited_at} if edited_at else {}),
+                    **({"verifiedEditAt": fmt_ts(verified_edit)} if verified_edit else {}),
                     reason=(
                         "edited_publisher_comment"
                         if status_known else "comment_edit_status_unavailable"

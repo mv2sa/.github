@@ -259,6 +259,45 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(rows[0]["scope_verified"], later_scope)
                 self.assertFalse(rows[0].get("retained_conflict"))
 
+    def test_historical_scope_survives_repeated_edits_without_granting_current_scope(self):
+        approval = hosted_review(31, H1, READY, "approved")
+        scope = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comment, at, previous=None, recovery_history=None):
+            sample = record(at=at, comments=[comment], review_bot="spell-decomposer[bot]", compare_review_scope=scope)
+            return self.observe(sample, now=at, previous=previous, recovery_history=recovery_history)
+
+        def projected(entry):
+            return entry["record"]["collection_evidence"]["review_exchange"]
+
+        def scoped_at(entry, at, *, inclusive=False):
+            rows = C.REVIEW_EVIDENCE.rows_at(projected(entry), at, inclusive=inclusive)
+            return any(row.get("scope_verified") is True for row in C.REVIEW_EVIDENCE.production_rows(rows))
+
+        prior = capture(approval, NOW)
+        self.assertTrue(scoped_at(prior, NOW))  # Earlier projections do not need a history field.
+        first_edit = dict(approval, _commentLastEditedAt=C.fmt_ts(NOW), updated_at=C.fmt_ts(NOW))
+        edited = capture(first_edit, NOW + timedelta(hours=1), prior)
+        later = NOW + timedelta(hours=2)
+        second_edit = dict(approval, _commentLastEditedAt=C.fmt_ts(later), updated_at=C.fmt_ts(later))
+        revised = capture(second_edit, later, edited)
+        status_unavailable = dict(approval, _commentEditStatusKnown=False)
+        gap = capture(status_unavailable, later + timedelta(hours=1), revised)
+
+        for result in (edited, revised, gap):
+            current, = C.REVIEW_EVIDENCE.production_rows(projected(result)["rows"])
+            self.assertEqual(current["source"], "invalid")
+            self.assertFalse(current.get("retained_conflict"))
+            self.assertFalse(current["scope_verified"])
+            self.assertEqual(C.parse_ts(current["edited_at"]), NOW)
+            self.assertTrue(scoped_at(result, NOW))
+            self.assertFalse(scoped_at(result, NOW, inclusive=True))
+
+        for anchor, history in ((prior, edited), (edited, prior)):
+            with self.subTest(anchor=anchor["last_attempt_at"]):
+                repaired = capture(second_edit, later, anchor, recovery_history=[history["record"]])
+                self.assertFalse(scoped_at(repaired, NOW))
+
     def test_invalid_reread_cannot_reclassify_an_existing_production_report(self):
         reviewer = "spell-decomposer[bot]"
         original = hosted_review(31, H1, READY, "approved")
