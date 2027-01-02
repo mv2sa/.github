@@ -1145,6 +1145,7 @@ class CollectorTests(unittest.TestCase):
         older = json.loads(json.dumps(never_ready))
         older["eligibility"] = "eligible"
         older["record"]["collection_evidence"]["start"]["eligibility"] = "eligible"
+        older["record"]["record_digest"] = C.BASE.record_digest(older["record"])
         self.assertEqual(self.observe(record(draft=True), previous=older)["eligibility"], "draft_never_ready")
         report = C.OBS.build_report(self.protocol, day_zero_utc=START, evaluated_at_utc=C.fmt_ts(NOW),
                                     records=[older["record"], opened_ready["record"], lightweight])

@@ -64,6 +64,37 @@ Optional `--require-prerequisites` on `baseline` and `--fail-on-inconclusive` on
 the verdict is not `ready_for_pilot_comparison` (default exit `0` after
 reporting).
 
+### Reporting from collected review evidence
+
+`report` uses the existing exchange counter on digest-verified collector exports.
+It clips reviews to the eligible start, lifecycle outcome and report cutoff.
+Known advisory and benchmark activity does not affect production exchanges.
+Conflicting evidence and head-only native reviews cannot establish exact scope.
+Failed attempts remain visible with unknown outcomes if no assessment occurred.
+An earlier scoped clean can survive a base advance; final coverage still requires
+the cutoff head and base. A zero exchange count does not itself mean first-pass clean.
+A later edit or disappearance preserves prior scope only if a saved unedited observation
+covers the report cutoff or, for a terminal PR, its earlier merge or close time.
+Once collection moves past the observation window, the report uses the saved in-window view.
+Later conflicts and arrivals stay in current evidence. If no in-window view was saved, the
+report leaves historical review outcomes unknown.
+For a PR still open at the completed cutoff, an earlier read can establish a reviewer start
+but cannot supply cutoff scope without an observation through that boundary.
+
+An existing automated policy source can supply independently verified expectations
+through the optional private `report --reviewer-expectations` JSON array. Each row
+contains `record_id`, `window_start`, `protocol_digest` and `at` from the exact
+frozen start, `reviewers` (the complete list, using `custom` for the configured
+central reviewer), and `evidence_ref`. Labels, one observed reviewer, or current
+rules do not prove historical expectations. A verified sole expected reviewer
+can supply a PR outcome when its evidence supports one. The report does not
+aggregate multiple reviewers into one inferred PR result. Expected reviewers
+remain in denominators even when older records lack exchange evidence.
+
+The current hosted APIs can leave expectations or exact scope unknown despite
+successful collection. This input joins existing evidence; it does not call
+reviewers, establish readiness, or authorize an observation window.
+
 ## Verification
 
 ```sh
