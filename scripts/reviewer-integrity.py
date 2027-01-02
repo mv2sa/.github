@@ -854,14 +854,17 @@ def _verified_comment_report_ids(
     return verified, unverified, trust_boundary
 
 
-def _is_workflow_attempt_footer(body):
+def _workflow_attempt_footer_payload(body):
     body = body.rstrip()
     if not body.endswith("-->"):
-        return False
+        return None
     # Inspect the last comment only, without crossing an earlier closing delimiter.
     terminal = body[:-3].rsplit("-->", 1)[-1]
     _, opening, marker = terminal.partition("<!--")
-    return bool(opening and marker.split(maxsplit=1)[:1] == ["pr-review-attempt"])
+    parts = marker.split(maxsplit=1)
+    if not opening or parts[:1] != ["pr-review-attempt"]:
+        return None
+    return parts[1] if len(parts) == 2 else ""
 
 
 def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=None):
@@ -878,10 +881,13 @@ def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=Non
         progress = WORKFLOW_PROGRESS_RE.search(body)
         attempt = WORKFLOW_ATTEMPT_RE.search(body)
         match = progress or attempt
-        if not match and invalid_attempts is None:
+        payload_text = match[1] if match else None
+        if not match and invalid_attempts is not None:
+            payload_text = _workflow_attempt_footer_payload(body)
+        if payload_text is None:
             continue
         try:
-            payload = json.loads(match[1]) if match else None
+            payload = json.loads(payload_text)
         except (ValueError, TypeError, RecursionError):
             payload = None
         if not isinstance(payload, dict):
@@ -893,13 +899,14 @@ def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=Non
         if invalid_attempts is not None and attempt:
             identity = {key: payload[key] for key in ("commentId", "dispatchId", "runId") if key in payload}
         if (
-            not isinstance(head, str) or not GIT_SHA_RE.fullmatch(head)
+            not match
+            or not isinstance(head, str) or not GIT_SHA_RE.fullmatch(head)
             or not isinstance(base_sha, str) or not GIT_SHA_RE.fullmatch(base_sha)
             or base_ref is None
             or (not progress and payload.get("outcome") != "failed")
             or any(type(value) is not int or value < 0 for value in identity.values())
         ):
-            if invalid_attempts is not None and not progress and (attempt or _is_workflow_attempt_footer(body)):
+            if invalid_attempts is not None and not progress:
                 # The capture can compare this occurrence with other copies of the same comment.
                 invalid_attempts.append(dict(id=comment.get("id"), actor="custom", submitted=comment.get("created_at"),
                                              benchmark=True if payload.get("trigger") == "benchmark" else None))
