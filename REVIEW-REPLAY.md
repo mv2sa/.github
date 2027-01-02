@@ -180,3 +180,21 @@ vendor activation, or credential binding on a real runner.
 
 Use the [retirement guide](RETIREMENT.md#handoff-to-workflow-consolidation-52)
 to decide whether the evidence is sufficient to remove any of those paths.
+
+### Failure attempt revision binding (5.2 follow-up)
+
+Central gate failures can record an attempt only for the open, ready comparison
+selected at discovery. Benchmarks carry the complete comparison too, so a
+queued benchmark skips if its head, base SHA or base ref has moved. Both failure
+writers keep the existing flat `pr-review-attempt` format and escape braces in
+values such as `stable/{release}`. Older routing readers decode those values;
+the evidence collector's separate ref validation is unchanged. The
+replay checks that a current failure blocks automatic redispatch, a stale gate
+failure leaves the replacement comparison untouched, and neither grants approval.
+
+Revert the central target and worker changes together. Keep all existing
+receipts; pinned consumers require no migration. Existing setup failures still
+use the workflow-attempt evidence contract, so this slice does not change how
+collection attributes failed attempts or claim that a setup failure started
+inference. A separate setup-only retry fence needs an evidence-contract review
+before it can replace these writes.
