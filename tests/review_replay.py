@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 import test_central_review as central
 import test_review_evidence as evidence
-from test_coderabbit_pilot import STEP as QUALIFY_STEP
 from test_review_failures import SCRIPT as INFERENCE_SCRIPT
 from test_sensitive_review_gate import INTAKE_WF, PUBLICATION_HELPER, REVIEW_WF, make_review_body
 
@@ -30,7 +29,6 @@ for name, job, prefix in (
 ):
     SCRIPTS[name] = next(step["with"]["script"] for step in REVIEW_WF["jobs"][job]["steps"]
                          if step.get("name", "").startswith(prefix))
-SCRIPTS["qualify"] = QUALIFY_STEP["with"]["script"]
 SCRIPTS["provenance"] = INTAKE_WF["jobs"]["provenance"]["steps"][0]["with"]["script"]
 BOT = "github-actions[bot]"
 APP_SLUG = "spell-decomposer"
