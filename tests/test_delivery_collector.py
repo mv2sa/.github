@@ -236,6 +236,39 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(len(disputed), 2)
         self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in disputed))
 
+    def test_malformed_workflow_attempt_cannot_hide_a_conflicting_failure(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        comment = hosted_review(50, H1, READY, "approved")
+        valid = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        production_rows = C.BASE._review_evidence_module("observation-review-evidence")["production_rows"]
+
+        def capture(comments):
+            sample = record(comments=comments, review_bot="spell-decomposer[bot]")
+            return production_rows(sample["collection_evidence"]["review_exchange"]["rows"])
+
+        for label, marker in (("head", json.dumps(dict(payload, head="invalid-fixture-head"))),
+                              ("base", json.dumps(dict(payload, baseSha=None))),
+                              ("outcome", json.dumps(dict(payload, outcome=None))),
+                              ("payload", '{"head":'), ("shape", json.dumps([payload]))):
+            with self.subTest(field=label):
+                malformed = dict(comment, body=f"<!-- pr-review-attempt {marker} -->")
+                for copies in ([valid, malformed], [malformed, valid]):
+                    rows = capture(copies)
+                    self.assertEqual({row["source"] for row in rows}, {"failure", "invalid"})
+                    self.assertTrue(all(row.get("retained_conflict") is True for row in rows))
+                invalid, = capture([malformed])
+                self.assertEqual(invalid["source"], "invalid")
+                self.assertFalse(invalid["scope_verified"])
+                self.assertNotIn("invalid-fixture-head", json.dumps(invalid))
+
+        malformed = dict(payload, head=None, trigger="benchmark")
+        malformed_benchmark = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(malformed)} -->")
+        self.assertEqual(capture([malformed_benchmark]), [])
+        untrusted = dict(malformed_benchmark, user={"login": "untrusted-fixture[bot]"})
+        failure, = capture([valid, untrusted])
+        self.assertEqual(failure["failure_category"], "quota")
+        self.assertFalse(failure.get("retained_conflict"))
+
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
             event("ready_for_review"), event("convert_to_draft", "2027-01-02T01:30:00Z", 6)

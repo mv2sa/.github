@@ -36,6 +36,7 @@ DISPATCH_RE = re.compile(r"^<!-- mv2sa-dispatch:(\d+):(\d+):v1:([a-z0-9-]+):([0-
 META_RE = re.compile(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$")
 WORKFLOW_PROGRESS_RE = re.compile(r"<!-- pr-review-progress (\{[^{}\n]*\}) -->\s*$")
 WORKFLOW_ATTEMPT_RE = re.compile(r"<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$")
+WORKFLOW_ATTEMPT_FOOTER_RE = re.compile(r"(?:\A|\n)<!-- pr-review-attempt[ \t]+[^\n]*-->\s*\Z")
 QUOTA_RE = re.compile(r"(?:quota|free[\s_-]*limit|billing[\s_-]*limit)", re.I)
 RATE_LIMIT_RE = re.compile(r"rate[\s_-]*limit", re.I)
 HTTP_429_RE = re.compile(r"(?:http[\s_-]*429|\b429\b)", re.I)
@@ -854,7 +855,7 @@ def _verified_comment_report_ids(
     return verified, unverified, trust_boundary
 
 
-def _workflow_marker_evidence(comments, review_bot=None):
+def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=None):
     starts, failures = [], []
     for comment in comments or []:
         if not _trusted_report_comment(comment, review_bot):
@@ -868,14 +869,14 @@ def _workflow_marker_evidence(comments, review_bot=None):
         progress = WORKFLOW_PROGRESS_RE.search(body)
         attempt = WORKFLOW_ATTEMPT_RE.search(body)
         match = progress or attempt
-        if not match:
+        if not match and invalid_attempts is None:
             continue
         try:
-            payload = json.loads(match[1])
+            payload = json.loads(match[1]) if match else None
         except (ValueError, TypeError, RecursionError):
-            continue
+            payload = None
         if not isinstance(payload, dict):
-            continue
+            payload = {}
         head = payload.get("head")
         base_sha = payload.get("baseSha")
         base_ref = _safe_ref(payload.get("base"))
@@ -883,7 +884,12 @@ def _workflow_marker_evidence(comments, review_bot=None):
             not isinstance(head, str) or not GIT_SHA_RE.fullmatch(head)
             or not isinstance(base_sha, str) or not GIT_SHA_RE.fullmatch(base_sha)
             or base_ref is None
+            or (not progress and payload.get("outcome") != "failed")
         ):
+            if invalid_attempts is not None and not progress and (attempt or WORKFLOW_ATTEMPT_FOOTER_RE.search(body)):
+                # The capture can compare this occurrence with other copies of the same comment.
+                invalid_attempts.append(dict(id=comment.get("id"), actor="custom", submitted=comment.get("created_at"),
+                                             benchmark=True if payload.get("trigger") == "benchmark" else None))
             continue
         common = dict(
             id=comment.get("id"),
@@ -911,7 +917,7 @@ def _workflow_marker_evidence(comments, review_bot=None):
                 active=active,
                 source="workflow_progress",
             ))
-        elif payload.get("outcome") == "failed":
+        else:
             failures.append(dict(
                 **common,
                 actor=login,

@@ -4488,13 +4488,15 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
             return None  # The lookup supplied no comparison, rather than a negative scope result.
         return bool(result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
 
-    _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
+    invalid_attempts = []
+    _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login, invalid_attempts=invalid_attempts)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
                  "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"],
                  "benchmark": row["trigger"] == "benchmark"}
                 for row in attempts]
     return exchange["project"](
-        evidence, failures, verify_scope, REV._positive_decision_route_valid,
+        dict(evidence, invalid=[*evidence.get("invalid", ()), *invalid_attempts]),
+        failures, verify_scope, REV._positive_decision_route_valid,
         available and not evidence["unresolvedWrappers"], has_privacy_leak,
     )
 
