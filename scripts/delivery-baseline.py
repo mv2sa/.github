@@ -1790,10 +1790,11 @@ def build_verification(
         if isinstance(req_specs, list) else []
     )
     app_bound_names = {name for name, _ in app_bound_checks}
-    unresolved_runs: dict[str, list[tuple[int | None, datetime | None]]] = {}
+    possible_app_runs: dict[str, list[tuple[int | None, int | None, datetime | None]]] = {}
 
     for cr in check_runs:
         cid = cr.get("id")
+        run_id = cid if _is_int(cid) and cid > 0 else None
         returned_head = cr.get("head_sha")
         head = returned_head or pr_head_sha
         raw_name = str(cr.get("name") or UNKNOWN)
@@ -1804,7 +1805,7 @@ def build_verification(
         if not (_is_int(reported_app_id) and reported_app_id > 0):
             reported_app_id = None
         head_verified = isinstance(returned_head, str) and bool(SHA_RE.fullmatch(returned_head))
-        app_id = reported_app_id if head_verified and _is_int(cid) and cid > 0 else None
+        app_id = reported_app_id if head_verified and run_id is not None else None
         status = str(cr.get("status") or UNKNOWN).lower()
         conclusion = str(cr.get("conclusion") or "").lower() or None
         started = parse_ts(cr.get("started_at"))
@@ -1838,10 +1839,11 @@ def build_verification(
                 cutoff_comp = None
 
         attempt_at = started or completed
+        reversed_times = started is not None and completed is not None and completed < started
         if (raw_name in app_bound_names and (not head_verified or returned_head == pr_head_sha)
-                and (cutoff_dt is None or started is None or started <= cutoff_dt)
-                and (app_id is None or attempt_at is None or at_cutoff is False)):
-            unresolved_runs.setdefault(raw_name, []).append((reported_app_id, attempt_at))
+                and (cutoff_dt is None or reversed_times or started is None or started <= cutoff_dt)):
+            latest_start = None if reversed_times else attempt_at
+            possible_app_runs.setdefault(raw_name, []).append((run_id, reported_app_id, latest_start))
 
         ref_entry = {
             "source": "check_run",
@@ -1900,14 +1902,19 @@ def build_verification(
                 if prev_app is None or att["order_key"] >= prev_app["order_key"]:
                     effective_final_by_name_app[(raw_name, app_key)] = att
 
-    # An ambiguous run may supersede a dated pass, but cannot supply a result itself.
+    # Compare every possible competitor, including exact runs. A completion with no
+    # start is only an upper bound on that run's start, not a way to order the winner.
     for name, app_id in app_bound_checks:
         effective = effective_final_by_name_app.get((name, app_id))
         if effective is None:
             continue
-        effective_at = effective["started_dt"] or effective["completed_dt"]
-        if any((publisher is None or publisher == app_id) and (at is None or at >= effective_at)
-               for publisher, at in unresolved_runs.get(name, [])):
+        start, completion = effective["started_dt"], effective["completed_dt"]
+        uncertain_order = any(
+            other_id != effective["id"] and (publisher is None or publisher == app_id)
+            and (start is None or latest_start is None or latest_start >= start)
+            for other_id, publisher, latest_start in possible_app_runs.get(name, [])
+        )
+        if completion is None or (start is not None and completion < start) or uncertain_order:
             effective_final_by_name_app.pop((name, app_id))
 
     for (head, raw_name), (_k, entry) in effective_check_runs_by_head.items():

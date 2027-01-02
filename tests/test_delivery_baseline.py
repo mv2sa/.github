@@ -2573,18 +2573,38 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
             ({"id": None}, "partial"),
             ({"app": {"slug": "github-actions"}}, "partial"),
             ({"started_at": None, "completed_at": None}, "partial"),
+            ({"started_at": None, "completed_at": "2026-01-01T11:02:00Z"}, "partial"),
+            ({"started_at": "2026-01-01T11:02:00Z", "completed_at": "2026-01-01T10:22:00Z"}, "partial"),
+            ({"started_at": matched_run["started_at"]}, "partial"),
             ({"head_sha": H1}, "verified_against_current_policy"),
             ({"head_sha": None, "app": {"id": 42, "slug": "github-actions"}}, "verified_against_current_policy"),
+            ({"started_at": None, "completed_at": "2026-01-01T10:22:00Z"}, "verified_against_current_policy"),
             ({"head_sha": None, "started_at": "2026-01-01T10:20:00Z",
               "completed_at": "2026-01-01T10:22:00Z"}, "verified_against_current_policy"),
             ({"head_sha": None, "started_at": "2026-01-01T11:01:00Z",
               "completed_at": "2026-01-01T11:02:00Z"}, "verified_against_current_policy"),
         ):
             with self.subTest(changes=changes):
-                runs.append(dict(rerun, **changes))
+                snapshot["check_runs"] = runs + [dict(rerun, **changes)]
                 verification = db.build_from_snapshot(snapshot)["verification"]
                 self.assertEqual(verification["required_checks_coverage"], expected)
-                runs.pop()
+
+        # A completion time does not order a pass against an overlapping failure.
+        end_only_pass = dict(matched_run, started_at=None, completed_at="2026-01-01T10:53:00Z")
+        for failure_head in (None, H2):
+            for failure_id in (7001, 9001):
+                failure = dict(rerun, id=failure_id, head_sha=failure_head)
+                for attempts in ([end_only_pass, failure], [failure, end_only_pass]):
+                    with self.subTest(failure_head=failure_head, failure_id=failure_id, first=attempts[0]["id"]):
+                        snapshot["check_runs"] = runs[:-1] + attempts
+                        verification = db.build_from_snapshot(snapshot)["verification"]
+                        self.assertEqual(verification["required_checks_coverage"], "partial")
+
+        # A distinct App or head cannot supersede the only applicable check.
+        for unrelated in (dict(rerun, head_sha=H1), dict(rerun, app={"id": 42, "slug": "github-actions"})):
+            snapshot["check_runs"] = runs[:-1] + [end_only_pass, unrelated]
+            verification = db.build_from_snapshot(snapshot)["verification"]
+            self.assertEqual(verification["required_checks_coverage"], "verified_against_current_policy")
 
     def test_correction_wait_is_partial_when_app_binding_is_from_after_merge(self):
         snapshot = _full_snapshot(with_agent_spans=True)
