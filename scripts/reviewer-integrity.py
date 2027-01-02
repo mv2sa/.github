@@ -36,7 +36,6 @@ DISPATCH_RE = re.compile(r"^<!-- mv2sa-dispatch:(\d+):(\d+):v1:([a-z0-9-]+):([0-
 META_RE = re.compile(r"<!-- pr-review-(meta|advisory) (\{[^\n]*\}) -->\s*$")
 WORKFLOW_PROGRESS_RE = re.compile(r"<!-- pr-review-progress (\{[^{}\n]*\}) -->\s*$")
 WORKFLOW_ATTEMPT_RE = re.compile(r"<!-- pr-review-attempt (\{[^{}\n]*\}) -->\s*$")
-WORKFLOW_ATTEMPT_FOOTER_RE = re.compile(r"(?:\A|\n)<!-- pr-review-attempt[ \t]+[^\n]*-->\s*\Z")
 QUOTA_RE = re.compile(r"(?:quota|free[\s_-]*limit|billing[\s_-]*limit)", re.I)
 RATE_LIMIT_RE = re.compile(r"rate[\s_-]*limit", re.I)
 HTTP_429_RE = re.compile(r"(?:http[\s_-]*429|\b429\b)", re.I)
@@ -855,6 +854,16 @@ def _verified_comment_report_ids(
     return verified, unverified, trust_boundary
 
 
+def _is_workflow_attempt_footer(body):
+    body = body.rstrip()
+    if not body.endswith("-->"):
+        return False
+    # Inspect the last comment only, without crossing an earlier closing delimiter.
+    terminal = body[:-3].rsplit("-->", 1)[-1]
+    _, opening, marker = terminal.partition("<!--")
+    return bool(opening and marker.split(maxsplit=1)[:1] == ["pr-review-attempt"])
+
+
 def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=None):
     starts, failures = [], []
     for comment in comments or []:
@@ -880,13 +889,17 @@ def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=Non
         head = payload.get("head")
         base_sha = payload.get("baseSha")
         base_ref = _safe_ref(payload.get("base"))
+        identity = {}
+        if invalid_attempts is not None and attempt:
+            identity = {key: payload[key] for key in ("commentId", "dispatchId", "runId") if key in payload}
         if (
             not isinstance(head, str) or not GIT_SHA_RE.fullmatch(head)
             or not isinstance(base_sha, str) or not GIT_SHA_RE.fullmatch(base_sha)
             or base_ref is None
             or (not progress and payload.get("outcome") != "failed")
+            or any(type(value) is not int or value < 0 for value in identity.values())
         ):
-            if invalid_attempts is not None and not progress and (attempt or WORKFLOW_ATTEMPT_FOOTER_RE.search(body)):
+            if invalid_attempts is not None and not progress and (attempt or _is_workflow_attempt_footer(body)):
                 # The capture can compare this occurrence with other copies of the same comment.
                 invalid_attempts.append(dict(id=comment.get("id"), actor="custom", submitted=comment.get("created_at"),
                                              benchmark=True if payload.get("trigger") == "benchmark" else None))
@@ -918,6 +931,10 @@ def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=Non
                 source="workflow_progress",
             ))
         else:
+            claim_digest = None
+            if identity:
+                canonical = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("ascii")
+                claim_digest = hashlib.sha256(canonical).hexdigest()
             failures.append(dict(
                 **common,
                 actor=login,
@@ -926,6 +943,7 @@ def _workflow_marker_evidence(comments, review_bot=None, *, invalid_attempts=Non
                     payload.get("failureCategory") or "failure"
                 ),
                 source="workflow_attempt",
+                **({"claimDigest": claim_digest} if claim_digest is not None else {}),
             ))
     return starts, failures
 

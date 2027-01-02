@@ -4492,7 +4492,7 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
     _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login, invalid_attempts=invalid_attempts)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
                  "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"],
-                 "benchmark": row["trigger"] == "benchmark"}
+                 "benchmark": row["trigger"] == "benchmark", "claimDigest": row.get("claimDigest")}
                 for row in attempts]
     return exchange["project"](
         dict(evidence, invalid=[*evidence.get("invalid", ()), *invalid_attempts]),

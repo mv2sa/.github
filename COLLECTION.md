@@ -99,7 +99,8 @@ normalized contradiction and the earlier evidence. A later read that omits the c
 not proof of resolution; the collector does not automatically clear this quarantine.
 
 Within a capture, malformed workflow attempts from trusted, unedited comments remain unresolved
-so another copy of the same comment cannot establish a definite failure.
+so another copy of the same comment cannot establish a definite failure. The projection retains a
+fingerprint of workflow request, dispatch, and run identifiers to detect disagreements.
 
 ## Collection health (2.8)
 

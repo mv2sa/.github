@@ -249,6 +249,7 @@ class CollectorTests(unittest.TestCase):
         for label, marker in (("head", json.dumps(dict(payload, head="invalid-fixture-head"))),
                               ("base", json.dumps(dict(payload, baseSha=None))),
                               ("outcome", json.dumps(dict(payload, outcome=None))),
+                              ("run", json.dumps(dict(payload, runId="invalid-fixture-run"))),
                               ("payload", '{"head":'), ("shape", json.dumps([payload]))):
             with self.subTest(field=label):
                 malformed = dict(comment, body=f"<!-- pr-review-attempt {marker} -->")
@@ -268,6 +269,47 @@ class CollectorTests(unittest.TestCase):
         failure, = capture([valid, untrusted])
         self.assertEqual(failure["failure_category"], "quota")
         self.assertFalse(failure.get("retained_conflict"))
+
+        for marker in ('inline <!-- pr-review-attempt [] -->',
+                       '<!-- pr-review-attempt {\n"outcome": "failed"\n} -->',
+                       '<!-- pr-review-attempt ["<!-- fixture text"] -->'):
+            with self.subTest(footer=marker):
+                copies = capture([valid, dict(comment, body=marker)])
+                self.assertEqual({row["source"] for row in copies}, {"failure", "invalid"})
+                self.assertTrue(all(row.get("retained_conflict") is True for row in copies))
+
+        for marker in ('<!-- pr-review-attempt [] -->\n<!-- other fixture footer -->',
+                       '<!-- other footer quoting <!-- pr-review-attempt [] -->'):
+            failure, = capture([valid, dict(comment, body=marker)])
+            self.assertEqual(failure["source"], "failure")
+            self.assertFalse(failure.get("retained_conflict"))
+
+    def test_workflow_attempt_identity_disagreement_is_unresolved(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota",
+                   "commentId": 100001, "dispatchId": 100002, "runId": 100003}
+        comment = hosted_review(50, H1, READY, "approved")
+        production_rows = C.BASE._review_evidence_module("observation-review-evidence")["production_rows"]
+
+        def claim(fields):
+            return dict(comment, body=f"<!-- pr-review-attempt {json.dumps(fields)} -->")
+
+        def capture(comments):
+            sample = record(comments=comments, review_bot="spell-decomposer[bot]")
+            return production_rows(sample["collection_evidence"]["review_exchange"]["rows"])
+
+        original = claim(payload)
+        for key in ("commentId", "dispatchId", "runId"):
+            with self.subTest(identity=key):
+                changed = claim(dict(payload, **{key: 100004}))
+                for copies in ([original, changed], [changed, original]):
+                    rows = capture(copies)
+                    self.assertEqual(len(rows), 2)
+                    self.assertTrue(all(row.get("retained_conflict") is True for row in rows))
+                    self.assertTrue(all(key not in row for row in rows))
+
+        rows = capture([original, claim(dict(reversed(list(payload.items()))))])
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(any(row.get("retained_conflict") for row in rows))
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
