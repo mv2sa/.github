@@ -2490,6 +2490,60 @@ class DeliveryTimingAndOverheadTests(unittest.TestCase):
         # Readiness waits for required CodeRabbit completion at 10:40 -> merge_wait = 1200s (not 1500s from 10:35).
         self.assertEqual(rec_skip["timing"]["timeline_partition"]["merge_wait"]["seconds"], 1200)
 
+    def test_numeric_required_check_app_uses_cutoff_runs_on_the_returned_head(self):
+        snapshot = _full_snapshot(with_agent_spans=True)
+        required = {"context": "Validate", "app_id": 41}
+        snapshot["inventory"]["repositories"][0]["required_checks"] = {
+            "status": "known", "contexts": ["Validate"], "checks": [required],
+        }
+        matched_run = dict(snapshot["check_runs"][-1], app={"id": 41, "slug": "github-actions"})
+        snapshot["check_runs"][-1] = matched_run
+        record = db.build_from_snapshot(snapshot)
+        self.assertEqual(record["verification"]["required_checks_coverage"], "verified")
+        self.assertFalse(record["incomplete"])
+        self.assertEqual(record["policy"]["required_check_app_ids"], [required])
+        check_ref = next(row for row in record["verification"]["refs"] if row["id"] == matched_run["id"])
+        self.assertEqual(check_ref["app_id"], 41)
+
+        other_app = dict(matched_run, id=9001, app={"id": 42, "slug": "github-actions"}, conclusion="failure",
+                         started_at="2026-01-01T10:52:00Z", completed_at="2026-01-01T10:54:00Z")
+        snapshot["check_runs"].append(other_app)
+        mixed = db.build_from_snapshot(snapshot)
+        self.assertEqual(mixed["verification"]["required_checks_coverage"], "verified")
+        for bucket in ("correction_wait", "merge_wait"):
+            self.assertEqual(mixed["timing"]["category_totals"][bucket], record["timing"]["category_totals"][bucket])
+        snapshot["check_runs"].pop()
+
+        for changes in ({"app": {"slug": "github-actions"}}, {"app": {"id": 42, "slug": "github-actions"}},
+                        {"head_sha": None}, {"head_sha": H1}, {"started_at": "2026-01-01T11:01:00Z",
+                                                             "completed_at": "2026-01-01T11:02:00Z"}):
+            with self.subTest(changes=changes):
+                snapshot["check_runs"][-1] = dict(matched_run, **changes)
+                partial = db.build_from_snapshot(snapshot)
+                self.assertEqual(partial["verification"]["required_checks_coverage"], "partial")
+                self.assertTrue(partial["incomplete"])
+
+        # A run finishing later is still known to be in progress at the cutoff.
+        snapshot["check_runs"][-1] = dict(matched_run, completed_at="2026-01-01T11:01:00Z")
+        pending = db.build_from_snapshot(snapshot)
+        self.assertEqual(pending["verification"]["required_checks_coverage"], "partial")
+        pending_ref = next(row for row in pending["verification"]["refs"] if row["id"] == matched_run["id"])
+        self.assertEqual(pending_ref["at_merge_status"], "in_progress")
+
+        snapshot["check_runs"][-1] = matched_run
+        snapshot["inventory"]["generated_at"] = "2026-01-05T00:00:00Z"
+        post_cutoff = db.build_from_snapshot(snapshot)
+        self.assertEqual(post_cutoff["verification"]["required_checks_coverage"], "verified_against_current_policy")
+        self.assertTrue(post_cutoff["incomplete"])
+
+        # A same-name status exposes a creator account ID, never the required GitHub App ID.
+        snapshot["statuses"].append({
+            "id": 9002, "context": "Validate", "state": "success", "created_at": "2026-01-01T10:34:00Z",
+            "creator": {"id": 41, "login": "github-actions[bot]"},
+        })
+        verification = db.build_from_snapshot(snapshot)["verification"]
+        self.assertEqual(verification["required_checks_coverage"], "partial")
+
     def test_r4_p1_6_missing_revision_coverage_propagates_to_incomplete_and_dependent_buckets(self):
         # Complete snapshot with H1+H2, final head checked, but checked_revisions omits H1 -> incomplete: True!
         snap = _full_snapshot(with_agent_spans=True)

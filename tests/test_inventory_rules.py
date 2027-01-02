@@ -842,7 +842,7 @@ class InventoryRulesTests(unittest.TestCase):
                     "parameters": {
                         "strict_required_status_checks_policy": True,
                         "do_not_enforce_on_create": True,
-                        "required_status_checks": [{"context": "check-a"}],
+                        "required_status_checks": [{"context": "check-a", "integration_id": 41}],
                     },
                 },
                 {
@@ -851,7 +851,10 @@ class InventoryRulesTests(unittest.TestCase):
                     "parameters": {
                         "strict_required_status_checks_policy": False,
                         "do_not_enforce_on_create": False,
-                        "required_status_checks": [{"context": "check-b"}],
+                        "required_status_checks": [
+                            {"context": "check-a", "integration_id": 42},
+                            {"context": "check-b", "integration_id": True},
+                        ],
                     },
                 },
                 {
@@ -876,7 +879,11 @@ class InventoryRulesTests(unittest.TestCase):
                 "102": {"id": 102, "bypass_actors": [], "conditions": {}},
             },
             "branch_protection": {
-                "required_status_checks": {"strict": True, "contexts": ["classic-ci"]},
+                "required_status_checks": {
+                    "strict": True,
+                    "contexts": ["classic-ci", "check-b"],
+                    "checks": [{"context": "classic-ci", "app_id": 43}, {"context": "check-b", "app_id": -1}],
+                },
                 "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": False},
                 "enforce_admins": {"enabled": True},
             },
@@ -890,7 +897,10 @@ class InventoryRulesTests(unittest.TestCase):
         }
         snap["repos"]["acme/generic-404"] = {
             "meta": _make_repo_meta("generic-404"),
-            "branch_rules": [],
+            "branch_rules": [{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "check-c", "integration_id": 44}]},
+            }],
             "rulesets": [],
             "branch_protection": {"__error__": {"status": 404, "message": "Not Found"}},
             "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
@@ -915,6 +925,12 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertTrue(multi["required_checks"]["strict_policy"])
         self.assertFalse(multi["required_checks"]["do_not_enforce_on_create"])
         self.assertEqual(multi["required_checks"]["contexts"], ["check-a", "check-b", "classic-ci"])
+        self.assertEqual(multi["required_checks"]["checks"], [
+            {"context": "check-a", "app_id": 41},
+            {"context": "check-a", "app_id": 42},
+            {"context": "check-b"},
+            {"context": "classic-ci", "app_id": 43},
+        ])
         self.assertTrue(multi["copilot"]["ruleset_rule"]["review_on_push"])
         md = inv.format_markdown(res)
         self.assertIn("Org rule, Repo rule, classic", md)
@@ -925,6 +941,7 @@ class InventoryRulesTests(unittest.TestCase):
         self.assertEqual(g404["branch_rules"]["effective_rules"], "unknown")
         self.assertEqual(g404["branch_rules"]["status"], "unknown")
         self.assertEqual(g404["required_checks"]["status"], "unknown")
+        self.assertEqual(g404["required_checks"]["checks"], [{"context": "check-c", "app_id": 44}])
 
     def test_multi_caller_ranking_prefers_active_over_unknown_or_disabled(self):
         snap = _sanitized_snapshot()

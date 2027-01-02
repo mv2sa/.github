@@ -1469,7 +1469,7 @@ def _collect_branch_rules_and_checks(
         )
 
     classic_protection: dict[str, Any]
-    classic_contexts: list[str] = []
+    check_app_ids: dict[str, set[int | None]] = {}
     classic_strict: bool | None = None
     classic_pr_configured = False
     classic_review_count: int | None = None
@@ -1483,12 +1483,16 @@ def _collect_branch_rules_and_checks(
         rsc = pdata.get("required_status_checks")
         if isinstance(rsc, dict):
             classic_strict = bool(rsc.get("strict"))
-            for ctx in rsc.get("contexts") or []:
-                if isinstance(ctx, str) and ctx:
-                    classic_contexts.append(ctx)
             for chk in rsc.get("checks") or []:
                 if isinstance(chk, dict) and isinstance(chk.get("context"), str) and chk["context"]:
-                    classic_contexts.append(chk["context"])
+                    app_id = chk.get("app_id")
+                    check_app_ids.setdefault(chk["context"], set()).add(
+                        app_id if type(app_id) is int and app_id > 0 else None
+                    )
+            # Classic protection mirrors its structured checks in this legacy name list.
+            for ctx in rsc.get("contexts") or []:
+                if isinstance(ctx, str) and ctx:
+                    check_app_ids.setdefault(ctx, {None})
         pr_reviews = pdata.get("required_pull_request_reviews")
         if isinstance(pr_reviews, dict):
             classic_pr_configured = True
@@ -1539,7 +1543,6 @@ def _collect_branch_rules_and_checks(
         )
 
     effective_summary: dict[str, Any] = {}
-    ruleset_contexts: list[str] = []
     ruleset_strict: bool | None = None
     ruleset_do_not_enforce_on_create: bool | None = None
     copilot_rule: dict[str, Any]
@@ -1565,7 +1568,10 @@ def _collect_branch_rules_and_checks(
                     dne_vals.append(bool(params.get("do_not_enforce_on_create")))
                 for item in params.get("required_status_checks") or []:
                     if isinstance(item, dict) and isinstance(item.get("context"), str) and item["context"]:
-                        ruleset_contexts.append(item["context"])
+                        app_id = item.get("integration_id")
+                        check_app_ids.setdefault(item["context"], set()).add(
+                            app_id if type(app_id) is int and app_id > 0 else None
+                        )
         if strict_vals:
             ruleset_strict = any(strict_vals)
         if dne_vals:
@@ -1654,7 +1660,7 @@ def _collect_branch_rules_and_checks(
         }
 
     if both_sources_known:
-        all_contexts = sorted(set(ruleset_contexts) | set(classic_contexts))
+        all_contexts = sorted(check_app_ids)
         strict_policy = bool(ruleset_strict) or bool(classic_strict)
         required_checks = {
             "status": "known",
@@ -1677,6 +1683,15 @@ def _collect_branch_rules_and_checks(
             "requires_pr_provenance": "unknown",
         }
         protected = "unknown"
+
+    # Keep distinct requirements for a shared context. A readable source can expose an
+    # App ID even when incomplete policy reads preclude using it for verification.
+    if any(apps - {None} for apps in check_app_ids.values()):
+        required_checks["checks"] = [
+            {"context": context} if app_id is None else {"context": context, "app_id": app_id}
+            for context, apps in sorted(check_app_ids.items())
+            for app_id in sorted(apps, key=lambda value: value or 0)
+        ]
 
     branch_rules_known = both_sources_known and rulesets_status == "known"
     branch_rules_reason = (
