@@ -1116,6 +1116,7 @@ jobs:
             const prNumber = Number(process.env.PR_NUMBER);
             const issue = { owner, repo, issue_number: prNumber };
             const { REVIEW_HEAD_SHA: head, BASE_SHA: baseSha, BASE_REF: base, TRIGGER: trigger } = process.env;
+            const commentId = Number(process.env.COMMENT_ID || 0);
             if (process.env.PIN_INCOMPLETE === "true") {
               // No pin was retained. Record the discovery snapshot only if it is still live.
               if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !head || !baseSha || !base) return;
@@ -1123,7 +1124,9 @@ jobs:
               if (pr.state !== "open" || pr.draft || pr.head.sha !== head ||
                   pr.base.sha !== baseSha || pr.base.ref !== base) return;
             }
-            if (["copilot_fallback", "benchmark"].includes(trigger)) {
+            const automatic = ["copilot_fallback", "benchmark"].includes(trigger);
+            const manualComment = trigger === "manual" && Number.isSafeInteger(commentId) && commentId > 0;
+            if (automatic || manualComment) {
               // This recovery step also runs when the dispatch helper could not
               // load. Check under the same PR lock as verdict publication.
               const trustedBots = new Set(["github-actions[bot]", String(process.env.REVIEW_BOT_LOGIN || "").trim()].filter(Boolean));
@@ -1131,6 +1134,27 @@ jobs:
               const recorded = comments.some(comment => {
                 if (!trustedBots.has(comment.user?.login)) return false;
                 const text = String(comment.body || "").replace(/\r\n/g, "\n");
+                if (manualComment) {
+                  // Match the worker's request watermark, not its comparison fence.
+                  const attempt = text.match(/<!-- pr-review-attempt (\{[^\n]*\}) -->\s*$/);
+                  if (attempt) {
+                    try {
+                      return Number(JSON.parse(attempt[1]).commentId || 0) >= commentId;
+                    } catch {
+                      return false;
+                    }
+                  }
+                  const provenance = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/);
+                  if (provenance) {
+                    try {
+                      const handledId = Number(JSON.parse(provenance[1]).handled_comment_id || 0);
+                      if (handledId > 0) return handledId >= commentId;
+                    } catch {
+                      // Fall back to the trusted verdict's comment ID as the worker does.
+                    }
+                  }
+                  return comment.id > commentId && /<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/.test(text);
+                }
                 const marker = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
                 if (!marker) return false;
                 try {
@@ -1151,7 +1175,7 @@ jobs:
               base,
               baseSha,
               trigger,
-              commentId: Number(process.env.COMMENT_ID || 0),
+              commentId,
               outcome: "failed",
               status: "INCOMPLETE",
               ...(process.env.RECEIPT_ID ? { dispatchId: Number(process.env.RECEIPT_ID), runId: context.runId } : {}),

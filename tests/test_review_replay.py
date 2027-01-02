@@ -856,6 +856,38 @@ class ReviewReplayTests(unittest.TestCase):
         self.assertEqual([e[0] for e in self.effects(result)], ["comment"])
         self.assertIn(f'"commentId":{command}', replay.state["comments"][-1]["body"])
 
+    def test_late_manual_failure_cannot_supersede_a_handled_request(self):
+        replay = Replay()
+        older = replay.request()
+        command = replay.request()
+        [selected] = replay.scan()
+        self.assertEqual((selected["trigger"], selected["comment_id"]), ("manual", command))
+        published = replay.publish(pin_values(replay), comment_id=command, via_app=True, publisher=APP)
+        self.assertEqual([e[0] for e in self.effects(published)], ["comment", "dispatch"])
+        completed = deepcopy(replay.state)
+
+        for reporter in ("gate_failure", "review_failure"):
+            for request_id in (older, command):
+                with self.subTest(reporter=reporter, request_id=request_id):
+                    replay.state = deepcopy(completed)
+                    env = self.gate_failure_env({**selected, "comment_id": request_id})
+                    if reporter == "review_failure":
+                        env.update(GATE_FAILED="false", PIN_INCOMPLETE="false")
+                    result = replay.step(reporter, env=env, publisher=APP, caller_repo=".github")
+                    self.assertEqual(self.effects(result), [])
+                    self.assertEqual(replay.state, completed)
+
+        replay.state = deepcopy(completed)
+        fresh = replay.request()
+        [replacement] = replay.scan()
+        self.assertEqual(replacement["comment_id"], fresh)
+        env = self.gate_failure_env(replacement)
+        failure = replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github")
+        self.assertEqual([e[0] for e in self.effects(failure)], ["comment"])
+        self.assertIn(f'"commentId":{fresh}', replay.state["comments"][-1]["body"])
+        self.assertEqual(self.effects(replay.step("gate_failure", env=env, publisher=APP, caller_repo=".github")), [])
+        self.assertEqual(replay.scan(), [])
+
     def test_silent_later_push_is_not_a_missed_first_ready_review(self):
         replay = Replay()
         replay.advance(1800)

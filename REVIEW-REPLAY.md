@@ -220,7 +220,9 @@ The attempt report records a failed workflow, without asserting inference,
 review coverage or approval. Gate failure reports now queue with the review
 worker's publication. Before writing an automatic failure, both check for a
 trusted verdict or attempt on that comparison while holding the same PR lock.
-The recovery check works even when the dispatch helper could not load.
+For comment-triggered manual requests, they check the handled request ID, so a
+queued duplicate cannot supersede a verdict and a new comment still requests
+a review. These checks work even when the dispatch helper could not load.
 
 ### Supported sequencing and rollback
 
