@@ -39,6 +39,8 @@ JOB_IF_FALSE_RE = re.compile(r"^\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.IGNO
 PATH_LEAK_RE = re.compile(r"(?:/Users/|/home/|[A-Za-z]:\\)[^\s\"']+")
 TOKEN_LEAK_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
 
+CheckAppObservation = tuple[str, str, str, int, str]
+
 # Canonical defaults from .github/workflows/pr-intake.yml and pr-review.yml.
 PR_INTAKE_DEFAULTS: dict[str, Any] = {
     "require-issue": True,
@@ -1406,7 +1408,14 @@ def _collect_branch_rules_and_checks(
     slug: str,
     default_branch: str,
     unknowns: list[dict[str, Any]],
+    *,
+    check_app_observations: set[CheckAppObservation] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    def observe_app(context: str, app_id: Any, source: str) -> None:
+        if (check_app_observations is not None and type(app_id) is int and app_id > 0
+                and not (TOKEN_LEAK_RE.search(context) or PATH_LEAK_RE.search(context))):
+            check_app_observations.add((slug, default_branch, context, app_id, source))
+
     rules_res = client.get_branch_rules(slug, default_branch)
     rulesets_res = client.list_rulesets(slug)
     prot_res = client.get_branch_protection(slug, default_branch)
@@ -1489,6 +1498,7 @@ def _collect_branch_rules_and_checks(
             for chk in rsc.get("checks") or []:
                 if isinstance(chk, dict) and isinstance(chk.get("context"), str) and chk["context"]:
                     classic_contexts.append(chk["context"])
+                    observe_app(chk["context"], chk.get("app_id"), "classic_protection")
         pr_reviews = pdata.get("required_pull_request_reviews")
         if isinstance(pr_reviews, dict):
             classic_pr_configured = True
@@ -1566,6 +1576,7 @@ def _collect_branch_rules_and_checks(
                 for item in params.get("required_status_checks") or []:
                     if isinstance(item, dict) and isinstance(item.get("context"), str) and item["context"]:
                         ruleset_contexts.append(item["context"])
+                        observe_app(item["context"], item.get("integration_id"), "ruleset")
         if strict_vals:
             ruleset_strict = any(strict_vals)
         if dne_vals:
@@ -2189,6 +2200,8 @@ def inventory_repository(
     source_head_sha: str | None,
     central_config: dict[str, Any],
     workflow_info: dict[str, Any] | None = None,
+    *,
+    check_app_observations: set[CheckAppObservation] | None = None,
 ) -> dict[str, Any]:
     slug = str(repo_meta.get("full_name") or f"{owner}/{repo_meta.get('name', '')}")
     default_branch = str(repo_meta.get("default_branch") or "main")
@@ -2226,7 +2239,7 @@ def inventory_repository(
         participating = False
 
     branch_rules, required_checks, copilot_rule = _collect_branch_rules_and_checks(
-        client, slug, default_branch, unknowns
+        client, slug, default_branch, unknowns, check_app_observations=check_app_observations
     )
     copilot_files, vendor_info = _inspect_repo_files(client, slug, default_branch, unknowns)
     actions_perms = _collect_actions_permissions(client, slug, unknowns)
@@ -2416,6 +2429,7 @@ def collect_inventory(
 ) -> dict[str, Any]:
     central_config, source_head_sha = collect_central_review_config(client, owner)
     records: list[dict[str, Any]] = []
+    check_app_observations: set[CheckAppObservation] = set()
     skipped_counts = {
         "archived": 0,
         "fork": 0,
@@ -2442,7 +2456,10 @@ def collect_inventory(
             if _is_confirmed_public(meta):
                 public_slugs.add(str(meta.get("full_name") or slug).lower())
             records.append(
-                inventory_repository(client, meta, owner, source_head_sha, central_config)
+                inventory_repository(
+                    client, meta, owner, source_head_sha, central_config,
+                    check_app_observations=check_app_observations,
+                )
             )
     else:
         list_res = client.list_owner_repos(owner)
@@ -2516,6 +2533,7 @@ def collect_inventory(
                     source_head_sha,
                     central_config,
                     workflow_info=wf_info,
+                    check_app_observations=check_app_observations,
                 )
             )
 
@@ -2539,7 +2557,7 @@ def collect_inventory(
         "skipped": skipped_counts,
     }
 
-    return {
+    inventory = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": generated_at
         or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -2551,6 +2569,13 @@ def collect_inventory(
         "repositories": records,
         "discovery_unknowns": discovery_unknowns,
     }
+    # Keep capture metadata out of the per-repository policy records and their digests.
+    if check_app_observations:
+        inventory["required_check_app_observations"] = [
+            {"repo": repo, "base_ref": base_ref, "context": context, "app_id": app_id, "source": source}
+            for repo, base_ref, context, app_id, source in sorted(check_app_observations)
+        ]
+    return inventory
 
 
 def _fmt_copilot(repo: dict[str, Any]) -> str:

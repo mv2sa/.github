@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from copy import deepcopy
 import importlib.util
 import io
 import json
@@ -487,6 +488,14 @@ class InventoryRulesTests(unittest.TestCase):
         snap["repos"]["acme/.github"]["actions_variables"].append(
             {"name": "CENTRAL_REVIEW_REPOS", "value": "app-strict,private-research"}
         )
+        for repo, app_id in (("app-strict", 41), ("private-research", 99)):
+            snap["repos"][f"acme/{repo}"]["branch_rules"] = [{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "Validate", "integration_id": app_id}]},
+            }]
+        expected_observations = [
+            {"repo": "acme/app-strict", "base_ref": "main", "context": "Validate", "app_id": 41, "source": "ruleset"},
+        ]
         client = inv.SnapshotClient(snap)
 
         # Discovery mode
@@ -497,6 +506,7 @@ class InventoryRulesTests(unittest.TestCase):
             generated_at="2026-12-30T00:00:00Z",
         )
         self.assertNotIn("private-research", json.dumps(disc))
+        self.assertEqual(disc["required_check_app_observations"], expected_observations)
         self.assertNotIn("non-participating", json.dumps(disc))
         self.assertEqual(disc["central_review"]["allow_repos"], ["acme/app-strict"])
         self.assertEqual(disc["central_review"]["exclude_repos"], ["acme/excluded-pub"])
@@ -522,6 +532,7 @@ class InventoryRulesTests(unittest.TestCase):
         raw_out = stdout.getvalue()
         self.assertNotIn("private-research", raw_out)
         parsed = json.loads(raw_out)
+        self.assertEqual(parsed["required_check_app_observations"], expected_observations)
         self.assertEqual(parsed["scope"], "public-participating")
         self.assertEqual(parsed["selection"], "explicit")
         self.assertEqual([r["repo"] for r in parsed["repositories"]], ["acme/app-strict"])
@@ -842,7 +853,7 @@ class InventoryRulesTests(unittest.TestCase):
                     "parameters": {
                         "strict_required_status_checks_policy": True,
                         "do_not_enforce_on_create": True,
-                        "required_status_checks": [{"context": "check-a"}],
+                        "required_status_checks": [{"context": "check-a", "integration_id": 41}],
                     },
                 },
                 {
@@ -851,7 +862,12 @@ class InventoryRulesTests(unittest.TestCase):
                     "parameters": {
                         "strict_required_status_checks_policy": False,
                         "do_not_enforce_on_create": False,
-                        "required_status_checks": [{"context": "check-b"}],
+                        "required_status_checks": [
+                            {"context": "check-a", "integration_id": 41},
+                            {"context": "check-a", "integration_id": 42},
+                            {"context": "check-b", "integration_id": True},
+                            {"context": "check-b", "integration_id": "42"},
+                        ],
                     },
                 },
                 {
@@ -876,7 +892,11 @@ class InventoryRulesTests(unittest.TestCase):
                 "102": {"id": 102, "bypass_actors": [], "conditions": {}},
             },
             "branch_protection": {
-                "required_status_checks": {"strict": True, "contexts": ["classic-ci"]},
+                "required_status_checks": {
+                    "strict": True,
+                    "contexts": ["classic-ci"],
+                    "checks": [{"context": "classic-ci", "app_id": 43}, {"context": "classic-ci", "app_id": -1}],
+                },
                 "required_pull_request_reviews": {"required_approving_review_count": 1, "dismiss_stale_reviews": False},
                 "enforce_admins": {"enabled": True},
             },
@@ -890,7 +910,13 @@ class InventoryRulesTests(unittest.TestCase):
         }
         snap["repos"]["acme/generic-404"] = {
             "meta": _make_repo_meta("generic-404"),
-            "branch_rules": [],
+            "branch_rules": [{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [
+                    {"context": "check-c", "integration_id": 44},
+                    {"context": "gh" + "p_" + "X" * 32, "integration_id": 45},
+                ]},
+            }],
             "rulesets": [],
             "branch_protection": {"__error__": {"status": 404, "message": "Not Found"}},
             "actions_permissions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": False},
@@ -902,8 +928,26 @@ class InventoryRulesTests(unittest.TestCase):
             "files": {},
         }
 
-        client = inv.SnapshotClient(snap)
-        res = inv.collect_inventory(client, owner="acme", repos=["acme/multi-rules", "acme/generic-404"])
+        repos = ["acme/multi-rules", "acme/generic-404"]
+        without_ids = deepcopy(snap)
+        for slug in repos:
+            fixture = without_ids["repos"][slug]
+            for rule in fixture["branch_rules"]:
+                for check in rule["parameters"].get("required_status_checks", []):
+                    check.pop("integration_id", None)
+            for check in fixture["branch_protection"].get("required_status_checks", {}).get("checks", []):
+                check.pop("app_id", None)
+        legacy = inv.collect_inventory(inv.SnapshotClient(without_ids), owner="acme", repos=repos)
+        res = inv.collect_inventory(inv.SnapshotClient(snap), owner="acme", repos=repos)
+        self.assertNotIn("required_check_app_observations", legacy)
+        self.assertEqual(res["repositories"], legacy["repositories"])
+        self.assertEqual(res["required_check_app_observations"], [
+            {"repo": "acme/generic-404", "base_ref": "main", "context": "check-c", "app_id": 44, "source": "ruleset"},
+            {"repo": "acme/multi-rules", "base_ref": "main", "context": "check-a", "app_id": 41, "source": "ruleset"},
+            {"repo": "acme/multi-rules", "base_ref": "main", "context": "check-a", "app_id": 42, "source": "ruleset"},
+            {"repo": "acme/multi-rules", "base_ref": "main", "context": "classic-ci", "app_id": 43,
+             "source": "classic_protection"},
+        ])
         by_repo = {r["repo"]: r for r in res["repositories"]}
 
         multi = by_repo["acme/multi-rules"]
