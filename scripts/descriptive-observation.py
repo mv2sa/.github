@@ -32,7 +32,7 @@ def _revision_id_count(raw):
     return len(valid) or None
 
 
-def _summarize(records, repositories, cutoff, inclusive):
+def _summarize(records, repositories, cutoff, inclusive, *, snapshots_available):
     lifecycle = Counter(dict.fromkeys(("merged", "closed_unmerged", "abandoned", "open", "unknown"), 0))
     by_repo = Counter(dict.fromkeys(repositories, 0))
     missing, activity = Counter(), Counter()
@@ -47,7 +47,7 @@ def _summarize(records, repositories, cutoff, inclusive):
             missingness_unavailable += 1
         else:
             missing.update(data["missing_sections"])
-        outcome = OP.collection_outcome_at(row, row["collection_evidence"] or {}, data["observed_at"],
+        outcome = OP.collection_outcome_at(row, row["collection_evidence"] or {}, data["read_started_at"],
                                            cutoff, inclusive=inclusive)
         lifecycle[outcome["detail"]] += 1
         start = data["frozen_start"]
@@ -56,9 +56,8 @@ def _summarize(records, repositories, cutoff, inclusive):
             terminal = OP._parse_utc_ts(outcome["at"], "terminal timestamp")
             if terminal >= start:
                 elapsed.append((terminal - start).total_seconds())
-        if "exchange_record" in row:
-            exchange = dict(row["exchange_record"], collected_at=data["observed_at"])
-            observed = OP.EXCHANGE.evaluate(exchange, row, outcome, start, cutoff,
+        if snapshots_available and "exchange_record" in row:
+            observed = OP.EXCHANGE.evaluate(row["exchange_record"], row, outcome, start, cutoff,
                                             inclusive=inclusive, include_undated=False)
             if observed is not None:
                 _, reviewers, diagnostics, _ = observed
@@ -104,9 +103,13 @@ def _reconciliation(health, cutoff):
     }
 
 
-def build_report(protocol, records, *, window_start, evaluated_at, health=None, records_sha256=None, historical_count=0):
-    # A separately retained checksum covers metadata omitted by individual record digests.
+def build_report(protocol, records, *, window_start, evaluated_at, health=None, records_sha256=None,
+                 records_read_completed_at=None, historical_count=0):
+    # The receipt binds the export bytes and an operator-supplied upper bound from the producing run.
     checksum_matched = records_sha256 is not None
+    if checksum_matched != (records_read_completed_at is not None):
+        raise OP.ProtocolError("saved export verification requires both the checksum and read completion bound")
+    read_completed = None
     if checksum_matched:
         if not isinstance(records, bytes) or not re.fullmatch(r"[0-9a-f]{64}", records_sha256):
             raise OP.ProtocolError("saved export verification requires export bytes and a SHA-256 checksum")
@@ -114,12 +117,16 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None, 
             raise OP.ProtocolError("records checksum does not match the saved export")
         records, historical_bundle = OP._parse_records_bundle(records.decode("utf-8"), "records")
         historical_count = len(historical_bundle)
+        read_completed = OP._parse_utc_ts(records_read_completed_at, "saved export read completion bound")
     start = OP._parse_utc_ts(window_start, "window start")
     evaluated = OP._parse_utc_ts(evaluated_at, "evaluated at")
     if evaluated < start:
         raise OP.ProtocolError("evaluated at precedes the window start")
     end = start + timedelta(days=protocol["window"]["duration_days"])
     cutoff, inclusive = min(end, evaluated), evaluated < end
+    snapshot_before_cutoff = read_completed is not None and (
+        read_completed < cutoff or (inclusive and read_completed == cutoff)
+    )
     digest = OP._canonical_digest(protocol)
     start_utc = OP._fmt_utc_ts(start)
     normalized = []
@@ -134,8 +141,8 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None, 
         revision_at = projection.get("revision_observed_at") if isinstance(projection, dict) else None
         if observed_at is None or (revision_at is not None and OP.BASE.parse_ts(revision_at) != observed_at):
             raise OP.ProtocolError(f"records[{idx}] has an inconsistent observation timestamp")
-        witnessed = checksum_matched or revision_at is not None
-        compatible = witnessed and (observed_at < cutoff or (inclusive and observed_at == cutoff))
+        if read_completed is not None and observed_at > read_completed:
+            raise OP.ProtocolError(f"records[{idx}] starts after the saved export read completion bound")
         frozen = (row["collection_evidence"] or {}).get("start") or {}
         if frozen.get("protocol_digest") not in (None, digest):
             raise OP.ProtocolError(f"records[{idx}] is bound to a different protocol")
@@ -152,10 +159,10 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None, 
         sections = (item.get("section") if isinstance(item, dict) else None for item in raw.get("missing_data") or [])
         row["descriptive_evidence"] = {
             "frozen_start": frozen_start if usable_start else None,
-            "observed_at": OP._fmt_utc_ts(observed_at) if witnessed else None,
-            "revision_id_count": _revision_id_count(raw) if compatible else None,
+            "read_started_at": OP._fmt_utc_ts(observed_at) if checksum_matched else None,
+            "revision_id_count": _revision_id_count(raw) if snapshot_before_cutoff else None,
             "missing_sections": sorted({section if isinstance(section, str) and section in MISSING_SECTIONS else "other"
-                                         for section in sections}) if compatible and raw.get("missing_data") is not None else None,
+                                          for section in sections}) if snapshot_before_cutoff and raw.get("missing_data") is not None else None,
         }
         normalized.append(row)
     normalized, duplicates = OP._dedupe_records(normalized)
@@ -168,12 +175,13 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None, 
     return {
         "report_kind": "descriptive_observation_report", "schema_version": 1, "eligibility_protocol_digest": digest,
         "saved_export_checksum_matched": checksum_matched,
+        "saved_export_read_completed_by_utc": OP._fmt_utc_ts(read_completed) if read_completed else None,
         "window": {"start_utc": start_utc, "end_utc": OP._fmt_utc_ts(end),
                    "cutoff_utc": OP._fmt_utc_ts(cutoff), "cutoff_inclusive": inclusive},
         "readiness": {"descriptive_operations": "unverified", "strict_h1": "held", "economics": "unverified"},
         "start_reconciliation": _reconciliation(health, cutoff),
-        "primary": _summarize(primary, primary_repos, cutoff, inclusive),
-        "observed_only": _summarize(observed, observed_repos, cutoff, inclusive),
+        "primary": _summarize(primary, primary_repos, cutoff, inclusive, snapshots_available=snapshot_before_cutoff),
+        "observed_only": _summarize(observed, observed_repos, cutoff, inclusive, snapshots_available=snapshot_before_cutoff),
         "primary_exclusions": dict(sorted(exclusions.items())), "observed_only_exclusions": dict(sorted(observed_exclusions.items())),
         "pre_window_records_excluded": len(historical), "input_duplicates_skipped": duplicates,
         "separate_historical_records_excluded": historical_count,
@@ -188,6 +196,7 @@ def main(argv=None):
     parser.add_argument("--evaluated-at", required=True)
     parser.add_argument("--records", required=True, help="Private sanitized collector export (JSON or JSONL)")
     parser.add_argument("--records-sha256", help="SHA-256 from the saved receipt for this exact export")
+    parser.add_argument("--records-read-completed-at", help="UTC upper bound on read completion from the same saved receipt")
     parser.add_argument("--health", help="Optional private collector health export for cutoff diagnostics")
     args = parser.parse_args(argv)
     try:
@@ -204,7 +213,8 @@ def main(argv=None):
             records, historical = OP._read_records_bundle(args.records, "records")
             historical_count = len(historical)
         report = build_report(protocol, records, window_start=args.window_start, evaluated_at=args.evaluated_at,
-                              health=health, records_sha256=args.records_sha256, historical_count=historical_count)
+                              health=health, records_sha256=args.records_sha256,
+                              records_read_completed_at=args.records_read_completed_at, historical_count=historical_count)
         print(json.dumps(report, indent=2))
     except (OP.DR.PolicyError, OP.RP.CatalogError, ValueError, OSError) as exc:
         detail = OP.INV.sanitize_detail(str(exc)) or "invalid descriptive report input"

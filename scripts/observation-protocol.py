@@ -1914,6 +1914,9 @@ def _partition_report_starts(records, protocol, start_dt, eval_dt, end_dt, proto
     exclusions, observed_exclusions = Counter(), Counter()
 
     for rec in records:
+        repo_cfg = enrolled_map.get(rec["repo"].lower())
+        non_primary = repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]
+        accepted, rejected = (observed_only, observed_exclusions) if include_observed and non_primary else (eligible, exclusions)
         if rec["start_ambiguous"]:
             if _is_demonstrably_historical(rec, start_dt):
                 separated_historical.append(rec)
@@ -1927,21 +1930,16 @@ def _partition_report_starts(records, protocol, start_dt, eval_dt, end_dt, proto
             separated_historical.append(rec)
             continue
         if rec_dt is not None and not _within_cutoff(rec_dt, end_dt=end_dt, eval_dt=eval_dt, window_complete=window_complete):
-            exclusions["post_window"] += 1
+            rejected["post_window"] += 1
             continue
 
-        repo_cfg = enrolled_map.get(rec["repo"].lower())
-        if elig_cfg["require_enrolled_repository"] and repo_cfg is None:
+        if (include_observed or elig_cfg["require_enrolled_repository"]) and repo_cfg is None:
             exclusions["unenrolled_repository"] += 1
             continue
-        accepted, rejected = eligible, exclusions
-        if (include_observed or elig_cfg["require_primary_exchange_cohort"]) and (
-            repo_cfg is not None and not repo_cfg["primary_exchange_cohort"]
-        ):
+        if non_primary and (include_observed or elig_cfg["require_primary_exchange_cohort"]):
             exclusions["non_primary_exchange_cohort"] += 1
             if not include_observed:
                 continue
-            accepted, rejected = observed_only, observed_exclusions
         frozen = (rec.get("collection_evidence") or {}).get("start") or {}
         if frozen.get("protocol_digest") == protocol_digest and frozen.get("window_start") == window_start:
             status = frozen.get("eligibility")

@@ -111,18 +111,26 @@ The JSON report counts dated reviewer activity visible in cutoff-compatible evid
 records with multiple distinct revision IDs in compatible PR history snapshots, and
 elapsed seconds from a frozen eligible start to a verified terminal event. Commit
 membership does not establish a change to the PR head, a push, or a correction.
-Unknown lifecycle stays separate
-from verified open-at-close censoring and unmerged closure. Review dispositions
-(including verified non-clean), substantive corrections, active time and charges
-are not evaluated. Inputs explicitly bound to another window or protocol, or
-with inconsistent observation timestamps, are rejected. Later snapshots do not
-fill earlier revision or missing-evidence counts.
+Unknown lifecycle stays separate from verified open-at-close censoring and unmerged
+closure. Review dispositions (including verified non-clean), substantive
+corrections, active time and charges are not evaluated. Inputs explicitly bound
+to another window or protocol, or with inconsistent observation timestamps, are
+rejected. Later snapshots do not fill earlier revision or missing-evidence counts.
 
-For older exports without a digest-bound observation time, pass `--records-sha256`
-with the SHA-256 from a separately retained export receipt. A mismatch rejects
-the file. Without a saved checksum or a digest-bound timestamp, snapshot-dependent
-facts stay unknown; dated merges and saved review projections remain usable.
-A checksum taken at report time does not establish provenance or reconciliation.
+For historical replay, use `--records-sha256` and `--records-read-completed-at`
+together. Take both values from the same separately retained run receipt: the
+exact export checksum and an upper bound on when all its source reads completed.
+Use a completion bound rounded up if the receipt has limited precision. A read
+start time or a checksum computed at report time is insufficient. A checksum
+mismatch rejects the export. The tool verifies the bytes; it relies on the retained
+receipt for the completion bound, which must be before the exclusive close or at
+or before an interim cutoff to count revision snapshots, missingness, or review
+activity. Legacy saved review projections do not carry their own completion bound,
+so they cannot bypass the export-level cutoff. Open and unmerged lifecycle states
+require a verified export and a timeline read that began at or after the cutoff.
+Without a receipt, the report retains frozen starts and dated merges while
+snapshot-dependent facts stay unknown. This compatibility path does not establish
+reconciliation.
 
 The optional health export shows reported reconciliation cutoffs and whether
 counts are lower bounds. Even matching cutoff and counts do not bind that export
