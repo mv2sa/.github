@@ -57,6 +57,14 @@ evidence remains digest-significant.
 | `deduplication` | — | Counts of duplicate reviews, comments, statuses, check runs, commits, and timeline/issue events removed. |
 | `missing_data` / `incomplete` | — | Explicit structured gaps (`{ section, field, reason, detail }`); inaccessible data stays `unknown`, never `0`/`false`. |
 
+For required checks, inventory preserves positive GitHub App IDs from effective rulesets
+and classic protection. The baseline matches those IDs to cutoff check runs with their
+own returned head SHA. A name match or a commit status's creator account cannot prove
+the required app. A possibly newer run with ambiguous source or revision prevents credit
+for an older matching pass. A policy snapshot can show an App match, but does not establish
+its effective interval, even if captured before or at the same timestamp as merge or close.
+Cutoff coverage and timing that relies on the binding remain incomplete.
+
 ## Deduplication Rules
 
 - **Intra-record:** Reviews, comments, statuses, check runs, commits, and merged `/events` + `/timeline` entries (including `id: null` `committed` and `cross-referenced` events) are deduplicated before joining.

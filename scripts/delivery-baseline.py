@@ -36,6 +36,7 @@ SCHEMA_VERSION = 1
 RECORD_KIND = "delivery_baseline"
 COLLECTION_EVIDENCE_TRUST_VERSION = 2
 UNKNOWN = "unknown"
+EARLIEST_UTC = datetime.min.replace(tzinfo=timezone.utc)
 PRIOR_CHECKS_CAP = 15
 PROVENANCE_RUN_LOOKUP_CAP = 100
 MAX_INPUT_FILE_BYTES = 50 * 1024 * 1024
@@ -321,6 +322,11 @@ def _norm_app(val: Any) -> str:
     return val.strip().lower().removesuffix("[bot]")
 
 
+def _check_app_keys(attempt: dict[str, Any]) -> tuple[str | int, ...]:
+    app_id = attempt.get("app_id")
+    return (attempt["app"], app_id) if app_id is not None else (attempt["app"],)
+
+
 def _sanitize_check_name(raw_name: Any, missing_data: list[dict[str, Any]] | None = None) -> str:
     if not isinstance(raw_name, str) or not raw_name.strip():
         return UNKNOWN
@@ -355,6 +361,10 @@ def _percentile(values: list[int | float], p: float) -> int | float | None:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _positive_id(value: Any) -> int | None:
+    return value if _is_int(value) and value > 0 else None
 
 
 def _is_bot_actor(actor: dict[str, Any] | None) -> bool:
@@ -470,14 +480,16 @@ def dedupe_check_runs(check_runs: list[dict[str, Any]]) -> tuple[list[dict[str, 
     for cr in check_runs:
         if not isinstance(cr, dict):
             continue
-        cid = cr.get("id")
-        if _is_int(cid):
+        cid = _positive_id(cr.get("id"))
+        if cid is not None:
             key: Any = ("id", cid)
         else:
+            app = cr["app"] if isinstance(cr.get("app"), dict) else {}
             key = (
                 "composite",
                 cr.get("head_sha"),
                 cr.get("name"),
+                _positive_id(app.get("id")) or _norm_app(app.get("slug")),
                 cr.get("started_at"),
                 cr.get("completed_at"),
                 cr.get("conclusion"),
@@ -489,8 +501,8 @@ def dedupe_check_runs(check_runs: list[dict[str, Any]]) -> tuple[list[dict[str, 
     ordered = sorted(
         seen.values(),
         key=lambda c: (
-            str(c.get("started_at") or c.get("completed_at") or ""),
-            c.get("id") if _is_int(c.get("id")) else 0,
+            parse_ts(c.get("started_at")) or parse_ts(c.get("completed_at")) or EARLIEST_UTC,
+            _positive_id(c.get("id")) or 0,
         ),
     )
     return ordered, dups
@@ -1598,33 +1610,39 @@ def join_policy_reference(
             bp_status = UNKNOWN
 
         checks = matched.get("required_checks")
-        req_specs: list[dict[str, Any]] | None = None
+        policy_known = isinstance(checks, list)
+        observed_specs: list[dict[str, Any]] | None = None
         if isinstance(checks, dict):
-            if checks.get("status") == "known":
-                raw_list = checks.get("checks") if isinstance(checks.get("checks"), list) else checks.get("contexts")
-                if isinstance(raw_list, list):
-                    req_specs = []
-                    for item in raw_list:
-                        if isinstance(item, str) and item:
-                            req_specs.append({"context": item, "app": None})
-                        elif isinstance(item, dict) and isinstance(item.get("context"), str) and item["context"]:
-                            app_val = item.get("app") or item.get("app_slug")
-                            norm = _norm_app(app_val)
-                            req_specs.append({
-                                "context": item["context"],
-                                "app": norm or None,
-                            })
+            policy_known = checks.get("status") == "known"
+            raw_list = checks.get("checks") if isinstance(checks.get("checks"), list) else checks.get("contexts")
+            if isinstance(raw_list, list):
+                observed_specs = []
+                for item in raw_list:
+                    if isinstance(item, str) and item:
+                        observed_specs.append({"context": item, "app": None})
+                    elif isinstance(item, dict) and isinstance(item.get("context"), str) and item["context"]:
+                        if "app_id" in item:
+                            app = _positive_id(item["app_id"])
+                        else:
+                            app = _norm_app(item.get("app") or item.get("app_slug")) or None
+                        observed_specs.append({"context": item["context"], "app": app})
         elif isinstance(checks, list):
-            req_specs = [{"context": c, "app": None} for c in checks if isinstance(c, str) and c]
+            observed_specs = [{"context": c, "app": None} for c in checks if isinstance(c, str) and c]
 
-        if req_specs is not None:
-            req_checks: Any = [
-                _sanitize_check_name(s["context"], missing_data) for s in req_specs
-            ]
-            req_specs_internal: Any = req_specs
-        else:
-            req_checks = UNKNOWN
-            req_specs_internal = None
+        req_checks: str | list[str] = UNKNOWN
+        req_specs_internal: list[dict[str, Any]] | None = None
+        if observed_specs is not None:
+            app_specs = [spec for spec in observed_specs if _is_int(spec["app"])]
+            visible_specs = observed_specs if policy_known else app_specs
+            safe_contexts = {name: _sanitize_check_name(name, missing_data)
+                             for name in dict.fromkeys(spec["context"] for spec in visible_specs)}
+            if app_specs:
+                base_out["required_check_app_ids"] = [
+                    {"context": safe_contexts[spec["context"]], "app_id": spec["app"]} for spec in app_specs
+                ]
+            if policy_known:
+                req_checks = list(safe_contexts.values())
+                req_specs_internal = observed_specs
 
         copilot = matched.get("copilot")
         copilot_status = UNKNOWN
@@ -1773,15 +1791,28 @@ def build_verification(
     counts = dict(total=0, passed=0, failed=0, skipped_or_neutral=0, pending=0, unknown=0)
     # Canonical effective attempts keyed by (head, raw_name) for check runs and raw_ctx for statuses.
     all_attempts_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    effective_check_runs_by_head: dict[tuple[str, str], tuple[tuple[str, str, int], dict[str, Any]]] = {}
-    effective_statuses: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
+    effective_check_runs_by_head: dict[tuple[str, str], tuple[tuple[datetime, datetime, int], dict[str, Any]]] = {}
+    effective_statuses: dict[str, tuple[tuple[datetime, int], dict[str, Any]]] = {}
+    req_specs = policy.get("_required_check_specs")
+    app_bound_checks = (
+        [(spec["context"], spec["app"]) for spec in req_specs if _is_int(spec.get("app"))]
+        if isinstance(req_specs, list) else []
+    )
+    app_bound_names = {name for name, _ in app_bound_checks}
+    possible_app_runs: dict[str, list[tuple[int | None, int | None, datetime | None]]] = {}
 
     for cr in check_runs:
         cid = cr.get("id")
-        head = cr.get("head_sha") or pr_head_sha
+        run_id = _positive_id(cid)
+        returned_head = cr.get("head_sha")
+        head = returned_head or pr_head_sha
         raw_name = str(cr.get("name") or UNKNOWN)
         safe_name = _sanitize_check_name(raw_name, missing_data)
-        app_slug = str((cr.get("app") or {}).get("slug") or UNKNOWN).lower()
+        app = cr["app"] if isinstance(cr.get("app"), dict) else {}
+        app_slug = str(app.get("slug") or UNKNOWN).lower()
+        reported_app_id = _positive_id(app.get("id"))
+        head_verified = isinstance(returned_head, str) and bool(SHA_RE.fullmatch(returned_head))
+        app_id = reported_app_id if head_verified and run_id is not None else None
         status = str(cr.get("status") or UNKNOWN).lower()
         conclusion = str(cr.get("conclusion") or "").lower() or None
         started = parse_ts(cr.get("started_at"))
@@ -1814,6 +1845,13 @@ def build_verification(
                 eff_conclusion = None
                 cutoff_comp = None
 
+        attempt_at = started or completed
+        reversed_times = started is not None and completed is not None and completed < started
+        if (raw_name in app_bound_names and (not head_verified or returned_head == pr_head_sha)
+                and (cutoff_dt is None or reversed_times or started is None or started <= cutoff_dt)):
+            latest_start = None if reversed_times else attempt_at
+            possible_app_runs.setdefault(raw_name, []).append((run_id, reported_app_id, latest_start))
+
         ref_entry = {
             "source": "check_run",
             "id": cid,
@@ -1827,6 +1865,8 @@ def build_verification(
             "completed_at": fmt_ts(completed),
             "at_merge": at_cutoff,
         }
+        if app_id is not None and raw_name in app_bound_names:
+            ref_entry["app_id"] = app_id
         if cutoff_dt is not None and at_cutoff is True and eff_status != status:
             ref_entry["at_merge_status"] = eff_status
             ref_entry["at_merge_conclusion"] = eff_conclusion
@@ -1834,15 +1874,16 @@ def build_verification(
 
         if cutoff_dt is None or at_cutoff is True:
             order_key = (
-                fmt_ts(started or cutoff_comp) or "",
-                fmt_ts(cutoff_comp or started) or "",
-                cid if _is_int(cid) else 0,
+                started or cutoff_comp or EARLIEST_UTC,
+                cutoff_comp or started or EARLIEST_UTC,
+                run_id or 0,
             )
             attempt_obj = {
                 "raw_name": raw_name,
                 "safe_name": safe_name,
                 "head_sha": head,
                 "app": _norm_app(app_slug) or UNKNOWN,
+                "app_id": app_id if attempt_at is not None else None,
                 "category": cat,
                 "status": eff_status,
                 "conclusion": eff_conclusion,
@@ -1857,18 +1898,31 @@ def build_verification(
                 if prev is None or order_key >= prev[0]:
                     effective_check_runs_by_head[(head, raw_name)] = (order_key, attempt_obj)
 
-    # Index effective final-head check runs by raw_name (and per app for app-bound matching).
-    effective_final_by_name_app: dict[tuple[str, str], dict[str, Any]] = {}
+    # Keep both the legacy slug index and the exact numeric App identity from GitHub.
+    effective_final_by_name_app: dict[tuple[str, str | int], dict[str, Any]] = {}
     for (head, raw_name), attempts in all_attempts_by_key.items():
         if head != pr_head_sha:
             continue
-        by_app: dict[str, dict[str, Any]] = {}
         for att in attempts:
-            prev_app = by_app.get(att["app"])
-            if prev_app is None or att["order_key"] >= prev_app["order_key"]:
-                by_app[att["app"]] = att
-        for app_slug, att in by_app.items():
-            effective_final_by_name_app[(raw_name, app_slug)] = att
+            for app_key in _check_app_keys(att):
+                prev_app = effective_final_by_name_app.get((raw_name, app_key))
+                if prev_app is None or att["order_key"] >= prev_app["order_key"]:
+                    effective_final_by_name_app[(raw_name, app_key)] = att
+
+    # Compare every possible competitor, including exact runs. A completion with no
+    # start is only an upper bound on that run's start, not a way to order the winner.
+    for name, app_id in app_bound_checks:
+        effective = effective_final_by_name_app.get((name, app_id))
+        if effective is None:
+            continue
+        start, completion = effective["started_dt"], effective["completed_dt"]
+        uncertain_order = any(
+            other_id != effective["id"] and (publisher is None or publisher == app_id)
+            and (start is None or latest_start is None or latest_start >= start)
+            for other_id, publisher, latest_start in possible_app_runs.get(name, [])
+        )
+        if completion is None or (start is not None and completion < start) or uncertain_order:
+            effective_final_by_name_app.pop((name, app_id))
 
     for (head, raw_name), (_k, entry) in effective_check_runs_by_head.items():
         if head != pr_head_sha:
@@ -1924,7 +1978,7 @@ def build_verification(
         if raw_ctx in (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT):
             continue
         if cutoff_dt is None or at_cutoff is True:
-            order_key = (fmt_ts(created) or "", sid if _is_int(sid) else 0)
+            order_key = (created or EARLIEST_UTC, sid if _is_int(sid) else 0)
             prev = effective_statuses.get(raw_ctx)
             if prev is None or order_key >= prev[0]:
                 effective_statuses[raw_ctx] = (order_key, dict(st_entry, raw_name=raw_ctx, completed_dt=created))
@@ -1939,7 +1993,7 @@ def build_verification(
             if g_state == "success" and gov_view.get("witnessFinalized") is not True:
                 g_state = "unfinalized"
         effective_statuses[gov_ctx] = (
-            (fmt_ts(g_ts) or "", 0),
+            (g_ts or EARLIEST_UTC, 0),
             {
                 "source": "commit_status",
                 "id": None,
@@ -1969,9 +2023,17 @@ def build_verification(
         else:
             counts["unknown"] += 1
 
-    req_specs = policy.get("_required_check_specs")
     policy_scope = policy.get("policy_temporal_scope", UNKNOWN)
     gov_contexts = (REV.GATE_CONTEXT, REV.PROVENANCE_CONTEXT)
+    # Even an incomplete inventory may expose a binding, without proving the requirement or its interval.
+    app_coverage_unverified = bool(app_bound_checks or policy.get("required_check_app_ids"))
+    if app_coverage_unverified and missing_data is not None:
+        missing_data.append({
+            "section": "verification",
+            "field": "required_checks_source",
+            "reason": "required_check_app_at_cutoff_unverified",
+            "detail": None,
+        })
     all_specs_attested = bool(req_specs) and all(
         bool(spec.get("app")) or spec["context"] in gov_contexts
         for spec in req_specs
@@ -1999,7 +2061,11 @@ def build_verification(
                 # Match commit statuses (strictly PR/base-bound for governance contexts, normalized app).
                 if req_name in effective_statuses:
                     st_eff = effective_statuses[req_name][1]
-                    if not req_app or _norm_app(st_eff.get("app")) == req_app:
+                    if _is_int(req_app):
+                        # The status creator is an account, not the publishing GitHub App.
+                        # A same-name status cannot be assumed to come from the expected app.
+                        applicable_ok.append(False)
+                    elif not req_app or _norm_app(st_eff.get("app")) == req_app:
                         applicable_ok.append(str(st_eff["conclusion"] or "").lower() == "success")
                 if not applicable_ok or not all(applicable_ok):
                     unsatisfied = True
@@ -2021,6 +2087,8 @@ def build_verification(
                 )
             elif policy_scope == "current_policy_post_cutoff":
                 req_coverage = "verified_against_current_policy"
+            elif app_bound_checks:
+                req_coverage = UNKNOWN if policy_scope == UNKNOWN else "verified_against_policy_snapshot"
             else:
                 req_coverage = "verified"
     elif isinstance(req_specs, list) and not req_specs:
@@ -2051,6 +2119,7 @@ def build_verification(
         "effective_final_by_name_app": effective_final_by_name_app,
         "effective_statuses": effective_statuses,
         "req_specs": req_specs,
+        "app_coverage_unverified": app_coverage_unverified,
     }
     return verification_section, shared_state
 
@@ -3176,7 +3245,7 @@ def _analyze_reviews_and_corrections(
     # and app-bound required checks only consider attempts from their bound app.
     req_specs = verif_state.get("req_specs")
     known_req_policy = isinstance(req_specs, list)
-    req_apps_by_name: dict[str, set[str | None]] = {}
+    req_apps_by_name: dict[str, set[str | int | None]] = {}
     if known_req_policy:
         for spec in req_specs:
             req_apps_by_name.setdefault(spec["context"], set()).add(spec.get("app"))
@@ -3192,8 +3261,8 @@ def _analyze_reviews_and_corrections(
             groups: list[list[dict[str, Any]]] = []
             if None in allowed_apps:
                 groups.append(attempts)
-            for bound_app in sorted(a for a in allowed_apps if a is not None):
-                scoped = [a for a in attempts if _norm_app(a.get("app")) == bound_app]
+            for bound_app in sorted(allowed_apps - {None}, key=str):
+                scoped = [a for a in attempts if bound_app in _check_app_keys(a)]
                 if scoped:
                     groups.append(scoped)
         else:
@@ -3344,6 +3413,7 @@ def _extract_merge_wait_with_reviews(
     passing_coverages = (
         "verified",
         "verified_against_current_policy",
+        "verified_against_policy_snapshot",
         "matched_unattested",
         "matched_unattested_against_current_policy",
     )
@@ -3702,6 +3772,7 @@ def compute_timing(
     req_unattested = bool(verif_state.get("req_specs")) and not bool(
         verification.get("required_checks_source_attested")
     )
+    app_coverage_unverified = verif_state.get("app_coverage_unverified")
     has_push_unknown = any(
         "revision_push_time_unknown" in (r.get("unknown_fields") or [])
         for r in (per_review_overhead.get("reviews") or [])
@@ -3746,6 +3817,7 @@ def compute_timing(
         and comments_available
         and ci_status == "measured"
         and not push_time_reason
+        and not app_coverage_unverified
     )
     merge_all_sources = (
         timeline_available
@@ -3755,6 +3827,7 @@ def compute_timing(
         and ci_status == "measured"
         and statuses_available
         and not req_unattested
+        and not app_coverage_unverified
         and not hold_perm_uncertain
     )
 
@@ -3801,6 +3874,8 @@ def compute_timing(
             }
             if push_time_reason:
                 entry_cw["reason"] = push_time_reason
+            elif app_coverage_unverified:
+                entry_cw["reason"] = "required_check_app_policy_interval_unverified"
             timeline_partition[b] = entry_cw
         elif b == "owner_wait":
             entry_ow: dict[str, Any] = {
@@ -3822,6 +3897,8 @@ def compute_timing(
             }
             if req_unattested:
                 entry_mw["reason"] = "required_checks_source_unattested"
+            elif app_coverage_unverified:
+                entry_mw["reason"] = "required_check_app_at_cutoff_unverified"
             elif hold_perm_uncertain:
                 entry_mw["reason"] = "owner_hold_resolver_permission_unverified"
             timeline_partition[b] = entry_mw
@@ -3888,14 +3965,7 @@ def compute_timing(
 
     all_timing_ready = (
         spans_status == "measured"
-        and timeline_available
-        and issue_events_available
-        and comments_available
-        and reviews_available
-        and ci_status == "measured"
-        and statuses_available
-        and not req_unattested
-        and not hold_perm_uncertain
+        and merge_all_sources
         and not push_time_reason
         and not censored
     )
