@@ -16,6 +16,7 @@ from test_coderabbit_pilot import AUTOFIX_FOOTER, LABEL_SKIP, READY_LABEL_SKIP, 
 
 
 WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
+DISPATCH_HELPER = Path("scripts/review-dispatch.cjs").resolve()
 GATE_STEPS = {s["id"]: s for s in WF["jobs"]["gate"]["steps"] if "id" in s}
 ROUTE, FALLBACK, ACCESS = GATE_STEPS["route"], GATE_STEPS["copilot_fallback"], GATE_STEPS["access"]
 FUTURE = "2099-01-01T00:00:00Z"
@@ -1020,6 +1021,7 @@ cat response"""
             OPENAI="true" if case.get("openai", True) else "false",
             OPENROUTER="true" if case.get("openrouter", False) else "false",
             GITHUB_RUN_ATTEMPT=str(case.get("attempt", 1)),
+            REVIEW_DISPATCH_CODE=str(DISPATCH_HELPER),
             PATH=os.environ["PATH"],
         )
         res = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=True)
@@ -1213,6 +1215,7 @@ cat response"""
                     "ROUTED_HEAD": "abc", "ROUTED_BASE_SHA": "def", "ROUTED_BASE_REF": "main",
                     "EXPECTED_HEAD": "abc", "EXPECTED_BASE_SHA": "def", "EXPECTED_BASE_REF": "main",
                     "GITHUB_RUN_ATTEMPT": "1", "ENABLE_REVIEW_GATE": "true",
+                    "REVIEW_DISPATCH_CODE": str(DISPATCH_HELPER),
                     **extra_env,
                 }
                 res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)

@@ -675,6 +675,26 @@ jobs:
             const body = `<!-- mv2sa-rotation-deferred:${pr.base.repo.id}:${number}:v1:${revision} -->\n` +
               `Rotation is paused for this comparison after a rejected dispatch check. See Actions run ${context.runId}.`;
             await github.rest.issues.createComment({...repo,issue_number:number,body});
+      - name: Load dispatch decisions from the called workflow revision
+        id: dispatch-source
+        if: ${{ !inputs.rotate && (github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback') }}
+        env: &dispatch_source_env
+          REVIEW_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: &load_dispatch_source |
+          if [[ ! "$REVIEW_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Cannot load dispatch decisions without an exact called workflow SHA."
+            exit 1
+          fi
+          source_dir="$(mktemp -d "$RUNNER_TEMP/mv2sa-dispatch-source.XXXXXX")"
+          helper="$source_dir/review-dispatch.cjs"
+          status="$(curl -q --silent --show-error --fail --proto '=https' --max-time 30 \
+            --output "$helper" --write-out '%{http_code}' \
+            "https://raw.githubusercontent.com/mv2sa/.github/$REVIEW_WORKFLOW_SHA/scripts/review-dispatch.cjs")"
+          if [[ "$status" != 200 || ! -s "$helper" ]]; then
+            echo "::error::Dispatch decisions download did not return the expected source file."
+            exit 1
+          fi
+          echo "path=$helper" >> "$GITHUB_OUTPUT"
       - name: Verify Copilot review failure fallback
         id: copilot_fallback
         if: ${{ !inputs.rotate && (github.event_name == 'workflow_run' || inputs.central-trigger == 'copilot_fallback') }}
@@ -687,6 +707,7 @@ jobs:
           EXPECTED_BASE_SHA: ${{ inputs.expected-base-sha }}
           EXPECTED_BASE_REF: ${{ inputs.expected-base-ref }}
           REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login || (steps.app_token.outputs.app-slug != '' && format('{0}[bot]', steps.app_token.outputs.app-slug)) || '' }}
+          REVIEW_DISPATCH_CODE: ${{ steps.dispatch-source.outputs.path }}
         with:
           github-token: ${{ steps.app_token.outputs.token || github.token }}
           script: |
@@ -794,22 +815,15 @@ jobs:
               core.notice(`PR author ${authorLogin} does not have maintainer/write access; skipping Copilot fallback.`);
               return;
             }
-            const isCopilotUser = u => ['copilot-pull-request-reviewer[bot]', 'Copilot'].includes(u?.login);
-            const isCopilotFailure = r =>
-              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-              String(r.state || '').toUpperCase() === 'COMMENTED' &&
-              /^Copilot was unable to review this pull request\b/i.test(String(r.body || '').trim());
+            const { copilotReviewState, hasLegacyReviewRecord, isCopilotUser } = require(process.env.REVIEW_DISPATCH_CODE);
             const reviews = await github.paginate(github.rest.pulls.listReviews, {...pull, per_page: 100});
-            const copilotOnHead = reviews.filter(r =>
-              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-              r.commit_id === pr.head.sha &&
-              !['PENDING', 'DISMISSED'].includes(String(r.state || '').toUpperCase()));
-            if (copilotOnHead.some(r => !isCopilotFailure(r))) {
+            const copilot = copilotReviewState(reviews, pr.head.sha);
+            if (copilot === 'reviewed') {
               core.notice(`Copilot already submitted a review on current head ${pr.head.sha}; skipping fallback.`);
               return;
             }
-            const hasCopilotFailure = copilotOnHead.some(isCopilotFailure);
-            let triggerEvent = centralMode ? (hasCopilotFailure ? 'pull_request_review' : 'pull_request') : wfRun.event;
+            const hasCopilotFailure = copilot === 'failed';
+            const triggerEvent = centralMode ? (hasCopilotFailure ? 'pull_request_review' : 'pull_request') : wfRun.event;
             if (triggerEvent === 'pull_request_review') {
               if (!hasCopilotFailure) {
                 core.notice(`No active Copilot failure on current head ${pr.head.sha}; skipping fallback.`);
@@ -844,20 +858,7 @@ jobs:
             const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
             const trustedBots = new Set(['github-actions[bot]', ...(reviewBotLogin ? [reviewBotLogin] : [])]);
             const comments = await github.paginate(github.rest.issues.listComments, {...issue, per_page: 100});
-            const botComments = comments.filter(c => trustedBots.has(c.user?.login));
-            const hasCustomReviewForRevision = botComments.some(c => {
-              const text = String(c.body || '').replace(/\r\n/g, '\n');
-              const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-              if (!m) return false;
-              try {
-                const meta = JSON.parse(m[1]);
-                return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                  (!meta.baseSha || meta.baseSha === pr.base.sha);
-              } catch {
-                return false;
-              }
-            });
-            if (hasCustomReviewForRevision) {
+            if (hasLegacyReviewRecord(comments, trustedBots, pr)) {
               core.notice(`Custom review or prior central attempt already recorded for ${pr.head.sha}; skipping Copilot fallback.`);
               return;
             }
@@ -1066,8 +1067,24 @@ jobs:
             }
             core.setOutput('allowed','true');
 
-      - name: Record failed central gate attempt to prevent poll retry loops
-        if: failure() && inputs.central-trigger != '' && inputs.central-trigger != 'rotation' && inputs.target-repo != '' && inputs.central-app-client-id != ''
+  gate-failure:
+    name: Record failed central gate attempt
+    needs: gate
+    if: >-
+      failure() && needs.gate.result == 'failure' &&
+      github.workflow_ref == 'mv2sa/.github/.github/workflows/central-pr-review.yml@refs/heads/main' &&
+      contains(fromJSON('["manual","copilot_fallback","benchmark"]'), inputs.central-trigger) &&
+      inputs.target-repo != '' && inputs.central-app-client-id != ''
+    runs-on: ubuntu-latest
+    environment: central-review
+    timeout-minutes: 5
+    concurrency: &review_queue
+      group: pr-review-${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}-${{ needs.gate.outputs.pr-number || inputs.pr-number }}
+      cancel-in-progress: false
+      queue: max
+    permissions: {}
+    steps:
+      - name: Mint single-repo token for the failure marker
         id: gate_fail_token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -1078,36 +1095,111 @@ jobs:
           permission-issues: write
           permission-pull-requests: write
       - name: Post central gate failure attempt marker
-        if: failure() && steps.gate_fail_token.outputs.token != ''
+        if: steps.gate_fail_token.outputs.token != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
-          PR_NUMBER: ${{ steps.copilot_fallback.outputs.prNumber || inputs.pr-number }}
+          PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
+          REVIEW_BOT_LOGIN: ${{ inputs.review-bot-login || format('{0}[bot]', steps.gate_fail_token.outputs.app-slug) }}
           TRIGGER: ${{ inputs.central-trigger }}
           COMMENT_ID: ${{ inputs.central-trigger-comment-id }}
+          REVIEW_HEAD_SHA: ${{ inputs.expected-head }}
+          BASE_SHA: ${{ inputs.expected-base-sha }}
+          BASE_REF: ${{ inputs.expected-base-ref }}
+          PIN_INCOMPLETE: 'true'
+          GATE_FAILED: 'true'
         with:
           github-token: ${{ steps.gate_fail_token.outputs.token }}
-          script: |
+          script: &record_review_failure |
             const owner = context.repo.owner;
             const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
-            const prNumber = Number(process.env.PR_NUMBER || 0);
-            if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) return;
-            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            const prNumber = Number(process.env.PR_NUMBER);
+            const issue = { owner, repo, issue_number: prNumber };
+            const { REVIEW_HEAD_SHA: head, BASE_SHA: baseSha, BASE_REF: base, TRIGGER: trigger } = process.env;
+            const commentId = Number(process.env.COMMENT_ID || 0);
+            if (process.env.PIN_INCOMPLETE === "true") {
+              // No pin was retained. Record the discovery snapshot only if it is still live.
+              if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !head || !baseSha || !base) return;
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+              if (pr.state !== "open" || pr.draft || pr.head.sha !== head ||
+                  pr.base.sha !== baseSha || pr.base.ref !== base) return;
+            }
+            const automatic = ["copilot_fallback", "benchmark"].includes(trigger);
+            const manualComment = trigger === "manual" && Number.isSafeInteger(commentId) && commentId > 0;
+            if (automatic || manualComment) {
+              // This recovery step also runs when the dispatch helper could not
+              // load. Check under the same PR lock as verdict publication.
+              const trustedBots = new Set(["github-actions[bot]", String(process.env.REVIEW_BOT_LOGIN || "").trim()].filter(Boolean));
+              const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+              const recorded = comments.some(comment => {
+                if (!trustedBots.has(comment.user?.login)) return false;
+                const text = String(comment.body || "").replace(/\r\n/g, "\n");
+                if (manualComment) {
+                  // Match the worker's request watermark, not its comparison fence.
+                  const attempt = text.match(/<!-- pr-review-attempt (\{[^\n]*\}) -->\s*$/);
+                  if (attempt) {
+                    try {
+                      return Number(JSON.parse(attempt[1]).commentId || 0) >= commentId;
+                    } catch {
+                      return false;
+                    }
+                  }
+                  const provenance = text.match(/\n<!-- pr-review-provenance:v1 (\{[^\n]*\}) -->\n<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/);
+                  if (provenance) {
+                    try {
+                      const handledId = Number(JSON.parse(provenance[1]).handled_comment_id || 0);
+                      if (handledId > 0) return handledId >= commentId;
+                    } catch {
+                      // Fall back to the trusted verdict's comment ID as the worker does.
+                    }
+                  }
+                  return comment.id > commentId && /<!-- pr-review-(?:meta|advisory) \{[^{}\n]*\} -->\s*$/.test(text);
+                }
+                const marker = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
+                if (!marker) return false;
+                try {
+                  const record = JSON.parse(marker[1]);
+                  return record.head === head && record.base === base && (!record.baseSha || record.baseSha === baseSha);
+                } catch {
+                  return false;
+                }
+              });
+              if (recorded) return;
+            }
+            const gateFailed = process.env.GATE_FAILED === "true";
+            const sourceFailed = process.env.DISPATCH_SOURCE_FAILED === "true";
+            const progressCommentId = Number(process.env.PROGRESS_COMMENT_ID || 0);
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const payload = {
-              head: pr.head.sha,
-              base: pr.base.ref,
-              baseSha: pr.base.sha,
-              trigger: process.env.TRIGGER,
-              commentId: Number(process.env.COMMENT_ID || 0),
+              head,
+              base,
+              baseSha,
+              trigger,
+              commentId,
               outcome: "failed",
               status: "INCOMPLETE",
+              ...(process.env.RECEIPT_ID ? { dispatchId: Number(process.env.RECEIPT_ID), runId: context.runId } : {}),
             };
-            const body = [
-              `Central automated PR review is **INCOMPLETE** (gate failed) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; check provider secrets/vars and comment \`/review\` to retry.`,
-              `<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`,
-            ].join("\n");
-            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+            const followup = process.env.RECEIPT_ID
+              ? "Inspect the associated dispatch receipt. This revision will not be resent automatically."
+              : gateFailed ? "check provider secrets/vars and comment `/review` to retry." : "Comment `/review` to retry.";
+            const reason = gateFailed ? "gate failed" : sourceFailed ? "dispatch source load failed" : "failed";
+            const title = gateFailed ? "Central automated PR review" : "Automated PR review";
+            const lines = [
+              `${title} is **INCOMPLETE** (${reason}) for \`${head.slice(0, 7)}\` against \`${base}\` ([view Actions run](${runUrl})). No approval was granted; ${followup}`,
+            ];
+            if (trigger || process.env.RECEIPT_ID) {
+              lines.push(`<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`);
+            }
+            const body = lines.join("\n");
+            if (Number.isInteger(progressCommentId) && progressCommentId > 0) {
+              try {
+                await github.rest.issues.deleteComment({ owner, repo, comment_id: progressCommentId });
+              } catch {
+                // Best-effort cleanup of the temporary progress comment.
+              }
+            }
+            await github.rest.issues.createComment({ ...issue, body });
 
   review:
     name: Read-only PR review
@@ -1116,10 +1208,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.central-trigger != '' && 'central-review' || '' }}
     timeout-minutes: 20
-    concurrency:
-      group: pr-review-${{ inputs.target-repo != '' && format('{0}/{1}', github.repository_owner, inputs.target-repo) || github.repository }}-${{ needs.gate.outputs.pr-number || inputs.pr-number }}
-      cancel-in-progress: false
-      queue: max
+    concurrency: *review_queue
     permissions:
       contents: read
       issues: read
@@ -1149,6 +1238,12 @@ jobs:
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
 
+      - name: Load dispatch decisions from the called workflow revision
+        id: dispatch-source
+        if: needs.gate.outputs.copilot-fallback == 'true' || inputs.central-trigger == 'benchmark'
+        env: *dispatch_source_env
+        run: *load_dispatch_source
+
       - name: Pin exact PR base and head SHAs
         id: pr
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -1170,6 +1265,7 @@ jobs:
           ROTATE: ${{ inputs.rotate }}
           COPILOT_FALLBACK: ${{ needs.gate.outputs.copilot-fallback }}
           FALLBACK_EVENT: ${{ needs.gate.outputs.fallback-event }}
+          REVIEW_DISPATCH_CODE: ${{ steps.dispatch-source.outputs.path }}
           ROUTE_REPO_ID: ${{ needs.gate.outputs.roster-repo-id }}
           ROUTE_EXPIRES: ${{ needs.gate.outputs.route-expires }}
           RECEIPT_ID: ${{ needs.gate.outputs.receipt-id }}
@@ -1293,121 +1389,62 @@ jobs:
                 return;
               }
             }
-            if (process.env.COPILOT_FALLBACK === "true") {
-              if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === "review:approved")) {
-                core.notice(`PR #${prNumber} already holds review:approved; skipping Copilot fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              const isCopilotUser = (u) => ["copilot-pull-request-reviewer[bot]", "Copilot"].includes(u?.login);
-              const isCopilotFailure = (r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                String(r.state || "").toUpperCase() === "COMMENTED" &&
-                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
-              const reviews = await github.paginate(github.rest.pulls.listReviews, {
-                owner,
-                repo,
-                pull_number: prNumber,
-                per_page: 100,
-              });
-              const copilotOnHead = reviews.filter((r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                r.commit_id === pr.head.sha &&
-                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()));
-              const hasFailureOnHead = copilotOnHead.some(isCopilotFailure);
-              if (copilotOnHead.some((r) => !isCopilotFailure(r))) {
-                core.notice(`Copilot submitted a substantive review on ${pr.head.sha}; skipping fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              if (process.env.FALLBACK_EVENT === "pull_request_review" && !hasFailureOnHead) {
-                core.notice(`No active Copilot failure review on ${pr.head.sha}; skipping fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              if (process.env.FALLBACK_EVENT === "pull_request" && !hasFailureOnHead &&
-                  (pr.requested_reviewers?.some(isCopilotUser) || reviews.some(r => isCopilotUser(r.user)))) {
-                core.notice(`Copilot activity exists on PR #${prNumber}; skipping silent-skip fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: prNumber,
-                per_page: 100,
-              });
-              const alreadyReviewed = comments.some((c) => {
-                if (!trustedBots.has(c.user?.login)) return false;
-                const text = String(c.body || "").replace(/\r\n/g, "\n");
-                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-                if (!m) return false;
-                try {
-                  const meta = JSON.parse(m[1]);
-                  return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                    (!meta.baseSha || meta.baseSha === pr.base.sha);
-                } catch {
-                  return false;
-                }
-              });
-              if (alreadyReviewed) {
-                core.notice(`Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
-                core.setOutput("skip", "true");
-                return;
-              }
-            } else if (process.env.CENTRAL_TRIGGER === "benchmark") {
+            const copilotFallback = process.env.COPILOT_FALLBACK === "true";
+            const benchmark = !copilotFallback && process.env.CENTRAL_TRIGGER === "benchmark";
+            if (copilotFallback || benchmark) {
               const expectedHead = String(process.env.EXPECTED_HEAD || "").trim();
-              if (expectedHead && pr.head.sha !== expectedHead) {
-                core.notice(`PR #${prNumber} head moved from Copilot-reviewed ${expectedHead} to ${pr.head.sha}; skipping stale benchmark.`);
+              if (benchmark && (pr.head.sha !== expectedHead || pr.base.sha !== process.env.EXPECTED_BASE_SHA ||
+                  pr.base.ref !== process.env.EXPECTED_BASE_REF)) {
+                core.notice(`PR #${prNumber} comparison moved after discovery; skipping stale benchmark.`);
                 core.setOutput("skip", "true");
                 return;
               }
               if (Array.isArray(pr.labels) && pr.labels.some((l) => l.name === "review:approved")) {
-                core.notice(`PR #${prNumber} already holds review:approved; skipping benchmark.`);
+                core.notice(`PR #${prNumber} already holds review:approved; skipping ${benchmark ? "benchmark" : "Copilot fallback"}.`);
                 core.setOutput("skip", "true");
                 return;
               }
-              const isCopilotFailure = (r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                String(r.state || "").toUpperCase() === "COMMENTED" &&
-                /^Copilot was unable to review this pull request\b/i.test(String(r.body || "").trim());
+              const { copilotReviewState, hasLegacyReviewRecord, isCopilotUser } = require(process.env.REVIEW_DISPATCH_CODE);
               const reviews = await github.paginate(github.rest.pulls.listReviews, {
                 owner,
                 repo,
                 pull_number: prNumber,
                 per_page: 100,
               });
-              const hasCopilotReview = reviews.some((r) =>
-                r?.user?.login === "copilot-pull-request-reviewer[bot]" &&
-                r.commit_id === pr.head.sha &&
-                !["PENDING", "DISMISSED"].includes(String(r.state || "").toUpperCase()) &&
-                !isCopilotFailure(r));
-              if (!hasCopilotReview) {
+              const copilot = copilotReviewState(reviews, pr.head.sha);
+              if (benchmark && copilot !== "reviewed") {
                 core.notice(`No substantive Copilot review on ${pr.head.sha}; skipping benchmark.`);
                 core.setOutput("skip", "true");
                 return;
               }
+              if (copilotFallback && copilot === "reviewed") {
+                core.notice(`Copilot submitted a substantive review on ${pr.head.sha}; skipping fallback.`);
+                core.setOutput("skip", "true");
+                return;
+              }
+              if (copilotFallback && copilot !== "failed") {
+                if (process.env.FALLBACK_EVENT === "pull_request_review") {
+                  core.notice(`No active Copilot failure review on ${pr.head.sha}; skipping fallback.`);
+                  core.setOutput("skip", "true");
+                  return;
+                }
+                if (process.env.FALLBACK_EVENT === "pull_request" &&
+                    (pr.requested_reviewers?.some(isCopilotUser) || reviews.some(r => isCopilotUser(r.user)))) {
+                  core.notice(`Copilot activity exists on PR #${prNumber}; skipping silent-skip fallback.`);
+                  core.setOutput("skip", "true");
+                  return;
+                }
+              }
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner,
                 repo,
                 issue_number: prNumber,
                 per_page: 100,
               });
-              const alreadyBenchmarked = comments.some((c) => {
-                if (!trustedBots.has(c.user?.login)) return false;
-                const text = String(c.body || "").replace(/\r\n/g, "\n");
-                const m = text.match(/<!-- pr-review-(?:meta|advisory|attempt) (\{[^{}\n]*\}) -->\s*$/);
-                if (!m) return false;
-                try {
-                  const meta = JSON.parse(m[1]);
-                  return meta.head === pr.head.sha && meta.base === pr.base.ref &&
-                    (!meta.baseSha || meta.baseSha === pr.base.sha);
-                } catch {
-                  return false;
-                }
-              });
-              if (alreadyBenchmarked) {
-                core.notice(`Benchmark or custom review already recorded for ${pr.head.sha}; skipping duplicate.`);
+              if (hasLegacyReviewRecord(comments, trustedBots, pr)) {
+                core.notice(benchmark
+                  ? `Benchmark or custom review already recorded for ${pr.head.sha}; skipping duplicate.`
+                  : `Custom review already recorded for ${pr.head.sha}; skipping duplicate Copilot fallback.`);
                 core.setOutput("skip", "true");
                 return;
               }
@@ -3812,51 +3849,26 @@ jobs:
             }
 
       - name: Record failed central review attempt to prevent poll retry loops
-        if: failure() && (inputs.target-repo == '' || steps.app_token.outputs.token != '') && steps.pr.outputs.skip != 'true' && steps.pr.outputs.head_sha != '' && steps.post.outputs.posted != 'true'
+        if: >-
+          failure() && (inputs.target-repo == '' || steps.app_token.outputs.token != '') &&
+          steps.pr.outputs.skip != 'true' && steps.post.outputs.posted != 'true' &&
+          (steps.pr.outputs.head_sha != '' ||
+            ((inputs.central-trigger == 'copilot_fallback' || inputs.central-trigger == 'benchmark') &&
+              (steps.dispatch-source.outcome == 'failure' || steps.pr.outcome == 'failure')))
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TARGET_REPO: ${{ inputs.target-repo }}
           PR_NUMBER: ${{ needs.gate.outputs.pr-number || inputs.pr-number }}
-          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
-          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head_sha || inputs.expected-head }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha || inputs.expected-base-sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref || inputs.expected-base-ref }}
+          DISPATCH_SOURCE_FAILED: ${{ steps.dispatch-source.outcome == 'failure' }}
+          PIN_INCOMPLETE: ${{ steps.pr.outputs.head_sha == '' }}
+          REVIEW_BOT_LOGIN: ${{ needs.gate.outputs.review-bot-login }}
           TRIGGER: ${{ inputs.central-trigger }}
           COMMENT_ID: ${{ needs.gate.outputs.request-id || inputs.central-trigger-comment-id || github.event.comment.id }}
           RECEIPT_ID: ${{ needs.gate.outputs.receipt-id }}
           PROGRESS_COMMENT_ID: ${{ steps.progress.outputs.comment_id }}
         with:
           github-token: ${{ steps.app_token.outputs.token || github.token }}
-          script: |
-            const owner = context.repo.owner;
-            const repo = String(process.env.TARGET_REPO || "").trim() || context.repo.repo;
-            const prNumber = Number(process.env.PR_NUMBER);
-            const progressCommentId = Number(process.env.PROGRESS_COMMENT_ID || 0);
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const payload = {
-              head: process.env.REVIEW_HEAD_SHA,
-              base: process.env.BASE_REF,
-              baseSha: process.env.BASE_SHA,
-              trigger: process.env.TRIGGER,
-              commentId: Number(process.env.COMMENT_ID || 0),
-              outcome: "failed",
-              status: "INCOMPLETE",
-              ...(process.env.RECEIPT_ID ? { dispatchId: Number(process.env.RECEIPT_ID), runId: context.runId } : {}),
-            };
-            const followup = process.env.RECEIPT_ID
-              ? "Inspect the associated dispatch receipt. This revision will not be resent automatically."
-              : "Comment `/review` to retry.";
-            const lines = [
-              `Automated PR review is **INCOMPLETE** (failed) for \`${payload.head.slice(0, 7)}\` against \`${payload.base}\` ([view Actions run](${runUrl})). No approval was granted; ${followup}`,
-            ];
-            if (process.env.TRIGGER || process.env.RECEIPT_ID) {
-              lines.push(`<!-- pr-review-attempt ${JSON.stringify(payload).replace(/-->/g, "--\\u003e")} -->`);
-            }
-            const body = lines.join("\n");
-            if (Number.isInteger(progressCommentId) && progressCommentId > 0) {
-              try {
-                await github.rest.issues.deleteComment({ owner, repo, comment_id: progressCommentId });
-              } catch {
-                // Best-effort cleanup of the temporary progress comment.
-              }
-            }
-            await github.rest.issues.createComment({ owner, repo, issue_number: prNumber, body });
+          script: *record_review_failure

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ CENTRAL_WF = yaml.safe_load(Path(".github/workflows/central-pr-review.yml").read
 SCAN_STEP = next(s for s in CENTRAL_WF["jobs"]["discover"]["steps"] if s.get("id") == "scan")
 PR_REVIEW_WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
 FALLBACK_STEP = next(s for s in PR_REVIEW_WF["jobs"]["gate"]["steps"] if s.get("id") == "copilot_fallback")
+DISPATCH_HELPER = Path("scripts/review-dispatch.cjs").resolve()
 
 
 class CentralReviewTests(unittest.TestCase):
@@ -32,13 +34,60 @@ class CentralReviewTests(unittest.TestCase):
             "repository": "mv2sa/.github",
             "ref": "${{ github.workflow_sha || '0000000000000000000000000000000000000000' }}",
             "persist-credentials": False,
-            "sparse-checkout": "/scripts/central-review-routing.cjs",
+            "sparse-checkout": "/scripts/central-review-routing.cjs\n/scripts/review-dispatch.cjs\n",
             "sparse-checkout-cone-mode": False,
         })
         self.assertLess(steps.index(source), next(i for i, step in enumerate(steps)
                                                 if step.get("id") == "app_token"))
         self.assertNotIn("always()", SCAN_STEP["if"])
         self.assertIn("require('./scripts/central-review-routing.cjs')", SCAN_STEP["with"]["script"])
+        self.assertIn("require('./scripts/review-dispatch.cjs')", SCAN_STEP["with"]["script"])
+
+    def test_worker_loads_dispatch_decisions_from_the_exact_called_revision(self):
+        gate = PR_REVIEW_WF["jobs"]["gate"]["steps"]
+        worker = PR_REVIEW_WF["jobs"]["review"]["steps"]
+        gate_source, worker_source = (
+            next(step for step in steps if step.get("id") == "dispatch-source") for steps in (gate, worker)
+        )
+        self.assertEqual(gate_source["env"], {"REVIEW_WORKFLOW_SHA": "${{ job.workflow_sha }}"})
+        self.assertEqual(worker_source["env"], gate_source["env"])
+        self.assertEqual(worker_source["run"], gate_source["run"])
+        self.assertEqual(gate_source["if"], FALLBACK_STEP["if"])
+        pin_step = next(step for step in worker if step.get("id") == "pr")
+        checkout = next(step for step in worker if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertLess(gate.index(gate_source), gate.index(FALLBACK_STEP))
+        self.assertLess(worker.index(worker_source), worker.index(pin_step))
+        self.assertLess(worker.index(pin_step), worker.index(checkout))
+        for step in (FALLBACK_STEP, pin_step):
+            self.assertEqual(step["env"]["REVIEW_DISPATCH_CODE"], "${{ steps.dispatch-source.outputs.path }}")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            curl = root / "curl"
+            curl.write_text('''#!/bin/bash
+[[ "$1" == -q && "$*" != *--location* && "$*" != *--header* ]] || exit 99
+[[ "${@: -1}" == "https://raw.githubusercontent.com/mv2sa/.github/$REVIEW_WORKFLOW_SHA/scripts/review-dispatch.cjs" ]] || exit 98
+if [[ "$HTTP_STATUS" == 404 ]]; then exit 22; fi
+cp "$FIXTURE" "${@: -4:1}"
+printf '%s' "$HTTP_STATUS"
+''')
+            curl.chmod(0o755)
+            output = root / "output"
+            for sha, status, code in (("", "200", 1), ("main", "200", 1), ("a" * 40, "302", 1),
+                                      ("a" * 40, "404", 22), ("a" * 40, "200", 0)):
+                with self.subTest(sha=sha, status=status):
+                    output.write_text("")
+                    run = subprocess.run(["bash", "-e", "-c", worker_source["run"]], env=dict(
+                        PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=temp, GITHUB_OUTPUT=str(output),
+                        REVIEW_WORKFLOW_SHA=sha, HTTP_STATUS=status, FIXTURE=str(DISPATCH_HELPER),
+                    ), capture_output=True, text=True)
+                    self.assertEqual(run.returncode, code, run.stderr)
+                    if code:
+                        self.assertEqual(output.read_text(), "")
+                    else:
+                        path = Path(output.read_text().strip().removeprefix("path="))
+                        self.assertEqual(path.parent.parent, root)
+                        self.assertEqual(path.read_bytes(), DISPATCH_HELPER.read_bytes())
 
     def test_routing_decisions_can_run_without_github_or_environment(self):
         script = r"""
@@ -198,17 +247,29 @@ class CentralReviewTests(unittest.TestCase):
         )
 
     def test_legacy_pr_comment_tokens_allow_writes_only_to_the_target_repo(self):
-        steps = PR_REVIEW_WF["jobs"]["gate"]["steps"]
-        for writer_name, token_id in (
-            ("Claim the legacy reviewer before leaving the assignment lock", "app_token"),
-            ("Post central gate failure attempt marker", "gate_fail_token"),
+        for job, writer_name, token_id in (
+            ("gate", "Claim the legacy reviewer before leaving the assignment lock", "app_token"),
+            ("gate-failure", "Post central gate failure attempt marker", "gate_fail_token"),
         ):
             with self.subTest(writer=writer_name):
+                steps = PR_REVIEW_WF["jobs"][job]["steps"]
                 writer = next(step for step in steps if step.get("name") == writer_name)
                 token_inputs = next(step["with"] for step in steps if step.get("id") == token_id)
                 self.assertIn(f"steps.{token_id}.outputs.token", writer["with"]["github-token"])
                 self.assertEqual(token_inputs["repositories"], "${{ inputs.target-repo }}")
                 self.assertEqual(token_inputs["permission-pull-requests"], "write")
+
+    def test_gate_failure_and_review_publication_share_the_pr_queue(self):
+        jobs = PR_REVIEW_WF["jobs"]
+        failure = jobs["gate-failure"]
+        self.assertEqual(failure["needs"], "gate")
+        self.assertIn("needs.gate.result == 'failure'", failure["if"])
+        self.assertIn("central-pr-review.yml@refs/heads/main", failure["if"])
+        self.assertEqual(failure["environment"], "central-review")
+        self.assertEqual(failure["permissions"], {})
+        self.assertEqual(failure["concurrency"], jobs["review"]["concurrency"])
+        self.assertEqual(failure["concurrency"]["queue"], "max")
+        self.assertNotEqual(failure["concurrency"]["group"], jobs["gate"]["concurrency"]["group"])
 
     def test_discover_picks_up_manual_review_and_deduplicates_after_bot_response(self):
         pr = self.make_pr()
@@ -848,6 +909,7 @@ class CentralReviewTests(unittest.TestCase):
             EXPECTED_BASE_REF="main",
             REVIEW_BOT_LOGIN="mv2sa-pr-reviewer[bot]",
             GITHUB_RUN_ATTEMPT="1",
+            REVIEW_DISPATCH_CODE=str(DISPATCH_HELPER),
         )
         res = subprocess.run(["node", "-e", harness], env=env, capture_output=True, text=True, check=True)
         out = json.loads(res.stdout)["outputs"]

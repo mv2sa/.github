@@ -180,3 +180,72 @@ vendor activation, or credential binding on a real runner.
 
 Use the [retirement guide](RETIREMENT.md#handoff-to-workflow-consolidation-52)
 to decide whether the evidence is sufficient to remove any of those paths.
+
+## Review entry points and cutover (5.2)
+
+The read-only public inventory at [`72c22e6`](https://github.com/mv2sa/.github/tree/72c22e6dcc527b3b990386244351960d2829c1b0)
+covered eight repositories. A registered Actions workflow is not necessarily
+installed: the watcher appeared in the Actions list for Toolkit,
+Companion, `omos-queues`, `openchamber-agent-task-timeline` and
+`openchamber-codex-reset-forecast`, each with a historical run on December 29
+([Toolkit example](https://github.com/mv2sa/agent-toolkit/actions/runs/52569865512)).
+None of those default branch trees contained a watcher or a `workflow_run`
+review caller when inspected. App-only repositories, external dispatch clients,
+vendor settings and Copilot quota are not fully observable with this token.
+
+| Entry point | Ownership and disposition |
+| --- | --- |
+| Ready, Draft, push, close, and native Copilot | GitHub owns lifecycle and native execution; Copilot draft and push reviews are off on `.github` and Toolkit. The watcher is a zero-permission compatibility signal for opened/Ready and explicit failure. Keep the template and its worker support for standalone callers. A central poll must independently establish first-ready absence from branch activity; it cannot substitute a later push for that witness. |
+| Account-local `/review` pilot and standalone rotation example | The owner-only pilot calls the local `pr-review.yml` without model secrets. It is dormant with both pilot variables absent and explicitly excludes central operation. `examples/review-rotation.yml` is a template, not an observed deployment. Both already delegate selection, reservation and dispatch to the shared gate. Keep their distinct admission conditions. |
+| Toolkit #70 qualification | The old protected App job reserved its one draft and applied one positive label on the same comparison. Its three manual runs ended with the [recorded dispatch](https://github.com/mv2sa/.github/actions/runs/53086323132). [The dedicated writer is retired](REVIEW.md#completed-toolkit-coderabbit-qualification); neither central nor intake takes over its historical reservations or receipts. |
+| Standalone legacy `/review` | Gaia's retained `issue_comment` caller pins `pr-review.yml` at `9fae7d113a04c174d9ba171c3c4ab247601b0e0c`, with Contents/Issues read, Pull requests/Actions write, its own credentials, and required `mv2sa/review-gate`. [Recent run](https://github.com/mv2sa/gaia-terrarium-tracker/actions/runs/53217604236). Keep its pin and gate; the observed central configuration does not dispatch intake and cannot be treated as a replacement. |
+| Central schedule, `repository_dispatch` and `workflow_dispatch` | All three were observed ([schedule](https://github.com/mv2sa/.github/actions/runs/53191048248), [repository dispatch](https://github.com/mv2sa/.github/actions/runs/53221115910), [manual](https://github.com/mv2sa/.github/actions/runs/53106770430)). Keep the triggers and maintainer checks. Discovery reads with an installation token restricted to read, unifies legacy manual/fallback targets, and hands dispatch to the reusable gate with a single-repo token. It applies the existing advisory cohort rules for rotation; the four observed rotation entries were paused. A protected forced request cannot displace an existing rotation claim. |
+| Publication and reconciliation | The custom worker publishes verdict and evidence for the pinned comparison. Vendors publish their own execution results. Autofallback and blind benchmark eligibility share the same native evidence reader, but a sampled advisory report never clears approval. Intake remains the gate writer when configured; `.github` self-intake is provenance-only. Human approval is separate. |
+
+`scripts/review-dispatch.cjs` is the shared source for native review state in
+discovery and the two live worker checks. Those checks still re-read GitHub at
+their existing boundaries. The watcher signal and the poller's initial-head
+proof remain distinct. The reusable gate and queued worker also share the
+legacy record check for automatic requests. It only suppresses repeats; it
+cannot grant approval or infer execution from assignment. Central loads the
+helper in its exact workflow checkout. The reusable jobs fetch it without a
+token or redirects at `job.workflow_sha`, before any target repository checkout.
+It is a declared 5.4 dependency; old pins keep their embedded logic and the
+assessed-through revision remains unchanged.
+
+A recorded source download failure blocks automatic retry on the same live
+central comparison. If the PR closed, became draft, or moved head or base after
+discovery, the failure handler leaves the replacement comparison untouched.
+The attempt report records a failed workflow, without asserting inference,
+review coverage or approval. Gate failure reports now queue with the review
+worker's publication. Before writing an automatic failure, both check for a
+trusted verdict or attempt on that comparison while holding the same PR lock.
+For comment-triggered manual requests, they check the handled request ID, so a
+queued duplicate cannot supersede a verdict and a new comment still requests
+a review. These checks work even when the dispatch helper could not load.
+
+### Supported sequencing and rollback
+
+- A central run's outer group keys on event name and requested repository. The
+  default single pending slot can be replaced, and different discovery groups
+  can overlap. The reusable assignment job queues by target repository and the
+  review job by target PR (`queue: max`, `cancel-in-progress: false`). These
+  groups belong to the workflow repository, even when the target is elsewhere.
+  Matching keys in a downstream repository and `.github` do not share a lock.
+- Keep each repository on its current caller and reviewed pin. Old and new code
+  can read the same durable state, including work started by a previous run of
+  the same caller. Do not simultaneously install a standalone caller and enable
+  central dispatch for the same PRs. Before any separately authorized move,
+  establish the current caller and trusted identities, stop new events on the
+  old lane, drain queued and running jobs, and reconcile reservations, pending
+  receipts and terminal evidence. Only resume a verified unsent reservation
+  under the same eligible reviewer and original comparison; a pending trigger
+  is an unknown outcome and must not be sent again. Retain the audited workflow
+  tree, required checks and prior pin as described in [5.4](DRIFT.md#authorized-future-migration-and-rollback-procedure).
+- Roll back shared logic by reverting the workflow and helper dependency together,
+  or restoring a downstream caller's previous reviewed pin after the same drain.
+  Do not erase receipts or use a legacy/manual trigger to supersede a rotation
+  receipt. Existing legacy in-progress markers still have their bounded discovery
+  window; the replay does not establish a cross-repository lock, reliable webhook
+  delivery, or safe replay of a legacy run that disappeared before durable
+  execution evidence. Verify those cases separately before migrating a caller.

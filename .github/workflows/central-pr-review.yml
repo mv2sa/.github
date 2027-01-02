@@ -75,7 +75,9 @@ jobs:
           # An empty ref would make checkout resolve the default branch.
           ref: ${{ github.workflow_sha || '0000000000000000000000000000000000000000' }}
           persist-credentials: false
-          sparse-checkout: /scripts/central-review-routing.cjs
+          sparse-checkout: |
+            /scripts/central-review-routing.cjs
+            /scripts/review-dispatch.cjs
           sparse-checkout-cone-mode: false
 
       - name: Mint read-only GitHub App token across installed repositories
@@ -121,6 +123,7 @@ jobs:
               isBenchmarkPr, isEligibleRepo, orderModels, parseBenchmarkPercent, parseModelList,
               parseRepoList, parseReviewCommand, parseThreshold, rotateArray, tierFromFiles, tierFromRequest,
             } = require('./scripts/central-review-routing.cjs');
+            const { copilotReviewState, isCopilotUser } = require('./scripts/review-dispatch.cjs');
             const owner = context.repo.owner;
             const ownerLower = owner.toLowerCase();
             const reviewBotLogin = String(process.env.REVIEW_BOT_LOGIN || '').trim();
@@ -271,6 +274,24 @@ jobs:
             const dispatchReviewGate = async (repoName) =>
               process.env.ENABLE_GATE_DISPATCH === 'true' && await hasActiveReviewGate(repoName) === true;
 
+            const targets = [];
+            const addLegacyTarget = async (repoName, slug, pr, trigger, request) => {
+              const { commentBody, tierOverride } = parseReviewCommand(request.comment_body);
+              targets.push({
+                repo: repoName,
+                pr_number: pr.number,
+                trigger,
+                commenter: request.commenter,
+                comment_body: commentBody,
+                comment_id: request.comment_id,
+                enable_review_gate: await dispatchReviewGate(repoName),
+                head_sha: pr.head.sha,
+                base_sha: pr.base.sha,
+                base_ref: pr.base.ref,
+                ...(await routeModelsForPr(repoName, slug, pr, tierOverride)),
+              });
+            };
+
             const rotationAdmission = new Map();
             const acceptsAdvisoryRotation = async (repoName, base, policy) => {
               const key = `${repoName}@${base.ref}:${base.sha}`;
@@ -312,13 +333,6 @@ jobs:
               return admitted;
             };
 
-            const isCopilotUser = (u) => ['copilot-pull-request-reviewer[bot]', 'Copilot'].includes(u?.login);
-            const isCopilotFailure = (r) =>
-              r?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-              String(r.state || '').toUpperCase() === 'COMMENTED' &&
-              /^Copilot was unable to review this pull request\b/i.test(String(r.body || '').trim());
-
-            const targets = [];
             const slot = Math.floor(Date.now() / (5 * 60 * 1000));
             const orderedRepos = rotateArray(repos.sort((a, b) => a.name.localeCompare(b.name)), slot);
             for (const r of orderedRepos) {
@@ -430,17 +444,10 @@ jobs:
                 // Explicit forced manual dispatch by repository owner/maintainer via workflow_dispatch
                 if (forceDispatch && requestedRepo && requestedPr === pr.number) {
                   if (await isMaintainer(repoName, process.env.ACTOR, 'User')) {
-                    const parsed = parseReviewCommand(process.env.INPUT_COMMENT_BODY || '/review');
-                    targets.push({
-                      repo: repoName,
-                      pr_number: pr.number,
-                      trigger: 'manual',
+                    await addLegacyTarget(repoName, repoSlug, pr, 'manual', {
                       commenter: process.env.ACTOR,
-                      comment_body: parsed.commentBody,
+                      comment_body: process.env.INPUT_COMMENT_BODY || '/review',
                       comment_id: 0,
-                      enable_review_gate: await dispatchReviewGate(repoName),
-                      head_sha: pr.head.sha, base_sha: pr.base.sha, base_ref: pr.base.ref,
-                      ...(await routeModelsForPr(repoName, repoSlug, pr, parsed.tierOverride)),
                     });
                   }
                   continue;
@@ -545,18 +552,7 @@ jobs:
                   }
                 }
                 if (pendingManual) {
-                  const parsed = parseReviewCommand(pendingManual.comment_body);
-                  targets.push({
-                    repo: repoName,
-                    pr_number: pr.number,
-                    trigger: 'manual',
-                    commenter: pendingManual.commenter,
-                    comment_body: parsed.commentBody,
-                    comment_id: pendingManual.comment_id,
-                    enable_review_gate: await dispatchReviewGate(repoName),
-                    head_sha: pr.head.sha, base_sha: pr.base.sha, base_ref: pr.base.ref,
-                    ...(await routeModelsForPr(repoName, repoSlug, pr, parsed.tierOverride)),
-                  });
+                  await addLegacyTarget(repoName, repoSlug, pr, 'manual', pendingManual);
                   continue;
                 }
 
@@ -572,17 +568,16 @@ jobs:
                   pull_number: pr.number,
                   per_page: 100,
                 });
-                const copilotOnHead = reviews.filter((rev) =>
-                  rev?.user?.login === 'copilot-pull-request-reviewer[bot]' &&
-                  rev.commit_id === pr.head.sha &&
-                  !['PENDING', 'DISMISSED'].includes(String(rev.state || '').toUpperCase()));
-                if (copilotOnHead.some((rev) => !isCopilotFailure(rev))) {
+                const copilot = copilotReviewState(reviews, pr.head.sha);
+                if (copilot === 'reviewed') {
                   if (isBenchmarkPr(repoSlug, pr.number, benchmarkPercent)) {
                     targets.push({
                       repo: repoName,
                       pr_number: pr.number,
                       trigger: 'benchmark',
                       head_sha: pr.head.sha,
+                      base_sha: pr.base.sha,
+                      base_ref: pr.base.ref,
                       commenter: pr.user.login,
                       comment_body: '/review',
                       comment_id: 0,
@@ -593,7 +588,7 @@ jobs:
                   continue;
                 }
 
-                let needsFallback = copilotOnHead.some(isCopilotFailure);
+                let needsFallback = copilot === 'failed';
                 if (!needsFallback) {
                   // A previous reviewed revision or request is evidence of the first round,
                   // even if there is no native activity on this later head.
@@ -633,18 +628,10 @@ jobs:
                 }
 
                 if (needsFallback) {
-                  targets.push({
-                    repo: repoName,
-                    pr_number: pr.number,
-                    trigger: 'copilot_fallback',
-                    head_sha: pr.head.sha,
-                    base_sha: pr.base.sha,
-                    base_ref: pr.base.ref,
+                  await addLegacyTarget(repoName, repoSlug, pr, 'copilot_fallback', {
                     commenter: pr.user.login,
                     comment_body: '/review',
                     comment_id: 0,
-                    enable_review_gate: await dispatchReviewGate(repoName),
-                    ...(await routeModelsForPr(repoName, repoSlug, pr, '')),
                   });
                 }
               }
