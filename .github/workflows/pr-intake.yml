@@ -1856,7 +1856,13 @@ jobs:
             const PROV_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:\\)/;
             const PROV_SESSION_ID_RE = /\b(?:ses|msg)_[A-Za-z0-9]{8,}\b/;
             const PROV_CONTEXT_PATH_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:[\\/])/;
-            const PROV_CONTEXT_SESSION_ID_RE = /\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\b/;
+            const PROV_CONTEXT_SESSION_ID_RE = new RegExp(
+              "(?:\\b(?:ses|msg)_[A-Za-z0-9_-]{8,}\\b|" +
+                "(?<![A-Za-z0-9])(?:ses|msg)_[A-Za-z0-9]{8,}(?![A-Za-z0-9])|" +
+                "(?<![A-Za-z0-9])thread:(?:subagent:[0-9a-f]{8,64}|delegated-task:[A-Za-z0-9._:%-]{6,200})(?![A-Za-z0-9])|" +
+                "(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f]))",
+              "i",
+            );
             const PROV_MAX_BYTES = 32768;
 
             const PROV_AUTHORSHIP_MODES = new Set(["ai_assisted", "manual_only", "unknown"]);
