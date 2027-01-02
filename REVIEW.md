@@ -47,29 +47,33 @@ If delivery is uncertain, preserve the receipt and inspect vendor activity.
 The pilot is dormant unless both of its variables are configured. The central
 poller must be disabled and drained, with its rotation policy unset.
 
-### Toolkit CodeRabbit qualification
+### Completed Toolkit CodeRabbit qualification
 
-For [#70](https://github.com/mv2sa/.github/issues/70), the owner can dispatch
-`review-pilot.yml` on `main` using the existing central GitHub App and the
-`central-review` environment. The pilot is dormant until
-`TOOLKIT_CODERABBIT_CANARY_PR` is set to the number of the Toolkit qualification
-draft. Toolkit keeps its own intake and branch protections.
+The one-PR `workflow_dispatch` job for [#70][toolkit-qualification] is retired.
+[Toolkit #79][toolkit-canary] is closed, its temporary branch and
+`TOOLKIT_CODERABBIT_CANARY_PR` were removed, and the sole
+[label dispatch][toolkit-dispatch] has a completed run and a retained receipt.
+The job was never a Toolkit review or approval dependency. The account-local
+comment pilot above still delegates to the shared rotation router. The qualification
+does not authorize new CodeRabbit exposure or replace Toolkit's intake.
 
-1. Open one README-only draft from `qualify/70-coderabbit` to Toolkit `main`.
-   Mark it as qualification evidence excluded from prospective observation.
-   Set the variable to that PR number and dispatch `reserve` with the PR number
-   and full head and base SHAs. Verify the App's reservation before marking it
-   ready. The reservation fences out the central legacy review.
-2. Verify native Copilot completed a substantive review of that head and no
-   secondary has run. Dispatch `dispatch` with the same inputs. The App adds
-   only `reviewer:coderabbit`. A pending receipt means the label write may have
-   happened; inspect the timeline instead of repeating it.
-3. Record the label event, actor, comparison, vendor check and run ID. Allow 30
-   minutes for an assessment or skip, and verify billing separately. After a
-   successful review, check that a later push is silent and use
-   [Toolkit #52](https://github.com/mv2sa/agent-toolkit/runs/162275065868) as the
-   unassigned control. Close the qualification PR after the pilot and clear
-   `TOOLKIT_CODERABBIT_CANARY_PR`. Preserve the reservation and dispatch receipts.
+Before merging retirement, verify the qualification is closed, the variable is
+absent, and no old pilot runs are queued or executing. Do not move qualification
+work to central rotation. The existing App reservation and dispatch markers
+continue to fence legacy review; a pending receipt still means the label may
+already have been sent. Preserve both receipts and the label history.
+
+A rollback of the workflow code is a reviewed revert on `main`. The old
+[workflow revision][toolkit-pilot-revision] restores the entry point with the
+variable still absent. A reservation alone is held for reconciliation; never
+delete it, reopen the qualification, re-arm the variable, or resend a pending or
+recorded dispatch as part of rollback. The original dispatcher and its tests are
+reproducible at the linked revision without contacting GitHub or the vendor.
+
+[toolkit-qualification]: https://github.com/mv2sa/.github/issues/70#issuecomment-8273404717
+[toolkit-canary]: https://github.com/mv2sa/agent-toolkit/pull/79
+[toolkit-dispatch]: https://github.com/mv2sa/.github/actions/runs/53086323132
+[toolkit-pilot-revision]: https://github.com/mv2sa/.github/tree/72c22e6dcc527b3b990386244351960d2829c1b0
 
 ### Verify a hosted pilot run
 

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import yaml
 
-from test_coderabbit_pilot import READY_LABEL_SKIP, SKIP_END
+from test_coderabbit_pilot import AUTOFIX_FOOTER, LABEL_SKIP, READY_LABEL_SKIP, SKIP_END, SKIP_HINT
 
 
 WF = yaml.safe_load(Path(".github/workflows/pr-review.yml").read_text())
@@ -617,6 +617,15 @@ class Rotation(unittest.TestCase):
             with self.subTest(notice=invalid):
                 self.assert_blocked([dict(rabbit, body=invalid)], central=True)
         self.assert_blocked([rabbit], central=True, reviews=[rabbit])
+
+    def test_retired_pilot_skip_layouts_keep_the_same_rotation_boundary(self):
+        quoted = LABEL_SKIP.replace("> Use the checkbox", f"{SKIP_HINT}\n> Use the checkbox")
+        for skip in (quoted, quoted + "\n\n" + AUTOFIX_FOOTER, READY_LABEL_SKIP):
+            with self.subTest(notice=skip[-120:]):
+                rabbit = dict(user=dict(login="coderabbitai[bot]", type="Bot"), body=skip)
+                self.assert_sourcery_dispatch(self.run_route("sourcery", comments=[rabbit])[0])
+                for mixed in (skip + "\nReview finding", skip.replace(SKIP_END, "> Review finding\n" + SKIP_END)):
+                    self.assert_blocked([dict(rabbit, body=mixed)])
 
     def test_disabled_review_and_quality_gate_notices(self):
         rabbit = dict(user=dict(login="coderabbitai[bot]",type="Bot"), body=NOTICE)
