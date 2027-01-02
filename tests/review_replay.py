@@ -25,7 +25,7 @@ SCRIPTS = {
 }
 for name, job, prefix in (
     ("review_failure", "review", "Record failed central review attempt"),
-    ("gate_failure", "gate", "Post central gate failure attempt marker"),
+    ("gate_failure", "gate-failure", "Post central gate failure attempt marker"),
 ):
     SCRIPTS[name] = next(step["with"]["script"] for step in REVIEW_WF["jobs"][job]["steps"]
                          if step.get("name", "").startswith(prefix))

@@ -247,17 +247,29 @@ printf '%s' "$HTTP_STATUS"
         )
 
     def test_legacy_pr_comment_tokens_allow_writes_only_to_the_target_repo(self):
-        steps = PR_REVIEW_WF["jobs"]["gate"]["steps"]
-        for writer_name, token_id in (
-            ("Claim the legacy reviewer before leaving the assignment lock", "app_token"),
-            ("Post central gate failure attempt marker", "gate_fail_token"),
+        for job, writer_name, token_id in (
+            ("gate", "Claim the legacy reviewer before leaving the assignment lock", "app_token"),
+            ("gate-failure", "Post central gate failure attempt marker", "gate_fail_token"),
         ):
             with self.subTest(writer=writer_name):
+                steps = PR_REVIEW_WF["jobs"][job]["steps"]
                 writer = next(step for step in steps if step.get("name") == writer_name)
                 token_inputs = next(step["with"] for step in steps if step.get("id") == token_id)
                 self.assertIn(f"steps.{token_id}.outputs.token", writer["with"]["github-token"])
                 self.assertEqual(token_inputs["repositories"], "${{ inputs.target-repo }}")
                 self.assertEqual(token_inputs["permission-pull-requests"], "write")
+
+    def test_gate_failure_and_review_publication_share_the_pr_queue(self):
+        jobs = PR_REVIEW_WF["jobs"]
+        failure = jobs["gate-failure"]
+        self.assertEqual(failure["needs"], "gate")
+        self.assertIn("needs.gate.result == 'failure'", failure["if"])
+        self.assertIn("central-pr-review.yml@refs/heads/main", failure["if"])
+        self.assertEqual(failure["environment"], "central-review")
+        self.assertEqual(failure["permissions"], {})
+        self.assertEqual(failure["concurrency"], jobs["review"]["concurrency"])
+        self.assertEqual(failure["concurrency"]["queue"], "max")
+        self.assertNotEqual(failure["concurrency"]["group"], jobs["gate"]["concurrency"]["group"])
 
     def test_discover_picks_up_manual_review_and_deduplicates_after_bot_response(self):
         pr = self.make_pr()

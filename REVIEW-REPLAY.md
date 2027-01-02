@@ -217,7 +217,10 @@ A recorded source download failure blocks automatic retry on the same live
 central comparison. If the PR closed, became draft, or moved head or base after
 discovery, the failure handler leaves the replacement comparison untouched.
 The attempt report records a failed workflow, without asserting inference,
-review coverage or approval.
+review coverage or approval. Gate failure reports now queue with the review
+worker's publication. Before writing an automatic failure, both check for a
+trusted verdict or attempt on that comparison while holding the same PR lock.
+The recovery check works even when the dispatch helper could not load.
 
 ### Supported sequencing and rollback
 
