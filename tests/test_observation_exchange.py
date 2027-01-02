@@ -88,6 +88,93 @@ class ObservationExchangeTests(unittest.TestCase):
         self.assertEqual(diagnostics["conflicting_pairs"], 0)
         self.assertEqual(diagnostics["first_clean_final_revision_unknown"], 1)
 
+    def test_frozen_clean_survives_later_edit_or_missing_comment(self):
+        approval = review(31, H1, READY, "approved")
+        terminal = C.fmt_ts(NOW)
+        fields = {"state": "closed", "merged_at": terminal, "closed_at": terminal, "merge_base_sha": BASE}
+        prior = self.collect(comments=[approval], **fields)
+        prior["record"].update(missing_data=[], incomplete=False)
+        prior["record"]["record_digest"] = C.BASE.record_digest(prior["record"])
+        cutoff = C.parse_ts(self.fixture.window["end"])
+        unknown = dict(approval, _commentEditStatusKnown=False)
+
+        for later in (NOW + timedelta(hours=2), cutoff + timedelta(hours=2)):
+            edit_at = C.fmt_ts(later - timedelta(minutes=30))
+            edited = dict(approval, _commentLastEditedAt=edit_at, updated_at=edit_at)
+            for label, comments in (("edited", [edited]), ("missing", []), ("status unavailable", [unknown])):
+                with self.subTest(later_state=label, after_cutoff=later > cutoff):
+                    result = self.collect(at=later, previous=prior, comments=comments, **fields)
+                    sample = result["record"]
+                    if later <= cutoff:
+                        # The interim fixture excludes unrelated source gaps.
+                        sample = dict(sample, missing_data=[], incomplete=False)
+                        sample["record_digest"] = C.BASE.record_digest(sample)
+                    metric = self.report(sample, "custom", at=later)["primary_exchange_metric"]
+                    self.assertEqual(metric["eventual_clean_count"], 1)
+                    self.assertEqual(metric["median_exchanges"], 0)
+
+    def test_completed_window_ignores_later_conflicts_invalidations_and_arrivals(self):
+        approval = review(31, H1, READY, "approved")
+        conflict = review(31, H1, READY, "needs-changes")
+        invalid = dict(approval, body=approval["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+        late = review(32, H1, START, "needs-changes")
+        terminal = C.fmt_ts(NOW)
+        fields = {"state": "closed", "merged_at": terminal, "closed_at": terminal, "merge_base_sha": BASE}
+        prior = self.collect(comments=[approval], **fields)
+        cutoff = C.parse_ts(self.fixture.window["end"])
+        after = cutoff + timedelta(hours=1)
+
+        for label, comments in (("conflict", [approval, conflict]), ("invalid", [invalid]), ("late", [late, approval])):
+            with self.subTest(change=label):
+                changed = self.collect(at=after, previous=prior, comments=comments, **fields)
+                current = changed["record"]["collection_evidence"]["review_exchange"]["rows"]
+                if label != "late":
+                    active = C.REVIEW_EVIDENCE.production_rows(current)
+                    self.assertFalse(any(row.get("scope_verified") is True for row in active))
+                replay = self.collect(at=after + timedelta(hours=1), previous=changed, comments=comments, **fields)
+                for entry in (changed, replay):
+                    metric = self.report(entry["record"], "custom", at=after + timedelta(hours=1))["primary_exchange_metric"]
+                    self.assertEqual(metric["eventual_clean_count"], 1)
+                    self.assertEqual(metric["first_pass_clean_count"], 1)
+
+        for at in (cutoff - timedelta(hours=1), cutoff):
+            with self.subTest(conflict_seen_by_cutoff=at):
+                conflicted = self.collect(at=at, previous=prior, comments=[approval, conflict], **fields)
+                changed = self.collect(at=after, previous=conflicted, comments=[approval], **fields)
+                metric = self.report(changed["record"], "custom", at=after)["primary_exchange_metric"]
+                self.assertEqual(metric["eventual_clean_count"], 0)
+                self.assertEqual(metric["observed_reviewer_diagnostics"]["conflicting_pairs"], 1)
+
+        first_read_after_cutoff = self.collect(at=after, comments=[approval], **fields)
+        metric = self.report(first_read_after_cutoff["record"], "custom", at=after)["primary_exchange_metric"]
+        self.assertEqual(metric["eventual_clean_count"], 0)
+        self.assertEqual(metric["observed_reviewer_diagnostics"]["expected_starts_without_result"], 1)
+
+    def test_last_edit_date_cannot_supersede_the_last_unedited_witness(self):
+        approval = review(31, H1, READY, "approved")
+        terminal = NOW + timedelta(hours=3)
+        cutoff = C.parse_ts(self.fixture.window["end"])
+        after_cutoff = cutoff + timedelta(hours=2)
+        prior = self.collect(comments=[approval])
+        repeated_edit_at = C.fmt_ts(after_cutoff - timedelta(minutes=30))
+        edited = dict(approval, _commentLastEditedAt=repeated_edit_at, updated_at=repeated_edit_at)
+        fields = {"state": "closed", "merged_at": C.fmt_ts(terminal), "closed_at": C.fmt_ts(terminal),
+                  "merge_base_sha": BASE}
+        for previous in (None, prior):
+            with self.subTest(has_prior_read=previous is not None):
+                result = self.collect(at=after_cutoff, previous=previous, comments=[edited], **fields)
+                metric = self.report(result["record"], "custom", at=after_cutoff)["primary_exchange_metric"]
+                self.assertEqual(metric["eventual_clean_count"], 0)
+
+        before_cutoff = cutoff - timedelta(hours=1)
+        first_edit_at = C.fmt_ts(terminal - timedelta(minutes=30))
+        first_edit = dict(approval, _commentLastEditedAt=first_edit_at, updated_at=first_edit_at)
+        captured_edit = self.collect(at=before_cutoff, previous=prior, comments=[first_edit], **fields)
+        result = self.collect(at=after_cutoff, previous=captured_edit, comments=[edited], **fields)
+        metric = self.report(result["record"], "custom", at=after_cutoff)["primary_exchange_metric"]
+        self.assertEqual(metric["eventual_clean_count"], 0)
+        self.assertEqual(metric["observed_reviewer_diagnostics"]["unknown_outcomes"], 1)
+
     def test_failed_only_review_is_unknown_and_remains_in_denominators(self):
         failure = {"id": 50, "user": {"type": "Bot", "login": COPILOT}, "state": "COMMENTED",
                    "commit_id": H1, "submitted_at": READY, "body": "Copilot was unable to review this pull request"}

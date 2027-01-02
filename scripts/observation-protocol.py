@@ -1071,6 +1071,7 @@ def _exchange_record(raw, pr, merge, path, expected_reviewers):
         "collected_at": raw.get("collected_at"), "merge_base_sha": merge.get("merge_base_sha"),
         "merge_base_verified": merge.get("merge_base_verified"),
         "projection": facts.get("review_exchange"), "expectation_key": key,
+        "head_sha": pr.get("head_sha"), "frozen": facts.get("review_exchange_at_cutoff"),
     }}
 
 
@@ -1884,8 +1885,10 @@ def _apply_collected_exchanges(record, exchange, expected, outcome_state):
             for field in ("first_pass_clean", "first_clean_achieved", "first_clean_at",
                           "substantive_exchanges", "final_coverage_invalidated", "model_cohort"):
                 record[field] = primary[field]
-            record["complete"] = (record["source_record_complete"]
-                                  and (not primary["first_clean_achieved"] or primary["scope_verified"]
+            if "source_record_complete" in primary:
+                record["reviewer_attributed"] = True
+            record["complete"] = (primary.get("source_record_complete", record["source_record_complete"])
+                                   and (not primary["first_clean_achieved"] or primary["scope_verified"]
                                        or primary["final_coverage_invalidated"]))
     if outcome_state in ("closed", "merged") and (
         record["first_clean_achieved"] is None or record["substantive_exchanges"] is None

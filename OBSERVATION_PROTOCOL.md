@@ -69,6 +69,11 @@ Conflicting evidence and head-only native reviews cannot establish exact scope.
 Failed attempts remain visible with unknown outcomes if no assessment occurred.
 An earlier scoped clean can survive a base advance; final coverage still requires
 the cutoff head and base. A zero exchange count does not itself mean first-pass clean.
+A later edit or disappearance preserves prior scope only if a saved unedited observation
+covers the report cutoff or, for a terminal PR, its earlier merge or close time.
+Once collection moves past the observation window, the report uses the saved in-window view.
+Later conflicts and arrivals stay in current evidence. If no in-window view was saved, the
+report leaves historical review outcomes unknown.
 
 An existing automated policy source can supply independently verified expectations
 through the optional private `report --reviewer-expectations` JSON array. Each row

@@ -25,31 +25,45 @@ def expectation_key(record):
 
 def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=None):
     """Count observed pairs; only verified sole-reviewer expectations can supply a PR result."""
-    data = record["projection"]
-    rows = EVIDENCE["rows_from"](data)
-    if rows is None or start is None:
+    if start is None:
         return None
 
     timestamp = COUNTER["_timestamp"]
     terminal_at = timestamp(outcome["at"])
+    final_at = min(cutoff, terminal_at) if terminal_at is not None else cutoff
+    collected_at = timestamp(record.get("collected_at"))
+    retargets = [event.get("at") for event in normalized["collection_evidence"]["lifecycle"]
+                 if event["kind"] == "base_ref_changed"]
+    if collected_at is None or collected_at > cutoff:
+        frozen = record.get("frozen")
+        if not isinstance(frozen, dict) or timestamp(frozen.get("cutoff")) != cutoff:
+            return None
+        record = frozen
+        collected_at = timestamp(record.get("collected_at"))
+        if collected_at is None or collected_at > cutoff or not isinstance(record.get("retargets"), list):
+            return None
+        retargets = record["retargets"]
+
+    data = record.get("projection")
+    rows = EVIDENCE["rows_at"](data, final_at, inclusive=inclusive and terminal_at != final_at)
+    if rows is None:
+        return None
     state = outcome["state"]
     observed_at = timestamp(data.get("revision_observed_at"))
-    retargets = [timestamp(event.get("at")) for event in normalized["collection_evidence"]["lifecycle"]
-                 if event["kind"] == "base_ref_changed"]
-    base_ref = record["base_ref"]
+    retargets = [timestamp(at) for at in retargets]
+    base_ref = record.get("base_ref")
+    head = record.get("head_sha")
 
     def binds_current_base(at):
         return (at is not None and isinstance(base_ref, str) and base_ref not in ("", "unknown")
                 and all(change is not None and change < at for change in retargets))
 
-    final_at = terminal_at or cutoff
-    head_at_cutoff = normalized["head_sha"] if binds_current_base(final_at) and (
-        state == "merged" or observed_at == timestamp(record["collected_at"]) == final_at
-    ) else None
+    revision_witnessed = (state == "merged" and collected_at >= final_at) or observed_at == collected_at == final_at
+    head_at_cutoff = head if revision_witnessed and binds_current_base(final_at) else None
     if state == "merged":
-        base = record["merge_base_sha"] if record["merge_base_verified"] is True else None
+        base = record.get("merge_base_sha") if record.get("merge_base_verified") is True else None
     else:
-        base = record["base_sha"]
+        base = record.get("base_sha")
     final_revision = (head_at_cutoff, base_ref, base) if head_at_cutoff else None
 
     def inside(row):
@@ -61,6 +75,7 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
 
     production = EVIDENCE["production_rows"]([row for row in rows if inside(row)])
     source_complete = (data.get("source_complete") is True
+                       and (terminal_at is None or collected_at >= terminal_at)
                        and all(timestamp(row.get("submitted")) is not None for row in production))
     reviews, failures = [], []
     models = defaultdict(set)
@@ -82,7 +97,7 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
 
     pairs = COUNTER["analyze"]([{
         "repo": normalized["repo"], "number": normalized["pr_number"],
-        "head": normalized["head_sha"], "state": state,
+        "head": head, "state": state,
         "merged": state == "merged", "mergedAt": outcome["at"] if state == "merged" else None,
         "closedAt": outcome["at"] if state == "closed" else None,
         "evidence": reviews, "failures": failures, "observation_final_revision": final_revision,
@@ -115,8 +130,10 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
 
     primary = None
     if (len(reviewers) == 1 and expected == [reviewers[0]["reviewer"]]
-            and source_complete and normalized["head_sha"] is not None
+            and source_complete and head is not None
             and reviewers[0]["first_clean_achieved"] is not None
             and reviewers[0]["substantive_exchanges"] is not None):
         primary = reviewers[0]
+        if "source_record_complete" in record:
+            primary = dict(primary, source_record_complete=record["source_record_complete"] is True)
     return primary, reviewers, diagnostics, failure_categories
