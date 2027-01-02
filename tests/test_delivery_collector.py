@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("delivery_collector", ROOT / "scripts/delivery-collector.py")
 C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
+EXCHANGE_EVIDENCE = C.BASE._review_evidence_module("observation-review-evidence")
 
 REPO = "mv2sa/fixture-repo"
 H1, H2, BASE = "1" * 40, "2" * 40, "b" * 40
@@ -52,7 +53,7 @@ def graph_pull(number, *, created=START, ready=None, closed=None, draft=False, m
 
 def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=True,
            created=START, head=H1, draft=False, state="open", merged_at=None, central_reviewer=None,
-           review_bot=None, **fields):
+           review_bot=None, merge_base_sha=None, compare_review_scope=None, **fields):
     pr = {
         "created_at": created, "updated_at": C.fmt_ts(at), "draft": draft,
         "state": state, "closed_at": C.fmt_ts(at) if state == "closed" else None,
@@ -66,7 +67,28 @@ def record(number=1, *, at=NOW, events=(), comments=(), reviews=(), timeline=Tru
         observed_at=at, timeline_available=timeline, include_collection_evidence=True,
         central_reviewer=central_reviewer,
         review_bot=review_bot,
+        merge_base_sha=merge_base_sha,
+        compare_review_scope=compare_review_scope,
     )
+
+
+def hosted_review(identifier, head, submitted, verdict, *, base=BASE, ref="main", benchmark=False):
+    metadata = {"schemaVersion": 2, "head": head, "base": ref, "baseSha": base, "verdict": verdict,
+                "round": 1 if verdict == "needs-changes" else 2, "mode": "full", "coverage": "COMPLETE",
+                "benchmark": benchmark, "reviewedPaths": ["private-fixture-name.py"],
+                "reviewedPathsSource": "reviewer_inspection_attestation_v1"}
+    model = {"provider": "azure", "model": "model-fixture", "effort": "medium"}
+    provenance = {"schema_version": 1, "trust": "platform_verified", "head_sha": head,
+                  "base_ref": ref, "base_sha": base, "round": metadata["round"], "mode": "full",
+                  "verdict": verdict, "coverage": "COMPLETE", "configured": [model],
+                  "attempts": [dict(model, outcome="succeeded", failure_category=None,
+                                    http_status=None, exit_code=0)], "succeeded": model}
+    return {"id": identifier, "node_id": f"IC_{identifier}", "user": {"login": "spell-decomposer[bot]"},
+            "created_at": submitted, "updated_at": submitted,
+            "_commentEditStatusKnown": True, "_commentLastEditedAt": None,
+            "body": "<h3>Code Review Summary</h3>\nSource review prose\n"
+                    f"<!-- pr-review-provenance:v1 {json.dumps(provenance)} -->\n"
+                    f"<!-- pr-review-meta {json.dumps(metadata)} -->"}
 
 
 class CollectorTests(unittest.TestCase):
@@ -90,6 +112,129 @@ class CollectorTests(unittest.TestCase):
     def inspect_bucket(self, bucket):
         return C.LEDGER.repository_integrity(REPO, bucket, self.window, C.BASE.record_digest,
                                              C.valid_capture, C.parse_ts)
+
+    def test_exchange_evidence_keeps_exact_attestation_without_review_text_or_paths(self):
+        comment = hosted_review(31, H1, READY, "approved")
+        native = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                  "state": "APPROVED", "commit_id": H1, "submitted_at": READY}
+        for paths, verified in ((["private-fixture-name.py"], True),
+                                (["private-fixture-name.py", "omitted.py"], False), ([], False)):
+            with self.subTest(paths=paths):
+                compare = Mock(return_value={"paths": paths})
+                sample = self.observe(record(comments=[comment, comment], reviews=[native],
+                                             review_bot="spell-decomposer[bot]", compare_review_scope=compare))
+                projection = sample["record"]["collection_evidence"]["review_exchange"]
+                self.assertEqual(len(projection["rows"]), 3)
+                self.assertEqual([row["scope_verified"] for row in projection["rows"]], [verified, verified, False])
+                compare.assert_called_once_with(REPO, BASE, H1)
+                self.assertEqual(projection["revision_observed_at"], C.fmt_ts(NOW))
+                for text in ("Source review prose", "private-fixture-name.py"):
+                    self.assertNotIn(text, json.dumps(projection))
+
+    def test_exchange_projection_represents_invalid_provenance_once_but_keeps_conflicting_copies(self):
+        good = hosted_review(31, H1, READY, "approved")
+        bad = dict(good, body=good["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1))
+        compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comments):
+            return self.observe(record(comments=comments, review_bot="spell-decomposer[bot]",
+                                        compare_review_scope=compare))
+
+        def rows(entry):
+            projection = entry["record"]["collection_evidence"]["review_exchange"]
+            return EXCHANGE_EVIDENCE["production_rows"](projection["rows"])
+
+        self.assertEqual([row["source"] for row in rows(capture([bad]))], ["invalid"])
+        conflicted = capture([good, bad])
+        self.assertEqual({row["source"] for row in rows(conflicted)}, {"comment", "invalid"})
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows(conflicted)))
+
+    def test_conflicting_review_mode_or_attested_paths_withhold_scope_credit(self):
+        reviewer = "spell-decomposer[bot]"
+        approval = hosted_review(31, H1, READY, "approved")
+        changed_mode = dict(approval, body=approval["body"].replace('"mode": "full"', '"mode": "delta"'))
+        changed_paths = dict(approval, body=approval["body"].replace('"private-fixture-name.py"', '"other.py"'))
+        compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
+
+        def capture(comments):
+            return self.observe(record(comments=comments, review_bot=reviewer, compare_review_scope=compare))
+
+        for label, variant in (("mode", changed_mode), ("paths", changed_paths)):
+            with self.subTest(projection=label):
+                copies = capture([approval, variant])["record"]["collection_evidence"]["review_exchange"]["rows"]
+                rows = EXCHANGE_EVIDENCE["production_rows"](copies)
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(row.get("retained_conflict") and not row["scope_verified"] for row in rows))
+                self.assertNotIn("other.py", json.dumps(rows))
+
+    def test_projected_attempt_outcomes_are_categorical(self):
+        approval = hosted_review(31, H1, READY, "approved")
+        bad = dict(approval, body=approval["body"].replace('"outcome": "succeeded"',
+                                                       '"outcome": "synthetic-relative-path.py"'))
+        collected = self.observe(record(comments=[bad], review_bot="spell-decomposer[bot]",
+                                        compare_review_scope=Mock(return_value={"paths": ["private-fixture-name.py"]})))
+        projection = collected["record"]["collection_evidence"]["review_exchange"]
+        self.assertEqual(projection["rows"][0]["route"]["attempts"], [{"outcome": "unknown"}])
+        self.assertNotIn("synthetic-relative-path.py", json.dumps(projection))
+
+    def test_invalid_provenance_keeps_known_non_production_lane(self):
+        reviewer = "spell-decomposer[bot]"
+        for lane in ("advisory", "benchmark"):
+            with self.subTest(lane=lane):
+                source = hosted_review(31, H1, READY, "approved", benchmark=lane == "benchmark")
+                body = source["body"].replace(f'"head_sha": "{H1}"', f'"head_sha": "{H2}"', 1)
+                if lane == "advisory":
+                    body = body.replace("<!-- pr-review-meta ", "<!-- pr-review-advisory ")
+                collected = self.observe(record(comments=[dict(source, body=body)], review_bot=reviewer))
+                rows = collected["record"]["collection_evidence"]["review_exchange"]["rows"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source"], "invalid")
+                self.assertIs(rows[0][lane], True)
+                self.assertEqual(EXCHANGE_EVIDENCE["production_rows"](rows), [])
+
+    def test_production_filter_ignores_undated_advisory_unless_the_identity_conflicts(self):
+        analysis = {"source": "comment", "actor": "custom", "id": 31, "submitted": READY,
+                    "scope_verified": True, "state": "approved"}
+        advisory = dict(analysis, id=32, advisory=True, submitted=None)
+        benchmark = dict(analysis, id=33, benchmark=True, submitted=None)
+        keep = EXCHANGE_EVIDENCE["production_rows"]
+        self.assertEqual(keep([analysis, advisory, benchmark]), [analysis])
+        rows = keep([analysis, dict(advisory, id=31)])
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in rows))
+
+    def test_native_review_and_workflow_failure_ids_are_distinct(self):
+        native_failure = {"id": 50, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                          "state": "COMMENTED", "commit_id": H1, "submitted_at": READY,
+                          "body": "Copilot was unable to review this pull request"}
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        workflow_failure = dict(hosted_review(50, H1, READY, "approved"),
+                                body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        sample = self.observe(record(reviews=[native_failure], comments=[workflow_failure],
+                                     review_bot="spell-decomposer[bot]"))
+        projection = sample["record"]["collection_evidence"]["review_exchange"]
+        rows = EXCHANGE_EVIDENCE["production_rows"](projection["rows"])
+        self.assertEqual({EXCHANGE_EVIDENCE["platform_source"](row) for row in rows}, {"comment", "review"})
+        self.assertEqual({row["failure_category"] for row in rows}, {"quota", "unable_to_review"})
+        self.assertTrue(all(not row.get("retained_conflict") for row in rows))
+
+    def test_benchmark_workflow_failures_only_enter_production_as_conflicting_evidence(self):
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        comment = hosted_review(50, H1, READY, "approved")
+        production = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        benchmark = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(dict(payload, trigger='benchmark'))} -->")
+
+        def rows(comments):
+            sample = record(comments=comments, review_bot="spell-decomposer[bot]")
+            return sample["collection_evidence"]["review_exchange"]["rows"]
+
+        filter_production = EXCHANGE_EVIDENCE["production_rows"]
+        self.assertTrue(rows([benchmark])[0]["benchmark"])
+        self.assertEqual(filter_production(rows([benchmark])), [])
+        self.assertEqual(len(filter_production(rows([production]))), 1)
+        disputed = filter_production(rows([production, benchmark]))
+        self.assertEqual(len(disputed), 2)
+        self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in disputed))
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[
