@@ -14,6 +14,7 @@ REVIEWER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,72}(?:\[bot\])?\Z")
 SOURCES = frozenset({"review", "comment", "dismissed", "failure", "invalid"})
 MODEL_COHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}\Z")
 SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+CLAIM_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED", "approved", "needs-changes", "incomplete")
 ATTEMPT_OUTCOMES = ("succeeded", "failed", "skipped", "unknown")
 LANES = ("advisory", "benchmark")
@@ -55,7 +56,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 **({"edited_at": edited.isoformat()} if edited is not None else {}),
                 **({"edit_status_unavailable": True} if origin == "invalid"
                     and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
-                **({"claim_digest": claim} if isinstance(claim, str) and re.fullmatch(r"[0-9a-f]{64}", claim) else {}),
+                **({"claim_digest": claim} if isinstance(claim, str) and CLAIM_DIGEST.fullmatch(claim) else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
@@ -70,11 +71,13 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                                  if route.get("status") == "present" else "unknown"),
             })
     for failure in workflow_failures:
+        claim = failure.get("claimDigest")
         rows.append({
             "source": "failure", "actor": "custom", "id": _positive_id(failure["id"]),
             "head": _sha(failure["head"]), "base": safe_text(failure["base"]),
             "baseSha": _sha(failure["baseSha"]), "submitted": safe_text(failure["submitted"], 64),
             "failure_category": safe_text(failure["category"], 40),
+            **({"claim_digest": claim} if isinstance(claim, str) and CLAIM_DIGEST.fullmatch(claim) else {}),
             **({"benchmark": True} if failure.get("benchmark") is True else {}),
         })
     return {"version": VERSION, "source_complete": source_complete, "rows": sorted(rows, key=_row_order)}

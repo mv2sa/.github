@@ -120,6 +120,10 @@ An observed start or merge conflict quarantines that PR and blocks export. The l
 normalized contradiction and the earlier evidence. A later read that omits the contradiction is
 not proof of resolution; the collector does not automatically clear this quarantine.
 
+Within a capture, malformed workflow attempts from trusted, unedited comments remain unresolved
+so another copy of the same comment cannot establish a definite failure. The projection retains a
+fingerprint of workflow request, dispatch, and run identifiers to detect disagreements.
+
 ## Collection health (2.8)
 
 The same scheduled process verifies repository visibility and collector readiness before day zero,
