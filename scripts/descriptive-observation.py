@@ -19,19 +19,19 @@ MISSING_SECTIONS = frozenset({"authorship", "merge", "policy", "pr", "repository
 OBSERVED_REVISION_SOURCES = ("commit", "timeline_commit", "force_push", "review")
 
 
-def _revision_count(raw, cutoff, inclusive):
+def _revision_id_count(raw, cutoff, inclusive):
     observed = raw.get("collected_at")
     if not observed:
         return None
     at = OP._parse_utc_ts(observed, "record.collected_at")
     if at > cutoff or (at == cutoff and not inclusive):
         return None  # The latest revision list is not a frozen cutoff view.
-    heads = [raw["pr"].get("head_sha")]
+    revision_ids = [raw["pr"].get("head_sha")]
     revisions = raw.get("revisions")
     if isinstance(revisions, list):
-        heads.extend(row.get("head_sha") for row in revisions if isinstance(row, dict)
-                     and row.get("observed_source") in OBSERVED_REVISION_SOURCES and row.get("observed_at"))
-    valid = {head for head in heads if isinstance(head, str) and OP.SHA_RE.fullmatch(head)}
+        revision_ids.extend(row.get("head_sha") for row in revisions if isinstance(row, dict)
+                            and row.get("observed_source") in OBSERVED_REVISION_SOURCES and row.get("observed_at"))
+    valid = {sha for sha in revision_ids if isinstance(sha, str) and OP.SHA_RE.fullmatch(sha)}
     return len(valid) or None
 
 
@@ -39,13 +39,13 @@ def _summarize(records, repositories, cutoff, inclusive):
     lifecycle = Counter(dict.fromkeys(("merged", "closed_unmerged", "abandoned", "open", "unknown"), 0))
     by_repo = Counter(dict.fromkeys(repositories, 0))
     missing, activity = Counter(), Counter()
-    elapsed, revisions = [], []
+    elapsed, revision_id_counts = [], []
     without_frozen_start = 0
     for row in records:
         by_repo[row["repo"].lower()] += 1
         data = row["descriptive_evidence"]
-        if data["revision_count"] is not None:
-            revisions.append(data["revision_count"])
+        if data["revision_id_count"] is not None:
+            revision_id_counts.append(data["revision_id_count"])
         missing.update(data["missing_sections"])
         outcome = OP.collection_outcome_at(row, row["collection_evidence"] or {}, row["collected_at"],
                                            cutoff, inclusive=inclusive)
@@ -70,8 +70,9 @@ def _summarize(records, repositories, cutoff, inclusive):
         "starts_without_frozen_witness": without_frozen_start,
         "lifecycle": dict(lifecycle), "right_censored_at_close": None if inclusive else lifecycle["open"],
         "terminal_elapsed_seconds": {"records": len(elapsed), "median": OP._percentile(sorted(elapsed), 0.5)},
-        "revisions": {"records_with_snapshot": len(revisions), "unknown_records": len(records) - len(revisions),
-                      "multi_head_records": sum(count > 1 for count in revisions)},
+        "revisions": {"records_with_snapshot": len(revision_id_counts),
+                      "unknown_records": len(records) - len(revision_id_counts),
+                      "records_with_multiple_revision_ids": sum(count > 1 for count in revision_id_counts)},
         "review_activity": {"records_with_projection": activity["records_with_projection"],
                             "records_without_projection": len(records) - activity["records_with_projection"],
                             "records_with_activity": activity["records_with_activity"],
@@ -126,7 +127,7 @@ def build_report(protocol, records, *, window_start, evaluated_at, health=None):
         sections = (item.get("section") if isinstance(item, dict) else None for item in raw.get("missing_data") or [])
         row["descriptive_evidence"] = {
             "frozen_start": frozen_start if usable_start else None,
-            "revision_count": _revision_count(raw, cutoff, inclusive),
+            "revision_id_count": _revision_id_count(raw, cutoff, inclusive),
             "missing_sections": sorted({section if isinstance(section, str) and section in MISSING_SECTIONS else "other"
                                          for section in sections}),
         }

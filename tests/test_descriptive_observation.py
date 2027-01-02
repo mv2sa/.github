@@ -36,6 +36,7 @@ class DescriptiveObservationTests(unittest.TestCase):
         review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
                   "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
         merged = self.record(1, state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
+        # A commit in the history need not have been the PR head at any time.
         merged["revisions"].append({"head_sha": collector.H2, "observed_source": "commit", "observed_at": READY})
         merged["record_digest"] = C.BASE.record_digest(merged)
         closed = self.record(2, at=self.end, state="closed", closed_at=READY)
@@ -55,7 +56,8 @@ class DescriptiveObservationTests(unittest.TestCase):
         self.assertEqual(primary["lifecycle"], {"merged": 1, "closed_unmerged": 1, "abandoned": 0, "open": 1, "unknown": 1})
         self.assertEqual(primary["right_censored_at_close"], 1)
         self.assertEqual(primary["terminal_elapsed_seconds"]["records"], 2)
-        self.assertEqual(primary["revisions"]["multi_head_records"], 1)
+        self.assertEqual(primary["revisions"]["records_with_multiple_revision_ids"], 1)
+        self.assertNotIn("multi_head_records", primary["revisions"])
         self.assertEqual(primary["review_activity"]["observed_reviewer_starts"], 1)
         self.assertIsNone(primary["verified_non_clean_outcomes"])
         self.assertNotIn("primary_exchange_metric", report)
@@ -115,7 +117,7 @@ class DescriptiveObservationTests(unittest.TestCase):
         sample["record_digest"] = C.BASE.record_digest(sample)
         primary = self.report([sample])["primary"]
         self.assertEqual(primary["review_activity"]["records_without_projection"], 1)
-        self.assertEqual(primary["revisions"]["multi_head_records"], 0)
+        self.assertEqual(primary["revisions"]["records_with_multiple_revision_ids"], 0)
         sample["revisions"].append({"head_sha": "3" * 40, "observed_source": "commit", "observed_at": READY})
         with self.assertRaisesRegex(D["OP"].ProtocolError, "identity or digest"):
             self.report([sample])

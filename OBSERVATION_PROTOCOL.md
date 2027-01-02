@@ -108,8 +108,10 @@ python3 scripts/descriptive-observation.py --protocol policy/observation-protoco
 ```
 
 The JSON report counts dated reviewer activity visible in cutoff-compatible evidence,
-distinct heads observed in compatible PR history snapshots, and elapsed seconds from a
-frozen eligible start to a verified terminal event. Unknown lifecycle stays separate
+records with multiple distinct revision IDs in compatible PR history snapshots, and
+elapsed seconds from a frozen eligible start to a verified terminal event. Commit
+membership does not establish a change to the PR head, a push, or a correction.
+Unknown lifecycle stays separate
 from verified open-at-close censoring and unmerged closure. Review dispositions
 (including verified non-clean), substantive corrections, active time and charges
 are not evaluated. Later revision snapshots do not fill earlier cutoffs.
