@@ -1210,11 +1210,13 @@ def collect_review_evidence_from_payloads(
                     if isinstance(last_edited_at, str) and last_edited_at
                     else _comment_edited_at(comment)
                 )
+                verified_edit = parse_ts(last_edited_at) if status_known else None
                 invalid.append(dict(
                     id=comment.get("id"),
                     actor="custom",
                     submitted=comment.get("created_at"),
                     **({"editedAt": edited_at} if edited_at else {}),
+                    **({"verifiedEditAt": fmt_ts(verified_edit)} if verified_edit else {}),
                     reason=(
                         "edited_publisher_comment"
                         if status_known else "comment_edit_status_unavailable"
@@ -1286,6 +1288,9 @@ def collect_review_evidence_from_payloads(
                 id=comment.get("id"),
                 actor="custom",
                 submitted=comment.get("created_at"),
+                # The unedited workflow marker still establishes the lane when the route is invalid.
+                advisory=row["advisory"],
+                benchmark=row["benchmark"],
                 **({"editedAt": edited_at} if edited_at else {}),
                 reason=(
                     f"invalid_review_provenance_{path['status']}"
@@ -4455,12 +4460,15 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
             except (subprocess.SubprocessError, OSError, ValueError):
                 comparisons[revision] = None
         result = comparisons[revision]
-        return bool(result and result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
+        if result is None:
+            return None  # The lookup supplied no comparison, rather than a negative scope result.
+        return bool(result["paths"] and integrity["has_attested_scope"](row, result["paths"]))
 
     _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
-                 "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"]}
-                for row in attempts if row["trigger"] != "benchmark"]
+                 "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"],
+                 "benchmark": row["trigger"] == "benchmark"}
+                for row in attempts]
     return exchange["project"](
         evidence, failures, verify_scope, REV._positive_decision_route_valid,
         available and not evidence["unresolvedWrappers"], has_privacy_leak,

@@ -267,7 +267,8 @@ def preserve_history(previous, record, *, recovering=False):
     latest["source_watermark"] = list(BASE._raw_source_watermark(record))
     old = previous["collection_evidence"]
     new = latest["collection_evidence"]
-    REVIEW_EVIDENCE.retain_history(old.get("review_exchange"), new.get("review_exchange"))
+    REVIEW_EVIDENCE.retain_history(old.get("review_exchange"), new.get("review_exchange"),
+                                   previous_at=LEDGER.observation_time(previous, parse_ts), recovering=recovering)
     # No title, text, or arbitrary GitHub payload becomes a historical key.
     for field in ("lifecycle", "checkpoints", "benchmark_attempts"):
         prior_rows = old.get(field, [])
@@ -303,6 +304,33 @@ def valid_capture(entry, milestone):
     return bool(merged_at and at and due and due - merged_at == timedelta(days=days)
                 and at >= due and LEDGER.observation_time(snapshot, parse_ts) == at
                 and BASE.record_digest(snapshot) == snapshot.get("record_digest") == metadata.get("record_digest"))
+
+
+def freeze_review_exchange(previous, facts, end):
+    """Keep the last in-window evidence view once collection moves past the cutoff."""
+    at = LEDGER.observation_time(previous, parse_ts)
+    old = previous["collection_evidence"]
+    if at is None:
+        return
+    if at > end:
+        saved = old.get("review_exchange_at_cutoff")
+        if isinstance(saved, dict) and saved.get("cutoff") == fmt_ts(end):
+            facts["review_exchange_at_cutoff"] = deepcopy(saved)
+        return
+    projection = old.get("review_exchange")
+    if not REVIEW_EVIDENCE.rows_from(projection):
+        return
+    pr, merge = previous["pr"], previous.get("merge") or {}
+    open_censored = pr.get("state") == "open" and previous["timing"]["window"].get("censored") is True
+    facts["review_exchange_at_cutoff"] = {
+        "cutoff": fmt_ts(end), "collected_at": previous["collected_at"], "projection": deepcopy(projection),
+        "head_sha": pr.get("head_sha"), "base_ref": pr.get("base_ref"), "base_sha": pr.get("base_sha"),
+        "merge_base_sha": merge.get("merge_base_sha"), "merge_base_verified": merge.get("merge_base_verified"),
+        "retargets": [event["at"] for event in old["lifecycle"] if event["kind"] == "base_ref_changed"],
+        "source_record_complete": (not previous.get("missing_data") and (open_censored or not previous.get("incomplete"))
+                                   and type(pr.get("draft")) is bool
+                                   and previous.get("observation", {}).get("complete", True) is True),
+    }
 
 
 def save_observation(prior, record, window, protocol, excluded, now, *, policy_available,
@@ -395,6 +423,8 @@ def save_observation(prior, record, window, protocol, excluded, now, *, policy_a
     record["observation"] = {"convergence_cap_reached": bool(checkpoints)}
     record["first_observed_at"] = record.get("first_observed_at") or fmt_ts(now)
     record["last_observed_at"] = fmt_ts(now)
+    if now > end and prior is not None and recovery_history is None:
+        freeze_review_exchange(prior["record"], facts, end)
     record["record_digest"] = BASE.record_digest(record)
     observations = list(prior["observations"]) if prior else []
     if not observations or any(observations[-1].get(key) != value for key, value in outcome.items()):

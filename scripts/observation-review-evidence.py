@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
+import hashlib
 import json
 import re
 
@@ -11,6 +13,9 @@ VERSION = 1
 REVIEWER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,72}(?:\[bot\])?\Z")
 SOURCES = frozenset({"review", "comment", "dismissed", "failure", "invalid"})
 MODEL_COHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+@#-]{0,99}\Z")
+SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+REVIEW_STATES = ("APPROVED", "COMMENTED", "CHANGES_REQUESTED", "DISMISSED", "approved", "needs-changes", "incomplete")
+ATTEMPT_OUTCOMES = ("succeeded", "failed", "skipped", "unknown")
 
 
 def project(evidence, workflow_failures, scope_verified, route_valid, source_complete, has_privacy_leak):
@@ -32,32 +37,42 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             if not isinstance(actor, str) or not REVIEWER.fullmatch(actor) or has_privacy_leak(actor):
                 actor = "unknown"
             route = item.get("route") or {}
+            scope = scope_verified(item) if origin == "comment" else False
+            edited = _timestamp(item.get("verifiedEditAt")) if origin == "invalid" else None
             rows.append({
                 "source": origin,
                 "id": _positive_id(item.get("id")), "actor": actor.lower(),
-                "head": safe_text(item.get("head"), 40), "base": safe_text(item.get("base")),
-                "baseSha": safe_text(item.get("baseSha"), 40), "submitted": safe_text(item.get("submitted"), 64),
-                "state": safe_text(item.get("state"), 40), "coverage": safe_text(item.get("coverage"), 16),
-                "kind": safe_text(item.get("kind"), 40),
+                "head": _sha(item.get("head")), "base": safe_text(item.get("base")),
+                "baseSha": _sha(item.get("baseSha")), "submitted": safe_text(item.get("submitted"), 64),
+                "state": _choice(item.get("state"), REVIEW_STATES),
+                "coverage": _choice(item.get("coverage"), ("COMPLETE", "INCOMPLETE")),
+                "kind": _choice(item.get("kind"), ("trust-boundary",)),
                 "failure_category": safe_text(item.get("kind"), 40) if origin == "failure" else None,
+                **({"edited_comment": True} if origin == "invalid"
+                    and item.get("reason") == "edited_publisher_comment" else {}),
+                **({"edited_at": edited.isoformat()} if edited is not None else {}),
                 **({"edit_status_unavailable": True} if origin == "invalid"
                     and item.get("reason") == "comment_edit_status_unavailable" and not item.get("editedAt") else {}),
                 "advisory": item.get("advisory") if type(item.get("advisory")) is bool else None,
                 "benchmark": item.get("benchmark") if type(item.get("benchmark")) is bool else None,
                 "round": item.get("round") if type(item.get("round")) is int else None,
-                "scope_verified": origin == "comment" and scope_verified(item),
-                "route": ({"status": "present", "attempts": [{"outcome": a["outcome"]}
-                           for a in route.get("attempts", [])], "fallback": route.get("fallback")}
-                          if route.get("status") == "present" else None),
+                "mode": _choice(item.get("mode"), ("full", "delta", "base-sync")),
+                "attestation_digest": _attestation_digest(item),
+                "scope_verified": scope is True,
+                **({"scope_lookup_unavailable": True} if scope is None else {}),
+                "route": _project_route(route),
+                **({"route_identity_digest": _route_identity_digest(route)}
+                   if route.get("status") == "present" else {}),
                 "model_cohort": (safe_text(_model_name(route.get("succeeded")), 100)
                                  if route.get("status") == "present" else "unknown"),
             })
     for failure in workflow_failures:
         rows.append({
             "source": "failure", "actor": "custom", "id": _positive_id(failure["id"]),
-            "head": safe_text(failure["head"], 40), "base": safe_text(failure["base"]),
-            "baseSha": safe_text(failure["baseSha"], 40), "submitted": safe_text(failure["submitted"], 64),
+            "head": _sha(failure["head"]), "base": safe_text(failure["base"]),
+            "baseSha": _sha(failure["baseSha"]), "submitted": safe_text(failure["submitted"], 64),
             "failure_category": safe_text(failure["category"], 40),
+            **({"benchmark": True} if failure.get("benchmark") is True else {}),
         })
     return {"version": VERSION, "source_complete": source_complete, "rows": sorted(rows, key=_row_order)}
 
@@ -77,11 +92,34 @@ def rows_from(projection):
     return rows
 
 
+def rows_at(projection, cutoff, *, inclusive=False):
+    """Use a saved unedited observation only for a horizon it actually covers."""
+    rows = rows_from(projection)
+    if rows is None:
+        return None
+    signatures, quarantined = _signatures(rows), _quarantined_ids(rows)
+    result = []
+    for row in rows:
+        saved = _saved_scope(row)
+        identity = _source_id(row)
+        if saved is not None and len(signatures.get(identity, ())) == 1 and identity not in quarantined:
+            through = _timestamp(row["scope_history"].get("verified_unedited_through"))
+            submitted = _timestamp(row.get("submitted"))
+            edited = _timestamp(row.get("edited_at"))
+            edit_outside = row.get("edited_at") is None or (
+                edited is not None and through is not None and edited >= through
+                and (edited > cutoff or not inclusive and edited == cutoff)
+            )
+            if through is not None and submitted is not None and submitted <= through and cutoff <= through and edit_outside:
+                row = saved
+        result.append(row)
+    return result
+
+
 def production_rows(rows):
     """Omit known advisory/benchmark events, retaining inconsistent copies as unresolved."""
     shapes = _signatures(rows)
-    quarantined = {_source_id(row) for row in rows
-                   if row.get("retained_conflict") is True and _positive_id(row.get("id")) is not None}
+    quarantined = _quarantined_ids(rows)
     result = []
     for row in rows:
         identity = _source_id(row)
@@ -92,13 +130,16 @@ def production_rows(rows):
     return result
 
 
-def retain_history(previous, fresh):
+def retain_history(previous, fresh, *, previous_at=None, recovering=False):
     """Keep missing or contradictory observations unresolved across snapshots."""
     old_rows, new_rows = rows_from(previous), rows_from(fresh)
     if old_rows is None or new_rows is None:
         return
+    previous_complete = previous.get("source_complete") is True
+    fresh_complete = fresh.get("source_complete") is True
     prior_signatures = _signatures(old_rows)
     fresh_signatures = _signatures(new_rows)
+    quarantined = _quarantined_ids(old_rows + new_rows)
     fresh_by_id = defaultdict(list)
     for row in new_rows:
         if _positive_id(row.get("id")) is not None:
@@ -106,6 +147,8 @@ def retain_history(previous, fresh):
     existing = {_signature(row, include_observation_status=True) for row in new_rows}
 
     def retain(candidate):
+        if recovering:
+            candidate.pop("scope_history", None)
         signature = _signature(candidate, include_observation_status=True)
         if signature not in existing:
             existing.add(signature)
@@ -116,13 +159,79 @@ def retain_history(previous, fresh):
         old = prior_signatures.get(identity, set())
         fresh_shapes = fresh_signatures.get(identity, set())
         fresh_copies = fresh_by_id.get(identity, ())
+        # A ledger repair can replay captures out of order. Require a fresh comparison there.
+        prior_scope = (not recovering and identity not in quarantined and row["source"] == "comment"
+                       and row.get("attestation_digest")
+                       and (row.get("scope_verified_before_gap") is True
+                            or previous_complete and row.get("scope_verified") is True))
+        history = None
+        if not recovering and previous_at is not None and len(old) == 1 and identity not in quarantined:
+            history = row.get("scope_history")
+            if prior_scope and previous_complete and row.get("scope_verified") is True and not row.get("missing_on_read"):
+                saved = dict(row)
+                saved.pop("scope_history", None)
+                history = {"verified_unedited_through": previous_at.isoformat(), "row": saved}
         if row.get("retained_conflict") is True or len(old) > 1:
             retain(dict(row, retained_conflict=True, scope_verified=False))
         elif not fresh_copies:
-            retain(dict(row, missing_on_read=True, scope_verified=False))
+            missing = dict(row, missing_on_read=True, scope_verified=False)
+            missing.pop("scope_history", None)
+            if prior_scope and not fresh_complete:
+                missing["scope_verified_before_gap"] = True
+            else:
+                missing.pop("scope_verified_before_gap", None)
+            if history is not None:
+                missing["scope_history"] = history
+            retain(missing)
         elif old != fresh_shapes and not _superseded(row, fresh_copies, fresh_shapes):
             retain(dict(row, retained_conflict=True, scope_verified=False))
+        else:
+            if (len(old) == 1 and old == fresh_shapes and prior_scope
+                    and all(copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified") is True
+                            for copy in fresh_copies)):
+                for copy in fresh_copies:
+                    copy["scope_verified"] = fresh_complete
+                    if not fresh_complete:
+                        # Preserve the earlier complete read as evidence, without scoring the gap.
+                        copy["scope_verified_before_gap"] = True
+            _carry_scope_history(row, fresh_copies, history)
     new_rows.sort(key=_row_order)
+
+
+def _carry_scope_history(prior, copies, history):
+    edited = any(row.get("edited_comment") is True for row in (prior, *copies))
+    first_edit = min((at for row in (prior, *copies) if (at := _timestamp(row.get("edited_at"))) is not None),
+                     default=None)
+    for copy in copies:
+        if copy["source"] == "invalid" and (edited or copy.get("edit_status_unavailable") is True):
+            if edited:
+                copy["edited_comment"] = True
+                copy.pop("edit_status_unavailable", None)
+            if first_edit is not None:
+                copy["edited_at"] = first_edit.isoformat()
+            if history is not None:
+                copy["scope_history"] = history
+        elif (copy["source"] == "comment" and isinstance(history, dict)
+              and (copy.get("scope_lookup_unavailable") is True or copy.get("scope_verified_before_gap") is True)):
+            saved = history.get("row")
+            if isinstance(saved, dict) and _signature(saved) == _signature(copy):
+                copy["scope_history"] = history
+
+
+def _saved_scope(row):
+    history = row.get("scope_history")
+    saved = history.get("row") if isinstance(history, dict) else None
+    invalidated = row["source"] == "invalid" and (row.get("edited_comment") or row.get("edit_status_unavailable"))
+    if (isinstance(saved, dict) and saved.get("source") == "comment" and saved.get("scope_verified") is True
+            and saved.get("attestation_digest") and saved.get("id") == row.get("id")
+            and _same_publication(saved, row)
+            and (invalidated or _signature(row) == _signature(saved))):
+        return saved
+    return None
+
+
+def _same_publication(prior, current):
+    return prior.get("submitted") is not None and all(prior.get(key) == current.get(key) for key in ("actor", "submitted"))
 
 
 def _superseded(prior, fresh, shapes):
@@ -130,12 +239,25 @@ def _superseded(prior, fresh, shapes):
     if len(shapes) != 1:
         return False
     current = fresh[0]
-    if prior.get("submitted") is None or any(prior.get(key) != current.get(key) for key in ("actor", "submitted")):
+    if not _same_publication(prior, current):
         return False
-    if (prior["source"], current["source"]) in (("review", "dismissed"), ("comment", "invalid")):
+    transition = prior["source"], current["source"]
+    if transition == ("review", "dismissed"):
         return True
+    if transition == ("comment", "invalid"):
+        # A newly non-production classification must not erase a possibly production assessment.
+        return all(current.get(lane) is None or current[lane] == (prior.get(lane) is True)
+                   for lane in ("advisory", "benchmark"))
+    if transition == ("invalid", "invalid") and any(row.get("edited_comment") is True for row in (prior, current)):
+        return _signature({key: value for key, value in prior.items() if key != "edit_status_unavailable"}) == _signature(
+            {key: value for key, value in current.items() if key != "edit_status_unavailable"})
+    if transition == ("comment", "comment") and "route_identity_digest" not in prior and "route_identity_digest" in current:
+        # A pre-fingerprint projection must be refreshed, not mistaken for a conflicting route.
+        return _signature(prior) == _signature({key: value for key, value in current.items()
+                                                if key != "route_identity_digest"})
+    # A parsed comment has independently verified edit status. Scope can still be unknown.
     return (prior["source"] == "invalid" and prior.get("edit_status_unavailable") is True
-            and current["source"] == "comment" and current.get("scope_verified") is True)
+            and current["source"] == "comment")
 
 
 def platform_source(row):
@@ -149,8 +271,67 @@ def _source_id(row):
     return platform_source(row), row.get("id")
 
 
+def _quarantined_ids(rows):
+    return {_source_id(row) for row in rows
+            if row.get("retained_conflict") is True and _positive_id(row.get("id")) is not None}
+
+
 def _positive_id(value):
     return value if type(value) is int and value > 0 else None
+
+
+def _choice(value, choices, default=None):
+    return value if isinstance(value, str) and value in choices else default
+
+
+def _sha(value):
+    return value.lower() if isinstance(value, str) and SHA.fullmatch(value) else None
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _attestation_digest(row):
+    paths = row.get("reviewedPaths")
+    if row.get("reviewedPathsSource") != "reviewer_inspection_attestation_v1" or not isinstance(paths, list):
+        return None
+    if not all(isinstance(path, str) and bool(path) for path in paths):
+        return None
+    # Keep agreement about the claimed paths, separately from a transient comparison lookup.
+    return _digest(sorted(paths))
+
+
+def _digest(value):
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _route_identity_digest(route):
+    def identity(model):
+        # Compare normalized identities before sanitizing display labels. Only the digest is stored.
+        return tuple(model[key] for key in ("provider", "model", "effort"))
+
+    return _digest({
+        "configured": [identity(model) for model in route.get("configured", [])],
+        "attempted": [identity(attempt) for attempt in route.get("attempts", [])],
+        "succeeded": identity(route["succeeded"]) if isinstance(route.get("succeeded"), dict) else None,
+    })
+
+
+def _project_route(route):
+    if route.get("status") != "present":
+        return None
+    fallback = route.get("fallback")
+    return {"status": "present", "fallback": fallback if type(fallback) is bool else None,
+            "attempts": [{"outcome": _choice(attempt.get("outcome"), ATTEMPT_OUTCOMES, "unknown")}
+                         for attempt in route.get("attempts", [])]}
 
 
 def _signatures(rows):
@@ -163,7 +344,9 @@ def _signatures(rows):
 
 def _signature(row, *, include_observation_status=False):
     value = row if include_observation_status else {key: value for key, value in row.items()
-                                                    if key not in ("scope_verified", "missing_on_read")}
+                                                    if key not in ("scope_verified", "scope_lookup_unavailable",
+                                                                   "scope_verified_before_gap", "missing_on_read",
+                                                                   "scope_history", "edited_comment", "edited_at")}
     return json.dumps(value, sort_keys=True)
 
 
