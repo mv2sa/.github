@@ -150,6 +150,35 @@ class ObservationExchangeTests(unittest.TestCase):
         self.assertEqual(metric["eventual_clean_count"], 0)
         self.assertEqual(metric["observed_reviewer_diagnostics"]["expected_starts_without_result"], 1)
 
+    def test_open_result_needs_a_witness_through_the_completed_cutoff(self):
+        approval = review(31, H1, READY, "approved")
+        cutoff = C.parse_ts(self.fixture.window["end"])
+        after = cutoff + timedelta(hours=1)
+        in_gap = C.fmt_ts(cutoff - timedelta(minutes=30))
+        later_edit = C.fmt_ts(cutoff + timedelta(minutes=30))
+        prior = self.collect(at=cutoff - timedelta(hours=1), comments=[approval])
+        edited = dict(approval, _commentLastEditedAt=in_gap, updated_at=in_gap)
+        changed_later = dict(approval, _commentLastEditedAt=later_edit, updated_at=later_edit)
+        retarget = collector.event("base_ref_changed", in_gap, number=36)
+
+        for label, fields in (
+            ("edited before cutoff", {"comments": [edited]}),
+            ("retargeted before cutoff", {"comments": [approval], "events": [retarget],
+                                          "base": {"ref": "maintenance", "sha": BASE}}),
+            ("edited after an unwitnessed cutoff", {"comments": [changed_later]}),
+            ("absent after an unwitnessed cutoff", {"comments": []}),
+        ):
+            with self.subTest(change=label):
+                result = self.collect(at=after, previous=prior, **fields)
+                metric = self.report(result["record"], "custom", at=after)["primary_exchange_metric"]
+                self.assertEqual(metric["eventual_clean_count"], 0)
+                self.assertEqual(metric["observed_reviewer_diagnostics"]["unknown_outcomes"], 1)
+
+        at_cutoff = self.collect(at=cutoff, previous=prior, comments=[approval])
+        result = self.collect(at=after, previous=at_cutoff, comments=[changed_later])
+        metric = self.report(result["record"], "custom", at=after)["primary_exchange_metric"]
+        self.assertEqual(metric["eventual_clean_count"], 1)
+
     def test_last_edit_date_cannot_supersede_the_last_unedited_witness(self):
         approval = review(31, H1, READY, "approved")
         terminal = NOW + timedelta(hours=3)

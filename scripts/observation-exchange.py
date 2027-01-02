@@ -34,7 +34,8 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     collected_at = timestamp(record.get("collected_at"))
     retargets = [event.get("at") for event in normalized["collection_evidence"]["lifecycle"]
                  if event["kind"] == "base_ref_changed"]
-    if collected_at is None or collected_at > cutoff:
+    using_frozen = collected_at is None or collected_at > cutoff
+    if using_frozen:
         frozen = record.get("frozen")
         if not isinstance(frozen, dict) or timestamp(frozen.get("cutoff")) != cutoff:
             return None
@@ -74,8 +75,10 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
                 and (at < cutoff or (inclusive and at == cutoff)))
 
     production = EVIDENCE["production_rows"]([row for row in rows if inside(row)])
+    # A still-open interim report can show earlier evidence. A final result needs a read through its horizon.
+    interim_open = inclusive and terminal_at is None and not using_frozen
     source_complete = (data.get("source_complete") is True
-                       and (terminal_at is None or collected_at >= terminal_at)
+                       and (interim_open or collected_at >= final_at)
                        and all(timestamp(row.get("submitted")) is not None for row in production))
     reviews, failures = [], []
     models = defaultdict(set)

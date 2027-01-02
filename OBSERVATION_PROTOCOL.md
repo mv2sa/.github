@@ -74,6 +74,8 @@ covers the report cutoff or, for a terminal PR, its earlier merge or close time.
 Once collection moves past the observation window, the report uses the saved in-window view.
 Later conflicts and arrivals stay in current evidence. If no in-window view was saved, the
 report leaves historical review outcomes unknown.
+For a PR still open at the completed cutoff, an earlier read can establish a reviewer start
+but cannot supply cutoff scope without an observation through that boundary.
 
 An existing automated policy source can supply independently verified expectations
 through the optional private `report --reviewer-expectations` JSON array. Each row
