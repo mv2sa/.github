@@ -318,7 +318,7 @@ def freeze_review_exchange(previous, facts, end):
             facts["review_exchange_at_cutoff"] = deepcopy(saved)
         return
     projection = old.get("review_exchange")
-    if not REVIEW_EVIDENCE.rows_from(projection):
+    if REVIEW_EVIDENCE.rows_from(projection) is None:
         return
     pr, merge = previous["pr"], previous.get("merge") or {}
     open_censored = pr.get("state") == "open" and previous["timing"]["window"].get("censored") is True

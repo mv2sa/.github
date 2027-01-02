@@ -114,6 +114,7 @@ it was verified. Known edit timestamps can rule out earlier scope, but a latest 
 cannot prove the comment was unedited before that edit.
 Collection after the window saves the last in-window review view separately. Later observations
 remain available for current review and lifecycle work without replacing the frozen view.
+An empty captured view is preserved separately from missing evidence.
 Older records without the projection are still readable and cannot supply missing review evidence.
 
 An observed start or merge conflict quarantines that PR and blocks export. The ledger retains the

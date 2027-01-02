@@ -943,7 +943,15 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(entry["record"]["follow_up"]["observation_windows"][f"d{days}"]["status"],
                              "not_evaluated")
         self.assertEqual(len(entry["captures"]), 3)
-        self.assertEqual(len({capture["record_digest"] for capture in entry["captures"].values()}), 1)
+        week, month, quarter = (entry["captures"][key] for key in ("7", "30", "90"))
+        self.assertNotIn("review_exchange_at_cutoff", week["collection_evidence"])
+        frozen = month["collection_evidence"].get("review_exchange_at_cutoff")
+        self.assertIsNotNone(frozen)
+        self.assertIs(frozen["projection"]["source_complete"], True)
+        self.assertEqual(frozen["projection"]["rows"], [])
+        self.assertEqual(quarter["collection_evidence"]["review_exchange_at_cutoff"], frozen)
+        self.assertNotEqual(week["record_digest"], month["record_digest"])
+        self.assertEqual(month["record_digest"], quarter["record_digest"])
         for days in (7, 30, 90):
             key = str(days)
             self.assertTrue(C.valid_capture(entry, key))
