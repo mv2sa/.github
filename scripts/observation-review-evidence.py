@@ -56,7 +56,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
                 "scope_verified": scope is True,
                 **({"scope_lookup_unavailable": True} if scope is None else {}),
                 "route": _project_route(route),
-                **({"route_identity_digest": _route_identity_digest(route, has_privacy_leak)}
+                **({"route_identity_digest": _route_identity_digest(route)}
                    if route.get("status") == "present" else {}),
                 "model_cohort": (safe_text(_model_name(route.get("succeeded")), 100)
                                  if route.get("status") == "present" else "unknown"),
@@ -67,6 +67,7 @@ def project(evidence, workflow_failures, scope_verified, route_valid, source_com
             "head": _sha(failure["head"]), "base": safe_text(failure["base"]),
             "baseSha": _sha(failure["baseSha"]), "submitted": safe_text(failure["submitted"], 64),
             "failure_category": safe_text(failure["category"], 40),
+            **({"benchmark": True} if failure.get("benchmark") is True else {}),
         })
     return {"version": VERSION, "source_complete": source_complete, "rows": sorted(rows, key=_row_order)}
 
@@ -219,11 +220,10 @@ def _digest(value):
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _route_identity_digest(route, has_privacy_leak):
+def _route_identity_digest(route):
     def identity(model):
-        return tuple(value if isinstance(value, str) and MODEL_COHORT.fullmatch(value)
-                     and not has_privacy_leak(value) else None
-                     for value in (model.get(key) for key in ("provider", "model", "effort")))
+        # Compare normalized identities before sanitizing display labels. Only the digest is stored.
+        return tuple(model[key] for key in ("provider", "model", "effort"))
 
     return _digest({
         "configured": [identity(model) for model in route.get("configured", [])],

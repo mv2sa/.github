@@ -310,20 +310,25 @@ class CollectorTests(unittest.TestCase):
             provenance = dict(route, attempts=[failed, *route["attempts"]])
             return dict(approval, body=f"{prefix}<!-- pr-review-provenance:v1 {json.dumps(provenance)} -->\n{metadata}")
 
-        first, changed = claim("provider-fixture-one"), claim("provider-fixture-two")
         compare = Mock(return_value={"paths": ["private-fixture-name.py"]})
 
-        def capture(comments, *, at=NOW, previous=None):
-            return self.observe(record(at=at, comments=comments, review_bot=reviewer, compare_review_scope=compare),
+        def capture(comments, *, at=NOW, previous=None, lookup=compare):
+            return self.observe(record(at=at, comments=comments, review_bot=reviewer, compare_review_scope=lookup),
                                 previous=previous, now=at)
 
-        earlier = capture([first])
-        for entry in (capture([first, changed]), capture([changed], at=NOW + timedelta(hours=1), previous=earlier)):
-            rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
-            production = C.REVIEW_EVIDENCE.production_rows(rows)
-            self.assertEqual(len(production), 2)
-            self.assertTrue(all(row.get("retained_conflict") is True and not row["scope_verified"] for row in production))
-            self.assertNotIn("provider-fixture", json.dumps(rows))
+        for path_prefix in ("", "/home/", "route/home/"):
+            with self.subTest(provider_prefix=path_prefix):
+                first = claim(path_prefix + "provider-fixture-one")
+                changed = claim(path_prefix + "provider-fixture-two")
+                earlier = capture([first])
+                later = capture([changed], at=NOW + timedelta(hours=1), previous=earlier, lookup=Mock(return_value=None))
+                for entry in (capture([first, changed]), later):
+                    rows = entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+                    production = C.REVIEW_EVIDENCE.production_rows(rows)
+                    self.assertEqual(len(production), 2)
+                    self.assertTrue(all(row.get("retained_conflict") is True and not row["scope_verified"]
+                                        for row in production))
+                    self.assertNotIn("provider-fixture", json.dumps(rows))
 
         legacy = earlier["record"]["collection_evidence"]["review_exchange"]["rows"][0]
         legacy.pop("route_identity_digest")
@@ -409,6 +414,40 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual({C.REVIEW_EVIDENCE.platform_source(row) for row in rows}, {"comment", "review"})
         self.assertEqual({row["failure_category"] for row in rows}, {"quota", "unable_to_review"})
         self.assertTrue(all(not row.get("retained_conflict") for row in rows))
+
+    def test_benchmark_workflow_failures_only_enter_production_as_conflicting_evidence(self):
+        reviewer = "spell-decomposer[bot]"
+        payload = {"head": H1, "base": "main", "baseSha": BASE, "outcome": "failed", "failureCategory": "quota"}
+        comment = hosted_review(50, H1, READY, "approved")
+        production = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(payload)} -->")
+        benchmark = dict(comment, body=f"<!-- pr-review-attempt {json.dumps(dict(payload, trigger='benchmark'))} -->")
+
+        def capture(comments, *, at=NOW, previous=None):
+            return self.observe(record(at=at, comments=comments, review_bot=reviewer), previous=previous, now=at)
+
+        def rows(entry):
+            return entry["record"]["collection_evidence"]["review_exchange"]["rows"]
+
+        filter_production = C.REVIEW_EVIDENCE.production_rows
+        for old, new in ((production, benchmark), (benchmark, production)):
+            with self.subTest(benchmark_first=old is benchmark):
+                duplicates = capture([old, new])
+                prior = capture([old])
+                reread = capture([new], at=NOW + timedelta(hours=1), previous=prior)
+                for observed in (duplicates, reread):
+                    projected = rows(observed)
+                    self.assertEqual({row.get("benchmark") is True for row in projected}, {True, False})
+                    disputed = filter_production(projected)
+                    self.assertEqual(len(disputed), 2)
+                    self.assertTrue(all(row["retained_conflict"] and not row["scope_verified"] for row in disputed))
+
+        known_benchmark = rows(capture([benchmark]))
+        self.assertEqual(len(known_benchmark), 1)
+        self.assertTrue(known_benchmark[0]["benchmark"])
+        self.assertEqual(filter_production(known_benchmark), [])
+        known_production = filter_production(rows(capture([production])))
+        self.assertEqual(len(known_production), 1)
+        self.assertFalse(known_production[0].get("retained_conflict"))
 
     def test_first_ready_of_old_draft_survives_repeated_draft_transitions(self):
         snapshot = record(created="2026-12-17T10:00:00Z", draft=True, events=[

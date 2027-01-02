@@ -92,9 +92,11 @@ New captures retain a versioned `collection_evidence.review_exchange` projection
 attempt references, revision and verdict metadata, and exact file-scope verification when available.
 The projection contains neither review text nor paths. Advisory and benchmark evidence stays
 separate from production scoring; distinct platform identities stay separate even if their numeric
-IDs match. An opaque fingerprint distinguishes reported route identities without storing the
-configured or attempted models. An invalid report is one unresolved observation. A verified
-re-read can recover unavailable edit-status metadata, but cannot clear a known edit or conflict.
+IDs match. Benchmark failure markers are retained so a conflicting copy cannot look like a verified
+production failure. A fingerprint distinguishes normalized route identities before display labels
+are sanitized, without storing the configured or attempted models. An invalid report is one
+unresolved observation. A verified re-read can recover unavailable edit-status metadata, but
+cannot clear a known edit or conflict.
 An unavailable comparison keeps earlier verified scope only for the same unedited attestation
 and immutable revision. A scope proof from a complete read survives a later source gap, but scope
 is not credited until the source is complete again. A conflicting claim or a completed negative

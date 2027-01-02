@@ -4464,8 +4464,9 @@ def collect_exchange_inputs(evidence, comments, bot_login, compare, available):
 
     _, attempts = integrity["_workflow_marker_evidence"](comments, bot_login)
     failures = [{"id": row["id"], "head": row["head"], "base": row["baseRef"],
-                 "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"]}
-                for row in attempts if row["trigger"] != "benchmark"]
+                 "baseSha": row["baseSha"], "submitted": row["at"], "category": row["category"],
+                 "benchmark": row["trigger"] == "benchmark"}
+                for row in attempts]
     return exchange["project"](
         evidence, failures, verify_scope, REV._positive_decision_route_valid,
         available and not evidence["unresolvedWrappers"], has_privacy_leak,
