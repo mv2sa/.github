@@ -1,0 +1,121 @@
+"""Exercise the descriptive report with sanitized collector records."""
+
+from copy import deepcopy
+from datetime import timedelta
+import runpy
+import unittest
+
+from tests import test_delivery_collector as collector
+
+
+D = runpy.run_path(str(collector.ROOT / "scripts/descriptive-observation.py"))
+C = collector.C
+START, READY, NOW = collector.START, collector.READY, collector.NOW
+OBSERVED = "mv2sa/mv2sa"
+
+
+class DescriptiveObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = collector.CollectorTests()
+        self.fixture.setUp()
+        self.protocol = self.fixture.protocol
+        self.protocol["enrolled_repositories"]["repositories"][OBSERVED] = {
+            "category": "profile", "primary_exchange_cohort": False,
+        }
+        self.fixture.window = C._window(self.protocol, START)
+        self.end = C.parse_ts(self.fixture.window["end"])
+
+    def record(self, number, *, at=NOW, **fields):
+        raw = collector.record(number, at=at, **fields)
+        return self.fixture.observe(raw, now=at)["record"]
+
+    def report(self, records, *, evaluated=NOW, health=None):
+        return D["build_report"](self.protocol, records, window_start=START, evaluated_at=C.fmt_ts(evaluated), health=health)
+
+    def test_primary_lifecycle_revision_and_observed_only_counts_are_separate(self):
+        review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                  "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
+        merged = self.record(1, state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
+        merged["revisions"].append({"head_sha": collector.H2, "observed_source": "commit", "observed_at": READY})
+        merged["record_digest"] = C.BASE.record_digest(merged)
+        closed = self.record(2, at=self.end, state="closed", closed_at=READY)
+        open_at_close = self.record(3, at=self.end)
+        unknown = self.record(4)
+        observed = deepcopy(merged)
+        observed["repository"]["repo"] = OBSERVED
+        observed["record_id"] = f"delivery:v1:{OBSERVED}#1"
+        observed["collection_evidence"]["start"]["eligibility"] = "observed_non_primary"
+        observed["record_digest"] = C.BASE.record_digest(observed)
+
+        report = self.report([merged, closed, open_at_close, unknown, observed], evaluated=self.end)
+        self.assertEqual(report["report_kind"], "descriptive_observation_report")
+        self.assertEqual(report["schema_version"], 1)
+        primary = report["primary"]
+        self.assertEqual(primary["starts"], 4)
+        self.assertEqual(primary["lifecycle"], {"merged": 1, "closed_unmerged": 1, "abandoned": 0, "open": 1, "unknown": 1})
+        self.assertEqual(primary["right_censored_at_close"], 1)
+        self.assertEqual(primary["terminal_elapsed_seconds"]["records"], 2)
+        self.assertEqual(primary["revisions"]["multi_head_records"], 1)
+        self.assertEqual(primary["review_activity"]["observed_reviewer_starts"], 1)
+        self.assertIsNone(primary["verified_non_clean_outcomes"])
+        self.assertNotIn("primary_exchange_metric", report)
+        self.assertNotIn("verdict", report)
+        with self.assertRaises(D["OP"].ProtocolError):
+            D["OP"].verify_baseline_manifest(report, self.protocol)
+        self.assertEqual(report["observed_only"]["by_repository"], {OBSERVED: 1})
+        self.assertEqual(report["primary_exclusions"], {"non_primary_exchange_cohort": 1})
+
+    def test_later_revision_snapshot_and_review_cannot_fill_an_earlier_cutoff(self):
+        later = NOW + timedelta(hours=2)
+        review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                  "state": "APPROVED", "commit_id": collector.H1, "submitted_at": C.fmt_ts(later)}
+        sample = self.record(1, at=later, reviews=[review])
+        report = self.report([sample])
+        primary = report["primary"]
+        self.assertEqual(primary["revisions"]["unknown_records"], 1)
+        self.assertEqual(primary["review_activity"]["records_without_projection"], 1)
+        self.assertEqual(primary["review_activity"]["observed_reviewer_starts"], 0)
+        self.assertIsNone(primary["right_censored_at_close"])
+
+    def test_checkpoint_counts_do_not_certify_an_exact_population(self):
+        sample = self.record(1)
+        health = {"day_zero": {"reported_cutoff": READY, "independent_primary_starts": 1,
+                               "independent_total_is_lower_bound": True}}
+        earlier = self.report([sample], health=health)
+        self.assertFalse(earlier["start_reconciliation"]["matching_cutoff_reported"])
+        health["day_zero"].update(reported_cutoff=C.fmt_ts(NOW), independent_total_is_lower_bound=False)
+        matching = self.report([sample], health=health)
+        self.assertTrue(matching["start_reconciliation"]["matching_cutoff_reported"])
+        self.assertFalse(matching["start_reconciliation"]["bound_to_report_population"])
+        self.assertEqual(matching["readiness"], {"descriptive_operations": "unverified", "strict_h1": "held",
+                                                "economics": "unverified"})
+
+    def test_missing_start_and_undated_reviews_do_not_create_verified_observations(self):
+        review = {"id": 32, "user": {"type": "Bot", "login": "copilot-pull-request-reviewer[bot]"},
+                  "state": "APPROVED", "commit_id": collector.H1, "submitted_at": READY}
+        sample = self.record(1, state="closed", merged_at=C.fmt_ts(NOW), reviews=[review])
+        evidence = sample["collection_evidence"]
+        evidence["review_exchange"]["rows"][0]["submitted"] = None
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        primary = self.report([sample])["primary"]
+        self.assertEqual(primary["review_activity"]["observed_reviewer_starts"], 0)
+        self.assertEqual(primary["terminal_elapsed_seconds"]["records"], 1)
+
+        del evidence["start"]
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        primary = self.report([sample])["primary"]
+        self.assertEqual(primary["starts_without_frozen_witness"], 1)
+        self.assertEqual(primary["lifecycle"]["merged"], 1)
+        self.assertEqual(primary["terminal_elapsed_seconds"]["records"], 0)
+
+    def test_rejects_altered_revision_inputs_even_without_a_projection(self):
+        sample = self.record(1)
+        sample["revisions"].append({"head_sha": collector.H2, "observed_source": "unknown", "provenance_claimed": True})
+        sample["collection_evidence"].pop("review_exchange", None)
+        sample["record_digest"] = C.BASE.record_digest(sample)
+        primary = self.report([sample])["primary"]
+        self.assertEqual(primary["review_activity"]["records_without_projection"], 1)
+        self.assertEqual(primary["revisions"]["multi_head_records"], 0)
+        sample["revisions"].append({"head_sha": "3" * 40, "observed_source": "commit", "observed_at": READY})
+        with self.assertRaisesRegex(D["OP"].ProtocolError, "identity or digest"):
+            self.report([sample])

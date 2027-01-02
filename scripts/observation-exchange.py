@@ -23,7 +23,7 @@ def expectation_key(record):
     return None
 
 
-def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=None):
+def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=None, include_undated=True):
     """Count observed pairs; only verified sole-reviewer expectations can supply a PR result."""
     if start is None:
         return None
@@ -70,7 +70,7 @@ def evaluate(record, normalized, outcome, start, cutoff, *, inclusive, expected=
     def inside(row):
         at = timestamp(row.get("submitted"))
         if at is None:
-            return True  # Unordered production evidence cannot safely establish an outcome.
+            return include_undated  # Strict scoring retains unordered rows so they can withhold an outcome.
         return (start <= at and (terminal_at is None or at < terminal_at)
                 and (at < cutoff or (inclusive and at == cutoff)))
 

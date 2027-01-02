@@ -95,6 +95,31 @@ The current hosted APIs can leave expectations or exact scope unknown despite
 successful collection. This input joins existing evidence; it does not call
 reviewers, establish readiness, or authorize an observation window.
 
+### Descriptive observation (report schema 1)
+
+`descriptive-observation.py` reads the same private collector export offline.
+It uses the frozen start rules and lifecycle cutoff, reports observed-only
+repositories separately, and does not change `report` or protocol `1.0.2`.
+
+```sh
+python3 scripts/descriptive-observation.py --protocol policy/observation-protocol.json \
+  --window-start 2027-01-01T00:00:00Z --evaluated-at 2027-01-02T06:48:08Z \
+  --records records.json --health health.json
+```
+
+The JSON report counts dated reviewer activity visible in cutoff-compatible evidence,
+distinct heads observed in compatible PR history snapshots, and elapsed seconds from a
+frozen eligible start to a verified terminal event. Unknown lifecycle stays separate
+from verified open-at-close censoring and unmerged closure. Review dispositions
+(including verified non-clean), substantive corrections, active time and charges
+are not evaluated. Later revision snapshots do not fill earlier cutoffs.
+
+The optional health export shows reported reconciliation cutoffs and whether
+counts are lower bounds. Even matching cutoff and counts do not bind that export
+to the report's start population. Descriptive readiness remains unverified;
+strict H1 stays held and economics is unverified independently. The offline
+report does not authorize collection or start or backdate an H1 baseline.
+
 ## Verification
 
 ```sh
