@@ -32,6 +32,10 @@ Protocol `1.0.1` removes the retired `mv2sa/gaia-terrarium-tracker` from
 prospective enrollment. Its earlier records remain available as historical
 evidence under the existing retention rules.
 
+Protocol `1.0.2` keeps `mv2sa/agent-toolkit-companion` enrolled for delivery
+observation and excludes it from the primary review-exchange cohort while its
+automatic Copilot review is off.
+
 ## Usage
 
 ```sh

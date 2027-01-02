@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "protocol_id": "mv2sa-30d-observation-protocol",
-  "protocol_version": "1.0.1",
+  "protocol_version": "1.0.2",
   "status": "pre_day_zero",
   "parent_issue": "mv2sa/.github#39",
   "tracking_issue": "mv2sa/.github#61",
@@ -55,7 +55,8 @@
       },
       "mv2sa/agent-toolkit-companion": {
         "category": "extensions",
-        "primary_exchange_cohort": true
+        "primary_exchange_cohort": false,
+        "notes": "Observed for delivery coverage; excluded from the primary review-exchange cohort while automatic Copilot review is off."
       },
       "mv2sa/mv2sa": {
         "category": "profile",
